@@ -4,11 +4,11 @@
 //! Provides endpoints to register, list, query, and balance multiple upstream proxies.
 
 use crate::domain::{
-    ProxyRotationStrategy, ProxySelectionQuery, StickySessionConfig, UpstreamProxy,
+    ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, StickySessionConfig, UpstreamProxy,
 };
-use crate::ports::ProxyPoolManagementPort;
+use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::rpc::{make_error_resp, make_json_resp};
-use crate::service::ProxyGuardService;
+use crate::service::{current_utc_time_str, ProxyGuardService};
 use serde_json::{json, Value};
 
 /// GET /proxies/list
@@ -201,6 +201,39 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 playwright_cfg.server = "http://132.226.92.23:3128".to_string();
             }
 
+            let pool_label = proxy
+                .pool_name
+                .as_deref()
+                .or(query.pool.as_deref())
+                .unwrap_or("default");
+            let cc_label = proxy
+                .country
+                .as_deref()
+                .or(query.country.as_deref())
+                .unwrap_or("-");
+            let mode_label = if use_interceptor {
+                "intercept"
+            } else {
+                "direct-proxy"
+            };
+            service.log_request(RequestLogEntry {
+                id: format!("lease_{}", proxy.host),
+                timestamp: current_utc_time_str(),
+                method: "LEASE".to_string(),
+                url: format!(
+                    "{}://{}:{}",
+                    proxy.protocol.scheme(),
+                    proxy.host,
+                    proxy.port
+                ),
+                host: format!("{}:{}", proxy.host, proxy.port),
+                action: format!("Leased ({applied_strategy})"),
+                category: "ProxyPool".to_string(),
+                reason: format!("pool={pool_label} country={cc_label} mode={mode_label}"),
+                bytes_saved: 0,
+                upstream_proxy: Some(proxy.id.clone()),
+            });
+
             make_json_resp(
                 200,
                 json!({
@@ -286,6 +319,29 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
     } else {
         service.record_proxy_result(id, success);
     }
+    let report_action = if success {
+        "Report OK"
+    } else if is_auth_error {
+        "Quarantined (407)"
+    } else {
+        "Report Fail"
+    };
+    let report_reason = match status_code {
+        Some(code) => format!("Client health report (HTTP {code})"),
+        None => "Client health report".to_string(),
+    };
+    service.log_request(RequestLogEntry {
+        id: format!("report_{id}"),
+        timestamp: current_utc_time_str(),
+        method: "REPORT".to_string(),
+        url: format!("proxy://{id}"),
+        host: id.to_string(),
+        action: report_action.to_string(),
+        category: "ProxyHealth".to_string(),
+        reason: report_reason,
+        bytes_saved: 0,
+        upstream_proxy: Some(id.to_string()),
+    });
     make_json_resp(
         200,
         json!({

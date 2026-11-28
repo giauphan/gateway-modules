@@ -135,7 +135,10 @@ fn render_log_rows(service: &ProxyGuardService) -> (usize, String) {
 
     let mut log_rows = String::with_capacity(recent_logs.len() * 340);
     for log in &recent_logs {
-        let action_badge = if log.action.starts_with("Blocked") {
+        let action_badge = if log.action.starts_with("Blocked")
+            || log.action.starts_with("Report Fail")
+            || log.action.starts_with("Quarantined")
+        {
             format!(
                 "<span class='badge err'>{}</span>",
                 html_escape(&log.action)
@@ -145,7 +148,7 @@ fn render_log_rows(service: &ProxyGuardService) -> (usize, String) {
                 "<span class='badge warn'>{}</span>",
                 html_escape(&log.action)
             )
-        } else if log.action.contains("Direct") {
+        } else if log.action.contains("Direct") || log.action.starts_with("Leased") {
             format!(
                 "<span class='badge info'>{}</span>",
                 html_escape(&log.action)
