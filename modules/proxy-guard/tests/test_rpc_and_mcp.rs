@@ -433,6 +433,65 @@ fn test_readonly_service_drop_does_not_overwrite_newer_metrics() {
 }
 
 #[test]
+fn test_proxy_next_and_report_persist_to_live_logs_and_ui() {
+    use proxy_guard::ProxyPoolManagementPort;
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_lease_report_logs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    let service = make_test_service(&temp_dir);
+    let proxy = proxy_guard::domain::UpstreamProxy::parse(
+        "http://user:pass@pr.oxylabs.io:7777",
+        Some("OxylabsTest"),
+        Some("US"),
+        Some(vec!["residential".to_string()]),
+    )
+    .unwrap();
+    let proxy_id = service.add_proxy(proxy).unwrap();
+
+    // 1. Lease proxy via /proxies/next
+    let next_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/next",
+            "body": { "country": "US" }
+        }),
+        &service,
+    );
+    assert_eq!(next_resp["status"], 200);
+
+    // 2. Report failure via /proxies/report
+    let report_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/report",
+            "body": { "id": proxy_id, "success": false, "status_code": 407 }
+        }),
+        &service,
+    );
+    assert_eq!(report_resp["status"], 200);
+
+    // 3. Fresh instance rendering /ui should see both persisted events in Live Logs
+    let reader = make_test_service(&temp_dir);
+    let ui_resp = handle_request(
+        json!({
+            "method": "GET",
+            "path": "/custom/proxy-guard/ui"
+        }),
+        &reader,
+    );
+    assert_eq!(ui_resp["status"], 200);
+    let html = ui_resp["body"].as_str().unwrap();
+    assert!(html.contains("LEASE"));
+    assert!(html.contains("Leased (round_robin)"));
+    assert!(html.contains("REPORT"));
+    assert!(html.contains("Quarantined (407)"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
 fn test_config_endpoint_get_and_post() {
     let temp_dir = std::env::temp_dir().join(format!("pg_config_test_{}", std::process::id()));
     let service = make_test_service(&temp_dir);

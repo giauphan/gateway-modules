@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-const METRICS_FLUSH_BATCH_THRESHOLD: u64 = 16;
-const METRICS_FLUSH_MAX_INTERVAL: Duration = Duration::from_secs(5);
+const METRICS_FLUSH_BATCH_THRESHOLD: u64 = 1;
+const METRICS_FLUSH_MAX_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct ProxyGuardService {
     pub(super) rule_repo: Arc<dyn RuleRepositoryPort>,
@@ -87,7 +87,11 @@ impl ProxyGuardService {
             cached_engine: RwLock::new(engine),
             cached_metrics: RwLock::new(metrics),
             dirty_metrics_count: AtomicU64::new(0),
-            last_metrics_flush: Mutex::new(Instant::now()),
+            last_metrics_flush: Mutex::new(
+                Instant::now()
+                    .checked_sub(METRICS_FLUSH_MAX_INTERVAL)
+                    .unwrap_or_else(Instant::now),
+            ),
             request_logs: RwLock::new(initial_logs),
             http_cache,
             rule_edit_lock: Mutex::new(()),
@@ -191,7 +195,7 @@ impl ProxyGuardService {
     }
 }
 
-fn current_utc_time_str() -> String {
+pub fn current_utc_time_str() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
