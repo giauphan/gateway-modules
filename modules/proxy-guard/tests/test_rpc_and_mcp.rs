@@ -399,6 +399,40 @@ fn test_dashboard_ui_reloads_persisted_logs_and_metrics_across_instances() {
 }
 
 #[test]
+fn test_readonly_service_drop_does_not_overwrite_newer_metrics() {
+    use proxy_guard::{FlowOptimizerPort, MetricsPort};
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_readonly_drop_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    // 1. Read-only service starts while metrics.json is still empty (0 requests)
+    let readonly_service = make_test_service(&temp_dir);
+
+    // 2. Concurrent writer service records traffic and flushes to disk
+    {
+        let writer_service = make_test_service(&temp_dir);
+        let _ = writer_service.evaluate_url(
+            "https://www.google-analytics.com/analytics.js",
+            "GET",
+            Some("script"),
+        );
+        writer_service.flush_metrics().unwrap();
+    }
+
+    // 3. Dropping the read-only service MUST NOT clobber metrics.json back to 0
+    drop(readonly_service);
+
+    // 4. Fresh service verifies metrics.json still has total_requests == 1
+    let verifier = make_test_service(&temp_dir);
+    let metrics = verifier.get_metrics();
+    assert_eq!(metrics.total_requests, 1);
+    assert_eq!(metrics.blocked_requests, 1);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
 fn test_config_endpoint_get_and_post() {
     let temp_dir = std::env::temp_dir().join(format!("pg_config_test_{}", std::process::id()));
     let service = make_test_service(&temp_dir);
