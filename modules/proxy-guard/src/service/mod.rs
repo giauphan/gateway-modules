@@ -359,7 +359,11 @@ impl FlowOptimizerPort for ProxyGuardService {
 
 impl Drop for ProxyGuardService {
     fn drop(&mut self) {
-        let _ = self.flush_metrics();
+        if self.dirty_metrics_count.load(Ordering::Relaxed) > 0 {
+            if let Err(e) = self.flush_metrics() {
+                eprintln!("[proxy-guard] Warning: Failed to flush metrics on shutdown: {e}");
+            }
+        }
     }
 }
 
