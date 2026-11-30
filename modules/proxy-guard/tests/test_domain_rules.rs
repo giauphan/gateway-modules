@@ -420,3 +420,51 @@ fn test_split_routing_precedence_reject_direct_and_named_pools() {
     );
     assert_eq!(d_other.action, RuleAction::BypassDirect);
 }
+
+#[test]
+fn test_v1_16_4_safe_bloat_rules_and_activation_domains_preserved() {
+    let engine = RulesEngine::with_builtin_rules();
+
+    // 1. Safe-to-block high-waste domains must be blocked (0 upstream bytes)
+    let blocked_targets = [
+        "https://hatch.metaaivm.com/assets/model.bin",
+        "https://x-marketing.fbthirdpartypixel.com/tr",
+        "https://app-measurement.com/a",
+        "https://android-safebrowsing.google.com/safebrowsing/downloads",
+        "https://filters.adtidy.org/android/filters/2.txt",
+        "https://mumu-global.fp.ps.easebar.com/fp",
+        "https://gplay-assets.mumu.easebar.com/banner.bin",
+    ];
+    for url in blocked_targets {
+        let d = engine.evaluate(url, "CONNECT", None);
+        assert!(d.is_blocked(), "Expected bloat domain to be blocked: {url}");
+    }
+
+    // 2. Critical auth, activation, billing, emulator boot, and connectivity domains MUST NOT be blocked
+    let safe_activation_targets = [
+        "https://auth.meta.com/login",
+        "https://accountscenter.meta.com/profiles",
+        "https://gateway.accountscenter.meta.com/graphql",
+        "https://facebook.com/",
+        "https://instagram.com/",
+        "https://muse.ai/",
+        "https://api.muse.ai/api/files/list",
+        "https://auth.muse.ai/oauth/token",
+        "https://m.stripe.com/6",
+        "https://m.stripe.network/out-4.5.43.js",
+        "https://api.stripe.com/v1/tokens",
+        "https://api.mumuglobal.com/v1/check",
+        "https://connectivitycheck.gstatic.com/generate_204",
+        "https://playstore-pa.googleapis.com/v1/apps",
+        "https://payments-pa.googleapis.com/v1/checkout",
+        "https://subscriptionsmanagement-pa.googleapis.com/v1/subs",
+    ];
+    for url in safe_activation_targets {
+        let d = engine.evaluate(url, "CONNECT", None);
+        assert!(
+            !d.is_blocked(),
+            "Critical activation/auth domain must NOT be blocked: {url} (matched {:?})",
+            d.matched_rule_id
+        );
+    }
+}
