@@ -17,8 +17,14 @@ pub fn parse_mp4_box_length(bytes: &[u8], pos: usize, box_len: usize) -> Option<
             return None;
         }
         let l64 = u64::from_be_bytes([
-            bytes[pos + 8], bytes[pos + 9], bytes[pos + 10], bytes[pos + 11],
-            bytes[pos + 12], bytes[pos + 13], bytes[pos + 14], bytes[pos + 15],
+            bytes[pos + 8],
+            bytes[pos + 9],
+            bytes[pos + 10],
+            bytes[pos + 11],
+            bytes[pos + 12],
+            bytes[pos + 13],
+            bytes[pos + 14],
+            bytes[pos + 15],
         ]);
         let l = usize::try_from(l64).ok()?;
         if l < 16 {
@@ -37,7 +43,12 @@ where
     F: FnMut(&[u8; 4], usize, usize) -> bool,
 {
     while start + 8 <= end {
-        let box_len = u32::from_be_bytes([bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3]]) as usize;
+        let box_len = u32::from_be_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+        ]) as usize;
         let mut box_type = [0u8; 4];
         box_type.copy_from_slice(&bytes[start + 4..start + 8]);
         let Some(effective_len) = parse_mp4_box_length(bytes, start, box_len) else {
@@ -63,7 +74,12 @@ fn validate_sample_description_box(bytes: &[u8], start: usize, end: usize) -> bo
     if start + 8 > end {
         return false;
     }
-    let entry_count = u32::from_be_bytes([bytes[start + 4], bytes[start + 5], bytes[start + 6], bytes[start + 7]]);
+    let entry_count = u32::from_be_bytes([
+        bytes[start + 4],
+        bytes[start + 5],
+        bytes[start + 6],
+        bytes[start + 7],
+    ]);
     if entry_count == 0 {
         return false;
     }
@@ -74,7 +90,10 @@ fn validate_sample_description_box(bytes: &[u8], start: usize, end: usize) -> bo
         return false;
     }
     let entry_len = u32::from_be_bytes([
-        bytes[entry_start], bytes[entry_start + 1], bytes[entry_start + 2], bytes[entry_start + 3]
+        bytes[entry_start],
+        bytes[entry_start + 1],
+        bytes[entry_start + 2],
+        bytes[entry_start + 3],
     ]) as usize;
     if entry_len < 8 || entry_start + entry_len > end {
         return false;
@@ -96,8 +115,18 @@ fn validate_sample_size_box(bytes: &[u8], start: usize, end: usize, is_stz2: boo
         if start + 12 > end {
             return false;
         }
-        let sample_size = u32::from_be_bytes([bytes[start + 4], bytes[start + 5], bytes[start + 6], bytes[start + 7]]);
-        let sample_count = u32::from_be_bytes([bytes[start + 8], bytes[start + 9], bytes[start + 10], bytes[start + 11]]);
+        let sample_size = u32::from_be_bytes([
+            bytes[start + 4],
+            bytes[start + 5],
+            bytes[start + 6],
+            bytes[start + 7],
+        ]);
+        let sample_count = u32::from_be_bytes([
+            bytes[start + 8],
+            bytes[start + 9],
+            bytes[start + 10],
+            bytes[start + 11],
+        ]);
         if sample_count == 0 {
             return false;
         }
@@ -113,17 +142,33 @@ fn validate_sample_size_box(bytes: &[u8], start: usize, end: usize, is_stz2: boo
         if start + 12 > end {
             return false;
         }
-        let sample_count = u32::from_be_bytes([bytes[start + 8], bytes[start + 9], bytes[start + 10], bytes[start + 11]]);
+        let sample_count = u32::from_be_bytes([
+            bytes[start + 8],
+            bytes[start + 9],
+            bytes[start + 10],
+            bytes[start + 11],
+        ]);
         sample_count > 0
     }
 }
 
-fn validate_chunk_offset_box(bytes: &[u8], start: usize, end: usize, is_co64: bool, mdat_range: (usize, usize)) -> bool {
+fn validate_chunk_offset_box(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    is_co64: bool,
+    mdat_range: (usize, usize),
+) -> bool {
     // 4 bytes flags/version, 4 bytes entry_count
     if start + 8 > end {
         return false;
     }
-    let entry_count = u32::from_be_bytes([bytes[start + 4], bytes[start + 5], bytes[start + 6], bytes[start + 7]]) as usize;
+    let entry_count = u32::from_be_bytes([
+        bytes[start + 4],
+        bytes[start + 5],
+        bytes[start + 6],
+        bytes[start + 7],
+    ]) as usize;
     if entry_count == 0 {
         return false;
     }
@@ -134,7 +179,10 @@ fn validate_chunk_offset_box(bytes: &[u8], start: usize, end: usize, is_co64: bo
             return false;
         }
         let first_offset = u32::from_be_bytes([
-            bytes[start + 8], bytes[start + 9], bytes[start + 10], bytes[start + 11]
+            bytes[start + 8],
+            bytes[start + 9],
+            bytes[start + 10],
+            bytes[start + 11],
         ]) as usize;
         first_offset >= mdat_start && first_offset < mdat_end
     } else {
@@ -142,8 +190,14 @@ fn validate_chunk_offset_box(bytes: &[u8], start: usize, end: usize, is_co64: bo
             return false;
         }
         let first_offset = u64::from_be_bytes([
-            bytes[start + 8], bytes[start + 9], bytes[start + 10], bytes[start + 11],
-            bytes[start + 12], bytes[start + 13], bytes[start + 14], bytes[start + 15],
+            bytes[start + 8],
+            bytes[start + 9],
+            bytes[start + 10],
+            bytes[start + 11],
+            bytes[start + 12],
+            bytes[start + 13],
+            bytes[start + 14],
+            bytes[start + 15],
         ]) as usize;
         first_offset >= mdat_start && first_offset < mdat_end
     }

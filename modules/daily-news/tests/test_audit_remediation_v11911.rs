@@ -58,9 +58,15 @@ fn test_adversarial_mp4_vide_in_non_video_box_rejected() {
     // ftyp box
     mp4.extend(make_box(b"ftyp", b"isom\0\0\x02\0isomiso2mp41"));
     // free box or udta containing deceptive 'vide' and 'vmhd' strings
-    mp4.extend(make_box(b"free", b"deceptive content vide and vmhd fake stream"));
+    mp4.extend(make_box(
+        b"free",
+        b"deceptive content vide and vmhd fake stream",
+    ));
     // moov box with a trak containing an audio handler 'soun', NOT 'vide'
-    let hdlr = make_box(b"hdlr", b"\0\0\0\0\0\0\0\0soun\0\0\0\0\0\0\0\0\0\0\0\0SoundHandler\0");
+    let hdlr = make_box(
+        b"hdlr",
+        b"\0\0\0\0\0\0\0\0soun\0\0\0\0\0\0\0\0\0\0\0\0SoundHandler\0",
+    );
     let mdia = make_box(b"mdia", &hdlr);
     let trak = make_box(b"trak", &mdia);
     let moov = make_box(b"moov", &trak);
@@ -87,7 +93,10 @@ fn test_adversarial_mp4_video_track_with_zero_samples_rejected() {
     mp4.extend(make_box(b"ftyp", b"isom\0\0\x02\0isomiso2mp41"));
 
     // hdlr with handler_type = b"vide"
-    let hdlr = make_box(b"hdlr", b"\0\0\0\0\0\0\0\0vide\0\0\0\0\0\0\0\0\0\0\0\0VideoHandler\0");
+    let hdlr = make_box(
+        b"hdlr",
+        b"\0\0\0\0\0\0\0\0vide\0\0\0\0\0\0\0\0\0\0\0\0VideoHandler\0",
+    );
     // vmhd
     let vmhd = make_box(b"vmhd", &[0u8; 12]);
     let stsd = make_valid_stsd_box(640, 360);
@@ -130,7 +139,10 @@ fn test_adversarial_mp4_video_track_with_zero_samples_rejected() {
 #[test]
 fn test_valid_isobmff_mp4_with_video_track_and_samples_accepted() {
     let ftyp = make_box(b"ftyp", b"isom\0\0\x02\0isomiso2mp41");
-    let hdlr = make_box(b"hdlr", b"\0\0\0\0\0\0\0\0vide\0\0\0\0\0\0\0\0\0\0\0\0VideoHandler\0");
+    let hdlr = make_box(
+        b"hdlr",
+        b"\0\0\0\0\0\0\0\0vide\0\0\0\0\0\0\0\0\0\0\0\0VideoHandler\0",
+    );
     let vmhd = make_box(b"vmhd", &[0u8; 12]);
     let stsd = make_valid_stsd_box(1280, 720);
 
@@ -249,14 +261,20 @@ fn test_end_to_end_publish_idempotency_via_handler() {
     });
 
     let resp_1 = handle_request(req_1.clone(), &service, &tmp);
-    assert_eq!(resp_1["status"], 200, "First commit must succeed with 200 OK");
+    assert_eq!(
+        resp_1["status"], 200,
+        "First commit must succeed with 200 OK"
+    );
     let body_1: Value = serde_json::from_str(resp_1["body"].as_str().unwrap()).unwrap();
     assert_eq!(body_1["status"], "PUBLISHED");
     assert_eq!(body_1["candidate_id"], candidate_id);
 
     // Replay attempt (simulate network timeout & retry with exact same idempotency_key)
     let resp_2 = handle_request(req_1, &service, &tmp);
-    assert_eq!(resp_2["status"], 200, "Replay with same idempotency key must succeed idempotently (200 OK)");
+    assert_eq!(
+        resp_2["status"], 200,
+        "Replay with same idempotency key must succeed idempotently (200 OK)"
+    );
     let body_2: Value = serde_json::from_str(resp_2["body"].as_str().unwrap()).unwrap();
     assert_eq!(body_2["status"], "PUBLISHED");
     assert_eq!(body_2["candidate_id"], candidate_id);
@@ -285,7 +303,10 @@ fn test_end_to_end_publish_idempotency_via_handler() {
         }
     });
     let resp_dup = handle_request(req_dup, &service, &tmp);
-    assert_eq!(resp_dup["status"], 409, "Duplicate registration must be rejected with 409 Conflict");
+    assert_eq!(
+        resp_dup["status"], 409,
+        "Duplicate registration must be rejected with 409 Conflict"
+    );
     let body_dup: Value = serde_json::from_str(resp_dup["body"].as_str().unwrap()).unwrap();
     assert_eq!(body_dup["status"], "DUPLICATE");
     assert_eq!(body_dup["key"], idem_key);

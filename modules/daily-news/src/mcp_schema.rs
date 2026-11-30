@@ -24,7 +24,11 @@ fn candidate_id_schema(description: &str) -> Value {
     )
 }
 
-fn candidate_token_schema(cand_desc: &str, token_desc: &str, extra_props: Option<serde_json::Map<String, Value>>) -> Value {
+fn candidate_token_schema(
+    cand_desc: &str,
+    token_desc: &str,
+    extra_props: Option<serde_json::Map<String, Value>>,
+) -> Value {
     let mut props = serde_json::Map::new();
     props.insert(
         "candidate_id".to_string(),

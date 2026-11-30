@@ -39,16 +39,28 @@ fn fetch_item_top_comments(base: &str, val: &Value) -> Vec<String> {
         return Vec::new();
     };
 
-    let mut top_comments = Vec::with_capacity(2);
-    for kid in kids.iter().filter_map(|v| v.as_u64()).take(3) {
-        if top_comments.len() >= 2 {
-            break;
-        }
-        if let Some(comment) = fetch_single_comment(base, kid) {
-            top_comments.push(comment);
-        }
+    let kid_ids: Vec<u64> = kids.iter().filter_map(|v| v.as_u64()).take(3).collect();
+    if kid_ids.is_empty() {
+        return Vec::new();
     }
-    top_comments
+    if kid_ids.len() == 1 {
+        return fetch_single_comment(base, kid_ids[0]).into_iter().collect();
+    }
+
+    let results = std::thread::scope(|s| {
+        let handles: Vec<_> = kid_ids
+            .iter()
+            .map(|&kid| s.spawn(move || fetch_single_comment(base, kid)))
+            .collect();
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            if let Ok(Some(c)) = h.join() {
+                out.push(c);
+            }
+        }
+        out
+    });
+    results.into_iter().take(2).collect()
 }
 
 pub fn fetch_hn_item_with_base(base_url: Option<&str>, id: u64) -> Option<RawNewsItem> {
@@ -79,13 +91,24 @@ pub fn fetch_hackernews_top(limit: usize) -> Vec<RawNewsItem> {
     };
 
     let target_ids: Vec<u64> = ids.into_iter().take(limit.saturating_add(5)).collect();
-    let mut items = Vec::new();
-    for id in target_ids {
-        if let Some(item) = fetch_hn_item(id) {
-            items.push(item);
-            if items.len() >= limit {
-                break;
+    let mut items = Vec::with_capacity(limit);
+    for chunk in target_ids.chunks(8) {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|&id| s.spawn(move || fetch_hn_item(id)))
+                .collect();
+            for h in handles {
+                if items.len() >= limit {
+                    break;
+                }
+                if let Ok(Some(item)) = h.join() {
+                    items.push(item);
+                }
             }
+        });
+        if items.len() >= limit {
+            break;
         }
     }
     items.truncate(limit);

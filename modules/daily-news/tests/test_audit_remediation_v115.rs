@@ -6,16 +6,14 @@
 //! - P1: Semantic claim verification lacks sufficient reliability (detect semantic polarity conflicts)
 //! - P2: MCP is not fully compatible with modern protocols (JSON-RPC 2.0 batch support and SSE route)
 
-use daily_news::domain::{
-    ClaimEvidence, ClaimGroundingStatus, VerificationRecord, VisualEvidence,
-};
+use daily_news::domain::{ClaimEvidence, ClaimGroundingStatus, VerificationRecord, VisualEvidence};
 use daily_news::fetcher::LiveFeedFetcher;
 use daily_news::handlers::handle_request;
 use daily_news::mcp::handle_jsonrpc_mcp_request;
 use daily_news::ports::StoragePort;
 use daily_news::research_readiness::{
-    is_audit_artifact_corroborated, is_valid_visual_asset_format,
-    verify_claim_semantic_entailment, verify_visual_asset_record,
+    is_audit_artifact_corroborated, is_valid_visual_asset_format, verify_claim_semantic_entailment,
+    verify_visual_asset_record,
 };
 use daily_news::scoring::CandidateScorer;
 use daily_news::service::DailyNewsService;
@@ -315,8 +313,7 @@ fn test_v115_api_config_sanitizes_reddit_secret() {
     let body_str = post_resp["body"].as_str().unwrap_or("");
     let parsed_post: serde_json::Value = serde_json::from_str(body_str).unwrap();
     assert_eq!(
-        parsed_post["config"]["reddit_client_secret"],
-        "********",
+        parsed_post["config"]["reddit_client_secret"], "********",
         "POST /config response must mask reddit_client_secret"
     );
 
@@ -330,8 +327,7 @@ fn test_v115_api_config_sanitizes_reddit_secret() {
     let parsed_get: serde_json::Value =
         serde_json::from_str(get_resp["body"].as_str().unwrap()).unwrap();
     assert_eq!(
-        parsed_get["reddit_client_secret"],
-        "********",
+        parsed_get["reddit_client_secret"], "********",
         "GET /config response must mask reddit_client_secret"
     );
 
@@ -472,11 +468,11 @@ fn test_v115_mcp_batch_requests_and_sse_routes() {
     });
     let sse_resp = handle_request(sse_req, &service, &tmp);
     assert_eq!(sse_resp["status"], 200);
-    assert_eq!(
-        sse_resp["headers"]["content-type"],
-        "text/event-stream"
-    );
-    assert!(sse_resp["body"].as_str().unwrap().contains("event: endpoint"));
+    assert_eq!(sse_resp["headers"]["content-type"], "text/event-stream");
+    assert!(sse_resp["body"]
+        .as_str()
+        .unwrap()
+        .contains("event: endpoint"));
     assert!(sse_resp["body"].as_str().unwrap().contains("data: /mcp"));
 
     let sse_root_req = json!({

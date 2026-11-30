@@ -105,7 +105,10 @@ fn test_not_fetched_placeholder_does_not_overwrite_captured_research() {
         existing.body.as_deref(),
         Some("Captured primary source body excerpt")
     );
-    assert_eq!(existing.description.as_deref(), Some("Captured description"));
+    assert_eq!(
+        existing.description.as_deref(),
+        Some("Captured description")
+    );
     assert_eq!(existing.summary.as_deref(), Some("Captured summary"));
     assert_eq!(existing.research.claims.len(), 1);
     assert_eq!(
@@ -136,7 +139,10 @@ fn test_content_revision_preserves_body_but_requires_revalidation() {
         existing.body.as_deref(),
         Some("Captured primary source body excerpt")
     );
-    assert_eq!(existing.description.as_deref(), Some("Captured description"));
+    assert_eq!(
+        existing.description.as_deref(),
+        Some("Captured description")
+    );
     assert_eq!(existing.summary.as_deref(), Some("Captured summary"));
 }
 
@@ -376,10 +382,7 @@ fn test_partial_review_update_does_not_mix_revisions() {
 
 #[test]
 fn test_persisted_enrichment_survives_reingestion() {
-    let tmp = std::env::temp_dir().join(format!(
-        "test_dn_merge_preserve_{}",
-        uuid::Uuid::new_v4()
-    ));
+    let tmp = std::env::temp_dir().join(format!("test_dn_merge_preserve_{}", uuid::Uuid::new_v4()));
     let storage = FileStorageAdapter::new(&tmp);
 
     storage

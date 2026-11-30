@@ -87,10 +87,18 @@ fn test_issue1_false_positive_video_ready_prevention() {
     }];
 
     let self_audit_res = move |h: &str| -> Option<String> {
-        if h == self_audit_sha { Some(self_generated_audit.to_string()) } else { None }
+        if h == self_audit_sha {
+            Some(self_generated_audit.to_string())
+        } else {
+            None
+        }
     };
     let valid_asset_res = move |h: &str| -> Option<Vec<u8>> {
-        if h == valid_png_sha { Some(valid_png_bytes.to_vec()) } else { None }
+        if h == valid_png_sha {
+            Some(valid_png_bytes.to_vec())
+        } else {
+            None
+        }
     };
 
     let res_self_audit = evaluate_readiness_full(
@@ -107,7 +115,8 @@ fn test_issue1_false_positive_video_ready_prevention() {
     assert_eq!(res_self_audit.status, ReadinessStatus::NeedsVerification);
 
     // Case B: PNG with valid header and dimensions but lacking IDAT image chunk (33 bytes) must FAIL
-    let truncated_png_bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x20\0\0\0\x20\x08\x06\0\0\0sp\x8b\xcf";
+    let truncated_png_bytes =
+        b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x20\0\0\0\x20\x08\x06\0\0\0sp\x8b\xcf";
     assert!(is_valid_visual_asset_format(truncated_png_bytes));
     assert!(!is_visual_media_decodable(truncated_png_bytes));
 
@@ -127,7 +136,10 @@ fn test_issue1_false_positive_video_ready_prevention() {
     let base_audit = "Official Cryptographic Audit Trail Report from CertiK (https://certik.com/reports/2026-CERT-01 ref #: 2026-CERT-01): CertiK independently verified findings confirmed for 4x improvement in system throughput across test runs.";
     let base_sha = compute_sha256(base_audit);
     daily_news::research_readiness::global_trust_store().enable_test_keys();
-    let att = daily_news::research_readiness::make_test_certik_attestation("https://certik.com/reports/2026-CERT-01", &base_sha);
+    let att = daily_news::research_readiness::make_test_certik_attestation(
+        "https://certik.com/reports/2026-CERT-01",
+        &base_sha,
+    );
     let official_audit = format!("{base_audit}\n{att}");
     let official_audit_sha = compute_sha256(&official_audit);
     let official_claims = vec![ClaimEvidence {
@@ -153,16 +165,28 @@ fn test_issue1_false_positive_video_ready_prevention() {
 
     let official_audit_for_res = official_audit.clone();
     let official_audit_res = move |h: &str| -> Option<String> {
-        if h == official_audit_sha { Some(official_audit_for_res.to_string()) } else { None }
+        if h == official_audit_sha {
+            Some(official_audit_for_res.to_string())
+        } else {
+            None
+        }
     };
     let truncated_asset_res = move |h: &str| -> Option<Vec<u8>> {
-        if h == truncated_png_sha { Some(truncated_png_bytes.to_vec()) } else { None }
+        if h == truncated_png_sha {
+            Some(truncated_png_bytes.to_vec())
+        } else {
+            None
+        }
     };
     let license_doc = "Copyright 2026 Example Corp. Licensed under CC-BY for commercial use and distribution of vis_1 and vis_trunc.";
     let sec_resolver = move |ref_str: &str| -> Option<String> {
-        if ref_str == "https://example.com/license" || ref_str == compute_sha256("https://example.com/license") {
+        if ref_str == "https://example.com/license"
+            || ref_str == compute_sha256("https://example.com/license")
+        {
             Some(license_doc.to_string())
-        } else if ref_str == "https://certik.com/reports/2026-CERT-01" || ref_str == compute_sha256("https://certik.com/reports/2026-CERT-01") {
+        } else if ref_str == "https://certik.com/reports/2026-CERT-01"
+            || ref_str == compute_sha256("https://certik.com/reports/2026-CERT-01")
+        {
             Some(official_audit.to_string())
         } else {
             None
@@ -180,7 +204,10 @@ fn test_issue1_false_positive_video_ready_prevention() {
         Some(&truncated_asset_res),
     );
     assert_ne!(res_trunc_visual.status, ReadinessStatus::VideoReady);
-    assert_eq!(res_trunc_visual.status, ReadinessStatus::NeedsVisualEvidence);
+    assert_eq!(
+        res_trunc_visual.status,
+        ReadinessStatus::NeedsVisualEvidence
+    );
 
     // Case C: When source_verified, media_decodable, and rights_verified are all satisfied -> VIDEO_READY
     let res_video_ready = evaluate_readiness_full(
@@ -212,12 +239,19 @@ fn test_issue2_cached_video_ready_reverification_and_handoff_gate() {
 
     let primary_text = "Verified benchmark analysis reports 4x improvement in system performance.";
     let primary_sha = compute_sha256(primary_text);
-    std::fs::write(evidence_dir.join(format!("{primary_sha}.txt")), primary_text).unwrap();
+    std::fs::write(
+        evidence_dir.join(format!("{primary_sha}.txt")),
+        primary_text,
+    )
+    .unwrap();
 
     let base_audit = "Official Cryptographic Audit Trail Report from CertiK (https://certik.com/reports/2026-H1 ref #: 2026-H1): CertiK independently verified findings confirmed for 4x improvement across test runs.";
     let base_sha = compute_sha256(base_audit);
     daily_news::research_readiness::global_trust_store().enable_test_keys();
-    let att = daily_news::research_readiness::make_test_certik_attestation("https://certik.com/reports/2026-H1", &base_sha);
+    let att = daily_news::research_readiness::make_test_certik_attestation(
+        "https://certik.com/reports/2026-H1",
+        &base_sha,
+    );
     let audit_text = format!("{base_audit}\n{att}");
     let audit_sha = compute_sha256(&audit_text);
     std::fs::write(evidence_dir.join(format!("{audit_sha}.txt")), &audit_text).unwrap();
@@ -227,7 +261,11 @@ fn test_issue2_cached_video_ready_reverification_and_handoff_gate() {
 
     let license_text = "Copyright 2026 Example Corp. Licensed under CC-BY for commercial use and distribution of vis_1.";
     let lic_url_sha = compute_sha256("https://example.com/license");
-    std::fs::write(evidence_dir.join(format!("{lic_url_sha}.txt")), license_text).unwrap();
+    std::fs::write(
+        evidence_dir.join(format!("{lic_url_sha}.txt")),
+        license_text,
+    )
+    .unwrap();
 
     let png_bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\x0bIDATx\x9cc`\0\x02\0\0\x05\0\x01z^\xab?\0\0\0\0IEND\xaeB`\x82";
     let png_sha = compute_sha256_bytes(png_bytes);
@@ -295,7 +333,9 @@ fn test_issue2_cached_video_ready_reverification_and_handoff_gate() {
     candidate2.candidate_id = "cand_video_ready_02".to_string();
     candidate2.canonical_url = "https://example.com/item2".to_string();
 
-    storage.save_candidates(&[candidate.clone(), candidate2.clone()]).unwrap();
+    storage
+        .save_candidates(&[candidate.clone(), candidate2.clone()])
+        .unwrap();
 
     // Verification before corruption: handoff succeeds and claims candidate
     let handoff_ok = service.verify_production_handoff("cand_video_ready_01");
@@ -315,8 +355,24 @@ fn test_issue2_cached_video_ready_reverification_and_handoff_gate() {
 
     // When candidate 2 is retrieved, readiness is invalidated from VIDEO_READY to NEEDS_REVALIDATION
     let retrieved = service.get_candidate("cand_video_ready_02").unwrap();
-    assert_ne!(retrieved.research.research_readiness.as_ref().unwrap().status, ReadinessStatus::VideoReady);
-    assert_eq!(retrieved.research.research_readiness.as_ref().unwrap().status, ReadinessStatus::NeedsRevalidation);
+    assert_ne!(
+        retrieved
+            .research
+            .research_readiness
+            .as_ref()
+            .unwrap()
+            .status,
+        ReadinessStatus::VideoReady
+    );
+    assert_eq!(
+        retrieved
+            .research
+            .research_readiness
+            .as_ref()
+            .unwrap()
+            .status,
+        ReadinessStatus::NeedsRevalidation
+    );
 
     // Production handoff on candidate 2 must fail closed with HANDOFF_REJECTED
     let handoff_err = service.verify_production_handoff("cand_video_ready_02");
@@ -358,7 +414,9 @@ fn test_issue3_unified_freshness_in_get_candidates() {
 
     // get_candidates must enforce max_age_days and NOT return the 20-day old article
     let candidates = service.get_candidates(10);
-    assert!(!candidates.iter().any(|c| c.candidate_id == "cand_stale_old"));
+    assert!(!candidates
+        .iter()
+        .any(|c| c.candidate_id == "cand_stale_old"));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -411,7 +469,10 @@ fn test_issue4_feed_observed_reshared_stale_article_rejected() {
         &mut seen_t,
         None,
     );
-    assert!(!eligible, "Reshared 2021 article must not be eligible as breaking news");
+    assert!(
+        !eligible,
+        "Reshared 2021 article must not be eligible as breaking news"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -502,7 +563,10 @@ fn test_issue6_deduplication_topic_filter_hash_isolation() {
         &mut seen_t,
         Some(&topic_filter),
     );
-    assert!(eligible2, "Item 2 must not be rejected by hash poisoning from Item 1");
+    assert!(
+        eligible2,
+        "Item 2 must not be rejected by hash poisoning from Item 1"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -528,7 +592,8 @@ fn test_issue7_mcp_modern_protocol_and_limit_clamping() {
         }
     });
     let init_resp = handle_request(init_req, &service, &tmp);
-    let init_body: serde_json::Value = serde_json::from_str(init_resp["body"].as_str().unwrap()).unwrap();
+    let init_body: serde_json::Value =
+        serde_json::from_str(init_resp["body"].as_str().unwrap()).unwrap();
     assert_eq!(init_body["result"]["protocolVersion"], "2026-07-28");
 
     // 2. server/discover method
@@ -542,9 +607,16 @@ fn test_issue7_mcp_modern_protocol_and_limit_clamping() {
         }
     });
     let discover_resp = handle_request(discover_req, &service, &tmp);
-    let discover_body: serde_json::Value = serde_json::from_str(discover_resp["body"].as_str().unwrap()).unwrap();
-    assert_eq!(discover_body["result"]["supportedVersions"][0], "2026-07-28");
-    assert_eq!(discover_body["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "daily-news");
+    let discover_body: serde_json::Value =
+        serde_json::from_str(discover_resp["body"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        discover_body["result"]["supportedVersions"][0],
+        "2026-07-28"
+    );
+    assert_eq!(
+        discover_body["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "daily-news"
+    );
 
     // 3. MCP tool call with _meta
     let tool_req = json!({
@@ -562,7 +634,8 @@ fn test_issue7_mcp_modern_protocol_and_limit_clamping() {
         }
     });
     let tool_resp = handle_request(tool_req, &service, &tmp);
-    let tool_body: serde_json::Value = serde_json::from_str(tool_resp["body"].as_str().unwrap()).unwrap();
+    let tool_body: serde_json::Value =
+        serde_json::from_str(tool_resp["body"].as_str().unwrap()).unwrap();
     assert_eq!(tool_body["result"]["_meta"]["req_id"], "meta_123");
 
     let _ = std::fs::remove_dir_all(&tmp);

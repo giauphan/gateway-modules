@@ -183,7 +183,10 @@ fn test_local_server_capture_snapshot_and_sha256() {
         .expect("Capture should succeed");
 
     assert_eq!(result.fetch_status, "SUCCESS");
-    assert_eq!(result.content_quality.as_deref(), Some("ARTICLE_CONTENT_VALID"));
+    assert_eq!(
+        result.content_quality.as_deref(),
+        Some("ARTICLE_CONTENT_VALID")
+    );
     assert_eq!(result.title.as_deref(), Some("Captured Article"));
     assert!(result
         .excerpt
@@ -374,7 +377,10 @@ fn test_anti_bot_challenge_fails_quality_gate() {
         .expect("Should handle safely");
 
     assert!(result.fetch_status.contains("QUALITY_GATE_FAILED"));
-    assert_eq!(result.content_quality.as_deref(), Some("QUALITY_GATE_FAILED"));
+    assert_eq!(
+        result.content_quality.as_deref(),
+        Some("QUALITY_GATE_FAILED")
+    );
     assert_ne!(result.fetch_status, "SUCCESS");
 
     let _ = server_handle.join();
@@ -411,7 +417,10 @@ fn test_insufficient_body_fails_quality_gate() {
         .expect("Should handle safely");
 
     assert!(result.fetch_status.contains("QUALITY_GATE_FAILED"));
-    assert_eq!(result.content_quality.as_deref(), Some("QUALITY_GATE_FAILED"));
+    assert_eq!(
+        result.content_quality.as_deref(),
+        Some("QUALITY_GATE_FAILED")
+    );
     assert_ne!(result.fetch_status, "SUCCESS");
 
     let _ = server_handle.join();

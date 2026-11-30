@@ -182,7 +182,10 @@ pub fn compute_sha256(input: &str) -> String {
 }
 
 pub fn normalize_whitespace_lower(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<&str>>().join(" ").to_lowercase()
+    s.split_whitespace()
+        .collect::<Vec<&str>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 pub fn compute_title_hash(title: &str) -> String {

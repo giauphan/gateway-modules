@@ -73,8 +73,7 @@ fn merge_candidate_with_evidence(
             .and_then(|ps| ps.snapshot_sha256.as_deref());
     let incoming_is_captured =
         has_captured_primary_source(incoming.research.primary_source.as_ref());
-    let claims_changed =
-        !claim_sets_content_equal(&preserved_claims, &incoming.research.claims);
+    let claims_changed = !claim_sets_content_equal(&preserved_claims, &incoming.research.claims);
     let incoming_has_readiness = incoming
         .research
         .research_readiness
@@ -143,9 +142,11 @@ fn claim_content_matches(existing: &ClaimEvidence, incoming: &ClaimEvidence) -> 
 
 fn claim_sets_content_equal(left: &[ClaimEvidence], right: &[ClaimEvidence]) -> bool {
     left.len() == right.len()
-        && left
-            .iter()
-            .all(|claim| right.iter().any(|other| claim_content_matches(claim, other)))
+        && left.iter().all(|claim| {
+            right
+                .iter()
+                .any(|other| claim_content_matches(claim, other))
+        })
 }
 
 fn restore_claim_reviews(target: &mut Vec<ClaimEvidence>, prior: &[ClaimEvidence]) {
@@ -210,14 +211,15 @@ pub fn merge_candidate_entry(existing: &mut NormalizedCandidate, incoming: &Norm
             preserved_summary,
         );
 
-        let incoming_has_readiness = incoming
-            .research
-            .research_readiness
-            .as_ref()
-            .is_some_and(|r| {
-                r.status == crate::domain::ReadinessStatus::VideoReady
-                    || r.status == crate::domain::ReadinessStatus::MockVerified
-            });
+        let incoming_has_readiness =
+            incoming
+                .research
+                .research_readiness
+                .as_ref()
+                .is_some_and(|r| {
+                    r.status == crate::domain::ReadinessStatus::VideoReady
+                        || r.status == crate::domain::ReadinessStatus::MockVerified
+                });
 
         if !incoming_has_readiness {
             updated.research_readiness = Some(crate::domain::ResearchReadiness {

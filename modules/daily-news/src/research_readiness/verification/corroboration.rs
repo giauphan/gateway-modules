@@ -1,9 +1,9 @@
 //! Independent claim verification and audit artifact corroboration rules.
 
-use crate::research_readiness::types::{AuditResolver, ClaimEvidence, VerificationRecord};
-use super::issuers::{is_verification_record_valid, ACCREDITED_ORGANIZATIONS, MOCK_ORGANIZATIONS};
 use super::attribution::has_auditor_attribution;
+use super::issuers::{is_verification_record_valid, ACCREDITED_ORGANIZATIONS, MOCK_ORGANIZATIONS};
 use super::provenance::has_untrusted_audit_markers;
+use crate::research_readiness::types::{AuditResolver, ClaimEvidence, VerificationRecord};
 
 pub fn is_audit_artifact_corroborated(
     audit_text: &str,

@@ -8,8 +8,8 @@
 
 use daily_news::date::current_utc_timestamp;
 use daily_news::domain::{
-    ClaimEvidence, ContentOrigin, EvidenceRef, NormalizedCandidate,
-    PrimarySourceEvidence, ReadinessStatus, VerificationRecord, VisualEvidence,
+    ClaimEvidence, ContentOrigin, EvidenceRef, NormalizedCandidate, PrimarySourceEvidence,
+    ReadinessStatus, VerificationRecord, VisualEvidence,
 };
 use daily_news::ports::StoragePort;
 use daily_news::research_readiness::{
@@ -64,12 +64,7 @@ fn test_audit_provenance_fail_open_eliminated() {
         Some(&none_resolver)
     ));
     assert_eq!(
-        check_audit_provenance_level_with_resolver(
-            audit_text,
-            &rec,
-            &claim,
-            Some(&none_resolver)
-        ),
+        check_audit_provenance_level_with_resolver(audit_text, &rec, &claim, Some(&none_resolver)),
         AuditProvenanceStatus::AuditContentMatched
     );
 
@@ -81,7 +76,8 @@ fn test_audit_provenance_fail_open_eliminated() {
     );
 
     // C. Resolver resolves document matching accredited issuer and record without attestation -> ResolvedDocument
-    let verified_doc = "Official CertiK Benchmark Audit Report 2026-101. Verified 4x throughput confirmed.";
+    let verified_doc =
+        "Official CertiK Benchmark Audit Report 2026-101. Verified 4x throughput confirmed.";
     let valid_resolver = move |_r: &str| -> Option<String> { Some(verified_doc.to_string()) };
     assert!(!is_audit_source_verified_with_resolver(
         audit_text,
@@ -89,18 +85,16 @@ fn test_audit_provenance_fail_open_eliminated() {
         Some(&valid_resolver)
     ));
     assert_eq!(
-        check_audit_provenance_level_with_resolver(
-            audit_text,
-            &rec,
-            &claim,
-            Some(&valid_resolver)
-        ),
+        check_audit_provenance_level_with_resolver(audit_text, &rec, &claim, Some(&valid_resolver)),
         AuditProvenanceStatus::ResolvedDocument
     );
 
     // D. Document accompanied by authentic trusted fetch attestation envelope -> SUCCEEDS (IssuerAuthenticated)
     daily_news::research_readiness::global_trust_store().enable_test_keys();
-    let att = daily_news::research_readiness::make_test_certik_attestation("https://certik.com/reports/2026-101", &auth_sha);
+    let att = daily_news::research_readiness::make_test_certik_attestation(
+        "https://certik.com/reports/2026-101",
+        &auth_sha,
+    );
     let attested_text = format!("{audit_text}\n{att}");
     assert!(is_audit_source_verified_with_resolver(
         &attested_text,
@@ -128,7 +122,8 @@ fn test_audit_provenance_fail_open_eliminated() {
         secondary_source_ref: Some("https://certik.com".to_string()),
     };
     let arbitrary_certik_doc = "Generic CertiK homepage with no specific audit record or slug.";
-    let arbitrary_resolver = move |_r: &str| -> Option<String> { Some(arbitrary_certik_doc.to_string()) };
+    let arbitrary_resolver =
+        move |_r: &str| -> Option<String> { Some(arbitrary_certik_doc.to_string()) };
     assert!(!is_audit_source_verified_with_resolver(
         audit_text,
         &empty_rec,
@@ -152,17 +147,25 @@ fn test_handoff_lifecycle_token_security_and_published_state() {
     let capturer = Arc::new(HttpSourceCaptureAdapter::new(&tmp));
     let scorer = CandidateScorer::default();
     let fetcher = Arc::new(MockFeedFetcher { items: vec![] });
-    let service = DailyNewsService::new(fetcher, storage.clone(), scorer).with_source_capture(capturer);
+    let service =
+        DailyNewsService::new(fetcher, storage.clone(), scorer).with_source_capture(capturer);
 
     let now_ts = current_utc_timestamp();
     let primary_text = "Verified benchmark analysis reports 4x performance gain across clusters.";
     let primary_sha = compute_sha256(primary_text);
-    std::fs::write(evidence_dir.join(format!("{primary_sha}.txt")), primary_text).unwrap();
+    std::fs::write(
+        evidence_dir.join(format!("{primary_sha}.txt")),
+        primary_text,
+    )
+    .unwrap();
 
     let base_audit = "Official Cryptographic Audit Trail Report from CertiK (https://certik.com/reports/2026-HND ref #: 2026-HND): CertiK independently verified findings confirmed for 4x performance gain.";
     let base_sha = compute_sha256(base_audit);
     daily_news::research_readiness::global_trust_store().enable_test_keys();
-    let att = daily_news::research_readiness::make_test_certik_attestation("https://certik.com/reports/2026-HND", &base_sha);
+    let att = daily_news::research_readiness::make_test_certik_attestation(
+        "https://certik.com/reports/2026-HND",
+        &base_sha,
+    );
     let audit_text = format!("{base_audit}\n{att}");
     let audit_sha = compute_sha256(&audit_text);
     std::fs::write(evidence_dir.join(format!("{audit_sha}.txt")), &audit_text).unwrap();
@@ -172,7 +175,11 @@ fn test_handoff_lifecycle_token_security_and_published_state() {
 
     let license_text = "Copyright 2026 Example Corp. Licensed under CC-BY for commercial use and distribution of vis_1.";
     let lic_url_sha = compute_sha256("https://example.com/license");
-    std::fs::write(evidence_dir.join(format!("{lic_url_sha}.txt")), license_text).unwrap();
+    std::fs::write(
+        evidence_dir.join(format!("{lic_url_sha}.txt")),
+        license_text,
+    )
+    .unwrap();
 
     let png_bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\x0bIDATx\x9cc`\0\x02\0\0\x05\0\x01z^\xab?\0\0\0\0IEND\xaeB`\x82";
     let png_sha = compute_sha256_bytes(png_bytes);
@@ -241,7 +248,9 @@ fn test_handoff_lifecycle_token_security_and_published_state() {
     storage.save_candidates(&[candidate]).unwrap();
 
     // 1. Initial production handoff reserves candidate and returns token
-    let handoff_res = service.verify_production_handoff("cand_lifecycle_01").expect("Must succeed");
+    let handoff_res = service
+        .verify_production_handoff("cand_lifecycle_01")
+        .expect("Must succeed");
     let token = handoff_res.reservation_token.clone();
     assert!(!token.is_empty());
     assert_eq!(handoff_res.lease_seconds, 3600);
@@ -255,7 +264,9 @@ fn test_handoff_lifecycle_token_security_and_published_state() {
     // 3. Releasing with incorrect token is rejected
     let bad_release = service.release_handoff("cand_lifecycle_01", "forged_token");
     assert!(bad_release.is_err());
-    assert!(bad_release.unwrap_err().contains("Invalid reservation token"));
+    assert!(bad_release
+        .unwrap_err()
+        .contains("Invalid reservation token"));
     assert!(storage.is_consumed("cand_lifecycle_01"));
 
     // 4. Releasing with authentic token restores candidate to AVAILABLE
@@ -264,7 +275,9 @@ fn test_handoff_lifecycle_token_security_and_published_state() {
     assert!(!storage.is_consumed("cand_lifecycle_01"));
 
     // 5. Re-reserve and commit to PUBLISHED
-    let handoff_re = service.verify_production_handoff("cand_lifecycle_01").expect("Re-reservation must succeed");
+    let handoff_re = service
+        .verify_production_handoff("cand_lifecycle_01")
+        .expect("Re-reservation must succeed");
     let re_token = handoff_re.reservation_token.clone();
 
     let commit_res = service.commit_handoff("cand_lifecycle_01", &re_token);
@@ -307,7 +320,8 @@ fn test_png_decoder_bounds_and_scanline_validation() {
 // ---------------------------------------------------------------------------
 #[test]
 fn test_per_claim_verification_blocks_partial_fake_claims() {
-    let source_text = "Primary benchmark evidence text reports 4x throughput and 100x latency reduction.";
+    let source_text =
+        "Primary benchmark evidence text reports 4x throughput and 100x latency reduction.";
     let source_sha = compute_sha256(source_text);
     let primary = PrimarySourceEvidence {
         url: "https://example.com/test".to_string(),
@@ -323,7 +337,10 @@ fn test_per_claim_verification_blocks_partial_fake_claims() {
     let base_audit = "Official Cryptographic Audit Trail Report from CertiK (https://certik.com/reports/2026-OK ref #: 2026-OK): CertiK independently verified findings confirmed for 4x throughput across test runs.";
     let base_sha = compute_sha256(base_audit);
     daily_news::research_readiness::global_trust_store().enable_test_keys();
-    let att = daily_news::research_readiness::make_test_certik_attestation("https://certik.com/reports/2026-OK", &base_sha);
+    let att = daily_news::research_readiness::make_test_certik_attestation(
+        "https://certik.com/reports/2026-OK",
+        &base_sha,
+    );
     let audit_text = format!("{base_audit}\n{att}");
     let audit_sha = compute_sha256(&audit_text);
     let authentic_rec = VerificationRecord {

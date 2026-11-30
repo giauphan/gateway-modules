@@ -18,15 +18,14 @@
 use daily_news::date::current_utc_timestamp;
 use daily_news::domain::{
     ClaimEvidence, ContentOrigin, EvidenceRef, HandoffReservation, ModuleConfig,
-    NormalizedCandidate, PrimarySourceEvidence, RawNewsItem, ReadinessStatus,
-    ReservationStatus, VerificationRecord, VisualEvidence,
+    NormalizedCandidate, PrimarySourceEvidence, RawNewsItem, ReadinessStatus, ReservationStatus,
+    VerificationRecord, VisualEvidence,
 };
 use daily_news::ports::{FeedFetcherPort, StoragePort};
 use daily_news::research_readiness::{
     are_visuals_provenance_verified_full, check_audit_provenance_level_with_resolver,
-    evaluate_readiness_full, is_audit_source_verified_with_resolver,
-    is_visual_media_decodable, is_visual_rights_verified, verify_visual_asset_record,
-    AuditProvenanceStatus,
+    evaluate_readiness_full, is_audit_source_verified_with_resolver, is_visual_media_decodable,
+    is_visual_rights_verified, verify_visual_asset_record, AuditProvenanceStatus,
 };
 use daily_news::scoring::CandidateScorer;
 use daily_news::service::DailyNewsService;
@@ -57,7 +56,11 @@ impl FeedFetcherPort for MockFeedFetcher {
     fn fetch_raw_items(&self, _limit: usize) -> Result<Vec<RawNewsItem>, String> {
         Ok(self.items.clone())
     }
-    fn fetch_sources(&self, _sources: &[String], _limit: usize) -> Result<Vec<RawNewsItem>, String> {
+    fn fetch_sources(
+        &self,
+        _sources: &[String],
+        _limit: usize,
+    ) -> Result<Vec<RawNewsItem>, String> {
         Ok(self.items.clone())
     }
 }
@@ -106,7 +109,8 @@ fn test_audit_provenance_rejects_unauthenticated_mock_resolver_for_video_ready()
         secondary_source_ref: Some("https://certik.com/reports/certik_audit_2026_99".to_string()),
     };
 
-    let primary_text = "Verified primary benchmark documentation reports 4x throughput across clusters.";
+    let primary_text =
+        "Verified primary benchmark documentation reports 4x throughput across clusters.";
     let primary_sha = compute_sha256(primary_text);
     let primary = PrimarySourceEvidence {
         url: "https://example.com/primary_doc".to_string(),
@@ -149,10 +153,18 @@ fn test_audit_provenance_rejects_unauthenticated_mock_resolver_for_video_ready()
 
     let audit_sha_for_res = audit_sha.clone();
     let audit_resolver = move |h: &str| -> Option<String> {
-        if h == audit_sha_for_res { Some(audit_text.to_string()) } else { None }
+        if h == audit_sha_for_res {
+            Some(audit_text.to_string())
+        } else {
+            None
+        }
     };
     let asset_resolver = move |sha: &str| -> Option<Vec<u8>> {
-        if sha == asset_sha { Some(valid_png_bytes.to_vec()) } else { None }
+        if sha == asset_sha {
+            Some(valid_png_bytes.to_vec())
+        } else {
+            None
+        }
     };
 
     // Case 1: Unauthenticated mock resolver returning text without authentic cryptographic
@@ -160,12 +172,8 @@ fn test_audit_provenance_rejects_unauthenticated_mock_resolver_for_video_ready()
     let mock_text = "CertiK mentions certik_audit_2026_99 in an informal blog post discussion with unverified notes.";
     let mock_resolver = move |_r: &str| -> Option<String> { Some(mock_text.to_string()) };
 
-    let status_mock = check_audit_provenance_level_with_resolver(
-        audit_text,
-        &rec,
-        &claim,
-        Some(&mock_resolver),
-    );
+    let status_mock =
+        check_audit_provenance_level_with_resolver(audit_text, &rec, &claim, Some(&mock_resolver));
     assert_eq!(
         status_mock,
         AuditProvenanceStatus::ResolvedDocument,
@@ -197,7 +205,9 @@ fn test_audit_provenance_rejects_unauthenticated_mock_resolver_for_video_ready()
         ReadinessStatus::NeedsVerification,
         "Readiness MUST fail closed to NeedsVerification when audit source lacks authentic attestation"
     );
-    assert!(readiness_mock.missing_fields.contains(&"source_verified".to_string()));
+    assert!(readiness_mock
+        .missing_fields
+        .contains(&"source_verified".to_string()));
 
     // Case 2: Authentic published audit report with formal verification structure
     // AND authentic gateway fetch attestation with cryptographic signature.
@@ -227,7 +237,11 @@ fn test_audit_provenance_rejects_unauthenticated_mock_resolver_for_video_ready()
         ..claim.clone()
     };
     assert!(
-        !is_audit_source_verified_with_resolver(&fake_attested_audit_text, &rec_fake, Some(&authentic_resolver)),
+        !is_audit_source_verified_with_resolver(
+            &fake_attested_audit_text,
+            &rec_fake,
+            Some(&authentic_resolver)
+        ),
         "Fake attestation signature MUST fail cryptographic source verification"
     );
     assert_ne!(
@@ -284,12 +298,20 @@ fn test_audit_provenance_rejects_unauthenticated_mock_resolver_for_video_ready()
         "Authentic attestation must yield IssuerAuthenticated"
     );
     assert!(
-        is_audit_source_verified_with_resolver(&attested_audit_text, &rec_attested, Some(&authentic_resolver)),
+        is_audit_source_verified_with_resolver(
+            &attested_audit_text,
+            &rec_attested,
+            Some(&authentic_resolver)
+        ),
         "Authentic report must pass source verification"
     );
 
     let attested_audit_resolver = move |h: &str| -> Option<String> {
-        if h == attested_sha { Some(attested_audit_text.clone()) } else { None }
+        if h == attested_sha {
+            Some(attested_audit_text.clone())
+        } else {
+            None
+        }
     };
 
     let readiness_auth = evaluate_readiness_full(
@@ -388,7 +410,11 @@ fn test_license_tasl_and_asset_sha256_binding_required() {
     // Case 2G: Full provenance verification with asset bytes and record verification
     let asset_sha_clone = asset_sha.clone();
     let asset_resolver = move |sha: &str| -> Option<Vec<u8>> {
-        if sha == asset_sha_clone { Some(valid_png_bytes.to_vec()) } else { None }
+        if sha == asset_sha_clone {
+            Some(valid_png_bytes.to_vec())
+        } else {
+            None
+        }
     };
     assert!(are_visuals_provenance_verified_full(
         std::slice::from_ref(&visual),
@@ -435,26 +461,44 @@ fn test_transactional_storage_wal_journal_reconciliation() {
         };
         storage.upsert_candidates(&[cand_alpha, cand_beta]);
 
-        let token_alpha = storage.reserve_handoff("cand_wal_alpha", 3600, "worker_wal_1").unwrap();
-        let token_beta = storage.reserve_handoff("cand_wal_beta", 3600, "worker_wal_2").unwrap();
+        let token_alpha = storage
+            .reserve_handoff("cand_wal_alpha", 3600, "worker_wal_1")
+            .unwrap();
+        let token_beta = storage
+            .reserve_handoff("cand_wal_beta", 3600, "worker_wal_2")
+            .unwrap();
 
         assert!(storage.is_consumed("cand_wal_alpha"));
         assert!(storage.is_consumed("cand_wal_beta"));
 
-        storage.commit_consumed("cand_wal_alpha", &token_alpha).unwrap();
-        storage.commit_consumed("cand_wal_beta", &token_beta).unwrap();
+        storage
+            .commit_consumed("cand_wal_alpha", &token_alpha)
+            .unwrap();
+        storage
+            .commit_consumed("cand_wal_beta", &token_beta)
+            .unwrap();
     }
 
     // 2. Simulate crash between writing reservations and consumed:
     // reservations.json is committed with Published status, but consumed.json was lost / corrupted.
     assert!(reservations_file.is_file());
     let _ = fs::remove_file(&consumed_file);
-    assert!(!consumed_file.exists(), "Simulated crash: consumed.json lost");
+    assert!(
+        !consumed_file.exists(),
+        "Simulated crash: consumed.json lost"
+    );
 
     let res_content = fs::read_to_string(&reservations_file).unwrap();
-    let reservations_map: HashMap<String, HandoffReservation> = serde_json::from_str(&res_content).unwrap();
-    assert_eq!(reservations_map["cand_wal_alpha"].status, ReservationStatus::Published);
-    assert_eq!(reservations_map["cand_wal_beta"].status, ReservationStatus::Published);
+    let reservations_map: HashMap<String, HandoffReservation> =
+        serde_json::from_str(&res_content).unwrap();
+    assert_eq!(
+        reservations_map["cand_wal_alpha"].status,
+        ReservationStatus::Published
+    );
+    assert_eq!(
+        reservations_map["cand_wal_beta"].status,
+        ReservationStatus::Published
+    );
 
     // 3. Restart storage adapter: startup reconciliation recovers committed state from journal
     {
@@ -464,11 +508,17 @@ fn test_transactional_storage_wal_journal_reconciliation() {
         assert_eq!(recovered_storage.consumed_count(), 2);
 
         // Invariance: Cannot re-reserve or release published candidates
-        assert!(recovered_storage.reserve_handoff("cand_wal_alpha", 3600, "worker_3").is_err());
-        assert!(recovered_storage.release_reservation("cand_wal_alpha", "tok").is_err());
+        assert!(recovered_storage
+            .reserve_handoff("cand_wal_alpha", 3600, "worker_3")
+            .is_err());
+        assert!(recovered_storage
+            .release_reservation("cand_wal_alpha", "tok")
+            .is_err());
 
         // 4. Durability: Mark a third candidate consumed and verify flush persists all
-        let added = recovered_storage.mark_consumed(&["cand_wal_gamma".to_string()]).unwrap();
+        let added = recovered_storage
+            .mark_consumed(&["cand_wal_gamma".to_string()])
+            .unwrap();
         assert_eq!(added, 1);
         assert!(consumed_file.is_file());
     }
@@ -489,7 +539,11 @@ fn test_transactional_storage_wal_journal_reconciliation() {
         "published_reservation": journal_res,
         "timestamp": 1793618000,
     });
-    fs::write(&journal_path, serde_json::to_string_pretty(&journal_entry).unwrap()).unwrap();
+    fs::write(
+        &journal_path,
+        serde_json::to_string_pretty(&journal_entry).unwrap(),
+    )
+    .unwrap();
     assert!(journal_path.is_file());
 
     // 6. Restart recovers candidate from commit_tx.journal and cleans up the journal file
@@ -499,7 +553,10 @@ fn test_transactional_storage_wal_journal_reconciliation() {
         assert!(recheck_storage.is_consumed("cand_wal_beta"));
         assert!(recheck_storage.is_consumed("cand_wal_gamma"));
         assert!(recheck_storage.is_consumed("cand_wal_delta"));
-        assert!(!journal_path.exists(), "commit_tx.journal must be cleared after reconciliation");
+        assert!(
+            !journal_path.exists(),
+            "commit_tx.journal must be cleared after reconciliation"
+        );
         assert_eq!(recheck_storage.consumed_count(), 4);
     }
 }
@@ -538,12 +595,18 @@ fn test_storage_persistence_error_propagation() {
         ..Default::default()
     };
     let save_res = storage.save_candidates(&[failing_candidate]);
-    assert!(save_res.is_err(), "save_candidates MUST fail closed on disk write failure");
+    assert!(
+        save_res.is_err(),
+        "save_candidates MUST fail closed on disk write failure"
+    );
 
     // RAM cache MUST NOT be corrupted by unpersisted candidate
     let cached_after_direct_fail = storage.get_cached_candidates();
     assert_eq!(cached_after_direct_fail.len(), 1);
-    assert_eq!(cached_after_direct_fail[0].candidate_id, "cand_pers_valid_01");
+    assert_eq!(
+        cached_after_direct_fail[0].candidate_id,
+        "cand_pers_valid_01"
+    );
 
     // 4. Verify try_get_candidates and service discover error propagation
     let now_ts = current_utc_timestamp();
@@ -553,21 +616,32 @@ fn test_storage_persistence_error_propagation() {
         "Discovery Test Raw Item",
         &now_ts,
     );
-    let fetcher = Arc::new(MockFeedFetcher { items: vec![raw_item.clone()] });
+    let fetcher = Arc::new(MockFeedFetcher {
+        items: vec![raw_item.clone()],
+    });
     let scorer = CandidateScorer::default();
     let service = DailyNewsService::new(fetcher, storage.clone(), scorer);
 
     // try_get_candidates MUST fail closed on disk write failure
     let try_res = service.try_get_candidates(10);
-    assert!(try_res.is_err(), "service.try_get_candidates MUST return Err on persistence failure");
+    assert!(
+        try_res.is_err(),
+        "service.try_get_candidates MUST return Err on persistence failure"
+    );
 
     // get_candidates fails closed to empty vector on persistence failure
     let candidates_fallback = service.get_candidates(10);
-    assert!(candidates_fallback.is_empty(), "service.get_candidates MUST fail closed to empty on persistence error");
+    assert!(
+        candidates_fallback.is_empty(),
+        "service.get_candidates MUST fail closed to empty on persistence error"
+    );
 
     // service.discover MUST propagate persistence error
     let discover_res = service.discover(10, Some(vec![raw_item]), None, None, None, None);
-    assert!(discover_res.is_err(), "service.discover MUST propagate persistence error");
+    assert!(
+        discover_res.is_err(),
+        "service.discover MUST propagate persistence error"
+    );
     let (err_tier, err_msg) = discover_res.unwrap_err();
     assert_eq!(err_tier, "PERSISTENCE_ERROR");
     assert!(err_msg.contains("Failed to persist candidates"));
@@ -581,7 +655,10 @@ fn test_storage_persistence_error_propagation() {
     fs::create_dir_all(&config_path).expect("Create blocking dir for config");
 
     let cfg = ModuleConfig::default();
-    assert!(storage.save_config(&cfg).is_err(), "save_config MUST fail closed when disk write fails");
+    assert!(
+        storage.save_config(&cfg).is_err(),
+        "save_config MUST fail closed when disk write fails"
+    );
     let _ = fs::remove_dir_all(&config_path);
 }
 
@@ -592,66 +669,102 @@ fn test_storage_persistence_error_propagation() {
 fn test_real_media_stream_decoders() {
     // A. PNG: Adam7 Interlaced Scanline Filter Validation
     let valid_adam7 = make_adam7_png(None);
-    assert!(is_visual_media_decodable(&valid_adam7), "Valid Adam7 interlaced PNG must be accepted");
+    assert!(
+        is_visual_media_decodable(&valid_adam7),
+        "Valid Adam7 interlaced PNG must be accepted"
+    );
 
     let corrupt_adam7_filter_5 = make_adam7_png(Some(5));
-    assert!(!is_visual_media_decodable(&corrupt_adam7_filter_5), "Adam7 PNG with filter byte 5 must be rejected");
+    assert!(
+        !is_visual_media_decodable(&corrupt_adam7_filter_5),
+        "Adam7 PNG with filter byte 5 must be rejected"
+    );
 
     let corrupt_adam7_filter_ff = make_adam7_png(Some(0xFF));
-    assert!(!is_visual_media_decodable(&corrupt_adam7_filter_ff), "Adam7 PNG with filter byte 0xFF must be rejected");
+    assert!(
+        !is_visual_media_decodable(&corrupt_adam7_filter_ff),
+        "Adam7 PNG with filter byte 0xFF must be rejected"
+    );
 
     // B. JPEG: Missing Scan Data, Invalid Byte Stuffing, and Truncation
     let valid_jpeg = make_valid_jpeg();
-    assert!(is_visual_media_decodable(&valid_jpeg), "Valid JPEG must be accepted");
+    assert!(
+        is_visual_media_decodable(&valid_jpeg),
+        "Valid JPEG must be accepted"
+    );
 
     // Missing scan data (SOS immediately followed by EOI with 0 entropy bytes)
     let jpeg_missing_scan = vec![
-        0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x05, 0x00, 0x01, 0x02,
-        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x03, 0x01, 0x11, 0x00,
-        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0xFF, 0xD9,
+        0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x05, 0x00, 0x01, 0x02, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00,
+        0x01, 0x00, 0x01, 0x03, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00,
+        0x3F, 0x00, 0xFF, 0xD9,
     ];
-    assert!(!is_visual_media_decodable(&jpeg_missing_scan), "JPEG with 0 scan entropy bytes must be rejected");
+    assert!(
+        !is_visual_media_decodable(&jpeg_missing_scan),
+        "JPEG with 0 scan entropy bytes must be rejected"
+    );
 
     // Invalid byte stuffing in SOS scan data (0xFF followed by 0x42 instead of 0x00/restart/EOI)
     let jpeg_invalid_byte_stuffing = vec![
-        0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x05, 0x00, 0x01, 0x02,
-        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x03, 0x01, 0x11, 0x00,
-        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
-        0x12, 0xFF, 0x42, 0x34, 0xFF, 0xD9,
+        0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x05, 0x00, 0x01, 0x02, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00,
+        0x01, 0x00, 0x01, 0x03, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00,
+        0x3F, 0x00, 0x12, 0xFF, 0x42, 0x34, 0xFF, 0xD9,
     ];
-    assert!(!is_visual_media_decodable(&jpeg_invalid_byte_stuffing), "JPEG with invalid byte stuffing (0xFF 0x42) must be rejected");
+    assert!(
+        !is_visual_media_decodable(&jpeg_invalid_byte_stuffing),
+        "JPEG with invalid byte stuffing (0xFF 0x42) must be rejected"
+    );
 
     let mut jpeg_truncated = valid_jpeg.clone();
     jpeg_truncated.truncate(valid_jpeg.len() - 3);
-    assert!(!is_visual_media_decodable(&jpeg_truncated), "Truncated JPEG missing terminating EOI must be rejected");
+    assert!(
+        !is_visual_media_decodable(&jpeg_truncated),
+        "Truncated JPEG missing terminating EOI must be rejected"
+    );
 
     // C. GIF: Bad LZW Min Code Size and Broken Dictionary Codes
     let valid_gif = make_valid_gif();
-    assert!(is_visual_media_decodable(&valid_gif), "Valid GIF89a stream must be accepted");
+    assert!(
+        is_visual_media_decodable(&valid_gif),
+        "Valid GIF89a stream must be accepted"
+    );
 
     let mut gif_bad_min_code_1 = valid_gif.clone();
     gif_bad_min_code_1[29] = 0x01;
-    assert!(!is_visual_media_decodable(&gif_bad_min_code_1), "GIF with min code size 1 must be rejected");
+    assert!(
+        !is_visual_media_decodable(&gif_bad_min_code_1),
+        "GIF with min code size 1 must be rejected"
+    );
 
     let mut gif_bad_min_code_0 = valid_gif.clone();
     gif_bad_min_code_0[29] = 0x00;
-    assert!(!is_visual_media_decodable(&gif_bad_min_code_0), "GIF with min code size 0 must be rejected");
+    assert!(
+        !is_visual_media_decodable(&gif_bad_min_code_0),
+        "GIF with min code size 0 must be rejected"
+    );
 
     let mut gif_bad_min_code_12 = valid_gif.clone();
     gif_bad_min_code_12[29] = 0x0C;
-    assert!(!is_visual_media_decodable(&gif_bad_min_code_12), "GIF with min code size 12 must be rejected");
+    assert!(
+        !is_visual_media_decodable(&gif_bad_min_code_12),
+        "GIF with min code size 12 must be rejected"
+    );
 
     // Broken dictionary codes (emits code 7 when next_code is 6)
     let gif_broken_dict = vec![
-        b'G', b'I', b'F', b'8', b'9', b'a',
-        0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF,
-        0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
-        0x02, 0x02, 0x7C, 0x01, 0x00, 0x3B,
+        b'G', b'I', b'F', b'8', b'9', b'a', 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0xFF, 0xFF, 0xFF, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02,
+        0x02, 0x7C, 0x01, 0x00, 0x3B,
     ];
-    assert!(!is_visual_media_decodable(&gif_broken_dict), "GIF with broken dictionary code exceeding next_code must be rejected");
+    assert!(
+        !is_visual_media_decodable(&gif_broken_dict),
+        "GIF with broken dictionary code exceeding next_code must be rejected"
+    );
 
     let mut gif_truncated_lzw = valid_gif.clone();
     gif_truncated_lzw.truncate(valid_gif.len() - 4);
-    assert!(!is_visual_media_decodable(&gif_truncated_lzw), "Truncated GIF without proper LZW EOI must be rejected");
+    assert!(
+        !is_visual_media_decodable(&gif_truncated_lzw),
+        "Truncated GIF without proper LZW EOI must be rejected"
+    );
 }

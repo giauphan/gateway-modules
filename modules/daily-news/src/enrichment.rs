@@ -353,7 +353,12 @@ fn select_outcome_sentence<'a>(
         .iter()
         .copied()
         .find(|s| *s != problem && *s != solution && matches_outcome_criteria(s))
-        .or_else(|| raw_sentences.iter().copied().find(|s| matches_outcome_criteria(s)))
+        .or_else(|| {
+            raw_sentences
+                .iter()
+                .copied()
+                .find(|s| matches_outcome_criteria(s))
+        })
 }
 
 fn select_root_cause_sentence(raw_sentences: &[&str]) -> Option<String> {
@@ -397,7 +402,8 @@ pub fn build_substantive_research_package(
 
     let problem_sentence = select_problem_sentence(&raw_sentences, excerpt);
     let solution_sentence = select_solution_sentence(&raw_sentences, problem_sentence);
-    let outcome_sentence = select_outcome_sentence(&raw_sentences, problem_sentence, solution_sentence);
+    let outcome_sentence =
+        select_outcome_sentence(&raw_sentences, problem_sentence, solution_sentence);
 
     let mut claims = Vec::new();
 

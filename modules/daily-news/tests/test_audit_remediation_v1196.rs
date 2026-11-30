@@ -7,13 +7,13 @@
 //! - Rights P1: Reject unverified / self-declared licensors
 
 use daily_news::domain::{HandoffReservation, ReservationStatus, VisualEvidence};
+use daily_news::ports::StoragePort;
 use daily_news::research_readiness::media_decoder::is_visual_media_decodable;
 use daily_news::research_readiness::verification::crypto::{
     global_trust_store, parse_attestation_envelope,
 };
 use daily_news::research_readiness::visual::is_visual_rights_verified;
 use daily_news::storage::SqliteStorageAdapter;
-use daily_news::ports::StoragePort;
 use daily_news::url::compute_sha256;
 use std::fs;
 
@@ -62,17 +62,23 @@ fn test_signature_must_strictly_match_actual_audit_body() {
 
     let test_secret = b"correct-test-signing-key-secret-1234";
     let store = daily_news::research_readiness::verification::crypto::TrustStore::new();
-    store.register_key("test-key-id", daily_news::research_readiness::verification::crypto::TrustedKey::HmacSha256(test_secret.to_vec()));
-
-    let signed_attestation_block = daily_news::research_readiness::verification::crypto::create_signed_gateway_attestation(
-        "https://trailofbits.com/reports/audit.pdf",
-        "https://trailofbits.com/reports/audit.pdf",
-        &forged_body_sha, // Signing the FORGED body hash!
-        now,
-        "Trail of Bits",
+    store.register_key(
         "test-key-id",
-        test_secret,
+        daily_news::research_readiness::verification::crypto::TrustedKey::HmacSha256(
+            test_secret.to_vec(),
+        ),
     );
+
+    let signed_attestation_block =
+        daily_news::research_readiness::verification::crypto::create_signed_gateway_attestation(
+            "https://trailofbits.com/reports/audit.pdf",
+            "https://trailofbits.com/reports/audit.pdf",
+            &forged_body_sha, // Signing the FORGED body hash!
+            now,
+            "Trail of Bits",
+            "test-key-id",
+            test_secret,
+        );
 
     let envelope_text = format!("{actual_audit_body}\n{signed_attestation_block}");
     let parsed = parse_attestation_envelope(&envelope_text).expect("Must parse envelope");
@@ -117,7 +123,8 @@ fn test_sqlite_migration_published_reservation_ensures_consumed() {
     fs::write(
         state_dir.join("reservations.json"),
         serde_json::to_string(&map).expect("Serialize reservations"),
-    ).expect("Write reservations.json");
+    )
+    .expect("Write reservations.json");
 
     // Note: consumed.json is intentionally EMPTY / absent!
     let adapter = SqliteStorageAdapter::new(&tmp_dir).expect("SQLite init must succeed");
@@ -136,10 +143,9 @@ fn test_sqlite_migration_published_reservation_ensures_consumed() {
 fn test_corrupt_short_jpeg_and_gif_rejected() {
     // 34-byte synthetic JPEG missing Huffman/quantization tables that cannot decode into pixels
     let corrupt_short_jpeg = vec![
-        0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x05, 0x00, 0x01, 0x02,
-        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x03, 0x01, 0x11, 0x00,
-        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00,
-        0x12, 0x34, 0xFF, 0xD9,
+        0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x05, 0x00, 0x01, 0x02, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00,
+        0x01, 0x00, 0x01, 0x03, 0x01, 0x11, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00,
+        0x3F, 0x00, 0x12, 0x34, 0xFF, 0xD9,
     ];
     assert!(
         !is_visual_media_decodable(&corrupt_short_jpeg),
@@ -166,16 +172,19 @@ fn test_unverified_self_declared_licensor_rejected() {
         source_snapshot_ref: None,
         license_status: Some("cc-by".to_string()),
         provenance_status: Some("verified".to_string()),
-        checksum_sha256: Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string()),
+        checksum_sha256: Some(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+        ),
         license_evidence_ref: Some("https://example.com/license.txt".to_string()),
         verified_rights: Some(true),
     };
 
     // Self-certified / user-uploaded licensor text
     let self_certified_doc = "This asset is self-certified via user upload. Granted under Creative Commons Attribution for chart_1.png by author.";
-    let resolver = Some(&|_ref_str: &str| -> Option<String> {
-        Some(self_certified_doc.to_string())
-    } as &dyn Fn(&str) -> Option<String>);
+    let resolver = Some(
+        &|_ref_str: &str| -> Option<String> { Some(self_certified_doc.to_string()) }
+            as &dyn Fn(&str) -> Option<String>,
+    );
 
     assert!(
         !is_visual_rights_verified(&visual, resolver),
@@ -196,18 +205,24 @@ fn test_empty_audit_body_rejected() {
 
     let test_secret = b"test-secret-for-empty-body-check";
     let store = daily_news::research_readiness::verification::crypto::TrustStore::new();
-    store.register_key("test-key", daily_news::research_readiness::verification::crypto::TrustedKey::HmacSha256(test_secret.to_vec()));
+    store.register_key(
+        "test-key",
+        daily_news::research_readiness::verification::crypto::TrustedKey::HmacSha256(
+            test_secret.to_vec(),
+        ),
+    );
 
     let empty_sha = compute_sha256(empty_audit_body);
-    let attestation_block = daily_news::research_readiness::verification::crypto::create_signed_gateway_attestation(
-        "https://certik.com/reports/audit.pdf",
-        "https://certik.com/reports/audit.pdf",
-        &empty_sha,
-        now,
-        "CertiK",
-        "test-key",
-        test_secret,
-    );
+    let attestation_block =
+        daily_news::research_readiness::verification::crypto::create_signed_gateway_attestation(
+            "https://certik.com/reports/audit.pdf",
+            "https://certik.com/reports/audit.pdf",
+            &empty_sha,
+            now,
+            "CertiK",
+            "test-key",
+            test_secret,
+        );
 
     let envelope_text = format!("{empty_audit_body}\n{attestation_block}");
     let _parsed = parse_attestation_envelope(&envelope_text).expect("Parse envelope");
@@ -222,9 +237,16 @@ fn test_empty_audit_body_rejected() {
         secondary_source_ref: Some("https://certik.com/reports/audit.pdf".to_string()),
     };
 
-    let resolver = Some(&|_r: &str| -> Option<String> { Some(envelope_text.clone()) } as &dyn Fn(&str) -> Option<String>);
+    let resolver = Some(
+        &|_r: &str| -> Option<String> { Some(envelope_text.clone()) }
+            as &dyn Fn(&str) -> Option<String>,
+    );
     assert!(
-        !daily_news::research_readiness::is_audit_source_verified_with_resolver(&envelope_text, &rec, resolver),
+        !daily_news::research_readiness::is_audit_source_verified_with_resolver(
+            &envelope_text,
+            &rec,
+            resolver
+        ),
         "Attestation with empty audit body must be rejected"
     );
 }
@@ -262,7 +284,8 @@ fn test_sqlite_is_consumed_fails_closed_on_error() {
     // Intentionally drop the consumed table to simulate database corruption
     let db_path = tmp_dir.join(".state").join("daily_news.db");
     let conn = rusqlite::Connection::open(&db_path).expect("open raw db");
-    conn.execute("DROP TABLE consumed", []).expect("drop consumed table");
+    conn.execute("DROP TABLE consumed", [])
+        .expect("drop consumed table");
 
     // Under database query failure, is_consumed must FAIL CLOSED (return true) to prevent duplicate publishing
     assert!(

@@ -64,7 +64,6 @@ pub fn build_live_feed_fetcher(cfg: &crate::domain::ModuleConfig) -> LiveFeedFet
 }
 
 impl LiveFeedFetcher {
-
     fn fetch_newsnow_source(&self, base_url: &str, source: &str, limit: usize) -> Vec<RawNewsItem> {
         let endpoint = format!("{}/api/s?id={source}", base_url.trim_end_matches('/'));
         let val: Value = match crate::arctic::http_agent()
@@ -82,20 +81,38 @@ impl LiveFeedFetcher {
 
         let items = parse_newsnow_items(&val, source, limit);
         if source == "hackernews" {
-            items
-                .into_iter()
-                .map(|item| {
-                    if let Some(hn_id) =
-                        extract_hn_item_id(&item.id).or_else(|| extract_hn_item_id(&item.url))
-                    {
-                        if let Some(mut enriched) = fetch_hn_item(hn_id) {
-                            enriched.id = item.id;
-                            return enriched;
+            let mut out = Vec::with_capacity(items.len());
+            let mut items_iter = items.into_iter();
+            loop {
+                let batch: Vec<RawNewsItem> = items_iter.by_ref().take(8).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = batch
+                        .into_iter()
+                        .map(|item| {
+                            s.spawn(move || {
+                                if let Some(hn_id) = extract_hn_item_id(&item.id)
+                                    .or_else(|| extract_hn_item_id(&item.url))
+                                {
+                                    if let Some(mut enriched) = fetch_hn_item(hn_id) {
+                                        enriched.id = item.id;
+                                        return enriched;
+                                    }
+                                }
+                                item
+                            })
+                        })
+                        .collect();
+                    for h in handles {
+                        if let Ok(item) = h.join() {
+                            out.push(item);
                         }
                     }
-                    item
-                })
-                .collect()
+                });
+            }
+            out
         } else {
             items
         }
@@ -273,64 +290,84 @@ fn interleave_source_items(source_batches: Vec<Vec<RawNewsItem>>) -> Vec<RawNews
 
 impl FeedFetcherPort for LiveFeedFetcher {
     fn fetch_raw_items(&self, limit: usize) -> Result<Vec<RawNewsItem>, String> {
-        let mut batches = Vec::new();
-        if let Some(ref redis) = self.redis_provider {
-            let redis_items = redis.fetch_items(limit);
-            if !redis_items.is_empty() {
-                batches.push(redis_items);
+        let (redis_items, reddit_items, hn_items) = std::thread::scope(|s| {
+            let r_handle = self
+                .redis_provider
+                .as_ref()
+                .map(|redis| s.spawn(move || redis.fetch_items(limit)));
+            let red_handle = self
+                .reddit_provider
+                .as_ref()
+                .map(|reddit| s.spawn(move || reddit.fetch_posts(limit)));
+            let hn_handle = s.spawn(move || {
+                let items = self.fetch_hackernews(limit);
+                if !items.is_empty() {
+                    items
+                } else if let Some(ref nn_url) = self.newsnow_url {
+                    self.fetch_newsnow_source(nn_url, "hackernews", limit)
+                } else {
+                    Vec::new()
+                }
+            });
+
+            let r = r_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+            let red = red_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+            let hn = hn_handle.join().unwrap_or_default();
+            (r, red, hn)
+        });
+
+        let mut batches = Vec::with_capacity(3);
+        for batch in [redis_items, reddit_items, hn_items] {
+            if !batch.is_empty() {
+                batches.push(batch);
             }
         }
-
-        if let Some(ref reddit) = self.reddit_provider {
-            let reddit_items = reddit.fetch_posts(limit);
-            if !reddit_items.is_empty() {
-                batches.push(reddit_items);
-            }
-        }
-
-        let hn_items = self.fetch_hackernews(limit);
-        if !hn_items.is_empty() {
-            batches.push(hn_items);
-        } else if let Some(ref nn_url) = self.newsnow_url {
-            let nn_items = self.fetch_newsnow_source(nn_url, "hackernews", limit);
-            if !nn_items.is_empty() {
-                batches.push(nn_items);
-            }
-        }
-
         Ok(interleave_source_items(batches))
     }
 
     fn fetch_sources(&self, sources: &[String], limit: usize) -> Result<Vec<RawNewsItem>, String> {
+        let want_redis = sources.iter().any(|s| s == "redis");
+        let want_reddit = sources.iter().any(|s| s == "reddit" || s == "all");
+        let want_hn = sources.is_empty() || sources.iter().any(|s| s == "hackernews" || s == "all");
+
+        let (redis_items, reddit_items, hn_items) = std::thread::scope(|s| {
+            let r_handle = if want_redis {
+                self.redis_provider
+                    .as_ref()
+                    .map(|redis| s.spawn(move || redis.fetch_items(limit)))
+            } else {
+                None
+            };
+            let red_handle = if want_reddit {
+                self.reddit_provider
+                    .as_ref()
+                    .map(|reddit| s.spawn(move || reddit.fetch_posts(limit)))
+            } else {
+                None
+            };
+            let hn_handle = if want_hn {
+                Some(s.spawn(move || self.fetch_hackernews(limit)))
+            } else {
+                None
+            };
+
+            let r = r_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+            let red = red_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+            let hn = hn_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+            (r, red, hn)
+        });
+
         let mut batches = Vec::new();
-
-        if sources.iter().any(|s| s == "redis") {
-            if let Some(ref redis) = self.redis_provider {
-                let redis_items = redis.fetch_items(limit);
-                if !redis_items.is_empty() {
-                    batches.push(redis_items);
-                }
-            }
+        if !redis_items.is_empty() {
+            batches.push(redis_items);
         }
-
-        let mut reddit_fetched = false;
-        if sources.iter().any(|s| s == "reddit" || s == "all") {
-            if let Some(ref reddit) = self.reddit_provider {
-                let reddit_items = reddit.fetch_posts(limit);
-                if !reddit_items.is_empty() {
-                    batches.push(reddit_items);
-                    reddit_fetched = true;
-                }
-            }
+        let reddit_fetched = !reddit_items.is_empty();
+        if reddit_fetched {
+            batches.push(reddit_items);
         }
-
-        let mut hn_fetched = false;
-        if sources.is_empty() || sources.iter().any(|s| s == "hackernews" || s == "all") {
-            let hn_items = self.fetch_hackernews(limit);
-            if !hn_items.is_empty() {
-                batches.push(hn_items);
-                hn_fetched = true;
-            }
+        let hn_fetched = !hn_items.is_empty();
+        if hn_fetched {
+            batches.push(hn_items);
         }
 
         let non_special_sources: Vec<&String> = sources
@@ -341,12 +378,21 @@ impl FeedFetcherPort for LiveFeedFetcher {
                     && (s != "hackernews" || !hn_fetched)
             })
             .collect();
-        for &s in &non_special_sources {
-            if let Some(ref nn_url) = self.newsnow_url {
-                let nn_items = self.fetch_newsnow_source(nn_url, s, limit);
-                if !nn_items.is_empty() {
-                    batches.push(nn_items);
-                }
+        if let Some(ref nn_url) = self.newsnow_url {
+            for chunk in non_special_sources.chunks(4) {
+                std::thread::scope(|sc| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|&src| sc.spawn(move || self.fetch_newsnow_source(nn_url, src, limit)))
+                        .collect();
+                    for h in handles {
+                        if let Ok(nn_items) = h.join() {
+                            if !nn_items.is_empty() {
+                                batches.push(nn_items);
+                            }
+                        }
+                    }
+                });
             }
         }
 

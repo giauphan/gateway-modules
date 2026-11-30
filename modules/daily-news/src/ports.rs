@@ -53,7 +53,12 @@ pub trait StoragePort: Send + Sync {
     /// Record or check an idempotency key for an action (e.g. "publish_upload").
     /// Returns Ok(true) if newly registered, Ok(false) if previously recorded (duplicate),
     /// or Err(e) on database error or if unsupported.
-    fn register_idempotency_key(&self, _key: &str, _candidate_id: &str, _action: &str) -> Result<bool, String> {
+    fn register_idempotency_key(
+        &self,
+        _key: &str,
+        _candidate_id: &str,
+        _action: &str,
+    ) -> Result<bool, String> {
         Err("idempotency keys are not supported by this storage backend".to_string())
     }
 

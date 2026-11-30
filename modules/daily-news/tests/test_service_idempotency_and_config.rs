@@ -59,7 +59,9 @@ fn test_state_dir_unwritable_prohibits_ephemeral_fallback_in_production() {
     let err = try_resolve_state_dir(&non_writable);
     // When non-writable and ephemeral state not allowed:
     if let Err(e) = err {
-        assert!(e.contains("is not writable. Ephemeral fallback to /tmp is prohibited in production."));
+        assert!(
+            e.contains("is not writable. Ephemeral fallback to /tmp is prohibited in production.")
+        );
     }
 }
 
@@ -103,8 +105,13 @@ fn test_commit_handoff_with_idempotency_workflow() {
 
     // 3. Replay with SAME key but DIFFERENT candidate -> Err
     let res3 = service.commit_handoff_with_idempotency("cand_different", "other_token", Some(key));
-    assert!(res3.is_err(), "Reusing key for different candidate must fail");
-    assert!(res3.unwrap_err().contains("already registered for candidate 'cand_idemp_01'"));
+    assert!(
+        res3.is_err(),
+        "Reusing key for different candidate must fail"
+    );
+    assert!(res3
+        .unwrap_err()
+        .contains("already registered for candidate 'cand_idemp_01'"));
 
     // 4. Delegated commit_handoff without key
     let candidate_id_2 = "cand_idemp_02";
@@ -156,7 +163,10 @@ fn test_config_contract_array_and_comma_separated_strings() {
     });
     cfg.apply_updates_validated(&payload_array)
         .expect("Array parsing must succeed");
-    assert_eq!(cfg.default_sources, vec!["hackernews", "newsnow", "customsource"]);
+    assert_eq!(
+        cfg.default_sources,
+        vec!["hackernews", "newsnow", "customsource"]
+    );
 
     // 2. default_sources as comma-separated string
     let payload_comma = json!({
@@ -164,7 +174,10 @@ fn test_config_contract_array_and_comma_separated_strings() {
     });
     cfg.apply_updates_validated(&payload_comma)
         .expect("Comma-separated string parsing must succeed");
-    assert_eq!(cfg.default_sources, vec!["localllama", "machinelearning", "ai_news"]);
+    assert_eq!(
+        cfg.default_sources,
+        vec!["localllama", "machinelearning", "ai_news"]
+    );
 
     // 3. reddit_subreddits as JSON array of strings
     let payload_reddit_arr = json!({
@@ -180,5 +193,8 @@ fn test_config_contract_array_and_comma_separated_strings() {
     });
     cfg.apply_updates_validated(&payload_reddit_str)
         .expect("Reddit comma-separated string parsing must succeed");
-    assert_eq!(cfg.reddit_subreddits, vec!["LocalLLaMA", "MachineLearning", "singularity"]);
+    assert_eq!(
+        cfg.reddit_subreddits,
+        vec!["LocalLLaMA", "MachineLearning", "singularity"]
+    );
 }

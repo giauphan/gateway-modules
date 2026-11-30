@@ -22,10 +22,7 @@ pub const ACCREDITED_ORGANIZATIONS: &[&str] = &[
     "cure53",
 ];
 
-pub const MOCK_ORGANIZATIONS: &[&str] = &[
-    "benchmarking laboratory",
-    "benchmarking lab",
-];
+pub const MOCK_ORGANIZATIONS: &[&str] = &["benchmarking laboratory", "benchmarking lab"];
 
 pub fn is_mock_organization(org: &str) -> bool {
     let lower = org.trim().to_lowercase();
@@ -41,7 +38,10 @@ pub fn is_mock_organization(org: &str) -> bool {
     }
     MOCK_ORGANIZATIONS.iter().any(|&m| {
         let m_tokens: Vec<&str> = m.split_whitespace().collect();
-        tokens == m_tokens || tokens.windows(m_tokens.len()).any(|w| w == m_tokens.as_slice())
+        tokens == m_tokens
+            || tokens
+                .windows(m_tokens.len())
+                .any(|w| w == m_tokens.as_slice())
     })
 }
 
@@ -61,7 +61,10 @@ pub fn is_mock_reviewer_or_org(text: &str) -> bool {
     }
     MOCK_ORGANIZATIONS.iter().any(|&m| {
         let m_tokens: Vec<&str> = m.split_whitespace().collect();
-        tokens == m_tokens || tokens.windows(m_tokens.len()).any(|w| w == m_tokens.as_slice())
+        tokens == m_tokens
+            || tokens
+                .windows(m_tokens.len())
+                .any(|w| w == m_tokens.as_slice())
     })
 }
 
@@ -172,8 +175,8 @@ pub fn is_verification_record_valid(rec: &VerificationRecord) -> bool {
         && !rev_lower
             .split(|c: char| !c.is_alphanumeric())
             .any(|tok| DENIED_REVIEWER_TOKENS.contains(&tok));
-    let has_org = is_accredited_organization(&rec.organization)
-        || is_mock_organization(&rec.organization);
+    let has_org =
+        is_accredited_organization(&rec.organization) || is_mock_organization(&rec.organization);
     let valid_method = matches!(
         rec.method.trim().to_lowercase().as_str(),
         "reproducible_benchmark"

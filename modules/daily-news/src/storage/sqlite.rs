@@ -3,19 +3,19 @@
 //! Enforces Clean Architecture: implements StoragePort, guarantees atomic reserve/commit/release
 //! across concurrent worker processes, and survives simulated power loss/crashes without state loss.
 
+use rusqlite::{params, Connection, TransactionBehavior};
+use serde_json;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use rusqlite::{params, Connection, TransactionBehavior};
-use serde_json;
 
+use super::file::try_resolve_state_dir;
+use super::merge::merge_candidate_entry;
 use crate::domain::{
     HandoffReservation, IdempotencyRecord, ModuleConfig, NormalizedCandidate, ReservationStatus,
 };
 use crate::ports::StoragePort;
-use super::file::try_resolve_state_dir;
-use super::merge::merge_candidate_entry;
 
 pub struct SqliteStorageAdapter {
     state_dir: PathBuf,
@@ -43,7 +43,8 @@ impl SqliteStorageAdapter {
              {sync_pragma}
              PRAGMA busy_timeout = 10000;
              PRAGMA foreign_keys = ON;"
-        )).map_err(|e| format!("Failed to configure SQLite pragmas: {e}"))?;
+        ))
+        .map_err(|e| format!("Failed to configure SQLite pragmas: {e}"))?;
 
         // Initialize schema
         conn.execute_batch(
@@ -78,8 +79,9 @@ impl SqliteStorageAdapter {
                 candidate_id TEXT NOT NULL,
                 action TEXT NOT NULL,
                 created_at INTEGER NOT NULL
-            );"
-        ).map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
+            );",
+        )
+        .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
 
         let adapter = Self {
             state_dir: state_dir.clone(),
@@ -117,7 +119,8 @@ impl SqliteStorageAdapter {
         }
 
         let mut conn = self.conn.lock().map_err(|_| "Poisoned SQLite lock")?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("Failed to start migration transaction: {e}"))?;
 
         // Re-check schema_migrations inside the immediate write transaction
@@ -139,10 +142,19 @@ impl SqliteStorageAdapter {
         if config_path.is_file() {
             let content = fs::read_to_string(&config_path)
                 .map_err(|e| format!("Failed to read legacy config.json: {e}"))?;
-            let count: i64 = tx.query_row("SELECT count(*) FROM config WHERE key = 'active'", [], |r| r.get(0)).unwrap_or(0);
+            let count: i64 = tx
+                .query_row(
+                    "SELECT count(*) FROM config WHERE key = 'active'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
             if count == 0 {
-                tx.execute("INSERT OR REPLACE INTO config (key, json_val) VALUES ('active', ?)", params![content])
-                    .map_err(|e| format!("Failed to migrate config: {e}"))?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO config (key, json_val) VALUES ('active', ?)",
+                    params![content],
+                )
+                .map_err(|e| format!("Failed to migrate config: {e}"))?;
             }
         }
 
@@ -152,12 +164,16 @@ impl SqliteStorageAdapter {
         if candidates_path.is_file() {
             let content = fs::read_to_string(&candidates_path)
                 .map_err(|e| format!("Failed to read legacy candidates.json: {e}"))?;
-            let candidate_list: Vec<NormalizedCandidate> = serde_json::from_str::<Vec<NormalizedCandidate>>(&content)
-                .or_else(|_| {
-                    serde_json::from_str::<std::collections::HashMap<String, NormalizedCandidate>>(&content)
-                        .map(|m| m.into_values().collect())
-                })
-                .map_err(|e| format!("Failed to parse legacy candidates.json: {e}"))?;
+            let candidate_list: Vec<NormalizedCandidate> = serde_json::from_str::<
+                Vec<NormalizedCandidate>,
+            >(&content)
+            .or_else(|_| {
+                serde_json::from_str::<std::collections::HashMap<String, NormalizedCandidate>>(
+                    &content,
+                )
+                .map(|m| m.into_values().collect())
+            })
+            .map_err(|e| format!("Failed to parse legacy candidates.json: {e}"))?;
 
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -165,8 +181,9 @@ impl SqliteStorageAdapter {
                 .as_secs() as i64;
 
             for cand in candidate_list {
-                let json = serde_json::to_string(&cand)
-                    .map_err(|e| format!("Failed to serialize candidate {}: {e}", cand.candidate_id))?;
+                let json = serde_json::to_string(&cand).map_err(|e| {
+                    format!("Failed to serialize candidate {}: {e}", cand.candidate_id)
+                })?;
                 tx.execute(
                     "INSERT OR IGNORE INTO candidates (candidate_id, json_val, updated_at) VALUES (?, ?, ?)",
                     params![cand.candidate_id, json, now],
@@ -181,7 +198,10 @@ impl SqliteStorageAdapter {
             let content = fs::read_to_string(&consumed_path)
                 .map_err(|e| format!("Failed to read legacy consumed.json: {e}"))?;
             let ids: Vec<String> = serde_json::from_str::<Vec<String>>(&content)
-                .or_else(|_| serde_json::from_str::<HashSet<String>>(&content).map(|s| s.into_iter().collect()))
+                .or_else(|_| {
+                    serde_json::from_str::<HashSet<String>>(&content)
+                        .map(|s| s.into_iter().collect())
+                })
                 .map_err(|e| format!("Failed to parse legacy consumed.json: {e}"))?;
 
             let now = std::time::SystemTime::now()
@@ -193,7 +213,8 @@ impl SqliteStorageAdapter {
                 tx.execute(
                     "INSERT OR IGNORE INTO consumed (candidate_id, consumed_at) VALUES (?, ?)",
                     params![cid, now],
-                ).map_err(|e| format!("Failed to migrate consumed ID {cid}: {e}"))?;
+                )
+                .map_err(|e| format!("Failed to migrate consumed ID {cid}: {e}"))?;
             }
         }
 
@@ -204,7 +225,10 @@ impl SqliteStorageAdapter {
         if reservations_path.is_file() {
             let content = fs::read_to_string(&reservations_path)
                 .map_err(|e| format!("Failed to read legacy reservations.json: {e}"))?;
-            let res_map: std::collections::HashMap<String, HandoffReservation> = serde_json::from_str::<std::collections::HashMap<String, HandoffReservation>>(&content)
+            let res_map: std::collections::HashMap<String, HandoffReservation> =
+                serde_json::from_str::<std::collections::HashMap<String, HandoffReservation>>(
+                    &content,
+                )
                 .or_else(|_| {
                     serde_json::from_str::<Vec<HandoffReservation>>(&content)
                         .map(|v| v.into_iter().map(|r| (r.candidate_id.clone(), r)).collect())
@@ -265,7 +289,13 @@ impl SqliteStorageAdapter {
             tx.execute(
                 "INSERT OR IGNORE INTO consumed (candidate_id, consumed_at) VALUES (?, ?)",
                 params![entry.candidate_id, now],
-            ).map_err(|e| format!("Failed to reconcile journal consumed {}: {e}", entry.candidate_id))?;
+            )
+            .map_err(|e| {
+                format!(
+                    "Failed to reconcile journal consumed {}: {e}",
+                    entry.candidate_id
+                )
+            })?;
             tx.execute(
                 "INSERT INTO reservations (candidate_id, reservation_id, token_hash, worker_id, status, created_at, expires_at)
                  VALUES (?, ?, ?, ?, 'PUBLISHED', '', ?)
@@ -288,15 +318,20 @@ impl SqliteStorageAdapter {
         tx.execute(
             "INSERT OR REPLACE INTO schema_migrations (version, migrated_at) VALUES (1, ?)",
             params![now],
-        ).map_err(|e| format!("Failed to record schema migration marker: {e}"))?;
+        )
+        .map_err(|e| format!("Failed to record schema migration marker: {e}"))?;
 
         // Durability: commit transaction before removing journal
-        tx.commit().map_err(|e| format!("Failed to commit migration transaction: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit migration transaction: {e}"))?;
 
         // Only remove journal AFTER commit succeeds
         if has_journal_to_clean {
             if let Err(e) = fs::remove_file(&journal_path) {
-                eprintln!("[daily-news] Warning: Failed to clean up reconciled journal {:?}: {e}", journal_path);
+                eprintln!(
+                    "[daily-news] Warning: Failed to clean up reconciled journal {:?}: {e}",
+                    journal_path
+                );
             }
         }
 
@@ -304,7 +339,10 @@ impl SqliteStorageAdapter {
     }
 
     pub fn try_is_consumed(&self, candidate_id: &str) -> Result<bool, String> {
-        let conn = self.conn.lock().map_err(|e| format!("SQLite lock poisoned in is_consumed: {e}"))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| format!("SQLite lock poisoned in is_consumed: {e}"))?;
         let count: i64 = conn.query_row(
             "SELECT count(*) FROM (
                 SELECT candidate_id FROM consumed WHERE candidate_id = ?
@@ -317,8 +355,16 @@ impl SqliteStorageAdapter {
         Ok(count > 0)
     }
 
-    pub fn register_idempotency_key(&self, key: &str, candidate_id: &str, action: &str) -> Result<bool, String> {
-        let conn = self.conn.lock().map_err(|e| format!("SQLite lock poisoned: {e}"))?;
+    pub fn register_idempotency_key(
+        &self,
+        key: &str,
+        candidate_id: &str,
+        action: &str,
+    ) -> Result<bool, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| format!("SQLite lock poisoned: {e}"))?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -331,7 +377,10 @@ impl SqliteStorageAdapter {
     }
 
     pub fn check_idempotency_key(&self, key: &str) -> Result<Option<IdempotencyRecord>, String> {
-        let conn = self.conn.lock().map_err(|e| format!("SQLite lock poisoned: {e}"))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| format!("SQLite lock poisoned: {e}"))?;
         let result: Result<(String, String), _> = conn.query_row(
             "SELECT candidate_id, action FROM idempotency_keys WHERE key = ?",
             params![key],
@@ -363,7 +412,12 @@ impl StoragePort for SqliteStorageAdapter {
         }
     }
 
-    fn register_idempotency_key(&self, key: &str, candidate_id: &str, action: &str) -> Result<bool, String> {
+    fn register_idempotency_key(
+        &self,
+        key: &str,
+        candidate_id: &str,
+        action: &str,
+    ) -> Result<bool, String> {
         SqliteStorageAdapter::register_idempotency_key(self, key, candidate_id, action)
     }
 
@@ -373,7 +427,8 @@ impl StoragePort for SqliteStorageAdapter {
 
     fn mark_consumed(&self, candidate_ids: &[String]) -> Result<usize, String> {
         let mut conn = self.conn.lock().map_err(|_| "Poisoned SQLite lock")?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("Failed to start transaction: {e}"))?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -382,13 +437,16 @@ impl StoragePort for SqliteStorageAdapter {
 
         let mut inserted = 0;
         for cid in candidate_ids {
-            let rows = tx.execute(
-                "INSERT OR IGNORE INTO consumed (candidate_id, consumed_at) VALUES (?, ?)",
-                params![cid, now],
-            ).map_err(|e| format!("Failed to mark consumed for candidate '{cid}': {e}"))?;
+            let rows = tx
+                .execute(
+                    "INSERT OR IGNORE INTO consumed (candidate_id, consumed_at) VALUES (?, ?)",
+                    params![cid, now],
+                )
+                .map_err(|e| format!("Failed to mark consumed for candidate '{cid}': {e}"))?;
             inserted += rows;
         }
-        tx.commit().map_err(|e| format!("Failed to commit mark_consumed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit mark_consumed: {e}"))?;
         Ok(inserted)
     }
 
@@ -396,7 +454,9 @@ impl StoragePort for SqliteStorageAdapter {
         let conn = match self.conn.lock() {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("[daily-news] Storage error: SQLite lock poisoned in consumed_count: {e}");
+                eprintln!(
+                    "[daily-news] Storage error: SQLite lock poisoned in consumed_count: {e}"
+                );
                 return 0;
             }
         };
@@ -442,7 +502,8 @@ impl StoragePort for SqliteStorageAdapter {
         conn.execute(
             "INSERT OR REPLACE INTO config (key, json_val) VALUES ('active', ?)",
             params![json],
-        ).map_err(|e| format!("Failed to save config in SQLite: {e}"))?;
+        )
+        .map_err(|e| format!("Failed to save config in SQLite: {e}"))?;
         Ok(())
     }
 
@@ -457,10 +518,11 @@ impl StoragePort for SqliteStorageAdapter {
             Ok(c) => c,
             Err(_) => return Vec::new(),
         };
-        let mut stmt = match conn.prepare("SELECT json_val FROM candidates ORDER BY updated_at DESC") {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
+        let mut stmt =
+            match conn.prepare("SELECT json_val FROM candidates ORDER BY updated_at DESC") {
+                Ok(s) => s,
+                Err(_) => return Vec::new(),
+            };
         let rows = stmt.query_map([], |row| {
             let json: String = row.get(0)?;
             Ok(json)
@@ -484,7 +546,8 @@ impl StoragePort for SqliteStorageAdapter {
 
     fn save_candidates(&self, candidates: &[NormalizedCandidate]) -> Result<usize, String> {
         let mut conn = self.conn.lock().map_err(|_| "Poisoned SQLite lock")?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("Failed to start save transaction: {e}"))?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -493,11 +556,13 @@ impl StoragePort for SqliteStorageAdapter {
 
         let mut saved = 0;
         for c in candidates {
-            let existing_json: Option<String> = tx.query_row(
-                "SELECT json_val FROM candidates WHERE candidate_id = ?",
-                params![c.candidate_id],
-                |r| r.get(0),
-            ).ok();
+            let existing_json: Option<String> = tx
+                .query_row(
+                    "SELECT json_val FROM candidates WHERE candidate_id = ?",
+                    params![c.candidate_id],
+                    |r| r.get(0),
+                )
+                .ok();
 
             let merged = if let Some(ej) = existing_json {
                 if let Ok(mut ex) = serde_json::from_str::<NormalizedCandidate>(&ej) {
@@ -519,7 +584,8 @@ impl StoragePort for SqliteStorageAdapter {
             saved += 1;
         }
 
-        tx.commit().map_err(|e| format!("Failed to commit candidates: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit candidates: {e}"))?;
         Ok(saved)
     }
 
@@ -541,25 +607,30 @@ impl StoragePort for SqliteStorageAdapter {
         worker_id: &str,
     ) -> Result<String, String> {
         let mut conn = self.conn.lock().map_err(|_| "Poisoned SQLite lock")?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("Failed to start reservation transaction: {e}"))?;
 
         // 1. Verify candidate exists
-        let exists: i64 = tx.query_row(
-            "SELECT count(*) FROM candidates WHERE candidate_id = ?",
-            params![candidate_id],
-            |r| r.get(0),
-        ).map_err(|e| format!("Failed to query candidate existence: {e}"))?;
+        let exists: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM candidates WHERE candidate_id = ?",
+                params![candidate_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Failed to query candidate existence: {e}"))?;
         if exists == 0 {
             return Err(format!("Candidate '{candidate_id}' does not exist"));
         }
 
         // 2. Verify candidate is not consumed
-        let is_consumed: i64 = tx.query_row(
-            "SELECT count(*) FROM consumed WHERE candidate_id = ?",
-            params![candidate_id],
-            |r| r.get(0),
-        ).map_err(|e| format!("Failed to query consumed status: {e}"))?;
+        let is_consumed: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM consumed WHERE candidate_id = ?",
+                params![candidate_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Failed to query consumed status: {e}"))?;
         if is_consumed > 0 {
             return Err(format!("Candidate '{candidate_id}' is already consumed"));
         }
@@ -606,7 +677,8 @@ impl StoragePort for SqliteStorageAdapter {
             ],
         ).map_err(|e| format!("Failed to record reservation in SQLite: {e}"))?;
 
-        tx.commit().map_err(|e| format!("Failed to commit reservation: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit reservation: {e}"))?;
         Ok(token)
     }
 
@@ -617,7 +689,8 @@ impl StoragePort for SqliteStorageAdapter {
         idempotency_key: Option<&str>,
     ) -> Result<bool, String> {
         let mut conn = self.conn.lock().map_err(|_| "Poisoned SQLite lock")?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("Failed to start commit transaction: {e}"))?;
 
         if let Some(key) = idempotency_key {
@@ -649,12 +722,18 @@ impl StoragePort for SqliteStorageAdapter {
 
         let (stored_token_hash, status, expires_at) = match res_info {
             Ok(info) => info,
-            Err(_) => return Err(format!("No reservation found for candidate '{candidate_id}'")),
+            Err(_) => {
+                return Err(format!(
+                    "No reservation found for candidate '{candidate_id}'"
+                ))
+            }
         };
 
         let token_hash = crate::url::compute_sha256(token);
         if stored_token_hash != token_hash {
-            return Err(format!("Invalid reservation token for candidate '{candidate_id}'"));
+            return Err(format!(
+                "Invalid reservation token for candidate '{candidate_id}'"
+            ));
         }
 
         let now = std::time::SystemTime::now()
@@ -669,23 +748,28 @@ impl StoragePort for SqliteStorageAdapter {
                     params![key, candidate_id, now as i64],
                 );
             }
-            tx.commit().map_err(|e| format!("Failed to commit idempotent transaction: {e}"))?;
+            tx.commit()
+                .map_err(|e| format!("Failed to commit idempotent transaction: {e}"))?;
             return Ok(true);
         }
 
         if now > expires_at {
-            return Err(format!("Reservation lease for candidate '{candidate_id}' has expired"));
+            return Err(format!(
+                "Reservation lease for candidate '{candidate_id}' has expired"
+            ));
         }
 
         tx.execute(
             "UPDATE reservations SET status = 'PUBLISHED' WHERE candidate_id = ?",
             params![candidate_id],
-        ).map_err(|e| format!("Failed to update reservation to PUBLISHED: {e}"))?;
+        )
+        .map_err(|e| format!("Failed to update reservation to PUBLISHED: {e}"))?;
 
         tx.execute(
             "INSERT OR IGNORE INTO consumed (candidate_id, consumed_at) VALUES (?, ?)",
             params![candidate_id, now as i64],
-        ).map_err(|e| format!("Failed to mark candidate consumed in SQLite: {e}"))?;
+        )
+        .map_err(|e| format!("Failed to mark candidate consumed in SQLite: {e}"))?;
 
         if let Some(key) = idempotency_key {
             tx.execute(
@@ -694,7 +778,8 @@ impl StoragePort for SqliteStorageAdapter {
             ).map_err(|e| format!("Failed to record idempotency key in SQLite: {e}"))?;
         }
 
-        tx.commit().map_err(|e| format!("Failed to commit transaction: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit transaction: {e}"))?;
         Ok(true)
     }
 
@@ -704,7 +789,8 @@ impl StoragePort for SqliteStorageAdapter {
 
     fn release_reservation(&self, candidate_id: &str, token: &str) -> Result<bool, String> {
         let mut conn = self.conn.lock().map_err(|_| "Poisoned SQLite lock")?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("Failed to start release transaction: {e}"))?;
 
         let res_info: Result<(String, String), _> = tx.query_row(
@@ -715,12 +801,18 @@ impl StoragePort for SqliteStorageAdapter {
 
         let (stored_token_hash, status) = match res_info {
             Ok(info) => info,
-            Err(_) => return Err(format!("No reservation found for candidate '{candidate_id}'")),
+            Err(_) => {
+                return Err(format!(
+                    "No reservation found for candidate '{candidate_id}'"
+                ))
+            }
         };
 
         let token_hash = crate::url::compute_sha256(token);
         if stored_token_hash != token_hash {
-            return Err(format!("Invalid reservation token for candidate '{candidate_id}'"));
+            return Err(format!(
+                "Invalid reservation token for candidate '{candidate_id}'"
+            ));
         }
 
         if status == "PUBLISHED" {
@@ -730,14 +822,17 @@ impl StoragePort for SqliteStorageAdapter {
         tx.execute(
             "DELETE FROM reservations WHERE candidate_id = ?",
             params![candidate_id],
-        ).map_err(|e| format!("Failed to delete reservation in SQLite: {e}"))?;
+        )
+        .map_err(|e| format!("Failed to delete reservation in SQLite: {e}"))?;
 
         tx.execute(
             "DELETE FROM consumed WHERE candidate_id = ?",
             params![candidate_id],
-        ).map_err(|e| format!("Failed to delete from consumed in SQLite: {e}"))?;
+        )
+        .map_err(|e| format!("Failed to delete from consumed in SQLite: {e}"))?;
 
-        tx.commit().map_err(|e| format!("Failed to commit release: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit release: {e}"))?;
         Ok(true)
     }
 }

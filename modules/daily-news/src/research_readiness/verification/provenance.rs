@@ -1,9 +1,11 @@
 //! Provenance classification, domain matching, and cryptographic/attestation verification.
 
-use crate::research_readiness::types::{ClaimEvidence, SecondaryResolver, VerificationRecord};
-use super::issuers::{find_accredited_issuer, get_accredited_domains, is_mock_organization, is_mock_reviewer_or_org};
 use super::attribution::has_auditor_attribution;
 use super::corroboration::is_audit_artifact_corroborated;
+use super::issuers::{
+    find_accredited_issuer, get_accredited_domains, is_mock_organization, is_mock_reviewer_or_org,
+};
+use crate::research_readiness::types::{ClaimEvidence, SecondaryResolver, VerificationRecord};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditProvenanceStatus {
@@ -136,7 +138,10 @@ pub(crate) fn check_authoritative_domain_match(
         "certification report",
         "security review",
     ];
-    if !AUTHENTIC_REPORT_MARKERS.iter().any(|m| res_lower.contains(m)) {
+    if !AUTHENTIC_REPORT_MARKERS
+        .iter()
+        .any(|m| res_lower.contains(m))
+    {
         return false;
     }
 
@@ -299,19 +304,13 @@ pub fn is_audit_source_verified_with_resolver(
     }
 
     let domains = get_accredited_domains(accred);
-    verify_cryptographic_provenance(
-        audit_text,
-        &lower,
-        accred,
-        domains,
-        rec,
-        secondary_resolver,
-    ) || verify_trusted_fetch_attestation(
-        audit_text,
-        &lower,
-        accred,
-        domains,
-        rec,
-        secondary_resolver,
-    )
+    verify_cryptographic_provenance(audit_text, &lower, accred, domains, rec, secondary_resolver)
+        || verify_trusted_fetch_attestation(
+            audit_text,
+            &lower,
+            accred,
+            domains,
+            rec,
+            secondary_resolver,
+        )
 }

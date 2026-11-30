@@ -69,7 +69,9 @@ impl DailyNewsService {
                     None
                 }
             }
-            None => Some(format!("Primary source snapshot '{sha}' missing from storage")),
+            None => Some(format!(
+                "Primary source snapshot '{sha}' missing from storage"
+            )),
         }
     }
 
