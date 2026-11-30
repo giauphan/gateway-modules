@@ -45,7 +45,8 @@ fn test_ten_candidates_enrich_and_restart_persistence() {
         let capturer = Arc::new(HttpSourceCaptureAdapter::new(&tmp_dir).with_allow_http(true));
         let fetcher = Arc::new(LiveFeedFetcher::new(None));
         let scorer = CandidateScorer::default();
-        let service = DailyNewsService::new(fetcher, storage.clone(), scorer).with_source_capture(capturer);
+        let service =
+            DailyNewsService::new(fetcher, storage.clone(), scorer).with_source_capture(capturer);
 
         // Populate 10 candidates
         let mut candidates = Vec::new();
@@ -71,16 +72,31 @@ fn test_ten_candidates_enrich_and_restart_persistence() {
             .enrich_candidate(&cand_1_id, None, None, None)
             .expect("Enrich cand 1");
         assert_eq!(
-            enriched_1.candidate.research_readiness.as_ref().unwrap().status,
+            enriched_1
+                .candidate
+                .research_readiness
+                .as_ref()
+                .unwrap()
+                .status,
             ReadinessStatus::NeedsVerification
         );
-        let primary_sha = enriched_1.candidate.primary_source.as_ref().unwrap().snapshot_sha256.clone().unwrap();
+        let primary_sha = enriched_1
+            .candidate
+            .primary_source
+            .as_ref()
+            .unwrap()
+            .snapshot_sha256
+            .clone()
+            .unwrap();
 
         // Enrich Candidate 2 -> with accredited reviewer and visual evidence -> VIDEO_READY
         let base_audit = "Official Cryptographic Audit Trail Report #2026-01 from CertiK (https://certik.com/reports/benchmark ref #: 2026-01): CertiK independently verified findings confirmed for 4x reduction in cache latency across all test runs.";
         let base_sha = compute_sha256(base_audit);
         daily_news::research_readiness::global_trust_store().enable_test_keys();
-        let att = daily_news::research_readiness::make_test_certik_attestation("https://certik.com/reports/benchmark", &base_sha);
+        let att = daily_news::research_readiness::make_test_certik_attestation(
+            "https://certik.com/reports/benchmark",
+            &base_sha,
+        );
         let audit_content = format!("{base_audit}\n{att}");
         let audit_sha = compute_sha256(&audit_content);
         let verified_claims = vec![ClaimEvidence {
@@ -112,14 +128,23 @@ fn test_ten_candidates_enrich_and_restart_persistence() {
         let _ = std::fs::create_dir_all(&assets_dir);
         let _ = std::fs::write(evidence_dir.join(format!("{chart_sha}.txt")), chart_bytes);
         let _ = std::fs::write(assets_dir.join(format!("{chart_sha}.bin")), chart_bytes);
-        let _ = std::fs::write(evidence_dir.join(format!("{audit_sha}.txt")), audit_content.as_bytes());
+        let _ = std::fs::write(
+            evidence_dir.join(format!("{audit_sha}.txt")),
+            audit_content.as_bytes(),
+        );
         let sec_url_sha = compute_sha256("https://certik.com/reports/benchmark");
-        let _ = std::fs::write(evidence_dir.join(format!("{sec_url_sha}.txt")), audit_content.as_bytes());
+        let _ = std::fs::write(
+            evidence_dir.join(format!("{sec_url_sha}.txt")),
+            audit_content.as_bytes(),
+        );
         let _ = std::fs::write(evidence_dir.join("benchmark.txt"), audit_content.as_bytes());
 
         let license_text = "Copyright 2026 Example Corp. Licensed under CC-BY for commercial use and distribution of vis_benchmark_chart.";
         let lic_sha = compute_sha256("https://example.com/license");
-        let _ = std::fs::write(evidence_dir.join(format!("{lic_sha}.txt")), license_text.as_bytes());
+        let _ = std::fs::write(
+            evidence_dir.join(format!("{lic_sha}.txt")),
+            license_text.as_bytes(),
+        );
 
         let visuals = vec![VisualEvidence {
             asset_ref: "vis_benchmark_chart".to_string(),
@@ -137,14 +162,23 @@ fn test_ten_candidates_enrich_and_restart_persistence() {
             .enrich_candidate(&cand_2_id, None, Some(verified_claims), Some(visuals))
             .expect("Enrich cand 2 to video ready");
         assert_eq!(
-            enriched_2.candidate.research_readiness.as_ref().unwrap().status,
+            enriched_2
+                .candidate
+                .research_readiness
+                .as_ref()
+                .unwrap()
+                .status,
             ReadinessStatus::VideoReady
         );
         assert!(enriched_2.production_scoring.is_video_production_ready);
 
         // Verify that candidates 3 through 10 remain intact in cache
         let in_memory = storage.get_cached_candidates();
-        assert_eq!(in_memory.len(), 10, "All 10 candidates must remain in cache");
+        assert_eq!(
+            in_memory.len(),
+            10,
+            "All 10 candidates must remain in cache"
+        );
     }
 
     // 2. SIMULATE RESTART: Instantiate a new FileStorageAdapter pointing to same tmp_dir
@@ -158,7 +192,10 @@ fn test_ten_candidates_enrich_and_restart_persistence() {
         );
 
         // Verify Candidate 1 state survived
-        let c1 = recovered.iter().find(|c| c.candidate_id == cand_1_id).expect("Find cand 1");
+        let c1 = recovered
+            .iter()
+            .find(|c| c.candidate_id == cand_1_id)
+            .expect("Find cand 1");
         assert_eq!(
             c1.research_readiness.as_ref().unwrap().status,
             ReadinessStatus::NeedsVerification,
@@ -166,7 +203,10 @@ fn test_ten_candidates_enrich_and_restart_persistence() {
         );
 
         // Verify Candidate 2 state survived as VIDEO_READY
-        let c2 = recovered.iter().find(|c| c.candidate_id == cand_2_id).expect("Find cand 2");
+        let c2 = recovered
+            .iter()
+            .find(|c| c.candidate_id == cand_2_id)
+            .expect("Find cand 2");
         assert_eq!(
             c2.research_readiness.as_ref().unwrap().status,
             ReadinessStatus::VideoReady,
@@ -177,7 +217,10 @@ fn test_ten_candidates_enrich_and_restart_persistence() {
         assert_eq!(c2.visual_evidence.len(), 1);
 
         // Verify Candidate 3 survived in original state
-        let c3 = recovered.iter().find(|c| c.candidate_id == "cand_test_03").expect("Find cand 3");
+        let c3 = recovered
+            .iter()
+            .find(|c| c.candidate_id == "cand_test_03")
+            .expect("Find cand 3");
         assert_eq!(c3.title, "Candidate Article 3");
     }
 
@@ -187,7 +230,8 @@ fn test_ten_candidates_enrich_and_restart_persistence() {
 
 #[test]
 fn test_curated_tier_immediate_enrichment() {
-    let tmp_dir = std::env::temp_dir().join(format!("test_curated_enrich_{}", uuid::Uuid::new_v4()));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("test_curated_enrich_{}", uuid::Uuid::new_v4()));
     let listener = TcpListener::bind("127.0.0.1:0").expect("Bind ephemeral server");
     let port = listener.local_addr().unwrap().port();
 
@@ -211,7 +255,8 @@ fn test_curated_tier_immediate_enrichment() {
     let capturer = Arc::new(HttpSourceCaptureAdapter::new(&tmp_dir).with_allow_http(true));
     let fetcher = Arc::new(LiveFeedFetcher::new(None));
     let scorer = CandidateScorer::default();
-    let service = DailyNewsService::new(fetcher, storage.clone(), scorer).with_source_capture(capturer);
+    let service =
+        DailyNewsService::new(fetcher, storage.clone(), scorer).with_source_capture(capturer);
 
     let mut curated_item = RawNewsItem::new(
         "curated_001",
@@ -235,7 +280,15 @@ fn test_curated_tier_immediate_enrichment() {
         .expect("Candidate discovered via curated tier must be found and enriched without Candidate not found error");
 
     assert_eq!(enriched.candidate.candidate_id, cid);
-    assert_eq!(enriched.candidate.primary_source.as_ref().unwrap().fetch_status, "SUCCESS");
+    assert_eq!(
+        enriched
+            .candidate
+            .primary_source
+            .as_ref()
+            .unwrap()
+            .fetch_status,
+        "SUCCESS"
+    );
 
     let _ = server_handle.join();
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -293,14 +346,19 @@ fn test_unverified_raw_json_cannot_bypass_gate_to_video_ready() {
         source_snapshot_ref: None,
         license_status: Some("CC-BY".to_string()),
         provenance_status: Some("verified".to_string()),
-        checksum_sha256: Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string()),
+        checksum_sha256: Some(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+        ),
         license_evidence_ref: Some("https://example.com/license".to_string()),
         verified_rights: Some(true),
     }];
 
     // 1. Without VerificationRecord (reviewer only), must fail closed on NeedsVerification
     let candidate_no_vr = service.normalize_item(&raw_item).expect("Normalize item");
-    let r_no_vr = candidate_no_vr.research_readiness.as_ref().expect("Readiness evaluated");
+    let r_no_vr = candidate_no_vr
+        .research_readiness
+        .as_ref()
+        .expect("Readiness evaluated");
     assert_ne!(r_no_vr.status, ReadinessStatus::VideoReady);
     assert_eq!(r_no_vr.status, ReadinessStatus::NeedsVerification);
 
@@ -318,14 +376,20 @@ fn test_unverified_raw_json_cannot_bypass_gate_to_video_ready() {
     });
 
     let candidate = service.normalize_item(&raw_item).expect("Normalize item");
-    let readiness = candidate.research_readiness.as_ref().expect("Readiness must be evaluated");
+    let readiness = candidate
+        .research_readiness
+        .as_ref()
+        .expect("Readiness must be evaluated");
 
     assert_ne!(
         readiness.status,
         ReadinessStatus::VideoReady,
         "Forged raw item must NEVER reach VIDEO_READY without verified snapshot bytes"
     );
-    assert!(readiness.status == ReadinessStatus::NeedsVerification || readiness.status == ReadinessStatus::NeedsResearch);
+    assert!(
+        readiness.status == ReadinessStatus::NeedsVerification
+            || readiness.status == ReadinessStatus::NeedsResearch
+    );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -345,7 +409,10 @@ fn test_substantive_research_packaging_structure() {
     );
 
     // Verify claims are structured with problem, solution, and outcome
-    assert!(claims.len() >= 2, "Must build at least problem and solution claims");
+    assert!(
+        claims.len() >= 2,
+        "Must build at least problem and solution claims"
+    );
     assert!(claims.iter().any(|c| c.claim_id.contains("problem")));
     assert!(claims.iter().any(|c| c.claim_id.contains("solution")));
     assert!(claims.iter().any(|c| c.claim_id.contains("outcome")));
@@ -436,10 +503,22 @@ fn test_rediscovery_preserves_enriched_candidate_state() {
     let preserved = &after_rediscovery[0];
 
     // Enrichment must NOT be wiped by raw rediscovery!
-    assert!(preserved.research.primary_source.is_some(), "Primary source must be preserved");
-    assert_eq!(preserved.research.claims.len(), 1, "Claims must be preserved");
+    assert!(
+        preserved.research.primary_source.is_some(),
+        "Primary source must be preserved"
+    );
     assert_eq!(
-        preserved.research.research_readiness.as_ref().unwrap().status,
+        preserved.research.claims.len(),
+        1,
+        "Claims must be preserved"
+    );
+    assert_eq!(
+        preserved
+            .research
+            .research_readiness
+            .as_ref()
+            .unwrap()
+            .status,
         ReadinessStatus::NeedsVerification,
         "Readiness status must be preserved"
     );
@@ -454,7 +533,8 @@ fn test_secondary_source_ref_must_match_strictly() {
     let secondary_text = "Secondary laboratory reproduction report: Standard primary article body with verified benchmarks.";
     let secondary_sha_actual = compute_sha256(secondary_text);
     let secondary_sha_mismatched = "3".repeat(64);
-    let audit_trail_sha = compute_sha256("Audit Trail: Laboratory cryptographic benchmark report #2026-01");
+    let audit_trail_sha =
+        compute_sha256("Audit Trail: Laboratory cryptographic benchmark report #2026-01");
 
     let primary_source = PrimarySourceEvidence {
         url: "https://example.com/paper".to_string(),
@@ -499,7 +579,9 @@ fn test_secondary_source_ref_must_match_strictly() {
         source_snapshot_ref: None,
         license_status: Some("cc-by".to_string()),
         provenance_status: Some("verified".to_string()),
-        checksum_sha256: Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string()),
+        checksum_sha256: Some(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+        ),
         license_evidence_ref: Some("https://example.com/license".to_string()),
         verified_rights: Some(true),
     }];
@@ -528,19 +610,26 @@ fn test_secondary_source_ref_must_match_strictly() {
         ReadinessStatus::NeedsResearch,
         "Mismatched secondary source ref must fail claim grounding"
     );
-    assert!(readiness.missing_fields.contains(&"valid_evidence_refs".to_string()));
+    assert!(readiness
+        .missing_fields
+        .contains(&"valid_evidence_refs".to_string()));
 
     // 2. Matching secondary source ref but NO artifact resolver fails closed
     let mut matched_claim = mismatched_claim;
-    matched_claim.verification_record.as_mut().unwrap().secondary_source_ref = Some(secondary_sha_actual);
-    let no_resolver_readiness = daily_news::research_readiness::evaluate_readiness_with_snapshot_store(
-        Some(&primary_source),
-        Some(snapshot_text),
-        &[matched_claim.clone()],
-        &visuals,
-        ContentOrigin::Article,
-        None,
-    );
+    matched_claim
+        .verification_record
+        .as_mut()
+        .unwrap()
+        .secondary_source_ref = Some(secondary_sha_actual);
+    let no_resolver_readiness =
+        daily_news::research_readiness::evaluate_readiness_with_snapshot_store(
+            Some(&primary_source),
+            Some(snapshot_text),
+            &[matched_claim.clone()],
+            &visuals,
+            ContentOrigin::Article,
+            None,
+        );
     assert_eq!(
         no_resolver_readiness.status,
         ReadinessStatus::NeedsResearch,
@@ -579,10 +668,24 @@ fn test_substantive_research_html_stripping_and_decimal_tokens() {
     );
 
     for claim in &claims {
-        assert!(!claim.statement.contains('<'), "Statement must not contain HTML tags: {}", claim.statement);
-        assert!(!claim.statement.contains('>'), "Statement must not contain HTML tags: {}", claim.statement);
-        assert!(!claim.evidence_refs[0].excerpt.contains('<'), "Excerpt must not contain HTML tags");
-        assert!(!claim.statement.contains("console.log"), "Script content must not be included");
+        assert!(
+            !claim.statement.contains('<'),
+            "Statement must not contain HTML tags: {}",
+            claim.statement
+        );
+        assert!(
+            !claim.statement.contains('>'),
+            "Statement must not contain HTML tags: {}",
+            claim.statement
+        );
+        assert!(
+            !claim.evidence_refs[0].excerpt.contains('<'),
+            "Excerpt must not contain HTML tags"
+        );
+        assert!(
+            !claim.statement.contains("console.log"),
+            "Script content must not be included"
+        );
     }
 
     assert!(!storyboard.symptom.as_ref().unwrap().contains('<'));

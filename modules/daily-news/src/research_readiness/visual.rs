@@ -104,10 +104,9 @@ pub fn is_visual_evidence_valid(v: &VisualEvidence) -> bool {
             return false;
         }
         // Must be an HTTPS URL or a 64-hex SHA-256 snapshot reference
-        let is_https_url = tr.to_lowercase().starts_with("https://")
-            && crate::url::is_safe_url(tr, None);
-        let is_snapshot_hash =
-            tr.len() == 64 && tr.chars().all(|c| c.is_ascii_hexdigit());
+        let is_https_url =
+            tr.to_lowercase().starts_with("https://") && crate::url::is_safe_url(tr, None);
+        let is_snapshot_hash = tr.len() == 64 && tr.chars().all(|c| c.is_ascii_hexdigit());
         is_https_url || is_snapshot_hash
     });
 
@@ -210,9 +209,8 @@ pub(crate) fn has_inline_event_handler(lower: &str) -> bool {
     let b = lower.as_bytes();
     let mut i = 0;
     while i + 2 < b.len() {
-        let boundary = i == 0
-            || b[i - 1].is_ascii_whitespace()
-            || matches!(b[i - 1], b'"' | b'\'' | b'/');
+        let boundary =
+            i == 0 || b[i - 1].is_ascii_whitespace() || matches!(b[i - 1], b'"' | b'\'' | b'/');
         if boundary && b[i] == b'o' && b[i + 1] == b'n' {
             let mut j = i + 2;
             while j < b.len() && b[j].is_ascii_alphabetic() {
@@ -276,7 +274,9 @@ pub fn verify_visual_asset_record(
             }
             let res = move |_r: &str| -> Option<String> { Some(tr.to_string()) };
             if !is_visual_rights_verified(v, Some(&res)) {
-                return Err("License evidence document failed rights and TASL verification".to_string());
+                return Err(
+                    "License evidence document failed rights and TASL verification".to_string(),
+                );
             }
             true
         }
@@ -324,8 +324,16 @@ fn is_authoritative_license_source(lic_ref: &str, source_url: &str) -> bool {
     if lic_host.contains('@') || src_host.contains('@') {
         return false;
     }
-    let lic_domain = lic_host.split(':').next().unwrap_or("").trim_start_matches("www.");
-    let src_domain = src_host.split(':').next().unwrap_or("").trim_start_matches("www.");
+    let lic_domain = lic_host
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("www.");
+    let src_domain = src_host
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("www.");
 
     if !lic_domain.is_empty()
         && !src_domain.is_empty()
@@ -356,7 +364,12 @@ pub fn is_visual_rights_verified(
         return false;
     }
 
-    let lic_status = v.license_status.as_deref().unwrap_or("").trim().to_lowercase();
+    let lic_status = v
+        .license_status
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
     if !APPROVED_LICENSES.contains(&lic_status.as_str()) {
         return false;
     }
@@ -481,9 +494,16 @@ pub fn is_visual_rights_verified(
 
     // 3. Asset linkage verification: document must reference asset ref, sha256 checksum, or source filename
     let ref_lower = v.asset_ref.trim().to_lowercase();
-    let url_filename = v.source_url.split('/').next_back().unwrap_or("").to_lowercase();
+    let url_filename = v
+        .source_url
+        .split('/')
+        .next_back()
+        .unwrap_or("")
+        .to_lowercase();
     let matches_asset = (!ref_lower.is_empty() && lower.contains(&ref_lower))
-        || v.checksum_sha256.as_deref().is_some_and(|h| lower.contains(&h.trim().to_lowercase()))
+        || v.checksum_sha256
+            .as_deref()
+            .is_some_and(|h| lower.contains(&h.trim().to_lowercase()))
         || (!url_filename.is_empty() && lower.contains(&url_filename))
         || lower.contains(&v.source_url.to_lowercase());
     if !matches_asset {
@@ -544,7 +564,11 @@ pub fn is_visual_rights_verified(
     if host.contains('@') {
         return false;
     }
-    let host_domain = host.split(':').next().unwrap_or("").trim_start_matches("www.");
+    let host_domain = host
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("www.");
     let has_domain_linkage = !host_domain.is_empty() && lower.contains(host_domain);
 
     let has_accredited_registry = lower.contains("creative commons")
@@ -557,23 +581,35 @@ pub fn is_visual_rights_verified(
         .filter(|s| !s.is_empty())
         .collect();
     const ENTITY_TOKENS: &[&str] = &[
-        "foundation", "corp", "corporation", "inc", "ltd", "gmbh", "llc",
-        "university", "institute", "consortium",
+        "foundation",
+        "corp",
+        "corporation",
+        "inc",
+        "ltd",
+        "gmbh",
+        "llc",
+        "university",
+        "institute",
+        "consortium",
     ];
     let has_institutional_entity = tokens.iter().any(|t| ENTITY_TOKENS.contains(t));
-    let has_attribution = tokens.iter().any(|t| matches!(*t, "copyright" | "author" | "authors"))
+    let has_attribution = tokens
+        .iter()
+        .any(|t| matches!(*t, "copyright" | "author" | "authors"))
         || lower.contains("licensed by");
 
-    has_domain_linkage
-        || has_accredited_registry
-        || (has_institutional_entity && has_attribution)
+    has_domain_linkage || has_accredited_registry || (has_institutional_entity && has_attribution)
 }
 
 fn verify_single_visual_asset(v: &VisualEvidence, asset_resolver: AssetResolver) -> bool {
     let Some(resolver) = asset_resolver else {
         return true;
     };
-    let Some(expected_sha) = v.checksum_sha256.as_deref().map(|s| s.trim().to_ascii_lowercase()) else {
+    let Some(expected_sha) = v
+        .checksum_sha256
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+    else {
         return false;
     };
     let Some(bytes) = resolver(&expected_sha) else {
@@ -656,8 +692,7 @@ fn matches_declared_license_type(declared: &str, doc_lower: &str) -> bool {
             has_cc_grant && !has_sharealike && !has_restrictions && !is_other_license
         }
         "cc-by-sa" | "cc-by-sa-4.0" => {
-            let has_cc = doc_lower.contains("creative commons")
-                || doc_lower.contains("cc-by");
+            let has_cc = doc_lower.contains("creative commons") || doc_lower.contains("cc-by");
             let has_sharealike = doc_lower.contains("sharealike")
                 || doc_lower.contains("share-alike")
                 || doc_lower.contains("cc-by-sa")

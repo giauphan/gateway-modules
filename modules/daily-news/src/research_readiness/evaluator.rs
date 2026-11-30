@@ -115,15 +115,61 @@ fn has_contradictory_negation(exc_lower: &str) -> bool {
 fn has_semantic_polarity_conflict(stmt_lower: &str, exc_lower: &str) -> bool {
     const OPPOSING_POLARITY_GROUPS: &[(&[&str], &[&str])] = &[
         (
-            &["increase", "increased", "increasing", "higher", "rise", "rose", "rising", "grow", "grew", "growth"],
-            &["decrease", "decreased", "decreasing", "lower", "drop", "dropped", "dropping", "fell", "reduction", "reduced"],
+            &[
+                "increase",
+                "increased",
+                "increasing",
+                "higher",
+                "rise",
+                "rose",
+                "rising",
+                "grow",
+                "grew",
+                "growth",
+            ],
+            &[
+                "decrease",
+                "decreased",
+                "decreasing",
+                "lower",
+                "drop",
+                "dropped",
+                "dropping",
+                "fell",
+                "reduction",
+                "reduced",
+            ],
         ),
         (
-            &["improve", "improved", "improving", "improvement", "faster", "speedup", "accelerate", "boost"],
-            &["degrade", "degraded", "degradation", "regression", "slower", "slowdown", "bottleneck"],
+            &[
+                "improve",
+                "improved",
+                "improving",
+                "improvement",
+                "faster",
+                "speedup",
+                "accelerate",
+                "boost",
+            ],
+            &[
+                "degrade",
+                "degraded",
+                "degradation",
+                "regression",
+                "slower",
+                "slowdown",
+                "bottleneck",
+            ],
         ),
         (
-            &["success", "successful", "succeeded", "pass", "passed", "passing"],
+            &[
+                "success",
+                "successful",
+                "succeeded",
+                "pass",
+                "passed",
+                "passing",
+            ],
             &["fail", "failed", "failing", "failure", "crash", "crashed"],
         ),
         (
@@ -132,8 +178,14 @@ fn has_semantic_polarity_conflict(stmt_lower: &str, exc_lower: &str) -> bool {
         ),
     ];
 
-    let stmt_words: Vec<&str> = stmt_lower.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect();
-    let exc_words: Vec<&str> = exc_lower.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect();
+    let stmt_words: Vec<&str> = stmt_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let exc_words: Vec<&str> = exc_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
 
     for &(pos_words, neg_words) in OPPOSING_POLARITY_GROUPS {
         let stmt_has_pos = pos_words.iter().any(|&w| stmt_words.contains(&w));
@@ -190,13 +242,65 @@ fn is_informative_overlap_entailed(stmt_trimmed: &str, exc_lower: &str) -> bool 
     let content_lower = content_statement.to_lowercase();
 
     const STOPWORDS: &[&str] = &[
-        "the", "a", "an", "is", "are", "was", "were", "of", "in", "to", "for", "with",
-        "on", "at", "by", "from", "and", "or", "that", "this", "it", "technical",
-        "identified", "observed", "problem", "solution", "outcome", "claim", "approach",
-        "remedy", "architecture", "implemented", "proposed", "company", "team", "project",
-        "system", "systems", "service", "article", "report", "news", "today", "yesterday",
-        "announced", "releases", "released", "update", "updates", "features", "available",
-        "users", "platform", "production", "work", "engineering", "using", "also", "into",
+        "the",
+        "a",
+        "an",
+        "is",
+        "are",
+        "was",
+        "were",
+        "of",
+        "in",
+        "to",
+        "for",
+        "with",
+        "on",
+        "at",
+        "by",
+        "from",
+        "and",
+        "or",
+        "that",
+        "this",
+        "it",
+        "technical",
+        "identified",
+        "observed",
+        "problem",
+        "solution",
+        "outcome",
+        "claim",
+        "approach",
+        "remedy",
+        "architecture",
+        "implemented",
+        "proposed",
+        "company",
+        "team",
+        "project",
+        "system",
+        "systems",
+        "service",
+        "article",
+        "report",
+        "news",
+        "today",
+        "yesterday",
+        "announced",
+        "releases",
+        "released",
+        "update",
+        "updates",
+        "features",
+        "available",
+        "users",
+        "platform",
+        "production",
+        "work",
+        "engineering",
+        "using",
+        "also",
+        "into",
     ];
 
     let informative_tokens: Vec<&str> = content_lower
@@ -236,7 +340,9 @@ pub fn verify_claim_semantic_entailment(statement: &str, excerpt: &str) -> Claim
     let exc_lower = exc_trimmed.to_lowercase();
 
     // 1. Negation / contradiction check runs FIRST — before any containment shortcut.
-    if has_contradictory_negation(&exc_lower) || has_semantic_polarity_conflict(&stmt_lower, &exc_lower) {
+    if has_contradictory_negation(&exc_lower)
+        || has_semantic_polarity_conflict(&stmt_lower, &exc_lower)
+    {
         return ClaimGroundingStatus::Contradicted;
     }
 
@@ -264,10 +370,7 @@ fn get_grounding_context<'a>(snapshot_text: Option<&'a str>, excerpt: &'a str) -
         None => return excerpt,
     };
     if let Some(pos) = text.find(excerpt) {
-        let start = text[..pos]
-            .rfind(['.', '\n'])
-            .map(|i| i + 1)
-            .unwrap_or(0);
+        let start = text[..pos].rfind(['.', '\n']).map(|i| i + 1).unwrap_or(0);
         let end_offset = pos + excerpt.len();
         let end = text[end_offset..]
             .find(['.', '\n'])
@@ -327,7 +430,8 @@ fn is_evidence_ref_grounded(
             Some(resolver) => {
                 if let Some(sec_text) = resolver(&ref_str) {
                     let computed_sha = crate::url::compute_sha256(&sec_text);
-                    let found = computed_sha == ref_str && snapshot_contains_excerpt(&sec_text, &r.excerpt);
+                    let found =
+                        computed_sha == ref_str && snapshot_contains_excerpt(&sec_text, &r.excerpt);
                     if found {
                         secondary_text_opt = Some(sec_text);
                         true
@@ -462,7 +566,9 @@ fn check_mock_provenance(
     });
 
     let has_mock_visual = visuals.iter().any(|v| {
-        v.provenance_status.as_deref().is_some_and(|p| p.trim().eq_ignore_ascii_case("mock"))
+        v.provenance_status
+            .as_deref()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("mock"))
             || v.asset_ref
                 .split(|c: char| !c.is_alphanumeric())
                 .any(|tok| tok.eq_ignore_ascii_case("mock") || tok.eq_ignore_ascii_case("dummy"))
@@ -501,7 +607,11 @@ fn check_strict_video_ready_gates(
                                     &audit_text,
                                     vr,
                                     secondary_resolver,
-                                ) && super::verification::is_audit_artifact_corroborated(&audit_text, vr, c);
+                                ) && super::verification::is_audit_artifact_corroborated(
+                                    &audit_text,
+                                    vr,
+                                    c,
+                                );
                             }
                         }
                     }
@@ -536,14 +646,15 @@ fn check_strict_video_ready_gates(
         ));
     }
 
-    let rights_verified = visuals.iter().all(|v| {
-        super::visual::is_visual_rights_verified(v, secondary_resolver)
-    });
+    let rights_verified = visuals
+        .iter()
+        .all(|v| super::visual::is_visual_rights_verified(v, secondary_resolver));
 
     if !rights_verified {
         return Some(build_readiness(
             ReadinessStatus::NeedsVisualEvidence,
-            "Visual asset license rights could not be verified from license evidence document".to_string(),
+            "Visual asset license rights could not be verified from license evidence document"
+                .to_string(),
             "rights_verified",
         ));
     }

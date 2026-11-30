@@ -97,7 +97,10 @@ fn test_issue1_audit_provenance_issuer_authenticated_vs_content_matched() {
     daily_news::research_readiness::global_trust_store().enable_test_keys();
     let base_audit = "Official Audit Report from CertiK: independently verified findings confirmed for 4x throughput improvement (https://certik.com/reports/2026-CERT-01 ref #: 2026-CERT-01).";
     let base_sha = compute_sha256(base_audit);
-    let att = daily_news::research_readiness::make_test_certik_attestation("https://certik.com/reports/2026-CERT-01", &base_sha);
+    let att = daily_news::research_readiness::make_test_certik_attestation(
+        "https://certik.com/reports/2026-CERT-01",
+        &base_sha,
+    );
     let authentic_text = format!("{base_audit}\n{att}");
     let auth_sha = compute_sha256(&authentic_text);
     let authentic_rec = VerificationRecord {
@@ -115,10 +118,12 @@ fn test_issue1_audit_provenance_issuer_authenticated_vs_content_matched() {
     };
 
     let certik_resolved_report = "Official CertiK Benchmark Audit Report 2026-CERT-01. Verified 4x throughput improvement confirmed.";
-    let license_doc = "Copyright 2026 Example Corp. Licensed under CC-BY for commercial use of vis_auth_1.";
+    let license_doc =
+        "Copyright 2026 Example Corp. Licensed under CC-BY for commercial use of vis_auth_1.";
 
     let _sec_res_unresolved = move |r: &str| -> Option<String> {
-        if r == "https://example.com/license" || r == compute_sha256("https://example.com/license") {
+        if r == "https://example.com/license" || r == compute_sha256("https://example.com/license")
+        {
             Some(license_doc.to_string())
         } else {
             None
@@ -126,9 +131,12 @@ fn test_issue1_audit_provenance_issuer_authenticated_vs_content_matched() {
     };
 
     let sec_res_authenticated = move |r: &str| -> Option<String> {
-        if r == "https://example.com/license" || r == compute_sha256("https://example.com/license") {
+        if r == "https://example.com/license" || r == compute_sha256("https://example.com/license")
+        {
             Some(license_doc.to_string())
-        } else if r == "https://certik.com/reports/2026-CERT-01" || r == compute_sha256("https://certik.com/reports/2026-CERT-01") {
+        } else if r == "https://certik.com/reports/2026-CERT-01"
+            || r == compute_sha256("https://certik.com/reports/2026-CERT-01")
+        {
             Some(certik_resolved_report.to_string())
         } else {
             None
@@ -209,13 +217,25 @@ fn test_issue1_audit_provenance_issuer_authenticated_vs_content_matched() {
     }];
 
     let asset_res = move |h: &str| -> Option<Vec<u8>> {
-        if h == valid_png_sha { Some(valid_png_bytes.to_vec()) } else { None }
+        if h == valid_png_sha {
+            Some(valid_png_bytes.to_vec())
+        } else {
+            None
+        }
     };
     let fab_audit_res = move |h: &str| -> Option<String> {
-        if h == fab_sha { Some(fabricated_text.to_string()) } else { None }
+        if h == fab_sha {
+            Some(fabricated_text.to_string())
+        } else {
+            None
+        }
     };
     let auth_audit_res = move |h: &str| -> Option<String> {
-        if h == auth_sha { Some(authentic_text.to_string()) } else { None }
+        if h == auth_sha {
+            Some(authentic_text.to_string())
+        } else {
+            None
+        }
     };
 
     // Fabricated audit fails closed with NeedsVerification
@@ -255,7 +275,9 @@ fn test_issue2_strict_license_rights_verification() {
         kind: "chart".to_string(),
         source_url: "https://example.com/chart_perf.png".to_string(),
         provenance_status: Some("verified".to_string()),
-        checksum_sha256: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string()),
+        checksum_sha256: Some(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        ),
         license_status: Some("cc-by".to_string()),
         license_evidence_ref: Some("https://example.com/license".to_string()),
         verified_rights: Some(true),
@@ -275,9 +297,13 @@ fn test_issue2_strict_license_rights_verification() {
     assert!(!is_visual_rights_verified(&visual, Some(&nc_resolver)));
 
     // Case 2D: resolved document does not reference the asset -> MUST return false
-    let unrelated_doc = "Copyright 2026 Company. Grant of MIT license for unrelated_asset.png only.";
+    let unrelated_doc =
+        "Copyright 2026 Company. Grant of MIT license for unrelated_asset.png only.";
     let unrelated_resolver = move |_r: &str| -> Option<String> { Some(unrelated_doc.to_string()) };
-    assert!(!is_visual_rights_verified(&visual, Some(&unrelated_resolver)));
+    assert!(!is_visual_rights_verified(
+        &visual,
+        Some(&unrelated_resolver)
+    ));
 
     // Case 2E: valid affirmative commercial grant bound to asset and licensor -> MUST return true
     let valid_doc = "Copyright 2026 Acme Corp. The author grants permission for commercial use and distribution of chart_perf under CC-BY.";
@@ -324,7 +350,9 @@ fn test_issue3_real_media_decoding_containers() {
     assert!(is_visual_media_decodable(&valid_gif));
 
     // Corrupted GIF: Contains byte 0x3B but has zero dimensions
-    let corrupt_gif = &[b'G', b'I', b'F', b'8', b'9', b'a', 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3B];
+    let corrupt_gif = &[
+        b'G', b'I', b'F', b'8', b'9', b'a', 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3B,
+    ];
     assert!(!is_visual_media_decodable(corrupt_gif));
 }
 
@@ -337,7 +365,10 @@ fn test_issue4_cache_revision_merging_and_unified_try_cache_tier() {
     let storage = Arc::new(FileStorageAdapter::new(&tmp));
     let scorer = CandidateScorer::default();
 
-    let cand_id = format!("cand_{}", &compute_sha256("https://example.com/rev_test")[..16]);
+    let cand_id = format!(
+        "cand_{}",
+        &compute_sha256("https://example.com/rev_test")[..16]
+    );
     let now_utc = daily_news::date::current_utc_timestamp();
     // Initial candidate cached with older content
     let candidate_v1 = NormalizedCandidate {
@@ -375,7 +406,9 @@ fn test_issue4_cache_revision_merging_and_unified_try_cache_tier() {
         research: Default::default(),
     };
 
-    let fetcher = Arc::new(MockFeedFetcher { items: vec![updated_raw] });
+    let fetcher = Arc::new(MockFeedFetcher {
+        items: vec![updated_raw],
+    });
     let service = DailyNewsService::new(fetcher, storage.clone(), scorer);
 
     // get_candidates MUST merge incoming revision rather than silently ignoring it
@@ -411,7 +444,8 @@ fn test_issue5_atomic_handoff_claim_and_freshness_gate() {
     let capturer = Arc::new(HttpSourceCaptureAdapter::new(&tmp));
     let scorer = CandidateScorer::default();
     let fetcher = Arc::new(MockFeedFetcher { items: vec![] });
-    let service = DailyNewsService::new(fetcher, storage.clone(), scorer).with_source_capture(capturer);
+    let service =
+        DailyNewsService::new(fetcher, storage.clone(), scorer).with_source_capture(capturer);
 
     let state_dir = tmp.join(".state");
     let evidence_dir = state_dir.join("evidence");
@@ -421,23 +455,38 @@ fn test_issue5_atomic_handoff_claim_and_freshness_gate() {
 
     let primary_text = "Verified primary report: 4x speedup on neural compiler benchmarks.";
     let primary_sha = compute_sha256(primary_text);
-    std::fs::write(evidence_dir.join(format!("{primary_sha}.txt")), primary_text).unwrap();
+    std::fs::write(
+        evidence_dir.join(format!("{primary_sha}.txt")),
+        primary_text,
+    )
+    .unwrap();
 
     let base_audit = "Official Audit Report from CertiK: verified findings confirmed for 4x speedup on neural compiler benchmarks (https://certik.com/reports/2026-HND ref #: 2026-HND).";
     let base_sha = compute_sha256(base_audit);
     daily_news::research_readiness::global_trust_store().enable_test_keys();
-    let att = daily_news::research_readiness::make_test_certik_attestation("https://certik.com/reports/2026-HND", &base_sha);
+    let att = daily_news::research_readiness::make_test_certik_attestation(
+        "https://certik.com/reports/2026-HND",
+        &base_sha,
+    );
     let audit_text = format!("{base_audit}\n{att}");
     let audit_sha = compute_sha256(&audit_text);
     std::fs::write(evidence_dir.join(format!("{audit_sha}.txt")), &audit_text).unwrap();
 
     let certik_report = "Official CertiK Benchmark Audit Report 2026-HND. Verified 4x speedup on neural compiler benchmarks.";
     let certik_url_sha = compute_sha256("https://certik.com/reports/2026-HND");
-    std::fs::write(evidence_dir.join(format!("{certik_url_sha}.txt")), certik_report).unwrap();
+    std::fs::write(
+        evidence_dir.join(format!("{certik_url_sha}.txt")),
+        certik_report,
+    )
+    .unwrap();
 
     let license_text = "Copyright 2026 Vendor Corp (example.com). CC-BY Creative Commons license for commercial use of asset_hnd.";
     let lic_url_sha = compute_sha256("https://example.com/license");
-    std::fs::write(evidence_dir.join(format!("{lic_url_sha}.txt")), license_text).unwrap();
+    std::fs::write(
+        evidence_dir.join(format!("{lic_url_sha}.txt")),
+        license_text,
+    )
+    .unwrap();
 
     let png_bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\x0bIDATx\x9cc`\0\x02\0\0\x05\0\x01z^\xab?\0\0\0\0IEND\xaeB`\x82";
     let png_sha = compute_sha256_bytes(png_bytes);
@@ -504,7 +553,9 @@ fn test_issue5_atomic_handoff_claim_and_freshness_gate() {
         ..Default::default()
     };
 
-    storage.save_candidates(std::slice::from_ref(&valid_candidate)).unwrap();
+    storage
+        .save_candidates(std::slice::from_ref(&valid_candidate))
+        .unwrap();
 
     // First handoff succeeds and claims candidate atomically
     let handoff_1 = service.verify_production_handoff("cand_handoff_01");
@@ -548,15 +599,21 @@ fn test_issue5_atomic_handoff_claim_and_freshness_gate() {
 
     // Reservation release lifecycle:
     // 1. Release with wrong token fails
-    assert!(service.release_handoff("cand_handoff_01", "wrong_token").is_err());
+    assert!(service
+        .release_handoff("cand_handoff_01", "wrong_token")
+        .is_err());
     assert!(storage.is_consumed("cand_handoff_01"));
 
     // 2. Release with valid reservation token succeeds and returns candidate to available
-    assert!(service.release_handoff("cand_handoff_01", &reservation_token).is_ok());
+    assert!(service
+        .release_handoff("cand_handoff_01", &reservation_token)
+        .is_ok());
     assert!(!storage.is_consumed("cand_handoff_01"));
 
     // 3. Re-reserve and commit handoff lifecycle
-    let handoff_re = service.verify_production_handoff("cand_handoff_01").expect("Must re-reserve");
+    let handoff_re = service
+        .verify_production_handoff("cand_handoff_01")
+        .expect("Must re-reserve");
     let re_token = handoff_re.reservation_token.clone();
 
     // Commit handoff moves to PUBLISHED
@@ -564,7 +621,9 @@ fn test_issue5_atomic_handoff_claim_and_freshness_gate() {
     assert!(storage.is_consumed("cand_handoff_01"));
 
     // Once PUBLISHED, release is rejected
-    assert!(service.release_handoff("cand_handoff_01", &re_token).is_err());
+    assert!(service
+        .release_handoff("cand_handoff_01", &re_token)
+        .is_err());
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -622,7 +681,8 @@ fn test_issue6_feed_observed_discovery_admission_and_html_date_extraction() {
         Some("2026-11-05T08:30:00Z".to_string())
     );
 
-    let html_time = r#"<html><body><time datetime="2026-11-04T19:00:00Z">Nov 4</time></body></html>"#;
+    let html_time =
+        r#"<html><body><time datetime="2026-11-04T19:00:00Z">Nov 4</time></body></html>"#;
     assert_eq!(
         extract_html_published_at(html_time),
         Some("2026-11-04T19:00:00Z".to_string())
@@ -672,7 +732,10 @@ fn test_issue7_mcp_stateless_protocol_and_verify_production_handoff_schema() {
     let resp_invalid = handle_request(req_invalid_ver, &service, &tmp);
     let body_invalid: Value = serde_json::from_str(resp_invalid["body"].as_str().unwrap()).unwrap();
     assert_eq!(body_invalid["error"]["code"], -32602);
-    assert!(body_invalid["error"]["message"].as_str().unwrap().contains("Unsupported MCP protocolVersion"));
+    assert!(body_invalid["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Unsupported MCP protocolVersion"));
 
     // 3. Stateless MCP 2026-07-28 request dispatches without prior initialize call
     let req_stateless = json!({
@@ -687,8 +750,13 @@ fn test_issue7_mcp_stateless_protocol_and_verify_production_handoff_schema() {
     });
     let resp_stateless = handle_request(req_stateless, &service, &tmp);
     assert_eq!(resp_stateless["status"], 200);
-    let body_stateless: Value = serde_json::from_str(resp_stateless["body"].as_str().unwrap()).unwrap();
-    assert!(body_stateless["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "verify_production_handoff"));
+    let body_stateless: Value =
+        serde_json::from_str(resp_stateless["body"].as_str().unwrap()).unwrap();
+    assert!(body_stateless["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "verify_production_handoff"));
 
     // 4. Request with canonical MCP 2026-07-28 metadata key "io.modelcontextprotocol/protocolVersion"
     let req_canonical = json!({

@@ -32,7 +32,9 @@ fn sample_accredited_record(org: &str) -> VerificationRecord {
         reviewer_id: "accredited_auditor_01".to_string(),
         organization: org.to_string(),
         method: "reproducible_benchmark".to_string(),
-        audit_trail_ref: Some(compute_sha256("Official audit artifact from accredited organization")),
+        audit_trail_ref: Some(compute_sha256(
+            "Official audit artifact from accredited organization",
+        )),
         secondary_source_ref: None,
     }
 }
@@ -70,7 +72,11 @@ fn test_independent_verification_reviewer_fallback_strictly_removed() {
         verification_record: None, // No genuine VerificationRecord!
     };
 
-    let visuals = vec![sample_visual("vis_1", "chart", "https://example.com/chart.png")];
+    let visuals = vec![sample_visual(
+        "vis_1",
+        "chart",
+        "https://example.com/chart.png",
+    )];
 
     let readiness = evaluate_readiness_with_snapshot_store(
         Some(&source),
@@ -88,7 +94,9 @@ fn test_independent_verification_reviewer_fallback_strictly_removed() {
         "Reviewer name without VerificationRecord must NEVER reach VIDEO_READY"
     );
     assert_eq!(readiness.status, ReadinessStatus::NeedsVerification);
-    assert!(readiness.missing_fields.contains(&"independent_fact_check".to_string()));
+    assert!(readiness
+        .missing_fields
+        .contains(&"independent_fact_check".to_string()));
 }
 
 #[test]
@@ -126,7 +134,11 @@ fn test_verification_record_missing_audit_trail_ref_fails_closed() {
         verification_record: Some(rec),
     };
 
-    let visuals = vec![sample_visual("vis_1", "chart", "https://example.com/chart.png")];
+    let visuals = vec![sample_visual(
+        "vis_1",
+        "chart",
+        "https://example.com/chart.png",
+    )];
 
     let readiness = evaluate_readiness_with_snapshot_store(
         Some(&source),
@@ -182,7 +194,11 @@ fn test_secondary_evidence_snapshot_artifact_verification() {
         verification_record: Some(rec),
     };
 
-    let visuals = vec![sample_visual("vis_1", "chart", "https://example.com/chart.png")];
+    let visuals = vec![sample_visual(
+        "vis_1",
+        "chart",
+        "https://example.com/chart.png",
+    )];
 
     // Case 1: Secondary snapshot artifact does NOT exist in store -> fails closed with NeedsResearch!
     let r_missing_artifact = evaluate_readiness_with_snapshot_store(
@@ -198,7 +214,9 @@ fn test_secondary_evidence_snapshot_artifact_verification() {
         ReadinessStatus::NeedsResearch,
         "Citing secondary source without stored artifact must fail closed"
     );
-    assert!(r_missing_artifact.missing_fields.contains(&"valid_evidence_refs".to_string()));
+    assert!(r_missing_artifact
+        .missing_fields
+        .contains(&"valid_evidence_refs".to_string()));
 
     // Case 2: Secondary snapshot artifact exists, but excerpt is not in it -> fails closed!
     let corrupted_sec_text = "Totally unrelated text that does not contain the cited excerpt.";
@@ -348,20 +366,29 @@ fn test_storyboard_semantic_modality_proposed_vs_implemented_and_unasserted_outc
 
     // Must NOT fabricate "Architectural remedy applied"
     assert!(
-        claims_prop.iter().any(|c| c.statement.starts_with("Proposed architectural approach:")),
+        claims_prop
+            .iter()
+            .any(|c| c.statement.starts_with("Proposed architectural approach:")),
         "Proposal RFC must be labeled as Proposed architectural approach"
     );
     assert!(
-        !claims_prop.iter().any(|c| c.statement.starts_with("Architectural remedy applied:")),
+        !claims_prop
+            .iter()
+            .any(|c| c.statement.starts_with("Architectural remedy applied:")),
         "Must NOT assert applied remedy for a proposal"
     );
     // Must NOT fabricate outcome claim when no empirical measurements exist
     assert!(
-        !claims_prop.iter().any(|c| c.statement.starts_with("Observed empirical outcome:")),
+        !claims_prop
+            .iter()
+            .any(|c| c.statement.starts_with("Observed empirical outcome:")),
         "Must NOT emit outcome claim without empirical numbers"
     );
     // Must NOT hallucinate assumed root cause
-    assert_eq!(storyboard_prop.root_cause, None, "Root cause must be None when unevidenced in text");
+    assert_eq!(
+        storyboard_prop.root_cause, None,
+        "Root cause must be None when unevidenced in text"
+    );
 
     // 2. Implemented engineering text with empirical numbers: emits Implemented and Observed empirical outcome
     let impl_text = "Identified severe queue backlog under spike traffic. We implemented an asynchronous ring buffer. Benchmarks demonstrate a 4x reduction in tail latency and 35% throughput gain.";
@@ -377,16 +404,21 @@ fn test_storyboard_semantic_modality_proposed_vs_implemented_and_unasserted_outc
     );
 
     assert!(
-        claims_impl.iter().any(|c| c.statement.starts_with("Implemented architectural remedy:")),
+        claims_impl
+            .iter()
+            .any(|c| c.statement.starts_with("Implemented architectural remedy:")),
         "Demonstrated implementation must be labeled as Implemented architectural remedy"
     );
     assert!(
-        claims_impl.iter().any(|c| c.statement.starts_with("Observed empirical outcome:")),
+        claims_impl
+            .iter()
+            .any(|c| c.statement.starts_with("Observed empirical outcome:")),
         "Empirical measurement must be labeled as Observed empirical outcome"
     );
 
     // 3. Substring false positive rejection: words like "platforms", "systems", "items" with digits must NOT emit outcome
-    let false_positive_text = "Version 2 supports multiple platforms and Linux systems across 3 clusters.";
+    let false_positive_text =
+        "Version 2 supports multiple platforms and Linux systems across 3 clusters.";
     let sha_fp = compute_sha256(false_positive_text);
     let (claims_fp, _) = build_substantive_research_package(
         "cand_fp",
@@ -397,7 +429,9 @@ fn test_storyboard_semantic_modality_proposed_vs_implemented_and_unasserted_outc
         None,
     );
     assert!(
-        !claims_fp.iter().any(|c| c.statement.starts_with("Observed empirical outcome:")),
+        !claims_fp
+            .iter()
+            .any(|c| c.statement.starts_with("Observed empirical outcome:")),
         "Ordinary words containing 'ms' substrings must NOT trigger false outcome claim"
     );
 }
@@ -419,7 +453,8 @@ fn test_stable_candidate_identity_across_content_updates() {
     );
 
     let mut raw_v2 = raw_v1.clone();
-    raw_v2.body = Some("Substantial new technical content added by author in revision 2.".to_string());
+    raw_v2.body =
+        Some("Substantial new technical content added by author in revision 2.".to_string());
 
     let cand_1 = service.normalize_item(&raw_v1).unwrap();
     let cand_2 = service.normalize_item(&raw_v2).unwrap();

@@ -44,7 +44,8 @@ fn test_license_restriction_clauses_fail_closed() {
 
     // A. The exact reported finding: "License required before commercial use of chart.png. Copyright 2026 Example Corp."
     // MUST FAIL CLOSED!
-    let restrictive_doc_1 = "License required before commercial use of chart.png. Copyright 2026 Example Corp.";
+    let restrictive_doc_1 =
+        "License required before commercial use of chart.png. Copyright 2026 Example Corp.";
     let res_1 = move |_r: &str| -> Option<String> { Some(restrictive_doc_1.to_string()) };
     assert!(
         !is_visual_rights_verified(&visual_asset, Some(&res_1)),
@@ -53,7 +54,8 @@ fn test_license_restriction_clauses_fail_closed() {
 
     // B. "All rights reserved. Unauthorized reproduction prohibited. Example Inc."
     // MUST FAIL CLOSED!
-    let restrictive_doc_2 = "All rights reserved. Unauthorized commercial use prohibited for chart.png. Example Corp.";
+    let restrictive_doc_2 =
+        "All rights reserved. Unauthorized commercial use prohibited for chart.png. Example Corp.";
     let res_2 = move |_r: &str| -> Option<String> { Some(restrictive_doc_2.to_string()) };
     assert!(
         !is_visual_rights_verified(&visual_asset, Some(&res_2)),
@@ -62,7 +64,8 @@ fn test_license_restriction_clauses_fail_closed() {
 
     // C. "Purchase a license before using chart.png. Contact license@example.com."
     // MUST FAIL CLOSED!
-    let restrictive_doc_3 = "Purchase a license before using chart.png. Contact us for licensing. Example Corp.";
+    let restrictive_doc_3 =
+        "Purchase a license before using chart.png. Contact us for licensing. Example Corp.";
     let res_3 = move |_r: &str| -> Option<String> { Some(restrictive_doc_3.to_string()) };
     assert!(
         !is_visual_rights_verified(&visual_asset, Some(&res_3)),
@@ -124,12 +127,8 @@ fn test_audit_provenance_distinguishes_resolved_doc_from_authenticated_issuer() 
     // but without official audit report classification structure.
     let generic_mention = "CertiK mentions certik_2026_101 in an informal blog post discussion.";
     let res_generic = move |_r: &str| -> Option<String> { Some(generic_mention.to_string()) };
-    let status_generic = check_audit_provenance_level_with_resolver(
-        audit_text,
-        &rec,
-        &claim,
-        Some(&res_generic),
-    );
+    let status_generic =
+        check_audit_provenance_level_with_resolver(audit_text, &rec, &claim, Some(&res_generic));
     // Must be classified as ResolvedDocument, NOT IssuerAuthenticated!
     assert_eq!(status_generic, AuditProvenanceStatus::ResolvedDocument);
     assert!(!is_audit_source_verified_with_resolver(
@@ -143,12 +142,8 @@ fn test_audit_provenance_distinguishes_resolved_doc_from_authenticated_issuer() 
     // MUST remain ResolvedDocument, NOT elevated to IssuerAuthenticated!
     let official_report = "Official CertiK Benchmark Audit Report 2026-101. Security assessment and formal verification for certik_2026_101 passed.";
     let res_official = move |_r: &str| -> Option<String> { Some(official_report.to_string()) };
-    let status_official = check_audit_provenance_level_with_resolver(
-        audit_text,
-        &rec,
-        &claim,
-        Some(&res_official),
-    );
+    let status_official =
+        check_audit_provenance_level_with_resolver(audit_text, &rec, &claim, Some(&res_official));
     assert_eq!(status_official, AuditProvenanceStatus::ResolvedDocument);
     assert!(!is_audit_source_verified_with_resolver(
         audit_text,
@@ -272,7 +267,11 @@ fn test_cached_readiness_downgrade_persists_across_restarts() {
 
     let primary_text = "Authentic primary source text for benchmark.";
     let primary_sha = compute_sha256(primary_text);
-    std::fs::write(evidence_dir.join(format!("{primary_sha}.txt")), primary_text).unwrap();
+    std::fs::write(
+        evidence_dir.join(format!("{primary_sha}.txt")),
+        primary_text,
+    )
+    .unwrap();
 
     let cand = NormalizedCandidate {
         candidate_id: "cand_persist_01".to_string(),
@@ -300,10 +299,16 @@ fn test_cached_readiness_downgrade_persists_across_restarts() {
     };
 
     // Save as VideoReady initially
-    storage.save_candidates(std::slice::from_ref(&cand)).unwrap();
+    storage
+        .save_candidates(std::slice::from_ref(&cand))
+        .unwrap();
 
     // Now corrupt the primary snapshot text on disk (simulating evidence alteration or corruption)
-    std::fs::write(evidence_dir.join(format!("{primary_sha}.txt")), "CORRUPTED CONTENT").unwrap();
+    std::fs::write(
+        evidence_dir.join(format!("{primary_sha}.txt")),
+        "CORRUPTED CONTENT",
+    )
+    .unwrap();
 
     // Call get_candidates: reverify_cached_readiness_if_needed must detect corruption and downgrade
     let retrieved = service.get_candidates(10);
@@ -321,7 +326,11 @@ fn test_cached_readiness_downgrade_persists_across_restarts() {
     // Restart storage and service from disk (retrieve -> downgrade -> persist -> restart -> retrieve)
     let restarted_storage = Arc::new(FileStorageAdapter::new(&tmp));
     let restarted_fetcher = Arc::new(MockFeedFetcher { items: vec![] });
-    let _restarted_service = DailyNewsService::new(restarted_fetcher, restarted_storage.clone(), CandidateScorer::default());
+    let _restarted_service = DailyNewsService::new(
+        restarted_fetcher,
+        restarted_storage.clone(),
+        CandidateScorer::default(),
+    );
 
     let reloaded_candidates = restarted_storage.get_cached_candidates();
     let reloaded_cand = reloaded_candidates
@@ -329,7 +338,12 @@ fn test_cached_readiness_downgrade_persists_across_restarts() {
         .find(|c| c.candidate_id == "cand_persist_01")
         .expect("Candidate must persist on disk");
     assert_eq!(
-        reloaded_cand.research.research_readiness.as_ref().unwrap().status,
+        reloaded_cand
+            .research
+            .research_readiness
+            .as_ref()
+            .unwrap()
+            .status,
         ReadinessStatus::NeedsRevalidation,
         "Downgraded readiness MUST be durably persisted to disk and survive restarts"
     );
@@ -341,10 +355,7 @@ fn test_cached_readiness_downgrade_persists_across_restarts() {
 #[test]
 fn test_mcp_tools_schema_includes_full_handoff_lifecycle() {
     let tools = daily_news::mcp_schema::get_mcp_tools_list();
-    let tool_names: Vec<&str> = tools
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .collect();
+    let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
 
     assert!(
         tool_names.contains(&"verify_production_handoff"),

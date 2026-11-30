@@ -3,7 +3,11 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn send_rpc_request(req: Value) -> Value {
-    let tmp_state = std::env::temp_dir().join(format!("dn_adapter_test_{}_{}", std::process::id(), uuid::Uuid::new_v4()));
+    let tmp_state = std::env::temp_dir().join(format!(
+        "dn_adapter_test_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
     let _ = std::fs::create_dir_all(&tmp_state);
     let mut child = Command::new(env!("CARGO_BIN_EXE_daily-news"))
         .env("DAILY_NEWS_STATE_DIR", &tmp_state)
@@ -52,7 +56,11 @@ fn test_precompiled_release_binary_matches_version() {
         "Precompiled release binary must exist at {:?}",
         precompiled_path
     );
-    let tmp_state = std::env::temp_dir().join(format!("dn_precompiled_test_{}_{}", std::process::id(), uuid::Uuid::new_v4()));
+    let tmp_state = std::env::temp_dir().join(format!(
+        "dn_precompiled_test_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
     let _ = std::fs::create_dir_all(&tmp_state);
     let mut child = Command::new(&precompiled_path)
         .env("DAILY_NEWS_STATE_DIR", &tmp_state)
@@ -425,7 +433,10 @@ fn test_adapter_enrich_candidate_endpoint_validation() {
     let resp2 = send_rpc_request(req2);
     assert_eq!(resp2["status"], 400);
     let body: Value = serde_json::from_str(resp2["body"].as_str().unwrap()).unwrap();
-    assert!(body["error"].as_str().unwrap().contains("Candidate not found"));
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("Candidate not found"));
 }
 
 #[test]

@@ -17,7 +17,13 @@ use serde_json::json;
 use std::sync::Arc;
 
 fn make_temp_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("dn_v114_{tag}_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let dir = std::env::temp_dir().join(format!(
+        "dn_v114_{tag}_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -28,7 +34,8 @@ fn make_temp_dir(tag: &str) -> std::path::PathBuf {
 
 #[test]
 fn test_v114_production_audit_resolver_corroboration_gate() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("Failed to bind ephemeral server");
+    let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("Failed to bind ephemeral server");
     let port = listener.local_addr().unwrap().port();
 
     let server_body = "<html><head><title>Deterministic Async Engine Benchmark</title></head><body><p>Our production deployment achieved a 4x reduction in cache latency across edge nodes. Extensive benchmark evaluations demonstrate consistent sub-millisecond execution times and deterministic memory allocation behavior across high-concurrency production workloads with zero garbage collection pauses or thread contention bottlenecks.</p></body></html>";
@@ -118,7 +125,14 @@ fn test_v114_production_audit_resolver_corroboration_gate() {
 
     // Initial capture
     let initial_res = service.enrich_candidate(cand_id, None, None, None).unwrap();
-    let primary_sha = initial_res.candidate.primary_source.as_ref().unwrap().snapshot_sha256.clone().unwrap();
+    let primary_sha = initial_res
+        .candidate
+        .primary_source
+        .as_ref()
+        .unwrap()
+        .snapshot_sha256
+        .clone()
+        .unwrap();
 
     let chart_bytes = b"PNG MOCK CHART ASSET DATA FOR V114 AUDIT TEST";
     let chart_sha = compute_sha256_bytes(chart_bytes);
@@ -161,13 +175,32 @@ fn test_v114_production_audit_resolver_corroboration_gate() {
         }),
     }];
 
-    let res_missing = service.enrich_candidate(cand_id, None, Some(claims_with_missing_audit), Some(visuals.clone())).unwrap();
-    assert_eq!(res_missing.candidate.research_readiness.as_ref().unwrap().status, ReadinessStatus::NeedsVerification);
+    let res_missing = service
+        .enrich_candidate(
+            cand_id,
+            None,
+            Some(claims_with_missing_audit),
+            Some(visuals.clone()),
+        )
+        .unwrap();
+    assert_eq!(
+        res_missing
+            .candidate
+            .research_readiness
+            .as_ref()
+            .unwrap()
+            .status,
+        ReadinessStatus::NeedsVerification
+    );
 
     // 2. Corroborated audit file in storage with mock provenance validates to MockVerified
     let audit_doc = "Official Audit Report #2026-V114: Benchmarking Laboratory independently verified the benchmark findings and confirmed 4x reduction in cache latency across reproducible test runs.";
     let audit_sha = compute_sha256(audit_doc);
-    std::fs::write(evidence_dir.join(format!("{audit_sha}.txt")), audit_doc.as_bytes()).unwrap();
+    std::fs::write(
+        evidence_dir.join(format!("{audit_sha}.txt")),
+        audit_doc.as_bytes(),
+    )
+    .unwrap();
 
     let claims_with_valid_audit = vec![ClaimEvidence {
         claim_id: "c_v114_valid".to_string(),
@@ -190,29 +223,62 @@ fn test_v114_production_audit_resolver_corroboration_gate() {
         }),
     }];
 
-    let res_valid = service.enrich_candidate(cand_id, None, Some(claims_with_valid_audit), Some(visuals)).unwrap();
-    assert_eq!(res_valid.candidate.research_readiness.as_ref().unwrap().status, ReadinessStatus::MockVerified);
+    let res_valid = service
+        .enrich_candidate(cand_id, None, Some(claims_with_valid_audit), Some(visuals))
+        .unwrap();
+    assert_eq!(
+        res_valid
+            .candidate
+            .research_readiness
+            .as_ref()
+            .unwrap()
+            .status,
+        ReadinessStatus::MockVerified
+    );
     assert!(!res_valid.production_scoring.is_video_production_ready);
 
     // 3. Trusted accredited issuer + real PNG bytes reaches production VideoReady
     let base_audit = "Official CertiK Audit Report from CertiK (https://certik.com/reports/2026-V114 ref #: 2026-V114): CertiK independently verified the benchmark findings and confirmed 4x reduction in cache latency across reproducible test runs.";
     let base_sha = compute_sha256(base_audit);
     daily_news::research_readiness::global_trust_store().enable_test_keys();
-    let att = daily_news::research_readiness::make_test_certik_attestation("https://certik.com/reports/2026-V114", &base_sha);
+    let att = daily_news::research_readiness::make_test_certik_attestation(
+        "https://certik.com/reports/2026-V114",
+        &base_sha,
+    );
     let trusted_audit_doc = format!("{base_audit}\n{att}");
     let trusted_audit_sha = compute_sha256(&trusted_audit_doc);
-    std::fs::write(evidence_dir.join(format!("{trusted_audit_sha}.txt")), trusted_audit_doc.as_bytes()).unwrap();
+    std::fs::write(
+        evidence_dir.join(format!("{trusted_audit_sha}.txt")),
+        trusted_audit_doc.as_bytes(),
+    )
+    .unwrap();
     let sec_url_sha = compute_sha256("https://certik.com/reports/2026-V114");
-    std::fs::write(evidence_dir.join(format!("{sec_url_sha}.txt")), trusted_audit_doc.as_bytes()).unwrap();
-    std::fs::write(evidence_dir.join("2026-V114.txt"), trusted_audit_doc.as_bytes()).unwrap();
+    std::fs::write(
+        evidence_dir.join(format!("{sec_url_sha}.txt")),
+        trusted_audit_doc.as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(
+        evidence_dir.join("2026-V114.txt"),
+        trusted_audit_doc.as_bytes(),
+    )
+    .unwrap();
 
     let license_doc = "Copyright 2026 Vendor Corp (example.com). CC-BY Creative Commons license for commercial use of vis_v114_chart_prod.";
     let lic_url_sha = compute_sha256("https://example.com/license");
-    std::fs::write(evidence_dir.join(format!("{lic_url_sha}.txt")), license_doc.as_bytes()).unwrap();
+    std::fs::write(
+        evidence_dir.join(format!("{lic_url_sha}.txt")),
+        license_doc.as_bytes(),
+    )
+    .unwrap();
 
     let real_png_bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\x0bIDATx\x9cc`\0\x02\0\0\x05\0\x01z^\xab?\0\0\0\0IEND\xaeB`\x82";
     let real_png_sha = compute_sha256_bytes(real_png_bytes);
-    std::fs::write(evidence_dir.join(format!("{real_png_sha}.txt")), real_png_bytes).unwrap();
+    std::fs::write(
+        evidence_dir.join(format!("{real_png_sha}.txt")),
+        real_png_bytes,
+    )
+    .unwrap();
 
     let trusted_visuals = vec![VisualEvidence {
         asset_ref: "vis_v114_chart_prod".to_string(),
@@ -247,8 +313,23 @@ fn test_v114_production_audit_resolver_corroboration_gate() {
         }),
     }];
 
-    let res_trusted = service.enrich_candidate(cand_id, None, Some(claims_with_trusted_audit), Some(trusted_visuals)).unwrap();
-    assert_eq!(res_trusted.candidate.research_readiness.as_ref().unwrap().status, ReadinessStatus::VideoReady);
+    let res_trusted = service
+        .enrich_candidate(
+            cand_id,
+            None,
+            Some(claims_with_trusted_audit),
+            Some(trusted_visuals),
+        )
+        .unwrap();
+    assert_eq!(
+        res_trusted
+            .candidate
+            .research_readiness
+            .as_ref()
+            .unwrap()
+            .status,
+        ReadinessStatus::VideoReady
+    );
     assert!(res_trusted.production_scoring.is_video_production_ready);
 }
 
@@ -258,7 +339,8 @@ fn test_v114_production_audit_resolver_corroboration_gate() {
 
 #[test]
 fn test_v114_html_snapshot_cannot_bypass_visual_asset_gate() {
-    let html_bytes = b"<!DOCTYPE html><html><body><h1>Article</h1><p>Not an image</p></body></html>";
+    let html_bytes =
+        b"<!DOCTYPE html><html><body><h1>Article</h1><p>Not an image</p></body></html>";
     assert!(!is_valid_visual_asset_format(html_bytes));
 
     let php_bytes = b"<?php echo 'malicious'; ?>";
@@ -341,11 +423,16 @@ fn test_v114_semantic_entailment_eliminates_two_word_override_false_positives() 
     let unrelated_excerpt = "We introduced a distributed pipeline algorithm for video decoding.";
 
     let res = verify_claim_semantic_entailment(statement, unrelated_excerpt);
-    assert_eq!(res, ClaimGroundingStatus::ExcerptFound, "Low ratio match in long statement must NOT entail");
+    assert_eq!(
+        res,
+        ClaimGroundingStatus::ExcerptFound,
+        "Low ratio match in long statement must NOT entail"
+    );
 
     // Positive case: High ratio match (>50%) with substantive tokens
     let substantive_statement = "Zero message loss under catastrophic network partitions";
-    let corroborated_excerpt = "Our stress testing verified zero message loss under catastrophic network partitions.";
+    let corroborated_excerpt =
+        "Our stress testing verified zero message loss under catastrophic network partitions.";
     let res_pos = verify_claim_semantic_entailment(substantive_statement, corroborated_excerpt);
     assert_eq!(res_pos, ClaimGroundingStatus::ClaimEntailed);
 }
@@ -362,31 +449,45 @@ fn test_v114_consume_and_config_validation() {
     let fetcher = Arc::new(LiveFeedFetcher::new(None));
     let scorer = CandidateScorer::default();
 
-    let service = DailyNewsService::new(fetcher, storage, scorer)
-        .with_source_capture(capturer);
+    let service = DailyNewsService::new(fetcher, storage, scorer).with_source_capture(capturer);
 
     // 1. handle_consume with empty parameters returns 400
     let resp_empty = daily_news::handlers::handle_consume(&service, &json!({}));
     assert_eq!(resp_empty["status"], 400);
 
-    let resp_empty_arr = daily_news::handlers::handle_consume(&service, &json!({ "candidate_ids": [] }));
+    let resp_empty_arr =
+        daily_news::handlers::handle_consume(&service, &json!({ "candidate_ids": [] }));
     assert_eq!(resp_empty_arr["status"], 400);
 
-    let resp_whitespace = daily_news::handlers::handle_consume(&service, &json!({ "candidate_id": "   " }));
+    let resp_whitespace =
+        daily_news::handlers::handle_consume(&service, &json!({ "candidate_id": "   " }));
     assert_eq!(resp_whitespace["status"], 400);
 
     // 2. handle_config validation returns 400 on invalid types or bounds
-    let resp_invalid_type = daily_news::handlers::handle_config(&service, "POST", &json!({ "freshness_window_hours": "invalid_string" }));
+    let resp_invalid_type = daily_news::handlers::handle_config(
+        &service,
+        "POST",
+        &json!({ "freshness_window_hours": "invalid_string" }),
+    );
     assert_eq!(resp_invalid_type["status"], 400);
 
-    let resp_invalid_range = daily_news::handlers::handle_config(&service, "POST", &json!({ "freshness_window_hours": -5.0 }));
+    let resp_invalid_range = daily_news::handlers::handle_config(
+        &service,
+        "POST",
+        &json!({ "freshness_window_hours": -5.0 }),
+    );
     assert_eq!(resp_invalid_range["status"], 400);
 
-    let resp_not_object = daily_news::handlers::handle_config(&service, "POST", &json!(["array_not_object"]));
+    let resp_not_object =
+        daily_news::handlers::handle_config(&service, "POST", &json!(["array_not_object"]));
     assert_eq!(resp_not_object["status"], 400);
 
     // 3. Valid config update returns 200
-    let resp_valid = daily_news::handlers::handle_config(&service, "POST", &json!({ "freshness_window_hours": 36.0 }));
+    let resp_valid = daily_news::handlers::handle_config(
+        &service,
+        "POST",
+        &json!({ "freshness_window_hours": 36.0 }),
+    );
     assert_eq!(resp_valid["status"], 200);
 }
 
@@ -402,8 +503,7 @@ fn test_v114_mcp_modern_protocol_conformance() {
     let fetcher = Arc::new(LiveFeedFetcher::new(None));
     let scorer = CandidateScorer::default();
 
-    let service = DailyNewsService::new(fetcher, storage, scorer)
-        .with_source_capture(capturer);
+    let service = DailyNewsService::new(fetcher, storage, scorer).with_source_capture(capturer);
 
     // initialize capabilities
     let init_req = json!({
@@ -414,7 +514,8 @@ fn test_v114_mcp_modern_protocol_conformance() {
     });
     let init_resp = daily_news::mcp::handle_jsonrpc_mcp_request(&service, &tmp, &init_req);
     assert_eq!(init_resp["status"], 200);
-    let init_json: serde_json::Value = serde_json::from_str(init_resp["body"].as_str().unwrap()).unwrap();
+    let init_json: serde_json::Value =
+        serde_json::from_str(init_resp["body"].as_str().unwrap()).unwrap();
     let caps = &init_json["result"]["capabilities"];
     assert!(caps.get("tools").is_some());
     assert!(caps.get("resources").is_some());
@@ -429,7 +530,8 @@ fn test_v114_mcp_modern_protocol_conformance() {
     });
     let prompts_resp = daily_news::mcp::handle_jsonrpc_mcp_request(&service, &tmp, &prompts_req);
     assert_eq!(prompts_resp["status"], 200);
-    let prompts_json: serde_json::Value = serde_json::from_str(prompts_resp["body"].as_str().unwrap()).unwrap();
+    let prompts_json: serde_json::Value =
+        serde_json::from_str(prompts_resp["body"].as_str().unwrap()).unwrap();
     assert!(prompts_json["result"]["prompts"].is_array());
 
     // resources/templates/list
@@ -438,9 +540,11 @@ fn test_v114_mcp_modern_protocol_conformance() {
         "id": 3,
         "method": "resources/templates/list"
     });
-    let templates_resp = daily_news::mcp::handle_jsonrpc_mcp_request(&service, &tmp, &templates_req);
+    let templates_resp =
+        daily_news::mcp::handle_jsonrpc_mcp_request(&service, &tmp, &templates_req);
     assert_eq!(templates_resp["status"], 200);
-    let templates_json: serde_json::Value = serde_json::from_str(templates_resp["body"].as_str().unwrap()).unwrap();
+    let templates_json: serde_json::Value =
+        serde_json::from_str(templates_resp["body"].as_str().unwrap()).unwrap();
     assert!(templates_json["result"]["resourceTemplates"].is_array());
 
     // logging/setLevel
@@ -461,7 +565,8 @@ fn test_v114_mcp_modern_protocol_conformance() {
     });
     let roots_resp = daily_news::mcp::handle_jsonrpc_mcp_request(&service, &tmp, &roots_req);
     assert_eq!(roots_resp["status"], 200);
-    let roots_json: serde_json::Value = serde_json::from_str(roots_resp["body"].as_str().unwrap()).unwrap();
+    let roots_json: serde_json::Value =
+        serde_json::from_str(roots_resp["body"].as_str().unwrap()).unwrap();
     assert!(roots_json["result"]["roots"].is_array());
 
     // Notifications return 204 No Content
@@ -477,6 +582,7 @@ fn test_v114_mcp_modern_protocol_conformance() {
         "method": "notifications/progress",
         "params": { "progress": 50 }
     });
-    let notif_prog_resp = daily_news::mcp::handle_jsonrpc_mcp_request(&service, &tmp, &notif_progress);
+    let notif_prog_resp =
+        daily_news::mcp::handle_jsonrpc_mcp_request(&service, &tmp, &notif_progress);
     assert_eq!(notif_prog_resp["status"], 204);
 }

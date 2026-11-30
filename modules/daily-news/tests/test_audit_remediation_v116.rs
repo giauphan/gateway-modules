@@ -24,12 +24,16 @@ fn test_v116_raw_ingest_cannot_reach_video_ready_without_resolvers() {
     raw.publisher = Some("TechWeekly".to_string());
     raw.content_kind = Some("news".to_string());
     raw.description = Some("System benchmarks achieve 4x latency reduction.".to_string());
-    raw.body = Some("System benchmarks achieve 4x latency reduction across edge servers.".to_string());
+    raw.body =
+        Some("System benchmarks achieve 4x latency reduction across edge servers.".to_string());
     raw.content_origin = daily_news::domain::ContentOrigin::Article;
 
-    let normalized = daily_news::discovery::normalize_raw_item(&raw, None, None)
-        .expect("Normalize raw item");
-    let readiness = normalized.research_readiness.as_ref().expect("Readiness evaluated");
+    let normalized =
+        daily_news::discovery::normalize_raw_item(&raw, None, None).expect("Normalize raw item");
+    let readiness = normalized
+        .research_readiness
+        .as_ref()
+        .expect("Readiness evaluated");
 
     // Without resolvers and captured snapshot, raw ingest must hold at NeedsSource
     assert_ne!(readiness.status, ReadinessStatus::VideoReady);
@@ -94,10 +98,18 @@ fn test_v116_trusted_evidence_provenance_rejects_mock_from_video_ready() {
     }];
 
     let mock_audit_res = move |h: &str| -> Option<String> {
-        if h == mock_audit_sha { Some(mock_audit_text.to_string()) } else { None }
+        if h == mock_audit_sha {
+            Some(mock_audit_text.to_string())
+        } else {
+            None
+        }
     };
     let mock_asset_res = move |h: &str| -> Option<Vec<u8>> {
-        if h == mock_chart_sha { Some(mock_chart_bytes.to_vec()) } else { None }
+        if h == mock_chart_sha {
+            Some(mock_chart_bytes.to_vec())
+        } else {
+            None
+        }
     };
 
     let readiness_mock = evaluate_readiness_full(
@@ -117,7 +129,10 @@ fn test_v116_trusted_evidence_provenance_rejects_mock_from_video_ready() {
     let base_audit = "Official Cryptographic Audit Trail Report from CertiK (https://certik.com/reports/2026-P1 ref #: 2026-P1): CertiK independently verified the performance benchmarks and confirmed findings for 4x latency reduction across all test runs.";
     let base_sha = compute_sha256(base_audit);
     daily_news::research_readiness::global_trust_store().enable_test_keys();
-    let att = daily_news::research_readiness::make_test_certik_attestation("https://certik.com/reports/2026-P1", &base_sha);
+    let att = daily_news::research_readiness::make_test_certik_attestation(
+        "https://certik.com/reports/2026-P1",
+        &base_sha,
+    );
     let prod_audit_text = format!("{base_audit}\n{att}");
     let prod_audit_sha = compute_sha256(&prod_audit_text);
     let prod_png_bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\x0bIDATx\x9cc`\0\x02\0\0\x05\0\x01z^\xab?\0\0\0\0IEND\xaeB`\x82";
@@ -159,9 +174,12 @@ fn test_v116_trusted_evidence_provenance_rejects_mock_from_video_ready() {
     let license_doc = "Copyright 2026 Vendor Corp (example.com). CC-BY Creative Commons license for commercial use of vis_prod_chart.";
     let prod_audit_text_clone = prod_audit_text.clone();
     let prod_sec_res = move |r: &str| -> Option<String> {
-        if r == "https://example.com/license" || r == compute_sha256("https://example.com/license") {
+        if r == "https://example.com/license" || r == compute_sha256("https://example.com/license")
+        {
             Some(license_doc.to_string())
-        } else if r == "https://certik.com/reports/2026-P1" || r == compute_sha256("https://certik.com/reports/2026-P1") {
+        } else if r == "https://certik.com/reports/2026-P1"
+            || r == compute_sha256("https://certik.com/reports/2026-P1")
+        {
             Some(prod_audit_text_clone.to_string())
         } else {
             None
@@ -169,10 +187,18 @@ fn test_v116_trusted_evidence_provenance_rejects_mock_from_video_ready() {
     };
 
     let prod_audit_res = move |h: &str| -> Option<String> {
-        if h == prod_audit_sha { Some(prod_audit_text.to_string()) } else { None }
+        if h == prod_audit_sha {
+            Some(prod_audit_text.to_string())
+        } else {
+            None
+        }
     };
     let prod_asset_res = move |h: &str| -> Option<Vec<u8>> {
-        if h == prod_png_sha { Some(prod_png_bytes.to_vec()) } else { None }
+        if h == prod_png_sha {
+            Some(prod_png_bytes.to_vec())
+        } else {
+            None
+        }
     };
 
     let readiness_prod = evaluate_readiness_full(
@@ -271,7 +297,10 @@ fn test_v116_transactional_persistence_unmutated_ram_on_disk_error() {
 
     // Sabotage disk write deterministically by replacing destination files with directories (causes fs::rename to fail with EISDIR/EPERM across all environments including root)
     let state_dir = daily_news::storage::resolve_state_dir(&tmp);
-    let test_ids = vec!["cand_uncommitted_1".to_string(), "cand_uncommitted_2".to_string()];
+    let test_ids = vec![
+        "cand_uncommitted_1".to_string(),
+        "cand_uncommitted_2".to_string(),
+    ];
 
     let consumed_path = state_dir.join("consumed.json");
     let _ = std::fs::remove_file(&consumed_path);
@@ -279,7 +308,10 @@ fn test_v116_transactional_persistence_unmutated_ram_on_disk_error() {
 
     // 1. mark_consumed must return error AND leave in-memory consumed count strictly unchanged (0)
     let res_mark = storage.mark_consumed(&test_ids);
-    assert!(res_mark.is_err(), "Atomic rename onto directory obstruction must fail");
+    assert!(
+        res_mark.is_err(),
+        "Atomic rename onto directory obstruction must fail"
+    );
     assert_eq!(
         storage.consumed_count(),
         0,
@@ -299,7 +331,10 @@ fn test_v116_transactional_persistence_unmutated_ram_on_disk_error() {
     let mut new_cfg = initial_cfg.clone();
     new_cfg.freshness_window_hours = 999.0;
     let res_cfg = storage.save_config(&new_cfg);
-    assert!(res_cfg.is_err(), "Config atomic rename onto directory obstruction must fail");
+    assert!(
+        res_cfg.is_err(),
+        "Config atomic rename onto directory obstruction must fail"
+    );
     assert_eq!(
         storage.load_config().freshness_window_hours,
         42.0,

@@ -88,7 +88,9 @@ fn parse_timezone_offset(tz_info: Option<&str>) -> Result<i64, String> {
         return Err(format!("Timezone hour offset {off_h} out of range (0-23)"));
     }
     if !(0..=59).contains(&off_m) {
-        return Err(format!("Timezone minute offset {off_m} out of range (0-59)"));
+        return Err(format!(
+            "Timezone minute offset {off_m} out of range (0-59)"
+        ));
     }
     Ok(sign * (off_h * 3600 + off_m * 60))
 }
@@ -112,9 +114,7 @@ fn parse_time_of_day(time_sub: &str) -> Result<i64, String> {
     }
     let s_val: i64 = if t_parts.len() >= 3 {
         let s_str = t_parts[2].split('.').next().unwrap_or("0");
-        let s: i64 = s_str
-            .parse()
-            .map_err(|e| format!("Invalid second: {e}"))?;
+        let s: i64 = s_str.parse().map_err(|e| format!("Invalid second: {e}"))?;
         if !(0..=60).contains(&s) {
             return Err(format!("Second {s} out of range (0-60)"));
         }

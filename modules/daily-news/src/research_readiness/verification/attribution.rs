@@ -77,12 +77,29 @@ pub(crate) fn is_affirmative_auditor_relation(clause: &str, accred: &str) -> boo
         let tokens = after.split_whitespace();
         let mut skipped = 0;
         const MODIFIERS: &[&str] = &[
-            "independently", "formally", "officially", "also", "diligently",
-            "successfully", "recently", "has", "have", "had", "further", "directly",
+            "independently",
+            "formally",
+            "officially",
+            "also",
+            "diligently",
+            "successfully",
+            "recently",
+            "has",
+            "have",
+            "had",
+            "further",
+            "directly",
         ];
         const ACTIVE_VERBS: &[&str] = &[
-            "audited", "verified", "confirmed", "certified", "reproduced",
-            "conducted", "performed", "tested", "evaluated",
+            "audited",
+            "verified",
+            "confirmed",
+            "certified",
+            "reproduced",
+            "conducted",
+            "performed",
+            "tested",
+            "evaluated",
         ];
 
         for tok in tokens {

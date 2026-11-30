@@ -2,11 +2,11 @@
 //!
 //! Enforces strict trust boundaries: mock signatures and unverified tokens fail closed.
 
+use ring::hmac;
+use ring::signature::{UnparsedPublicKey, ED25519};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
-use ring::signature::{UnparsedPublicKey, ED25519};
-use ring::hmac;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedAttestation {
@@ -160,7 +160,9 @@ impl TrustStore {
         is_test: bool,
     ) {
         if is_test && !self.allows_test_keys() {
-            eprintln!("[daily-news] Security: Ignored test key '{key_id}' in production trust store");
+            eprintln!(
+                "[daily-news] Security: Ignored test key '{key_id}' in production trust store"
+            );
             return;
         }
         if let Ok(mut lock) = self.keys.write() {
@@ -219,9 +221,11 @@ pub fn compute_canonical_attestation_payload(
 
 pub fn parse_attestation_envelope(text: &str) -> Option<ParsedAttestation> {
     let lower = text.to_lowercase();
-    let start_idx = lower.find("-----begin gateway fetch attestation-----")
+    let start_idx = lower
+        .find("-----begin gateway fetch attestation-----")
         .or_else(|| lower.find("-----begin trusted attestation-----"))?;
-    let end_idx = lower.find("-----end gateway fetch attestation-----")
+    let end_idx = lower
+        .find("-----end gateway fetch attestation-----")
         .or_else(|| lower.find("-----end trusted attestation-----"))?;
 
     if start_idx >= end_idx {
@@ -242,17 +246,29 @@ pub fn parse_attestation_envelope(text: &str) -> Option<ParsedAttestation> {
         let trimmed = line.trim();
         if let Some(val) = extract_kv(trimmed, "Version:") {
             version = val.parse().unwrap_or(1);
-        } else if let Some(val) = extract_kv(trimmed, "URL:").or_else(|| extract_kv(trimmed, "Source-URL:")) {
+        } else if let Some(val) =
+            extract_kv(trimmed, "URL:").or_else(|| extract_kv(trimmed, "Source-URL:"))
+        {
             url = val.to_string();
-        } else if let Some(val) = extract_kv(trimmed, "Final-URL:").or_else(|| extract_kv(trimmed, "Redirect-URL:")) {
+        } else if let Some(val) =
+            extract_kv(trimmed, "Final-URL:").or_else(|| extract_kv(trimmed, "Redirect-URL:"))
+        {
             final_url = val.to_string();
-        } else if let Some(val) = extract_kv(trimmed, "Content-SHA256:").or_else(|| extract_kv(trimmed, "SHA256:")) {
+        } else if let Some(val) =
+            extract_kv(trimmed, "Content-SHA256:").or_else(|| extract_kv(trimmed, "SHA256:"))
+        {
             content_sha256 = val.to_string();
-        } else if let Some(val) = extract_kv(trimmed, "Fetched-At:").or_else(|| extract_kv(trimmed, "Timestamp:")) {
+        } else if let Some(val) =
+            extract_kv(trimmed, "Fetched-At:").or_else(|| extract_kv(trimmed, "Timestamp:"))
+        {
             fetched_at = val.parse().unwrap_or(0);
-        } else if let Some(val) = extract_kv(trimmed, "Issuer:").or_else(|| extract_kv(trimmed, "Attested-Issuer:")) {
+        } else if let Some(val) =
+            extract_kv(trimmed, "Issuer:").or_else(|| extract_kv(trimmed, "Attested-Issuer:"))
+        {
             issuer = val.to_string();
-        } else if let Some(val) = extract_kv(trimmed, "Key-ID:").or_else(|| extract_kv(trimmed, "Signer-Key:")) {
+        } else if let Some(val) =
+            extract_kv(trimmed, "Key-ID:").or_else(|| extract_kv(trimmed, "Signer-Key:"))
+        {
             key_id = val.to_string();
         } else if let Some(val) = extract_kv(trimmed, "Signature:") {
             signature_raw = val.to_string();
@@ -486,7 +502,8 @@ pub fn create_signed_gateway_attestation(
     key_id: &str,
     secret: &[u8],
 ) -> String {
-    let canonical = compute_canonical_attestation_payload(url, final_url, content_sha256, fetched_at, issuer);
+    let canonical =
+        compute_canonical_attestation_payload(url, final_url, content_sha256, fetched_at, issuer);
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
     let tag = hmac::sign(&key, &canonical);
     let sig_hex = hex_encode(tag.as_ref());

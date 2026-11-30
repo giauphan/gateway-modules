@@ -139,8 +139,18 @@ impl StoragePort for InMemoryStorageAdapter {
             .map(|g| g.contains(candidate_id))
             .unwrap_or(false);
 
-        super::reservation::check_reservation_claimable(guard.get(candidate_id), candidate_id, is_consumed, now)?;
-        let (token, reservation) = super::reservation::create_handoff_reservation(candidate_id, worker_id, lease_seconds, now);
+        super::reservation::check_reservation_claimable(
+            guard.get(candidate_id),
+            candidate_id,
+            is_consumed,
+            now,
+        )?;
+        let (token, reservation) = super::reservation::create_handoff_reservation(
+            candidate_id,
+            worker_id,
+            lease_seconds,
+            now,
+        );
         guard.insert(candidate_id.to_string(), reservation);
         Ok(token)
     }
@@ -247,7 +257,12 @@ impl StoragePort for InMemoryStorageAdapter {
         self.commit_consumed_with_idempotency(candidate_id, token, None)
     }
 
-    fn register_idempotency_key(&self, key: &str, candidate_id: &str, action: &str) -> Result<bool, String> {
+    fn register_idempotency_key(
+        &self,
+        key: &str,
+        candidate_id: &str,
+        action: &str,
+    ) -> Result<bool, String> {
         let mut keys = self
             .idempotency_keys
             .write()

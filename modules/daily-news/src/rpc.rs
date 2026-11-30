@@ -92,8 +92,7 @@ pub fn try_parse_request_body(req: &Value, query: &str) -> Result<Value, String>
         if trimmed.is_empty() {
             json!({})
         } else {
-            serde_json::from_str(trimmed)
-                .map_err(|e| format!("Invalid JSON request body: {e}"))?
+            serde_json::from_str(trimmed).map_err(|e| format!("Invalid JSON request body: {e}"))?
         }
     } else if req["body"].is_object() {
         req["body"].clone()

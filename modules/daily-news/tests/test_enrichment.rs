@@ -1,6 +1,6 @@
 use daily_news::domain::{
-    ClaimEvidence, ContentOrigin, EvidenceRef, NormalizedCandidate, RawProvenance,
-    ReadinessStatus, VisualEvidence,
+    ClaimEvidence, ContentOrigin, EvidenceRef, NormalizedCandidate, RawProvenance, ReadinessStatus,
+    VisualEvidence,
 };
 use daily_news::fetcher::LiveFeedFetcher;
 use daily_news::scoring::CandidateScorer;
@@ -43,8 +43,8 @@ fn test_enrich_candidate_workflow_state_transitions() {
     let fetcher = Arc::new(LiveFeedFetcher::new(None));
     let scorer = CandidateScorer::default();
 
-    let service = DailyNewsService::new(fetcher, storage.clone(), scorer)
-        .with_source_capture(capturer);
+    let service =
+        DailyNewsService::new(fetcher, storage.clone(), scorer).with_source_capture(capturer);
 
     let initial_candidate = NormalizedCandidate {
         candidate_id: "cand_wf_test_1".to_string(),
@@ -93,7 +93,10 @@ fn test_enrich_candidate_workflow_state_transitions() {
     assert!(enriched_res.candidate.primary_source.is_some());
     let source = enriched_res.candidate.primary_source.as_ref().unwrap();
     assert_eq!(source.fetch_status, "SUCCESS");
-    assert_eq!(source.content_quality.as_deref(), Some("ARTICLE_CONTENT_VALID"));
+    assert_eq!(
+        source.content_quality.as_deref(),
+        Some("ARTICLE_CONTENT_VALID")
+    );
     assert!(source.snapshot_sha256.is_some());
     let primary_sha = source.snapshot_sha256.as_ref().unwrap().clone();
 
@@ -105,7 +108,10 @@ fn test_enrich_candidate_workflow_state_transitions() {
     let base_audit = "Official Cryptographic Audit Trail Report #2026-02 from CertiK (https://certik.com/reports/benchmark ref #: 2026-02): CertiK independently verified findings confirmed for 4x reduction in cache latency across all test runs.";
     let base_sha = daily_news::url::compute_sha256(base_audit);
     daily_news::research_readiness::global_trust_store().enable_test_keys();
-    let att = daily_news::research_readiness::make_test_certik_attestation("https://certik.com/reports/benchmark", &base_sha);
+    let att = daily_news::research_readiness::make_test_certik_attestation(
+        "https://certik.com/reports/benchmark",
+        &base_sha,
+    );
     let audit_content = format!("{base_audit}\n{att}");
     let audit_sha = daily_news::url::compute_sha256(&audit_content);
     let chart_bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\x0bIDATx\x9cc`\0\x02\0\0\x05\0\x01z^\xab?\0\0\0\0IEND\xaeB`\x82";
@@ -116,21 +122,31 @@ fn test_enrich_candidate_workflow_state_transitions() {
     let _ = std::fs::create_dir_all(&assets_dir);
     let _ = std::fs::write(evidence_dir.join(format!("{chart_sha}.txt")), chart_bytes);
     let _ = std::fs::write(assets_dir.join(format!("{chart_sha}.bin")), chart_bytes);
-    let _ = std::fs::write(evidence_dir.join(format!("{audit_sha}.txt")), audit_content.as_bytes());
+    let _ = std::fs::write(
+        evidence_dir.join(format!("{audit_sha}.txt")),
+        audit_content.as_bytes(),
+    );
     let sec_url_sha = daily_news::url::compute_sha256("https://certik.com/reports/benchmark");
-    let _ = std::fs::write(evidence_dir.join(format!("{sec_url_sha}.txt")), audit_content.as_bytes());
+    let _ = std::fs::write(
+        evidence_dir.join(format!("{sec_url_sha}.txt")),
+        audit_content.as_bytes(),
+    );
     let _ = std::fs::write(evidence_dir.join("benchmark.txt"), audit_content.as_bytes());
 
     let license_text = "Copyright 2026 Example Corp. Licensed under CC-BY for commercial use and distribution of vis_compiler_benchmark.";
     let lic_sha = daily_news::url::compute_sha256("https://example.com/license");
-    let _ = std::fs::write(evidence_dir.join(format!("{lic_sha}.txt")), license_text.as_bytes());
+    let _ = std::fs::write(
+        evidence_dir.join(format!("{lic_sha}.txt")),
+        license_text.as_bytes(),
+    );
 
     let verified_claims = vec![ClaimEvidence {
         claim_id: "claim_verified_1".to_string(),
         statement: "4x reduction in cache latency".to_string(),
         evidence_refs: vec![EvidenceRef {
             source_ref: primary_sha,
-            excerpt: "4x reduction in cache latency using deterministic memory management.".to_string(),
+            excerpt: "4x reduction in cache latency using deterministic memory management."
+                .to_string(),
             locator: Some("paragraph:1".to_string()),
         }],
         verification_status: "INDEPENDENTLY_VERIFIED".to_string(),
@@ -159,20 +175,27 @@ fn test_enrich_candidate_workflow_state_transitions() {
     }];
 
     let video_ready_res = service
-        .enrich_candidate(
-            "cand_wf_test_1",
-            None,
-            Some(verified_claims),
-            Some(visuals),
-        )
+        .enrich_candidate("cand_wf_test_1", None, Some(verified_claims), Some(visuals))
         .expect("Video ready enrichment should succeed");
 
-    let final_readiness = video_ready_res.candidate.research_readiness.as_ref().unwrap();
+    let final_readiness = video_ready_res
+        .candidate
+        .research_readiness
+        .as_ref()
+        .unwrap();
     assert_eq!(final_readiness.status, ReadinessStatus::VideoReady);
     assert!(video_ready_res.production_scoring.is_video_production_ready);
     assert_eq!(video_ready_res.production_scoring.verified_claim_count, 1);
-    assert_eq!(video_ready_res.production_scoring.independent_confirmation_count, 1);
-    assert_eq!(video_ready_res.production_scoring.visual_asset_readiness, 1.0);
+    assert_eq!(
+        video_ready_res
+            .production_scoring
+            .independent_confirmation_count,
+        1
+    );
+    assert_eq!(
+        video_ready_res.production_scoring.visual_asset_readiness,
+        1.0
+    );
 
     // Verify candidate is persistently updated in storage
     let cached_after = storage.get_cached_candidates();
@@ -197,8 +220,7 @@ fn test_enrich_nonexistent_candidate_fails() {
     let fetcher = Arc::new(LiveFeedFetcher::new(None));
     let scorer = CandidateScorer::default();
 
-    let service = DailyNewsService::new(fetcher, storage, scorer)
-        .with_source_capture(capturer);
+    let service = DailyNewsService::new(fetcher, storage, scorer).with_source_capture(capturer);
 
     let res = service.enrich_candidate("cand_does_not_exist", None, None, None);
     assert!(res.is_err());

@@ -8,11 +8,13 @@
 //! - Publishing P1: End-to-end publish idempotency tracking across timeouts and retries
 
 use daily_news::domain::VisualEvidence;
-use daily_news::research_readiness::media_decoder::{decode_mp4_stream, decode_webp_stream, is_visual_media_decodable};
+use daily_news::ports::StoragePort;
+use daily_news::research_readiness::media_decoder::{
+    decode_mp4_stream, decode_webp_stream, is_visual_media_decodable,
+};
 use daily_news::research_readiness::verification::crypto::{global_trust_store, TrustStore};
 use daily_news::research_readiness::visual::is_visual_rights_verified;
 use daily_news::storage::SqliteStorageAdapter;
-use daily_news::ports::StoragePort;
 
 mod common;
 use common::make_temp_dir;
@@ -60,8 +62,12 @@ fn test_webp_with_fake_vp8_header_and_missing_payload_rejected() {
 fn test_valid_webp_raster_decodes_successfully() {
     let img = image::RgbaImage::new(2, 2);
     let mut valid_webp = Vec::new();
-    img.write_to(&mut std::io::Cursor::new(&mut valid_webp), image::ImageFormat::WebP).expect("encode webp");
-    
+    img.write_to(
+        &mut std::io::Cursor::new(&mut valid_webp),
+        image::ImageFormat::WebP,
+    )
+    .expect("encode webp");
+
     assert!(
         decode_webp_stream(&valid_webp),
         "decode_webp_stream MUST accept valid WebP"
@@ -131,7 +137,9 @@ fn test_license_authority_rejects_unrelated_domain_without_linkage() {
         kind: "chart".to_string(),
         source_url: "https://research-lab.org/figures/figure1.png".to_string(),
         license_status: Some("cc-by".to_string()),
-        license_evidence_ref: Some("https://arbitrary-unrelated-domain.com/license.txt".to_string()),
+        license_evidence_ref: Some(
+            "https://arbitrary-unrelated-domain.com/license.txt".to_string(),
+        ),
         checksum_sha256: Some("a".repeat(64)),
         verified_rights: Some(true),
         provenance_status: Some("verified".to_string()),
@@ -217,8 +225,8 @@ fn test_webp_vp8x_with_valid_vp8_subchunk_payload_accepted() {
     let vp8_payload: [u8; 10] = [
         0x00, 0x00, 0x00, // frame tag
         0x9d, 0x01, 0x2a, // keyframe start code
-        0x64, 0x00,       // width 100
-        0x64, 0x00,       // height 100
+        0x64, 0x00, // width 100
+        0x64, 0x00, // height 100
     ];
     webp_bytes.extend_from_slice(&vp8_payload);
 
@@ -239,7 +247,9 @@ fn test_license_authority_rejects_userinfo_domain_spoofing() {
         source_url: "https://research-lab.org/figures/figure1.png".to_string(),
         license_status: Some("cc-by".to_string()),
         // Userinfo injection attempting to spoof accredited creativecommons.org
-        license_evidence_ref: Some("https://creativecommons.org:secret@evil.example/license.txt".to_string()),
+        license_evidence_ref: Some(
+            "https://creativecommons.org:secret@evil.example/license.txt".to_string(),
+        ),
         checksum_sha256: Some("b".repeat(64)),
         verified_rights: Some(true),
         provenance_status: Some("verified".to_string()),
@@ -265,14 +275,17 @@ fn test_license_authority_rejects_arbitrary_github_without_domain_linkage() {
         kind: "chart".to_string(),
         source_url: "https://independent-blog.com/photo.png".to_string(),
         license_status: Some("mit".to_string()),
-        license_evidence_ref: Some("https://github.com/random-user/repo/blob/main/LICENSE".to_string()),
+        license_evidence_ref: Some(
+            "https://github.com/random-user/repo/blob/main/LICENSE".to_string(),
+        ),
         checksum_sha256: Some("c".repeat(64)),
         verified_rights: Some(true),
         provenance_status: Some("verified".to_string()),
         ..Default::default()
     };
 
-    let doc = "Copyright 2026 Random Corp. Permission is hereby granted under MIT license for photo.png.";
+    let doc =
+        "Copyright 2026 Random Corp. Permission is hereby granted under MIT license for photo.png.";
     let res = move |_r: &str| -> Option<String> { Some(doc.to_string()) };
 
     assert!(
@@ -288,31 +301,59 @@ fn test_idempotency_default_fails_closed_and_in_memory_supported() {
 
     struct DummyBackend;
     impl StoragePort for DummyBackend {
-        fn is_consumed(&self, _id: &str) -> bool { false }
-        fn mark_consumed(&self, _ids: &[String]) -> Result<usize, String> { Ok(0) }
-        fn consumed_count(&self) -> usize { 0 }
-        fn load_config(&self) -> daily_news::domain::ModuleConfig { daily_news::domain::ModuleConfig::default() }
-        fn save_config(&self, _cfg: &daily_news::domain::ModuleConfig) -> Result<(), String> { Ok(()) }
+        fn is_consumed(&self, _id: &str) -> bool {
+            false
+        }
+        fn mark_consumed(&self, _ids: &[String]) -> Result<usize, String> {
+            Ok(0)
+        }
+        fn consumed_count(&self) -> usize {
+            0
+        }
+        fn load_config(&self) -> daily_news::domain::ModuleConfig {
+            daily_news::domain::ModuleConfig::default()
+        }
+        fn save_config(&self, _cfg: &daily_news::domain::ModuleConfig) -> Result<(), String> {
+            Ok(())
+        }
         fn cache_candidates(&self, _c: &[daily_news::domain::NormalizedCandidate]) {}
-        fn get_cached_candidates(&self) -> Vec<daily_news::domain::NormalizedCandidate> { Vec::new() }
-        fn reserve_handoff(&self, _id: &str, _lease: u64, _worker: &str) -> Result<String, String> { Ok("token".to_string()) }
-        fn commit_consumed(&self, _id: &str, _t: &str) -> Result<bool, String> { Ok(true) }
-        fn release_reservation(&self, _id: &str, _t: &str) -> Result<bool, String> { Ok(true) }
+        fn get_cached_candidates(&self) -> Vec<daily_news::domain::NormalizedCandidate> {
+            Vec::new()
+        }
+        fn reserve_handoff(&self, _id: &str, _lease: u64, _worker: &str) -> Result<String, String> {
+            Ok("token".to_string())
+        }
+        fn commit_consumed(&self, _id: &str, _t: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn release_reservation(&self, _id: &str, _t: &str) -> Result<bool, String> {
+            Ok(true)
+        }
     }
 
     let dummy = DummyBackend;
     let res = dummy.register_idempotency_key("k1", "c1", "pub");
-    assert!(res.is_err(), "Default StoragePort implementation MUST fail closed on register_idempotency_key");
+    assert!(
+        res.is_err(),
+        "Default StoragePort implementation MUST fail closed on register_idempotency_key"
+    );
     assert!(res.unwrap_err().contains("not supported"));
 
     let res_check = dummy.check_idempotency_key("k1");
-    assert!(res_check.is_err(), "Default StoragePort implementation MUST fail closed on check_idempotency_key");
+    assert!(
+        res_check.is_err(),
+        "Default StoragePort implementation MUST fail closed on check_idempotency_key"
+    );
 
     let mem = InMemoryStorageAdapter::new();
     let reg1 = mem.register_idempotency_key("key-mem-1", "cand_abc", "upload");
     assert_eq!(reg1, Ok(true));
     let reg2 = mem.register_idempotency_key("key-mem-1", "cand_abc", "upload");
-    assert_eq!(reg2, Ok(false), "Second registration of same key must report duplicate");
+    assert_eq!(
+        reg2,
+        Ok(false),
+        "Second registration of same key must report duplicate"
+    );
     let check = mem.check_idempotency_key("key-mem-1");
     assert_eq!(
         check,
@@ -333,9 +374,11 @@ fn test_file_storage_adapter_idempotency_keys_durable_across_restarts() {
     // 1. Initial write in first adapter instance
     {
         let adapter1 = FileStorageAdapter::new(&tmp);
-        let registered = adapter1.register_idempotency_key("key_file_01", "cand_f1", "publish_upload");
+        let registered =
+            adapter1.register_idempotency_key("key_file_01", "cand_f1", "publish_upload");
         assert_eq!(registered, Ok(true));
-        let duplicate = adapter1.register_idempotency_key("key_file_01", "cand_f1", "publish_upload");
+        let duplicate =
+            adapter1.register_idempotency_key("key_file_01", "cand_f1", "publish_upload");
         assert_eq!(duplicate, Ok(false));
     }
 
@@ -352,7 +395,11 @@ fn test_file_storage_adapter_idempotency_keys_durable_across_restarts() {
             "FileStorageAdapter MUST durably recover idempotency keys from state_dir on restart"
         );
         let retry = adapter2.register_idempotency_key("key_file_01", "cand_f1", "publish_upload");
-        assert_eq!(retry, Ok(false), "Retry after restart must identify recorded idempotency key");
+        assert_eq!(
+            retry,
+            Ok(false),
+            "Retry after restart must identify recorded idempotency key"
+        );
     }
 }
 
@@ -369,9 +416,15 @@ fn test_file_storage_adapter_corrupt_idempotency_file_fails_closed() {
 
     let adapter = FileStorageAdapter::new(&tmp);
     let reg_res = adapter.register_idempotency_key("k_fail", "c_fail", "pub");
-    assert!(reg_res.is_err(), "Must fail closed on corrupted idempotency file");
+    assert!(
+        reg_res.is_err(),
+        "Must fail closed on corrupted idempotency file"
+    );
     assert!(reg_res.unwrap_err().contains("Corrupt idempotency state"));
 
     let check_res = adapter.check_idempotency_key("k_fail");
-    assert!(check_res.is_err(), "Must fail closed on check with corrupted idempotency file");
+    assert!(
+        check_res.is_err(),
+        "Must fail closed on check with corrupted idempotency file"
+    );
 }

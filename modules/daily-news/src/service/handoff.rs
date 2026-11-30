@@ -18,10 +18,7 @@ impl DailyNewsService {
                 ));
             }
             Err(e) => {
-                return Err((
-                    "STORAGE_ERROR".to_string(),
-                    format!("Storage error: {e}"),
-                ));
+                return Err(("STORAGE_ERROR".to_string(), format!("Storage error: {e}")));
             }
             Ok(false) => {}
         }
@@ -60,14 +57,16 @@ impl DailyNewsService {
         }
 
         // 3. For feed_observed articles, require verified primary source publication freshness
-        if cand.published_at_kind == "feed_observed" && cand.content_origin == ContentOrigin::Article {
+        if cand.published_at_kind == "feed_observed"
+            && cand.content_origin == ContentOrigin::Article
+        {
             let primary_pub = cand
                 .primary_source
                 .as_ref()
                 .and_then(|p| p.published_at.as_deref())
                 .and_then(|ts| parse_iso_to_epoch(ts).ok());
             match primary_pub {
-                Some(ep) if ep >= cutoff_epoch => {},
+                Some(ep) if ep >= cutoff_epoch => {}
                 Some(_) => {
                     return Err((
                         "STALE_CANDIDATE".to_string(),
@@ -110,12 +109,8 @@ impl DailyNewsService {
             Some(&asset_reader),
         );
 
-        let changed = cand
-            .research
-            .research_readiness
-            .as_ref()
-            .map(|r| r.status)
-            != Some(fresh.status);
+        let changed =
+            cand.research.research_readiness.as_ref().map(|r| r.status) != Some(fresh.status);
         let status = fresh.status;
         cand.research.research_readiness = Some(fresh);
 
@@ -179,7 +174,8 @@ impl DailyNewsService {
         candidate_id: &str,
         action: &str,
     ) -> Result<bool, String> {
-        self.storage.register_idempotency_key(key, candidate_id, action)
+        self.storage
+            .register_idempotency_key(key, candidate_id, action)
     }
 
     pub fn check_publish_idempotency(

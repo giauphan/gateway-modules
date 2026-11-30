@@ -26,7 +26,11 @@ use daily_news::storage::SqliteStorageAdapter;
 use daily_news::url::{compute_sha256, compute_sha256_bytes};
 
 fn make_temp_dir(test_name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("dn_test_v1195_{}_{}", test_name, uuid::Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!(
+        "dn_test_v1195_{}_{}",
+        test_name,
+        uuid::Uuid::new_v4()
+    ));
     let _ = fs::create_dir_all(&path);
     path
 }
@@ -242,15 +246,21 @@ fn test_sqlite_transactional_storage_concurrency_and_atomicity() {
     };
 
     // Attempt commit with wrong token must fail
-    assert!(storage.commit_consumed("cand_concurrent_01", "invalid_token_999").is_err());
+    assert!(storage
+        .commit_consumed("cand_concurrent_01", "invalid_token_999")
+        .is_err());
 
     // Commit with winning token must succeed atomically
-    assert!(storage.commit_consumed("cand_concurrent_01", &winner_token).expect("Commit"));
+    assert!(storage
+        .commit_consumed("cand_concurrent_01", &winner_token)
+        .expect("Commit"));
     assert!(storage.is_consumed("cand_concurrent_01"));
     assert_eq!(storage.consumed_count(), 1);
 
     // Once published, releasing is prohibited
-    assert!(storage.release_reservation("cand_concurrent_01", &winner_token).is_err());
+    assert!(storage
+        .release_reservation("cand_concurrent_01", &winner_token)
+        .is_err());
 }
 
 // ===========================================================================
@@ -283,7 +293,11 @@ fn test_sqlite_automatic_json_migration_handles_legacy_array_format() {
     };
 
     let array = vec![cand1, cand2];
-    fs::write(state_dir.join("candidates.json"), serde_json::to_string(&array).unwrap()).unwrap();
+    fs::write(
+        state_dir.join("candidates.json"),
+        serde_json::to_string(&array).unwrap(),
+    )
+    .unwrap();
 
     // 3. consumed.json stored as a JSON ARRAY of strings
     let consumed_json = r#"["cand_consumed_old_1", "cand_consumed_old_2"]"#;
@@ -296,9 +310,13 @@ fn test_sqlite_automatic_json_migration_handles_legacy_array_format() {
     assert!(storage.is_consumed("cand_consumed_old_2"));
     assert_eq!(storage.consumed_count(), 2);
 
-    let c1 = storage.get_candidate("cand_array_01").expect("Candidate 1 migrated");
+    let c1 = storage
+        .get_candidate("cand_array_01")
+        .expect("Candidate 1 migrated");
     assert_eq!(c1.title, "Array Candidate 01");
-    let c2 = storage.get_candidate("cand_array_02").expect("Candidate 2 migrated");
+    let c2 = storage
+        .get_candidate("cand_array_02")
+        .expect("Candidate 2 migrated");
     assert_eq!(c2.title, "Array Candidate 02");
 
     let cfg = storage.load_config();
@@ -359,11 +377,17 @@ fn test_sqlite_restart_preserves_published_status_and_migration_marker() {
     let storage2 = SqliteStorageAdapter::new(&tmp).expect("Init storage 2 (restart)");
 
     // Must REMAIN published and consumed! Migration marker prevents overwrite.
-    assert!(storage2.is_consumed("cand_rev_test"), "Must remain consumed after restart");
+    assert!(
+        storage2.is_consumed("cand_rev_test"),
+        "Must remain consumed after restart"
+    );
 
     // Token cannot release or steal the published reservation!
     let release_res = storage2.release_reservation("cand_rev_test", "old_token");
-    assert!(release_res.is_err(), "PUBLISHED candidate cannot be released after restart!");
+    assert!(
+        release_res.is_err(),
+        "PUBLISHED candidate cannot be released after restart!"
+    );
 }
 
 // ===========================================================================
@@ -447,18 +471,36 @@ fn test_strict_license_type_matching_cc_by_vs_sharealike() {
 fn test_real_raster_image_decoding_and_mock_asset_rejection() {
     // Subtest A: Valid 1x1 RGBA PNG decodes successfully to real pixel buffer
     let valid_png_bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\x0bIDATx\x9cc`\0\x02\0\0\x05\0\x01z^\xab?\0\0\0\0IEND\xaeB`\x82";
-    assert!(decode_raster_image(valid_png_bytes), "Valid PNG must decode into real raster pixel buffer");
-    assert!(is_visual_media_decodable(valid_png_bytes), "Valid PNG must be visual media decodable");
+    assert!(
+        decode_raster_image(valid_png_bytes),
+        "Valid PNG must decode into real raster pixel buffer"
+    );
+    assert!(
+        is_visual_media_decodable(valid_png_bytes),
+        "Valid PNG must be visual media decodable"
+    );
 
     // Subtest B: Synthetic payload with valid PNG header but corrupted raster stream data
     let corrupt_png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x08\0\0\0\x08\x08\x02\0\0\0sp\x8b\xcf\0\0\0\x08IDATcorrupt\0\0\0\0IEND\xaeB`\x82";
-    assert!(!decode_raster_image(corrupt_png), "Corrupt raster data must fail raster decoding");
-    assert!(!is_visual_media_decodable(corrupt_png), "Corrupt raster data must fail visual media decodability");
+    assert!(
+        !decode_raster_image(corrupt_png),
+        "Corrupt raster data must fail raster decoding"
+    );
+    assert!(
+        !is_visual_media_decodable(corrupt_png),
+        "Corrupt raster data must fail visual media decodability"
+    );
 
     // Subtest C: Mock asset bytes MUST be rejected from real raster decoding and visual decodability
     let mock_bytes = b"MOCK_IMAGE_BYTES_PLACEHOLDER_001";
-    assert!(!decode_raster_image(mock_bytes), "Mock bytes must NOT be accepted by real raster decoder");
-    assert!(!is_visual_media_decodable(mock_bytes), "Mock bytes must NOT be accepted by visual media decodable");
+    assert!(
+        !decode_raster_image(mock_bytes),
+        "Mock bytes must NOT be accepted by real raster decoder"
+    );
+    assert!(
+        !is_visual_media_decodable(mock_bytes),
+        "Mock bytes must NOT be accepted by visual media decodable"
+    );
 
     // Subtest D: Mock assets in evaluate_readiness_full cannot reach VIDEO_READY
     let mock_sha = compute_sha256_bytes(mock_bytes);
@@ -507,7 +549,11 @@ fn test_real_raster_image_decoding_and_mock_asset_rejection() {
     };
 
     let asset_res = move |h: &str| -> Option<Vec<u8>> {
-        if h == mock_sha { Some(mock_bytes.to_vec()) } else { None }
+        if h == mock_sha {
+            Some(mock_bytes.to_vec())
+        } else {
+            None
+        }
     };
 
     let readiness = evaluate_readiness_full(
@@ -520,5 +566,9 @@ fn test_real_raster_image_decoding_and_mock_asset_rejection() {
         None,
         Some(&asset_res),
     );
-    assert_ne!(readiness.status, ReadinessStatus::VideoReady, "Mock assets cannot reach VIDEO_READY");
+    assert_ne!(
+        readiness.status,
+        ReadinessStatus::VideoReady,
+        "Mock assets cannot reach VIDEO_READY"
+    );
 }

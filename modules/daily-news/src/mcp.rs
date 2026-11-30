@@ -169,9 +169,7 @@ fn handle_verify_research_readiness(
             .or_else(|| read_snapshot_from_fs(base_dir, hash))
     };
 
-    let asset_reader = |hash: &str| -> Option<Vec<u8>> {
-        read_asset_bytes_from_fs(base_dir, hash)
-    };
+    let asset_reader = |hash: &str| -> Option<Vec<u8>> { read_asset_bytes_from_fs(base_dir, hash) };
 
     let readiness = evaluate_readiness_full(
         candidate.research.primary_source.as_ref(),
@@ -288,7 +286,9 @@ fn handle_release_production_handoff(service: &DailyNewsService, args: &Value) -
         Ok(true) => McpToolResponse::success(
             json!({ "status": "RELEASED", "candidate_id": candidate_id }).to_string(),
         ),
-        Ok(false) => McpToolResponse::error(format!("No reservation found for candidate '{candidate_id}'")),
+        Ok(false) => McpToolResponse::error(format!(
+            "No reservation found for candidate '{candidate_id}'"
+        )),
         Err(e) => McpToolResponse::error(e),
     }
 }
@@ -311,15 +311,22 @@ fn handle_commit_production_handoff(service: &DailyNewsService, args: &Value) ->
                 "status": "PUBLISHED",
                 "candidate_id": candidate_id,
                 "idempotent": idempotency_key.is_some()
-            }).to_string(),
+            })
+            .to_string(),
         ),
-        Ok(false) => McpToolResponse::error(format!("No reservation found for candidate '{candidate_id}'")),
+        Ok(false) => McpToolResponse::error(format!(
+            "No reservation found for candidate '{candidate_id}'"
+        )),
         Err(e) => McpToolResponse::error(e),
     }
 }
 
 fn handle_check_publish_idempotency(service: &DailyNewsService, args: &Value) -> McpToolResponse {
-    let key = match args["key"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+    let key = match args["key"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(k) => k,
         None => return McpToolResponse::error("Missing required parameter: 'key'"),
     };
@@ -327,19 +334,30 @@ fn handle_check_publish_idempotency(service: &DailyNewsService, args: &Value) ->
         Ok(Some(record)) => McpToolResponse::success(
             json!({ "status": "RECORDED", "exists": true, "record": record }).to_string(),
         ),
-        Ok(None) => McpToolResponse::success(
-            json!({ "status": "AVAILABLE", "exists": false }).to_string(),
-        ),
+        Ok(None) => {
+            McpToolResponse::success(json!({ "status": "AVAILABLE", "exists": false }).to_string())
+        }
         Err(e) => McpToolResponse::error(e),
     }
 }
 
-fn handle_register_publish_idempotency(service: &DailyNewsService, args: &Value) -> McpToolResponse {
-    let key = match args["key"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+fn handle_register_publish_idempotency(
+    service: &DailyNewsService,
+    args: &Value,
+) -> McpToolResponse {
+    let key = match args["key"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(k) => k,
         None => return McpToolResponse::error("Missing required parameter: 'key'"),
     };
-    let candidate_id = match args["candidate_id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+    let candidate_id = match args["candidate_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(c) => c,
         None => return McpToolResponse::error("Missing required parameter: 'candidate_id'"),
     };
@@ -368,9 +386,7 @@ fn read_snapshot_from_fs(base_dir: &Path, ref_or_hash: &str) -> Option<String> {
         return None;
     }
     let state_dir = crate::storage::resolve_state_dir(base_dir);
-    let evidence_path = state_dir
-        .join("evidence")
-        .join(format!("{clean_hash}.txt"));
+    let evidence_path = state_dir.join("evidence").join(format!("{clean_hash}.txt"));
     std::fs::read_to_string(evidence_path).ok()
 }
 
@@ -670,7 +686,11 @@ pub fn handle_jsonrpc_mcp_request(
             Some(res) => {
                 let status = if res.get("error").is_some() {
                     let code = res["error"]["code"].as_i64().unwrap_or(0);
-                    if code == -32601 { 404 } else { 400 }
+                    if code == -32601 {
+                        404
+                    } else {
+                        400
+                    }
                 } else {
                     200
                 };

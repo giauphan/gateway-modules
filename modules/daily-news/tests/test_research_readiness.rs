@@ -12,7 +12,9 @@ fn sample_visual(asset_ref: &str, kind: &str, source_url: &str) -> VisualEvidenc
         source_snapshot_ref: None,
         license_status: Some("cc-by".to_string()),
         provenance_status: Some("verified".to_string()),
-        checksum_sha256: Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string()),
+        checksum_sha256: Some(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+        ),
         license_evidence_ref: Some("https://example.com/license".to_string()),
         verified_rights: Some(true),
     }
@@ -25,7 +27,9 @@ fn sample_verification_record(org: &str) -> VerificationRecord {
         reviewer_id: "accredited_reviewer_01".to_string(),
         organization: org.to_string(),
         method: "reproducible_benchmark".to_string(),
-        audit_trail_ref: Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string()),
+        audit_trail_ref: Some(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+        ),
         secondary_source_ref: None,
     }
 }
@@ -93,9 +97,19 @@ fn test_claims_without_independent_check_yields_needs_verification() {
         verification_record: None,
     }];
 
-    let visuals = vec![sample_visual("vis_1", "chart", "https://example.com/chart.png")];
+    let visuals = vec![sample_visual(
+        "vis_1",
+        "chart",
+        "https://example.com/chart.png",
+    )];
 
-    let readiness = evaluate_readiness(Some(&source), None, &claims, &visuals, ContentOrigin::Article);
+    let readiness = evaluate_readiness(
+        Some(&source),
+        None,
+        &claims,
+        &visuals,
+        ContentOrigin::Article,
+    );
     // T11: Article makes a claim, no independent check -> NEEDS_VERIFICATION not verified / video_ready
     assert_eq!(readiness.status, ReadinessStatus::NeedsVerification);
     assert!(readiness.reasons[0].contains("Independent verification has not been run"));
@@ -179,7 +193,11 @@ fn test_all_criteria_met_yields_video_ready() {
         verification_record: Some(sample_verification_record("Benchmarking Laboratory")),
     }];
 
-    let visuals = vec![sample_visual("vis_1", "chart", "https://example.com/chart.png")];
+    let visuals = vec![sample_visual(
+        "vis_1",
+        "chart",
+        "https://example.com/chart.png",
+    )];
 
     // Under unified verification gate, without audit & asset resolvers, readiness holds at NeedsVerification
     let readiness = evaluate_readiness_with_snapshot_text(
@@ -196,7 +214,10 @@ fn test_all_criteria_met_yields_video_ready() {
     let base_audit = "Official Cryptographic Audit Trail Report from CertiK (https://certik.com/reports/2026-01 ref #: 2026-01): verified findings confirmed for 4x latency improvement across all systems.";
     let base_sha = compute_sha256(base_audit);
     daily_news::research_readiness::global_trust_store().enable_test_keys();
-    let att = daily_news::research_readiness::make_test_certik_attestation("https://certik.com/reports/2026-01", &base_sha);
+    let att = daily_news::research_readiness::make_test_certik_attestation(
+        "https://certik.com/reports/2026-01",
+        &base_sha,
+    );
     let audit_doc = format!("{base_audit}\n{att}");
     let audit_sha = compute_sha256(&audit_doc);
     let mut accredited_claims = claims;
@@ -218,9 +239,12 @@ fn test_all_criteria_met_yields_video_ready() {
     let license_doc = "Copyright 2026 Example Corp. Licensed under CC-BY for commercial use and distribution of vis_1.";
     let audit_doc_for_sec = audit_doc.clone();
     let sec_res = move |r: &str| -> Option<String> {
-        if r == "https://example.com/license" || r == compute_sha256("https://example.com/license") {
+        if r == "https://example.com/license" || r == compute_sha256("https://example.com/license")
+        {
             Some(license_doc.to_string())
-        } else if r == "https://certik.com/reports/2026-01" || r == compute_sha256("https://certik.com/reports/2026-01") {
+        } else if r == "https://certik.com/reports/2026-01"
+            || r == compute_sha256("https://certik.com/reports/2026-01")
+        {
             Some(audit_doc_for_sec.to_string())
         } else {
             None
@@ -228,10 +252,18 @@ fn test_all_criteria_met_yields_video_ready() {
     };
 
     let audit_res = move |h: &str| -> Option<String> {
-        if h == audit_sha { Some(audit_doc.to_string()) } else { None }
+        if h == audit_sha {
+            Some(audit_doc.to_string())
+        } else {
+            None
+        }
     };
     let asset_res = move |h: &str| -> Option<Vec<u8>> {
-        if h == png_sha { Some(png_bytes.to_vec()) } else { None }
+        if h == png_sha {
+            Some(png_bytes.to_vec())
+        } else {
+            None
+        }
     };
 
     let readiness_full = daily_news::research_readiness::evaluate_readiness_full(
@@ -312,9 +344,19 @@ fn test_fake_unverified_claim_cannot_self_report_video_ready() {
         verification_record: None,
     }];
 
-    let visuals = vec![sample_visual("vis_1", "chart", "https://example.com/chart.png")];
+    let visuals = vec![sample_visual(
+        "vis_1",
+        "chart",
+        "https://example.com/chart.png",
+    )];
 
-    let readiness = evaluate_readiness(Some(&source), None, &claims, &visuals, ContentOrigin::Article);
+    let readiness = evaluate_readiness(
+        Some(&source),
+        None,
+        &claims,
+        &visuals,
+        ContentOrigin::Article,
+    );
     assert_ne!(
         readiness.status,
         ReadinessStatus::VideoReady,
@@ -355,7 +397,11 @@ fn test_snapshot_sha256_mismatch_fails_verification() {
         verification_record: Some(sample_verification_record("Benchmarking Laboratory")),
     }];
 
-    let visuals = vec![sample_visual("vis_1", "chart", "https://example.com/chart.png")];
+    let visuals = vec![sample_visual(
+        "vis_1",
+        "chart",
+        "https://example.com/chart.png",
+    )];
 
     // Actual snapshot text has different SHA than declared
     let snapshot_text = "Some totally different content whose hash will not match all a's";
@@ -409,7 +455,11 @@ fn test_evidence_excerpt_missing_from_snapshot_fails() {
         verification_record: Some(sample_verification_record("Benchmarking Laboratory")),
     }];
 
-    let visuals = vec![sample_visual("vis_1", "chart", "https://example.com/chart.png")];
+    let visuals = vec![sample_visual(
+        "vis_1",
+        "chart",
+        "https://example.com/chart.png",
+    )];
 
     let readiness = evaluate_readiness_with_snapshot_text(
         Some(&source),
@@ -420,7 +470,10 @@ fn test_evidence_excerpt_missing_from_snapshot_fails() {
     );
 
     assert_eq!(readiness.status, ReadinessStatus::NeedsResearch);
-    assert!(readiness.reasons.iter().any(|r| r.contains("not found in primary")));
+    assert!(readiness
+        .reasons
+        .iter()
+        .any(|r| r.contains("not found in primary")));
 }
 
 #[test]
@@ -461,7 +514,13 @@ fn test_visual_evidence_invalid_license_or_provenance_rejected() {
         ..sample_visual("vis_1", "chart", "https://example.com/chart.png")
     }];
 
-    let r1 = evaluate_readiness(Some(&source), None, &claims, &visuals_bad_license, ContentOrigin::Article);
+    let r1 = evaluate_readiness(
+        Some(&source),
+        None,
+        &claims,
+        &visuals_bad_license,
+        ContentOrigin::Article,
+    );
     assert_eq!(r1.status, ReadinessStatus::NeedsVisualEvidence);
 
     // Dangerous javascript scheme in source_url
@@ -470,7 +529,13 @@ fn test_visual_evidence_invalid_license_or_provenance_rejected() {
         ..sample_visual("vis_1", "chart", "https://example.com/chart.png")
     }];
 
-    let r2 = evaluate_readiness(Some(&source), None, &claims, &visuals_xss_url, ContentOrigin::Article);
+    let r2 = evaluate_readiness(
+        Some(&source),
+        None,
+        &claims,
+        &visuals_xss_url,
+        ContentOrigin::Article,
+    );
     assert_eq!(r2.status, ReadinessStatus::NeedsVisualEvidence);
 }
 
@@ -516,9 +581,19 @@ fn test_single_claim_independent_not_enough_if_other_claims_unverified() {
         },
     ];
 
-    let visuals = vec![sample_visual("vis_1", "chart", "https://example.com/chart.png")];
+    let visuals = vec![sample_visual(
+        "vis_1",
+        "chart",
+        "https://example.com/chart.png",
+    )];
 
-    let readiness = evaluate_readiness(Some(&source), None, &claims, &visuals, ContentOrigin::Article);
+    let readiness = evaluate_readiness(
+        Some(&source),
+        None,
+        &claims,
+        &visuals,
+        ContentOrigin::Article,
+    );
     assert_ne!(readiness.status, ReadinessStatus::VideoReady);
     assert_eq!(readiness.status, ReadinessStatus::NeedsResearch);
 }
@@ -555,13 +630,25 @@ fn test_unverified_snapshot_text_fails_closed_cannot_yield_video_ready() {
         verification_record: Some(sample_verification_record("Benchmarking Laboratory")),
     }];
 
-    let visuals = vec![sample_visual("vis_1", "chart", "https://example.com/chart.png")];
+    let visuals = vec![sample_visual(
+        "vis_1",
+        "chart",
+        "https://example.com/chart.png",
+    )];
 
     // When snapshot_text is None (e.g. raw JSON evaluate_readiness), CANNOT be VIDEO_READY!
-    let readiness = evaluate_readiness(Some(&source), None, &claims, &visuals, ContentOrigin::Article);
+    let readiness = evaluate_readiness(
+        Some(&source),
+        None,
+        &claims,
+        &visuals,
+        ContentOrigin::Article,
+    );
     assert_ne!(readiness.status, ReadinessStatus::VideoReady);
     assert_eq!(readiness.status, ReadinessStatus::NeedsResearch);
-    assert!(readiness.missing_fields.contains(&"verified_snapshot_text".to_string()));
+    assert!(readiness
+        .missing_fields
+        .contains(&"verified_snapshot_text".to_string()));
 }
 
 #[test]
@@ -583,7 +670,11 @@ fn test_fake_reviewer_tokens_rejected_needs_verification() {
         extraction_method: Some("conservative_html".to_string()),
     };
 
-    let visuals = vec![sample_visual("vis_1", "chart", "https://example.com/chart.png")];
+    let visuals = vec![sample_visual(
+        "vis_1",
+        "chart",
+        "https://example.com/chart.png",
+    )];
 
     // Fake / generic reviewer names that lack accredited institutions
     let fake_reviewers = vec![
@@ -626,7 +717,8 @@ fn test_fake_reviewer_tokens_rejected_needs_verification() {
 
 #[test]
 fn test_verification_record_structured_evidence() {
-    let snapshot_text = "Verified cryptographic audit findings: All signature boundaries are hardened.";
+    let snapshot_text =
+        "Verified cryptographic audit findings: All signature boundaries are hardened.";
     let sha256 = compute_sha256(snapshot_text);
 
     let source = PrimarySourceEvidence {
@@ -649,7 +741,9 @@ fn test_verification_record_structured_evidence() {
         reviewer_id: "lead_auditor_42".to_string(),
         organization: "CertiK Security Laboratory".to_string(),
         method: "cryptographic_audit".to_string(),
-        audit_trail_ref: Some(compute_sha256("Certik Cryptographic Audit Report #2026-001")),
+        audit_trail_ref: Some(compute_sha256(
+            "Certik Cryptographic Audit Report #2026-001",
+        )),
         secondary_source_ref: None,
     };
 
@@ -666,7 +760,11 @@ fn test_verification_record_structured_evidence() {
         verification_record: Some(record),
     }];
 
-    let visuals = vec![sample_visual("vis_audit_diagram", "diagram", "https://example.com/diagram.png")];
+    let visuals = vec![sample_visual(
+        "vis_audit_diagram",
+        "diagram",
+        "https://example.com/diagram.png",
+    )];
 
     // Under unified verification gate, evaluate_readiness_with_snapshot_text holds at NeedsVerification without resolvers
     let readiness = evaluate_readiness_with_snapshot_text(
@@ -683,12 +781,23 @@ fn test_verification_record_structured_evidence() {
     let base_audit = "Official Cryptographic Audit Report from CertiK (https://certik.com/reports/2026-001 ref #: 2026-001): CertiK independently verified findings confirmed for hardened signature boundaries across all test cases.";
     let base_sha = compute_sha256(base_audit);
     daily_news::research_readiness::global_trust_store().enable_test_keys();
-    let att = daily_news::research_readiness::make_test_certik_attestation("https://certik.com/reports/2026-001", &base_sha);
+    let att = daily_news::research_readiness::make_test_certik_attestation(
+        "https://certik.com/reports/2026-001",
+        &base_sha,
+    );
     let audit_doc = format!("{base_audit}\n{att}");
     let audit_sha = compute_sha256(&audit_doc);
     let mut resolved_claims = claims;
-    resolved_claims[0].verification_record.as_mut().unwrap().audit_trail_ref = Some(audit_sha.clone());
-    resolved_claims[0].verification_record.as_mut().unwrap().secondary_source_ref = Some("https://certik.com/reports/2026-001".to_string());
+    resolved_claims[0]
+        .verification_record
+        .as_mut()
+        .unwrap()
+        .audit_trail_ref = Some(audit_sha.clone());
+    resolved_claims[0]
+        .verification_record
+        .as_mut()
+        .unwrap()
+        .secondary_source_ref = Some("https://certik.com/reports/2026-001".to_string());
 
     let png_bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\x0bIDATx\x9cc`\0\x02\0\0\x05\0\x01z^\xab?\0\0\0\0IEND\xaeB`\x82";
     let png_sha = daily_news::url::compute_sha256_bytes(png_bytes);
@@ -698,9 +807,12 @@ fn test_verification_record_structured_evidence() {
     let license_doc = "Copyright 2026 Example Corp. Licensed under CC-BY for commercial use and distribution of vis_audit_diagram.";
     let audit_doc_for_sec = audit_doc.clone();
     let sec_res = move |r: &str| -> Option<String> {
-        if r == "https://example.com/license" || r == compute_sha256("https://example.com/license") {
+        if r == "https://example.com/license" || r == compute_sha256("https://example.com/license")
+        {
             Some(license_doc.to_string())
-        } else if r == "https://certik.com/reports/2026-001" || r == compute_sha256("https://certik.com/reports/2026-001") {
+        } else if r == "https://certik.com/reports/2026-001"
+            || r == compute_sha256("https://certik.com/reports/2026-001")
+        {
             Some(audit_doc_for_sec.to_string())
         } else {
             None
@@ -708,10 +820,18 @@ fn test_verification_record_structured_evidence() {
     };
 
     let audit_res = move |h: &str| -> Option<String> {
-        if h == audit_sha { Some(audit_doc.to_string()) } else { None }
+        if h == audit_sha {
+            Some(audit_doc.to_string())
+        } else {
+            None
+        }
     };
     let asset_res = move |h: &str| -> Option<Vec<u8>> {
-        if h == png_sha { Some(png_bytes.to_vec()) } else { None }
+        if h == png_sha {
+            Some(png_bytes.to_vec())
+        } else {
+            None
+        }
     };
 
     let readiness_full = daily_news::research_readiness::evaluate_readiness_full(

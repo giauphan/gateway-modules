@@ -171,8 +171,8 @@ fn test_repository_agents_and_gemini_md_rules_completeness() {
     for doc_name in ["AGENTS.md", "GEMINI.md"] {
         let path = root.join(doc_name);
         assert!(path.exists(), "{} must exist at {:?}", doc_name, path);
-        let content = fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("Failed to read {doc_name}: {e}"));
+        let content =
+            fs::read_to_string(&path).unwrap_or_else(|e| panic!("Failed to read {doc_name}: {e}"));
         assert_agent_rules_document(doc_name, &content);
     }
 }

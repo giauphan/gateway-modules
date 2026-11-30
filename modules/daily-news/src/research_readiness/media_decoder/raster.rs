@@ -74,7 +74,9 @@ fn parse_png_chunks(bytes: &[u8]) -> Option<(PngHeader, Vec<u8>)> {
     let mut compressed_idat = Vec::new();
 
     while pos + 8 <= bytes.len() {
-        let chunk_len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+        let chunk_len =
+            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize;
         let chunk_type = &bytes[pos + 4..pos + 8];
         let data_start = pos + 8;
         let data_end = data_start + chunk_len;
@@ -89,8 +91,18 @@ fn parse_png_chunks(bytes: &[u8]) -> Option<(PngHeader, Vec<u8>)> {
                 if chunk_len < 13 || header.is_some() {
                     return None;
                 }
-                let width = u32::from_be_bytes([bytes[data_start], bytes[data_start + 1], bytes[data_start + 2], bytes[data_start + 3]]);
-                let height = u32::from_be_bytes([bytes[data_start + 4], bytes[data_start + 5], bytes[data_start + 6], bytes[data_start + 7]]);
+                let width = u32::from_be_bytes([
+                    bytes[data_start],
+                    bytes[data_start + 1],
+                    bytes[data_start + 2],
+                    bytes[data_start + 3],
+                ]);
+                let height = u32::from_be_bytes([
+                    bytes[data_start + 4],
+                    bytes[data_start + 5],
+                    bytes[data_start + 6],
+                    bytes[data_start + 7],
+                ]);
                 if width == 0 || height == 0 || width > 10000 || height > 10000 {
                     return None;
                 }
@@ -187,8 +199,16 @@ fn validate_adam7_scanlines(
     ];
     let mut offset = 0;
     for (x0, y0, dx, dy) in PASSES {
-        let pw = if width > x0 { (width - x0).div_ceil(dx) } else { 0 };
-        let ph = if height > y0 { (height - y0).div_ceil(dy) } else { 0 };
+        let pw = if width > x0 {
+            (width - x0).div_ceil(dx)
+        } else {
+            0
+        };
+        let ph = if height > y0 {
+            (height - y0).div_ceil(dy)
+        } else {
+            0
+        };
         if pw == 0 || ph == 0 {
             continue;
         }
@@ -302,7 +322,8 @@ pub fn decode_jpeg_stream(bytes: &[u8]) -> bool {
             }
         } else if marker == 0xDA {
             saw_sos = true;
-            let Some((scanned_entropy, scanned_eoi)) = scan_jpeg_sos_entropy(bytes, pos + seg_len) else {
+            let Some((scanned_entropy, scanned_eoi)) = scan_jpeg_sos_entropy(bytes, pos + seg_len)
+            else {
                 return false;
             };
             entropy_bytes = scanned_entropy;
@@ -510,10 +531,11 @@ pub fn decode_raster_image(bytes: &[u8]) -> bool {
     limits.max_image_width = Some(10_000);
     limits.max_image_height = Some(10_000);
     limits.max_alloc = Some(64 * 1024 * 1024);
-    let mut reader = match image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() {
-        Ok(r) => r,
-        Err(_) => return false,
-    };
+    let mut reader =
+        match image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() {
+            Ok(r) => r,
+            Err(_) => return false,
+        };
     reader.limits(limits);
     match reader.decode() {
         Ok(img) => img.width() > 0 && img.height() > 0,

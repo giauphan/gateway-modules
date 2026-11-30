@@ -36,37 +36,42 @@ modules/proxy-guard/
 ├── proxy-guard         # Native prebuilt release binary
 ├── config.example.json # Gateway configuration template (SheerID + Muse.ai split-routing preset)
 ├── src/
-│   ├── domain/         # Pure business rules, entities, and value objects
-│   │   ├── rules.rs    # Domain split-routing rules (Reject / Direct / Pool), metrics & per-pool stats
+│   ├── domain/         # Pure business rules, entities, metrics, and value objects
+│   │   ├── metrics.rs  # Domain metrics aggregation, per-pool stats & telemetry
+│   │   ├── rules.rs    # Domain split-routing rules (Reject / Direct / Pool)
 │   │   ├── proxy.rs    # Upstream proxy entities, pool tagging, 407 quarantine TTL, and sticky session templates
+│   │   ├── proxy_parser.rs # Canonical proxy URI/host:port parser & validation
+│   │   ├── proxy_types.rs  # Newtype proxy identifiers & typed strategies
 │   │   └── mod.rs      # Domain re-exports
 │   ├── ports.rs        # Inbound and Outbound port traits
 │   ├── service/        # Application orchestrator service & management submodules
 │   ├── rules_engine/   # Domain rules matcher & catalog (exact > suffix > catalog > default_route)
 │   │   ├── catalog/    # Static catalogs: analytics, advertising, media_fonts, browser_noise
 │   │   └── mod.rs      # Engine dispatcher & deterministic precedence
-│   ├── http_cache.rs   # Opt-in bounded LRU HTTP response cache (GET/HEAD, ETag, no MITM)
+│   ├── http_cache/     # Opt-in bounded LRU HTTP response cache & RFC 9110 header helpers
 │   ├── request_optimizer/ # Hop-by-hop & tracking query rewriter
 │   │   ├── constants.rs# Static query and header stripped lists
 │   │   └── mod.rs      # Header rewriting & RFC 9110 compression negotiator
-│   ├── proxy_pool.rs   # Named multi-proxy pool manager (TTL sticky sessions, 407 quarantine & failover)
+│   ├── proxy_pool/     # Named multi-proxy pool manager (TTL sticky sessions, 407 quarantine & failover)
 │   ├── proxy_server/   # Multithreaded HTTP/CONNECT interceptor with zero-MITM tunneling & SSRF protection
 │   │   ├── http.rs     # Plain HTTP request interception, safe cache & byte metering
+│   │   ├── http_stream.rs # HTTP response streaming, hop-by-hop framing & upstream pool retry
 │   │   ├── tunnel.rs   # Early CONNECT blocking, transparent TCP splicing & per-pool TX/RX metering
-│   │   ├── utils.rs    # SSRF verification, Proxy-Authorization session parser & SOCKS5 handshake
+│   │   ├── utils.rs    # SSRF verification, 60s TTL DNS cache, Proxy-Authorization & SOCKS5 handshake
 │   │   └── mod.rs      # Server loop & atomic RAII connection guard
 │   ├── mock_factory.rs # Synthetic mock generation (prevents client JS crashes)
 │   ├── script_generator.rs # Persistent-context Playwright (no page.route() by default), Puppeteer, mitmproxy
-│   ├── storage.rs      # File & In-Memory storage with private 0o600 permissions
+│   ├── storage/        # File & In-Memory storage (0o600 permissions, non-blocking health persistence & config sync)
 │   ├── ui/             # Embedded interactive dashboard (0 external CDN bytes)
 │   │   ├── mod.rs      # Sticky top action bar, KPI cards, proxy pool, split-routing & logs UI
 │   │   ├── charts.rs   # Inline SVG charts (disposition donut, bandwidth bars, per-pool & 407 health)
+│   │   ├── tables.rs   # Dashboard table renderers (proxies, rules, logs, pools)
 │   │   ├── styles.rs   # Embedded dark-theme CSS
 │   │   └── scripts.rs  # Client-side action menu, rule editor, auto-refresh & toast notifications
-│   ├── handlers/       # Interface adapters (routes & dispatcher)
+│   ├── handlers/       # Interface adapters (HTTP routes, MCP schema generation & dispatcher)
 │   ├── rpc.rs          # stdio-stream framing helpers
 │   └── mcp/            # Model Context Protocol tools adapter
-└── tests/              # Automated integration & unit test suite (109 tests)
+└── tests/              # Automated integration & unit test suite (117 tests)
 ```
 
 > [!NOTE]
@@ -147,4 +152,4 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
 ```
 
-All 109 automated tests pass with zero warnings, zero `unsafe`, and zero host dependencies.
+All 117 automated tests pass with zero warnings, zero `unsafe`, and zero host dependencies.

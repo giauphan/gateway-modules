@@ -66,7 +66,11 @@ fn test_candidate_persistent_upsert_and_restart_recovery() {
     {
         let restarted_storage = FileStorageAdapter::new(&tmp);
         let recovered = restarted_storage.get_cached_candidates();
-        assert_eq!(recovered.len(), 10, "All 10 candidates must survive restart");
+        assert_eq!(
+            recovered.len(),
+            10,
+            "All 10 candidates must survive restart"
+        );
         let cand_3 = restarted_storage
             .get_candidate("cand_3")
             .expect("cand_3 must survive");
@@ -74,7 +78,10 @@ fn test_candidate_persistent_upsert_and_restart_recovery() {
             cand_3.body.as_deref(),
             Some("Enriched technical content for candidate 3")
         );
-        assert_eq!(cand_3.research.hook_origin.as_deref(), Some("verified_hook"));
+        assert_eq!(
+            cand_3.research.hook_origin.as_deref(),
+            Some("verified_hook")
+        );
     }
 
     let _ = fs::remove_dir_all(tmp);

@@ -5,8 +5,8 @@
 //! each redirect, computes SHA-256 signatures of actual saved bytes, and
 //! stores content-addressed snapshots in `.state/evidence/`.
 
-use crate::domain::{current_utc_timestamp, PrimarySourceEvidence};
 pub use crate::domain::{clean_html_entities, extract_main_text};
+use crate::domain::{current_utc_timestamp, PrimarySourceEvidence};
 use crate::ports::SourceCapturePort;
 use crate::url::{is_restricted_ipv4, is_restricted_ipv6};
 use sha2::{Digest, Sha256};
@@ -284,8 +284,6 @@ pub fn extract_html_published_at(html: &str) -> Option<String> {
         .or_else(|| extract_jsonld_published_at(html))
 }
 
-
-
 #[derive(Debug, Clone)]
 struct SsrfSafeResolver {
     allow_loopback: bool,
@@ -527,7 +525,11 @@ impl SourceCapturePort for HttpSourceCaptureAdapter {
         if let Ok(content) = fs::read_to_string(path) {
             return Some(content);
         }
-        let audit_path = self.evidence_dir.parent()?.join("audit").join(format!("{hash}.txt"));
+        let audit_path = self
+            .evidence_dir
+            .parent()?
+            .join("audit")
+            .join(format!("{hash}.txt"));
         fs::read_to_string(audit_path).ok()
     }
 

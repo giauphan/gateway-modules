@@ -106,7 +106,12 @@ pub fn handle_consume(service: &DailyNewsService, body: &Value) -> Value {
         .as_array()
         .map(|arr| {
             arr.iter()
-                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                .filter_map(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
                 .collect()
         })
         .or_else(|| {
@@ -248,9 +253,7 @@ pub fn handle_evidence(base_dir: &Path, body: &Value) -> Value {
     let sha256 = sha256_raw.to_ascii_lowercase();
 
     let state_dir = crate::storage::resolve_state_dir(base_dir);
-    let evidence_path = state_dir
-        .join("evidence")
-        .join(format!("{sha256}.txt"));
+    let evidence_path = state_dir.join("evidence").join(format!("{sha256}.txt"));
     if !evidence_path.exists() {
         return make_json_resp(
             404,

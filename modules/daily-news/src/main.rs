@@ -27,7 +27,10 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Daily News & Content Discovery Service v{}", env!("CARGO_PKG_VERSION"));
+        println!(
+            "Daily News & Content Discovery Service v{}",
+            env!("CARGO_PKG_VERSION")
+        );
         println!("Usage: daily-news [options]");
         println!("Options:");
         println!("  -V, --version    Print version information");

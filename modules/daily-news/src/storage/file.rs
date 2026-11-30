@@ -210,17 +210,19 @@ impl FileStorageAdapter {
         };
 
         let reservations_path = state_dir.join("reservations.json");
-        let initial_reservations: HashMap<String, HandoffReservation> = if reservations_path.is_file() {
-            fs::read_to_string(&reservations_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
+        let initial_reservations: HashMap<String, HandoffReservation> =
+            if reservations_path.is_file() {
+                fs::read_to_string(&reservations_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
 
         let idempotency_path = state_dir.join("idempotency.json");
-        let initial_idempotency: HashMap<String, IdempotencyRecord> = if idempotency_path.is_file() {
+        let initial_idempotency: HashMap<String, IdempotencyRecord> = if idempotency_path.is_file()
+        {
             fs::read_to_string(&idempotency_path)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
@@ -273,7 +275,11 @@ impl FileStorageAdapter {
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default()
         } else {
-            self.inner.reservations.read().map(|g| g.clone()).unwrap_or_default()
+            self.inner
+                .reservations
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default()
         }
     }
 
@@ -294,7 +300,10 @@ impl FileStorageAdapter {
         Ok(guard.clone())
     }
 
-    fn write_idempotency_file(&self, records: &HashMap<String, IdempotencyRecord>) -> Result<(), String> {
+    fn write_idempotency_file(
+        &self,
+        records: &HashMap<String, IdempotencyRecord>,
+    ) -> Result<(), String> {
         let idemp_path = self.state_dir.join("idempotency.json");
         let unique_id = uuid::Uuid::new_v4();
         let tmp_path = self.state_dir.join(format!("idempotency.{unique_id}.tmp"));
@@ -485,15 +494,29 @@ impl StoragePort for FileStorageAdapter {
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default()
             } else {
-                self.inner.consumed.read().map(|g| g.clone()).unwrap_or_default()
+                self.inner
+                    .consumed
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default()
             };
 
             let mut reservations = self.load_reservations_map();
             let now = super::reservation::current_epoch_seconds();
             let is_consumed = consumed_set.contains(candidate_id);
 
-            super::reservation::check_reservation_claimable(reservations.get(candidate_id), candidate_id, is_consumed, now)?;
-            let (token, reservation) = super::reservation::create_handoff_reservation(candidate_id, worker_id, lease_seconds, now);
+            super::reservation::check_reservation_claimable(
+                reservations.get(candidate_id),
+                candidate_id,
+                is_consumed,
+                now,
+            )?;
+            let (token, reservation) = super::reservation::create_handoff_reservation(
+                candidate_id,
+                worker_id,
+                lease_seconds,
+                now,
+            );
             reservations.insert(candidate_id.to_string(), reservation);
 
             write_reservations_file(&self.state_dir, &reservations)?;
@@ -677,7 +700,10 @@ impl StoragePort for FileStorageAdapter {
 
             fs::rename(&tmp_path, &self.config_path).map_err(|e| {
                 let _ = fs::remove_file(&tmp_path);
-                format!("Failed to finalize config state to {:?}: {e}", self.config_path)
+                format!(
+                    "Failed to finalize config state to {:?}: {e}",
+                    self.config_path
+                )
             })?;
 
             self.inner.save_config(config)?;
@@ -759,7 +785,12 @@ impl StoragePort for FileStorageAdapter {
         cached
     }
 
-    fn register_idempotency_key(&self, key: &str, candidate_id: &str, action: &str) -> Result<bool, String> {
+    fn register_idempotency_key(
+        &self,
+        key: &str,
+        candidate_id: &str,
+        action: &str,
+    ) -> Result<bool, String> {
         self.with_lock(|| {
             let mut records = self.load_idempotency_map()?;
             if records.contains_key(key) {

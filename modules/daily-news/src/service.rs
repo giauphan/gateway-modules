@@ -4,9 +4,7 @@
 //! Ingests real-time live news feeds, enforces cross-source deduplication,
 //! applies 6-axis ranking, and manages persistent consumption tracking.
 
-use crate::discovery::{
-    build_fail_closed_result, validate_date_bounds,
-};
+use crate::discovery::{build_fail_closed_result, validate_date_bounds};
 use crate::domain::{
     DiscoveryResult, DiscussionThread, ModuleConfig, NormalizedCandidate, RawNewsItem,
 };
@@ -187,9 +185,12 @@ impl DailyNewsService {
         if candidates.is_empty() {
             return Ok(None);
         }
-        self.storage
-            .save_candidates(&candidates)
-            .map_err(|e| ("PERSISTENCE_ERROR".to_string(), format!("Failed to persist candidates: {e}")))?;
+        self.storage.save_candidates(&candidates).map_err(|e| {
+            (
+                "PERSISTENCE_ERROR".to_string(),
+                format!("Failed to persist candidates: {e}"),
+            )
+        })?;
         let count = candidates.len();
         Ok(Some(DiscoveryResult {
             tier: tier.to_string(),
@@ -257,10 +258,7 @@ impl DailyNewsService {
     ) -> Option<DiscoveryResult> {
         let cfg = self.storage.load_config();
         let policy = crate::discovery::CandidateEligibilityPolicy::from_config(
-            &cfg,
-            from_epoch,
-            to_epoch,
-            topics,
+            &cfg, from_epoch, to_epoch, topics,
         );
 
         let cached = self.storage.get_cached_candidates();
@@ -340,7 +338,8 @@ impl DailyNewsService {
 
     pub fn try_get_candidates(&self, limit: usize) -> Result<Vec<NormalizedCandidate>, String> {
         let cfg = self.storage.load_config();
-        let policy = crate::discovery::CandidateEligibilityPolicy::from_config(&cfg, None, None, None);
+        let policy =
+            crate::discovery::CandidateEligibilityPolicy::from_config(&cfg, None, None, None);
         let mut all_candidates = self.storage.get_cached_candidates();
         let raw = self.get_feed(limit.max(25));
         let mut updated = false;
@@ -365,7 +364,10 @@ impl DailyNewsService {
             let is_consumed = match self.storage.try_is_consumed(&c.candidate_id) {
                 Ok(val) => val,
                 Err(e) => {
-                    eprintln!("[daily-news] Storage error checking consumed status for '{}': {e}", c.candidate_id);
+                    eprintln!(
+                        "[daily-news] Storage error checking consumed status for '{}': {e}",
+                        c.candidate_id
+                    );
                     true
                 }
             };
@@ -383,11 +385,16 @@ impl DailyNewsService {
                 Ok(false) => true,
                 Ok(true) => false,
                 Err(e) => {
-                    eprintln!("[daily-news] Storage error checking consumed status for '{}': {e}", c.candidate_id);
+                    eprintln!(
+                        "[daily-news] Storage error checking consumed status for '{}': {e}",
+                        c.candidate_id
+                    );
                     false
                 }
             })
-            .filter(|c| policy.is_candidate_eligible(c, &mut seen_content_hashes, &mut seen_title_hashes))
+            .filter(|c| {
+                policy.is_candidate_eligible(c, &mut seen_content_hashes, &mut seen_title_hashes)
+            })
             .cloned()
             .collect();
 

@@ -86,7 +86,9 @@ fn test_mcp_jsonrpc_protocol_conformance() {
     let list_body: Value = serde_json::from_str(list_resp["body"].as_str().unwrap()).unwrap();
     assert_eq!(list_body["jsonrpc"], "2.0");
     assert_eq!(list_body["id"], 2);
-    let tools = list_body["result"]["tools"].as_array().expect("tools array");
+    let tools = list_body["result"]["tools"]
+        .as_array()
+        .expect("tools array");
     assert!(tools.len() >= 9);
 
     // 3. tools/call dispatches correctly with params.name and params.arguments
@@ -126,7 +128,10 @@ fn test_mcp_jsonrpc_protocol_conformance() {
     assert_eq!(err_body["jsonrpc"], "2.0");
     assert_eq!(err_body["id"], 4);
     assert_eq!(err_body["result"]["isError"], true);
-    assert!(err_body["result"]["content"][0]["text"].as_str().unwrap().contains("not found"));
+    assert!(err_body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("not found"));
 
     // 5. tools/call missing name returns JSON-RPC error -32602 (Invalid Params)
     let missing_name = json!({
@@ -230,7 +235,11 @@ fn test_fake_audit_hash_and_unverified_record_fails_closed() {
         }),
     };
 
-    let visuals = vec![sample_visual("vis_1", "chart", "https://example.com/chart.png")];
+    let visuals = vec![sample_visual(
+        "vis_1",
+        "chart",
+        "https://example.com/chart.png",
+    )];
 
     // Case 1: Audit resolver cannot find fake_audit_sha -> FAILS CLOSED with NeedsVerification!
     let empty_audit_resolver = |_h: &str| -> Option<String> { None };
@@ -252,7 +261,11 @@ fn test_fake_audit_hash_and_unverified_record_fails_closed() {
     let real_audit_sha = compute_sha256(audit_artifact_text);
 
     let mut verified_claim = claim;
-    verified_claim.verification_record.as_mut().unwrap().audit_trail_ref = Some(real_audit_sha.clone());
+    verified_claim
+        .verification_record
+        .as_mut()
+        .unwrap()
+        .audit_trail_ref = Some(real_audit_sha.clone());
 
     let real_audit_resolver = move |h: &str| -> Option<String> {
         if h == real_audit_sha {
@@ -273,16 +286,24 @@ fn test_fake_audit_hash_and_unverified_record_fails_closed() {
         Some(&real_audit_resolver),
         None,
     );
-    assert_eq!(readiness_no_asset.status, ReadinessStatus::NeedsVisualEvidence);
+    assert_eq!(
+        readiness_no_asset.status,
+        ReadinessStatus::NeedsVisualEvidence
+    );
     assert_ne!(readiness_no_asset.status, ReadinessStatus::VideoReady);
 
     // When valid asset resolver is supplied alongside audit resolver:
-    let asset_bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10\0\0\0\x10\x08\x06\0\0\0\x1f\xf3\xffa";
+    let asset_bytes =
+        b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10\0\0\0\x10\x08\x06\0\0\0\x1f\xf3\xffa";
     let asset_sha = daily_news::url::compute_sha256_bytes(asset_bytes);
     let mut visuals_resolved = visuals.clone();
     visuals_resolved[0].checksum_sha256 = Some(asset_sha.clone());
     let valid_asset_res = move |h: &str| -> Option<Vec<u8>> {
-        if h == asset_sha { Some(asset_bytes.to_vec()) } else { None }
+        if h == asset_sha {
+            Some(asset_bytes.to_vec())
+        } else {
+            None
+        }
     };
 
     let readiness_real = evaluate_readiness_full(
@@ -305,7 +326,8 @@ fn test_fake_audit_hash_and_unverified_record_fails_closed() {
 
 #[test]
 fn test_semantic_claim_grounding_rejects_unsupported_percentage_claim() {
-    let snapshot_text = "Our engineering team deployed a multi-tier caching layer across the infrastructure.";
+    let snapshot_text =
+        "Our engineering team deployed a multi-tier caching layer across the infrastructure.";
     let sha = compute_sha256(snapshot_text);
 
     let source = PrimarySourceEvidence {
@@ -336,7 +358,11 @@ fn test_semantic_claim_grounding_rejects_unsupported_percentage_claim() {
         verification_record: None,
     };
 
-    let visuals = vec![sample_visual("vis_1", "chart", "https://example.com/chart.png")];
+    let visuals = vec![sample_visual(
+        "vis_1",
+        "chart",
+        "https://example.com/chart.png",
+    )];
 
     // Must fail closed with NeedsResearch because 90% is unsubstantiated!
     let readiness = evaluate_readiness_with_snapshot_store(
@@ -357,21 +383,21 @@ fn test_semantic_claim_entailment_evaluator() {
     // 1. Metric assertion absent in excerpt yields ExcerptFound (not ClaimEntailed)
     let status_missing_num = verify_claim_semantic_entailment(
         "Latency dropped by 90%",
-        "We deployed an updated redis cache cluster."
+        "We deployed an updated redis cache cluster.",
     );
     assert_eq!(status_missing_num, ClaimGroundingStatus::ExcerptFound);
 
     // 2. Metric assertion present in excerpt yields ClaimEntailed
     let status_valid = verify_claim_semantic_entailment(
         "Latency dropped by 90%",
-        "We measured p99 latency across all edge nodes and observed a 90% reduction."
+        "We measured p99 latency across all edge nodes and observed a 90% reduction.",
     );
     assert_eq!(status_valid, ClaimGroundingStatus::ClaimEntailed);
 
     // 3. Contradicted statement yields Contradicted
     let status_contradicted = verify_claim_semantic_entailment(
         "Observed empirical benchmark outcome",
-        "The proposed design has not been benchmarked."
+        "The proposed design has not been benchmarked.",
     );
     assert_eq!(status_contradicted, ClaimGroundingStatus::Contradicted);
 }
@@ -402,7 +428,10 @@ fn test_visual_provenance_rejects_nonexistent_or_checksum_mismatch() {
     daily_news::research_readiness::global_trust_store().enable_test_keys();
     let base_audit = "Official Cryptographic Audit Trail Report from CertiK (https://certik.com/reports/2026-CERT-01 ref #: 2026-CERT-01): audit findings independently confirmed for compiler performance benchmarking.";
     let base_sha = compute_sha256(base_audit);
-    let att = daily_news::research_readiness::make_test_certik_attestation("https://certik.com/reports/2026-CERT-01", &base_sha);
+    let att = daily_news::research_readiness::make_test_certik_attestation(
+        "https://certik.com/reports/2026-CERT-01",
+        &base_sha,
+    );
     let audit_text = format!("{base_audit}\n{att}");
     let audit_sha = compute_sha256(&audit_text);
     let claim = ClaimEvidence {
@@ -437,9 +466,13 @@ fn test_visual_provenance_rejects_nonexistent_or_checksum_mismatch() {
 
     let license_text = "Copyright 2026 Example Corp. Licensed under CC-BY for commercial use and distribution of chart_01.";
     let secondary_resolver = move |ref_str: &str| -> Option<String> {
-        if ref_str == "https://example.com/terms" || ref_str == compute_sha256("https://example.com/terms") {
+        if ref_str == "https://example.com/terms"
+            || ref_str == compute_sha256("https://example.com/terms")
+        {
             Some(license_text.to_string())
-        } else if ref_str == "https://certik.com/reports/2026-CERT-01" || ref_str == compute_sha256("https://certik.com/reports/2026-CERT-01") {
+        } else if ref_str == "https://certik.com/reports/2026-CERT-01"
+            || ref_str == compute_sha256("https://certik.com/reports/2026-CERT-01")
+        {
             Some(audit_text.to_string())
         } else {
             None
@@ -477,7 +510,8 @@ fn test_visual_provenance_rejects_nonexistent_or_checksum_mismatch() {
     assert_eq!(r_missing_asset.status, ReadinessStatus::NeedsVisualEvidence);
 
     // Case 2: Asset resolver returns corrupted bytes (checksum mismatch) -> Fails closed!
-    let corrupted_asset_resolver = |_sha: &str| -> Option<Vec<u8>> { Some(b"CORRUPTED BYTES".to_vec()) };
+    let corrupted_asset_resolver =
+        |_sha: &str| -> Option<Vec<u8>> { Some(b"CORRUPTED BYTES".to_vec()) };
     let r_corrupted_asset = evaluate_readiness_full(
         Some(&source),
         Some(text),
@@ -488,7 +522,10 @@ fn test_visual_provenance_rejects_nonexistent_or_checksum_mismatch() {
         Some(&audit_resolver),
         Some(&corrupted_asset_resolver),
     );
-    assert_eq!(r_corrupted_asset.status, ReadinessStatus::NeedsVisualEvidence);
+    assert_eq!(
+        r_corrupted_asset.status,
+        ReadinessStatus::NeedsVisualEvidence
+    );
 
     // Case 3: Asset bytes match checksum -> VIDEO_READY!
     let expected_img_sha = real_image_sha.clone();
@@ -512,7 +549,8 @@ fn test_visual_provenance_rejects_nonexistent_or_checksum_mismatch() {
     assert_eq!(r_verified_asset.status, ReadinessStatus::VideoReady);
 
     // Case 4: verify_visual_asset_record produces VerifiedAssetRecord
-    let record_res = verify_visual_asset_record(&visual, Some(real_image_bytes), Some(license_text));
+    let record_res =
+        verify_visual_asset_record(&visual, Some(real_image_bytes), Some(license_text));
     assert!(record_res.is_ok());
     let verified_record = record_res.unwrap();
     assert_eq!(verified_record.checksum_sha256, real_image_sha);

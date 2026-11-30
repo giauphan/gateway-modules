@@ -13,9 +13,7 @@ use daily_news::domain::{
 };
 use daily_news::handlers::handle_request;
 use daily_news::ports::StoragePort;
-use daily_news::research_readiness::{
-    evaluate_readiness_full, is_valid_visual_asset_format,
-};
+use daily_news::research_readiness::{evaluate_readiness_full, is_valid_visual_asset_format};
 use daily_news::url::{compute_content_hash, compute_sha256, compute_sha256_bytes};
 use serde_json::json;
 
@@ -207,9 +205,7 @@ fn test_issue3_consumed_candidate_must_not_reappear_in_candidates_or_cache() {
     let cid = cand.candidate_id.clone();
 
     // Save into storage
-    storage
-        .save_candidates(&[cand])
-        .expect("save");
+    storage.save_candidates(&[cand]).expect("save");
 
     // 2. Candidate is returned initially
     let list1 = service.get_candidates(10);
@@ -219,7 +215,9 @@ fn test_issue3_consumed_candidate_must_not_reappear_in_candidates_or_cache() {
     );
 
     // 3. Mark candidate as consumed
-    service.consume(std::slice::from_ref(&cid)).expect("consume");
+    service
+        .consume(std::slice::from_ref(&cid))
+        .expect("consume");
     assert!(storage.is_consumed(&cid));
 
     // 4. In get_candidates, consumed candidate MUST NOT appear
@@ -302,7 +300,10 @@ fn test_issue5_config_updates_default_sources_and_max_age_days() {
     assert_eq!(resp["status"], 200);
 
     let cfg = service.get_config();
-    assert_eq!(cfg.default_sources, vec!["hn".to_string(), "reddit".to_string()]);
+    assert_eq!(
+        cfg.default_sources,
+        vec!["hn".to_string(), "reddit".to_string()]
+    );
     assert_eq!(cfg.max_age_days, 14);
     assert!(cfg.redis_enabled);
 }

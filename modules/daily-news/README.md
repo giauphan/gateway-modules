@@ -55,24 +55,26 @@ modules/daily-news/
 │   ├── VIDEO_PIPELINE_INTEGRATION.md # OpenMontage 6-beat storyboard contract
 │   └── ARCHITECTURE.md               # Clean architecture & storage design
 └── src/
-    ├── domain.rs       # Domain Entities, StoryboardEvidence VO, ModuleConfig
+    ├── domain.rs       # Domain Entities, StoryboardEvidence VO, ModuleConfig (+ domain/candidate_merge, html_text)
     ├── url.rs          # URL canonicalizer, tracking stripper, SHA-256 hasher, SSRF protection
     ├── date.rs         # Date parser, midnight boundaries, epoch calculation
     ├── ports.rs        # Outbound Port Traits (FeedFetcherPort, DiscussionFetcherPort, StoragePort)
     ├── discovery.rs    # Cascading discovery bounds validation, topic matching, fail-closed construction
     ├── scoring.rs      # Domain Service: Deterministic 6-axis scoring & ranker
-    ├── service.rs      # Application Layer: Discovery, Consume, and Config use cases
-    ├── storage.rs      # Storage Adapters: InMemoryStorageAdapter & FileStorageAdapter
-    ├── fetcher.rs      # Network Adapter: Multi-source feed orchestrator
-    ├── hn.rs           # Network Adapter: Live Hacker News Firebase API client & comment enrichment
+    ├── service.rs      # Application Layer: Discovery, Consume, Config & Handoff/Integrity use cases (service/)
+    ├── storage/        # Storage Adapters: File, In-Memory, SQLite, Reservation, Lock & Merge
+    ├── fetcher.rs      # Network Adapter: Scoped parallel multi-source feed & NewsNow orchestrator
+    ├── hn.rs           # Network Adapter: Parallel Live Hacker News Firebase API client & comment enrichment
     ├── reddit.rs       # Network Adapter: Reddit OAuth & Public JSON feed provider
     ├── arctic.rs       # Network Adapter: Zero-key Arctic Shift Reddit archive & search fallback
     ├── discussion.rs   # Network Adapter: Discussion thread & comment tree inspector
     ├── redis.rs        # Network Adapter: Native RESP Redis stream & list client
     ├── ui.rs           # Presenter Adapter: Responsive HTML dashboard presenter
+    ├── handlers/       # Interface Adapters: HTTP admin, candidates, handoff & router
+    ├── mcp.rs          # Model Context Protocol adapter & mcp_schema.rs tool schemas
     ├── lib.rs          # Library facade and module re-exports
     ├── rpc.rs          # Interface Adapter: JSON-RPC stdio protocol framing & request parsing
-    ├── research_readiness.rs # Domain Service: Truthful readiness evaluation, claim citation checking
+    ├── research_readiness/ # Domain Service: Truthful readiness evaluation, claim/media/provenance verification
     ├── source_capture.rs # Network Adapter: SSRF-guarded primary source capture & SHA-256 snapshot storage
     ├── content_quality.rs # Domain Service: Anti-bot challenge detection and substantive article quality gates
     ├── enrichment.rs   # Application Layer: Stateful candidate enrichment workflow & pipeline state transitions
@@ -109,7 +111,7 @@ cp target/aarch64-unknown-linux-musl/release/daily-news ./daily-news && chmod +x
 ```bash
 cargo test
 ```
-Executes all 32 unit and integration tests across discovery tiers, normalizers, URL canonicalizers, Redis parsers, and storage lifecycle.
+Executes all 264 offline unit and integration tests (plus 2 ignored live-network tests) across discovery tiers, normalizers, URL canonicalizers, enrichment/readiness verification, Redis parsers, and storage lifecycle.
 
 ---
 

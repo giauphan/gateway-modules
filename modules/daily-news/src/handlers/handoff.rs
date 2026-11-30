@@ -191,8 +191,14 @@ pub fn handle_commit_handoff(service: &DailyNewsService, body: &Value, req: &Val
     let idempotency_key = body["idempotency_key"]
         .as_str()
         .or_else(|| body["idempotencyKey"].as_str())
-        .or_else(|| req.get("headers").and_then(|h| h["idempotency-key"].as_str()))
-        .or_else(|| req.get("headers").and_then(|h| h["x-idempotency-key"].as_str()))
+        .or_else(|| {
+            req.get("headers")
+                .and_then(|h| h["idempotency-key"].as_str())
+        })
+        .or_else(|| {
+            req.get("headers")
+                .and_then(|h| h["x-idempotency-key"].as_str())
+        })
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
@@ -226,7 +232,10 @@ pub fn handle_publish_idempotency(service: &DailyNewsService, method: &str, body
     if method == "GET" {
         let key = body["key"].as_str().unwrap_or("").trim();
         if key.is_empty() {
-            return make_json_resp(400, json!({ "error": "Missing required query parameter: 'key'" }));
+            return make_json_resp(
+                400,
+                json!({ "error": "Missing required query parameter: 'key'" }),
+            );
         }
         return match service.check_publish_idempotency(key) {
             Ok(Some(record)) => make_json_resp(

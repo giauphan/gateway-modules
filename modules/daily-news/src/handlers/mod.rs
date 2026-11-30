@@ -73,7 +73,12 @@ fn dispatch_mcp(
             if let Err(err) = enforce_method(method, &["POST"]) {
                 return Some(err);
             }
-            Some(handle_mcp_tool_request(service, base_dir, body, header_tool))
+            Some(handle_mcp_tool_request(
+                service,
+                base_dir,
+                body,
+                header_tool,
+            ))
         }
         "/mcp/sse" | "/sse" | "/api/v1/mcp/sse" => {
             if method.eq_ignore_ascii_case("GET") {
@@ -88,7 +93,12 @@ fn dispatch_mcp(
                     "body": format!("event: endpoint\ndata: {mount}/mcp\n\n")
                 }))
             } else if method.eq_ignore_ascii_case("POST") {
-                Some(handle_mcp_tool_request(service, base_dir, body, header_tool))
+                Some(handle_mcp_tool_request(
+                    service,
+                    base_dir,
+                    body,
+                    header_tool,
+                ))
             } else {
                 Some(method_not_allowed(&["GET", "POST"]))
             }
@@ -98,9 +108,17 @@ fn dispatch_mcp(
                 return Some(err);
             }
             if body.get("jsonrpc").is_some() {
-                Some(handle_mcp_tool_request(service, base_dir, body, header_tool))
+                Some(handle_mcp_tool_request(
+                    service,
+                    base_dir,
+                    body,
+                    header_tool,
+                ))
             } else {
-                Some(make_json_resp(200, json!({ "tools": get_mcp_tools_list() })))
+                Some(make_json_resp(
+                    200,
+                    json!({ "tools": get_mcp_tools_list() }),
+                ))
             }
         }
         _ => None,
@@ -241,7 +259,11 @@ fn dispatch_pipeline(
 }
 
 fn handle_handoff_with_action(service: &DailyNewsService, body: &Value, action: &str) -> Value {
-    let mut b = if body.is_object() { body.clone() } else { json!({}) };
+    let mut b = if body.is_object() {
+        body.clone()
+    } else {
+        json!({})
+    };
     b["action"] = json!(action);
     handle_handoff(service, &b)
 }
@@ -375,7 +397,9 @@ pub fn handle_request(req: Value, service: &DailyNewsService, base_dir: &Path) -
         return resp;
     }
 
-    dispatch_standard(route, raw_path, &method, &body, &req, limit, service, base_dir)
+    dispatch_standard(
+        route, raw_path, &method, &body, &req, limit, service, base_dir,
+    )
 }
 
 #[cfg(test)]

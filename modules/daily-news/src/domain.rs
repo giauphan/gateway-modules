@@ -8,12 +8,12 @@ mod html_text;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub use candidate_merge::*;
-pub use html_text::*;
 pub use crate::date::*;
 pub use crate::research_readiness::*;
 pub use crate::scoring::ProductionReadinessScoring;
 pub use crate::url::*;
+pub use candidate_merge::*;
+pub use html_text::*;
 
 fn default_newsnow_url() -> String {
     "http://127.0.0.1:4444".to_string()
@@ -149,13 +149,18 @@ pub fn parse_string_list(
 }
 
 impl ModuleConfig {
-    fn apply_content_updates(&mut self, obj: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    fn apply_content_updates(
+        &mut self,
+        obj: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), String> {
         if let Some(val) = obj.get("freshness_window_hours") {
             let h = val
                 .as_f64()
                 .ok_or_else(|| "'freshness_window_hours' must be a positive number".to_string())?;
             if h <= 0.0 || h > 8760.0 {
-                return Err("'freshness_window_hours' must be between 0.1 and 8760.0 hours".to_string());
+                return Err(
+                    "'freshness_window_hours' must be between 0.1 and 8760.0 hours".to_string(),
+                );
             }
             self.freshness_window_hours = h;
         }
@@ -183,13 +188,18 @@ impl ModuleConfig {
         Ok(())
     }
 
-    fn apply_redis_and_newsnow_updates(&mut self, obj: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    fn apply_redis_and_newsnow_updates(
+        &mut self,
+        obj: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), String> {
         if let Some(val) = obj.get("newsnow_url") {
             let url = val
                 .as_str()
                 .ok_or_else(|| "'newsnow_url' must be a string".to_string())?;
             if !url.trim().is_empty() && !crate::url::is_safe_url(url, None) {
-                return Err(format!("'newsnow_url' is invalid or not an allowed URL: {url}"));
+                return Err(format!(
+                    "'newsnow_url' is invalid or not an allowed URL: {url}"
+                ));
             }
             self.newsnow_url = url.to_string();
         }
@@ -224,7 +234,10 @@ impl ModuleConfig {
         Ok(())
     }
 
-    fn apply_reddit_updates(&mut self, obj: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    fn apply_reddit_updates(
+        &mut self,
+        obj: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), String> {
         if let Some(val) = obj.get("reddit_enabled") {
             self.reddit_enabled = val
                 .as_bool()
@@ -236,7 +249,10 @@ impl ModuleConfig {
         }
 
         if let Some(val) = obj.get("reddit_client_id") {
-            self.reddit_client_id = val.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            self.reddit_client_id = val
+                .as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
         }
 
         if let Some(val) = obj.get("reddit_client_secret") {
@@ -249,7 +265,10 @@ impl ModuleConfig {
         }
 
         if let Some(val) = obj.get("reddit_base_url") {
-            self.reddit_base_url = val.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            self.reddit_base_url = val
+                .as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
         }
 
         Ok(())

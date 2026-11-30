@@ -96,8 +96,13 @@ pub fn extract_main_text(html: &str) -> String {
                     .unwrap_or("");
                 let is_closing = tag_lower.starts_with('/');
                 let is_self_closing = tag_lower.trim_end().ends_with('/');
-                if !is_closing && !is_self_closing && (tag_name == "script" || tag_name == "style") {
-                    raw_text_tag = Some(if tag_name == "script" { "script" } else { "style" });
+                if !is_closing && !is_self_closing && (tag_name == "script" || tag_name == "style")
+                {
+                    raw_text_tag = Some(if tag_name == "script" {
+                        "script"
+                    } else {
+                        "style"
+                    });
                 } else if is_block_tag(tag_name) {
                     cleaned.push(' ');
                 }
