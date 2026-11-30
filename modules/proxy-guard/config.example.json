@@ -102,6 +102,30 @@
       "name": "Meta Login & Accounts Center Redirects (Static US ISP)"
     },
     {
+      "domain": "facebook.com",
+      "action": "pool",
+      "pool": "static_isp_us",
+      "name": "Facebook Apex (IP-aligned with Meta Auth)"
+    },
+    {
+      "domain": "*.facebook.com",
+      "action": "pool",
+      "pool": "static_isp_us",
+      "name": "Facebook Subdomains (IP-aligned with Meta Auth)"
+    },
+    {
+      "domain": "instagram.com",
+      "action": "pool",
+      "pool": "static_isp_us",
+      "name": "Instagram Apex (IP-aligned with Meta Auth)"
+    },
+    {
+      "domain": "*.instagram.com",
+      "action": "pool",
+      "pool": "static_isp_us",
+      "name": "Instagram Subdomains (IP-aligned with Meta Auth)"
+    },
+    {
       "domain": "m.stripe.com",
       "action": "pool",
       "pool": "static_isp_us",
@@ -128,6 +152,21 @@
       "domain": "js.stripe.com",
       "action": "direct",
       "name": "Stripe Public JS SDK"
+    },
+    {
+      "domain": "gstatic.com",
+      "action": "direct",
+      "name": "Google Static Public CDN (0 GB paid proxy)"
+    },
+    {
+      "domain": "connectivitycheck.gstatic.com",
+      "action": "direct",
+      "name": "Android Connectivity Check (Direct so Wi-Fi stays Online with 0 GB paid proxy)"
+    },
+    {
+      "domain": "api.mumuglobal.com",
+      "action": "direct",
+      "name": "MuMu Emulator Activation/API (Direct for safe boot with 0 GB paid proxy)"
     },
     {
       "domain": "*.googletagmanager.com",
