@@ -44,6 +44,7 @@ if [[ -f "$API_REF" ]]; then
     echo " -> Updating $API_REF"
     sed -i -E "s/(\(v)[0-9]+\.[0-9]+\.[0-9]+(\))/\1$VERSION\2/" "$API_REF"
     sed -i -E "s/(\"version\": \")[0-9]+\.[0-9]+\.[0-9]+(\")/\1$VERSION\2/" "$API_REF"
+    sed -i -E "s/(\"adapter_version\": \")[0-9]+\.[0-9]+\.[0-9]+(\")/\1$VERSION\2/" "$API_REF"
 fi
 
 # 3. Update MODULE_FLOW_AND_SPEC.md
@@ -51,6 +52,20 @@ SPEC_MD="$MODULE_DIR/docs/MODULE_FLOW_AND_SPEC.md"
 if [[ -f "$SPEC_MD" ]]; then
     echo " -> Updating $SPEC_MD"
     sed -i -E "s/(\*\*Module Version\*\*: )[0-9]+\.[0-9]+\.[0-9]+/\1$VERSION/" "$SPEC_MD"
+fi
+
+# 4. Update docs/flowchart.html
+FLOW_HTML="$MODULE_DIR/docs/flowchart.html"
+if [[ -f "$FLOW_HTML" ]]; then
+    echo " -> Updating $FLOW_HTML"
+    sed -i -E "s/(<span class=\"badge-version\">v)[0-9]+\.[0-9]+\.[0-9]+(<\/span>)/\1$VERSION\2/" "$FLOW_HTML"
+fi
+
+# 5. Update root README.md table row for daily-news
+ROOT_README="$ROOT_DIR/README.md"
+if [[ -f "$ROOT_README" ]]; then
+    echo " -> Updating $ROOT_README"
+    sed -i -E "s/(\|\s*\*\*\`daily-news\`\*\*[^|]*\|[^|]*\|\s*\`)[0-9]+\.[0-9]+\.[0-9]+(\`\s*\|)/\1$VERSION\2/" "$ROOT_README"
 fi
 
 echo "==> Rebuilding release binary for v$VERSION..."

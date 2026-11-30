@@ -53,7 +53,23 @@ pub fn handle_ui(service: &DailyNewsService, limit: usize) -> Value {
 }
 
 pub fn handle_flowchart() -> Value {
-    make_html_resp(200, include_str!("../../docs/flowchart.html"))
+    let raw = include_str!("../../docs/flowchart.html");
+    let rendered = if let Some(start) = raw.find("<span class=\"badge-version\">") {
+        let content_start = start + "<span class=\"badge-version\">".len();
+        if let Some(end_rel) = raw[content_start..].find("</span>") {
+            let mut out = String::with_capacity(raw.len() + 16);
+            out.push_str(&raw[..content_start]);
+            out.push('v');
+            out.push_str(env!("CARGO_PKG_VERSION"));
+            out.push_str(&raw[content_start + end_rel..]);
+            out
+        } else {
+            raw.to_string()
+        }
+    } else {
+        raw.to_string()
+    };
+    make_html_resp(200, &rendered)
 }
 
 pub fn handle_config(service: &DailyNewsService, method: &str, body: &Value) -> Value {
