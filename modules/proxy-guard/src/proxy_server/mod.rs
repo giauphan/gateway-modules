@@ -5,6 +5,7 @@
 //! Implements multi-proxy upstream pool selection, failover retry, and request optimization.
 
 pub mod http;
+mod http_stream;
 pub mod tunnel;
 pub mod utils;
 
@@ -13,7 +14,7 @@ use tunnel::handle_https_connect;
 use utils::{extract_host_from_headers, extract_proxy_query_from_headers, find_header_end};
 
 use crate::service::ProxyGuardService;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -21,6 +22,7 @@ use std::thread;
 use std::time::Duration;
 
 const MAX_ACTIVE_CONNECTIONS: usize = 256;
+const IDLE_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 pub struct ProxyServer {
     listener_port: u16,
@@ -78,34 +80,47 @@ impl ProxyServer {
                 break;
             }
 
-            match listener.accept() {
-                Ok((client_stream, _)) => {
-                    let current = active_conns.load(Ordering::Relaxed);
-                    if current >= MAX_ACTIVE_CONNECTIONS {
-                        // Throttled: drop socket to prevent thread exhaustion
-                        continue;
-                    }
-                    active_conns.fetch_add(1, Ordering::Relaxed);
-
-                    let svc = Arc::clone(&service);
-                    let up = upstream.clone();
-                    let conns_counter = Arc::clone(&active_conns);
-                    thread::spawn(move || {
-                        struct ConnGuard(Arc<AtomicUsize>);
-                        impl Drop for ConnGuard {
-                            fn drop(&mut self) {
-                                self.0.fetch_sub(1, Ordering::Relaxed);
-                            }
+            // Drain all immediately queued connections with 0ms delay before sleeping briefly when idle
+            loop {
+                if shutdown.load(Ordering::Relaxed) {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((mut client_stream, _)) => {
+                        let _ = client_stream.set_nodelay(true);
+                        let admitted =
+                            active_conns.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                (cur < MAX_ACTIVE_CONNECTIONS).then_some(cur + 1)
+                            });
+                        if admitted.is_err() {
+                            let _ = client_stream.write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 24\r\nConnection: close\r\n\r\nProxy Guard at capacity\n",
+                            );
+                            continue;
                         }
-                        let _guard = ConnGuard(conns_counter);
-                        handle_client_connection(client_stream, svc, up);
-                    });
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(50));
-                }
-                Err(_) => {
-                    thread::sleep(Duration::from_millis(50));
+
+                        let svc = Arc::clone(&service);
+                        let up = upstream.clone();
+                        let conns_counter = Arc::clone(&active_conns);
+                        thread::spawn(move || {
+                            struct ConnGuard(Arc<AtomicUsize>);
+                            impl Drop for ConnGuard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::Release);
+                                }
+                            }
+                            let _guard = ConnGuard(conns_counter);
+                            handle_client_connection(client_stream, svc, up);
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(IDLE_ACCEPT_POLL_INTERVAL);
+                        break;
+                    }
+                    Err(_) => {
+                        thread::sleep(IDLE_ACCEPT_POLL_INTERVAL);
+                        break;
+                    }
                 }
             }
         });

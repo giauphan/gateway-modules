@@ -21,8 +21,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-const METRICS_FLUSH_BATCH_THRESHOLD: u64 = 1;
-const METRICS_FLUSH_MAX_INTERVAL: Duration = Duration::from_secs(1);
+const DEFAULT_METRICS_FLUSH_BATCH_THRESHOLD: u64 = 1;
+const DEFAULT_METRICS_FLUSH_INTERVAL_MS: u64 = 1_000;
+const DAEMON_METRICS_FLUSH_BATCH_THRESHOLD: u64 = 16;
+const DAEMON_METRICS_FLUSH_INTERVAL_MS: u64 = 500;
 
 pub struct ProxyGuardService {
     pub(super) rule_repo: Arc<dyn RuleRepositoryPort>,
@@ -33,11 +35,14 @@ pub struct ProxyGuardService {
     pub(super) cached_engine: RwLock<RulesEngine>,
     pub(super) cached_metrics: RwLock<FlowMetrics>,
     pub(super) dirty_metrics_count: AtomicU64,
+    metrics_batch_threshold: AtomicU64,
+    metrics_flush_interval_ms: AtomicU64,
     last_metrics_flush: Mutex<Instant>,
     pub(super) request_logs: RwLock<VecDeque<RequestLogEntry>>,
     http_cache: Arc<dyn HttpCachePort>,
     pub(super) rule_edit_lock: Mutex<()>,
     pub(super) metrics_lock: Mutex<()>,
+    pub(super) logs_persist_lock: Mutex<()>,
 }
 
 impl ProxyGuardService {
@@ -78,6 +83,7 @@ impl ProxyGuardService {
             initial_logs.push_back(entry);
         }
 
+        let default_interval = Duration::from_millis(DEFAULT_METRICS_FLUSH_INTERVAL_MS);
         Self {
             rule_repo,
             metrics_repo,
@@ -87,16 +93,28 @@ impl ProxyGuardService {
             cached_engine: RwLock::new(engine),
             cached_metrics: RwLock::new(metrics),
             dirty_metrics_count: AtomicU64::new(0),
+            metrics_batch_threshold: AtomicU64::new(DEFAULT_METRICS_FLUSH_BATCH_THRESHOLD),
+            metrics_flush_interval_ms: AtomicU64::new(DEFAULT_METRICS_FLUSH_INTERVAL_MS),
             last_metrics_flush: Mutex::new(
                 Instant::now()
-                    .checked_sub(METRICS_FLUSH_MAX_INTERVAL)
+                    .checked_sub(default_interval)
                     .unwrap_or_else(Instant::now),
             ),
             request_logs: RwLock::new(initial_logs),
             http_cache,
             rule_edit_lock: Mutex::new(()),
             metrics_lock: Mutex::new(()),
+            logs_persist_lock: Mutex::new(()),
         }
+    }
+
+    /// Switches metrics persistence to batched daemon mode (flush every 16 updates or 500ms)
+    /// when serving high-concurrency HTTP/CONNECT traffic on `--proxy-port`.
+    pub fn enable_daemon_batching(&self) {
+        self.metrics_batch_threshold
+            .store(DAEMON_METRICS_FLUSH_BATCH_THRESHOLD, Ordering::Relaxed);
+        self.metrics_flush_interval_ms
+            .store(DAEMON_METRICS_FLUSH_INTERVAL_MS, Ordering::Relaxed);
     }
 
     pub fn proxy_pool(&self) -> &Arc<dyn ProxyPoolManagementPort> {
@@ -148,17 +166,21 @@ impl ProxyGuardService {
         Ok(())
     }
 
-    /// Marks metrics dirty and persists when either the batch threshold (16 updates)
-    /// or the max flush interval (5s) is reached, so short sessions and long-lived tunnels
-    /// keep `.state/metrics.json` fresh without per-request disk overhead.
+    /// Marks metrics dirty and persists when either the configured batch threshold
+    /// or the max flush interval is reached, so short stdio sessions flush immediately
+    /// while high-throughput proxy daemon mode avoids per-request disk I/O contention.
     pub(super) fn mark_metrics_dirty(&self) {
         let count = self.dirty_metrics_count.fetch_add(1, Ordering::Relaxed) + 1;
-        let time_elapsed = self
-            .last_metrics_flush
-            .lock()
-            .map(|t| t.elapsed() >= METRICS_FLUSH_MAX_INTERVAL)
-            .unwrap_or(false);
-        if count >= METRICS_FLUSH_BATCH_THRESHOLD || time_elapsed {
+        let threshold = self.metrics_batch_threshold.load(Ordering::Relaxed).max(1);
+        let interval =
+            Duration::from_millis(self.metrics_flush_interval_ms.load(Ordering::Relaxed));
+        let time_elapsed = count >= threshold
+            || self
+                .last_metrics_flush
+                .lock()
+                .map(|t| t.elapsed() >= interval)
+                .unwrap_or(false);
+        if time_elapsed {
             self.dirty_metrics_count.store(0, Ordering::Relaxed);
             self.persist_latest_metrics();
         }

@@ -653,3 +653,47 @@ fn test_v1_15_3_short_run_metrics_flush_and_example_config_ip_alignment() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_v1_17_0_daemon_batching_reduces_writes_and_flushes_on_drop() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_daemon_batch_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let _ = std::fs::create_dir_all(&temp_dir);
+
+    {
+        let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+        let pool = Arc::new(ProxyPool::new(
+            Arc::clone(&storage) as Arc<_>,
+            ProxyRotationStrategy::RoundRobin,
+        ));
+        let service = ProxyGuardService::new(
+            Arc::clone(&storage) as Arc<_>,
+            Arc::clone(&storage) as Arc<_>,
+            pool,
+            3.5,
+        );
+        service.enable_daemon_batching();
+
+        for _ in 0..5 {
+            service.record_upstream_transfer("residential", 100, 400);
+        }
+
+        // Shutdown Drop flushes remaining batched updates to disk cleanly
+    }
+
+    let reader = FileStorageAdapter::new(&temp_dir);
+    let on_disk = proxy_guard::ports::MetricsStoragePort::load_metrics(&reader);
+    assert_eq!(on_disk.bytes_tx, 500);
+    assert_eq!(on_disk.bytes_rx, 2000);
+    assert_eq!(
+        on_disk
+            .pool_stats
+            .get("residential")
+            .map(|p| p.requests)
+            .unwrap_or(0),
+        5
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

@@ -63,6 +63,10 @@ pub fn handle_https_connect(
         }
     };
 
+    // Disable Nagle's algorithm to avoid 40ms delayed-ACK stalls during TLS handshakes
+    let _ = client.set_nodelay(true);
+    let _ = upstream.set_nodelay(true);
+
     // RFC 9110: Write complete success response to client FIRST
     if client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -257,6 +261,8 @@ fn dial_connect_tunnel(
     None
 }
 
+const SPLICE_BUF_SIZE: usize = 32 * 1024;
+
 /// Splices two TCP streams bidirectionally without TLS termination, returning `(bytes_a_to_b, bytes_b_to_a)`.
 pub fn bidirectional_splice(stream_a: &mut TcpStream, stream_b: &mut TcpStream) -> (u64, u64) {
     let mut a_reader = match stream_a.try_clone() {
@@ -277,7 +283,7 @@ pub fn bidirectional_splice(stream_a: &mut TcpStream, stream_b: &mut TcpStream) 
     };
 
     let t1 = thread::spawn(move || -> u64 {
-        let mut buf = [0u8; 8192];
+        let mut buf = [0u8; SPLICE_BUF_SIZE];
         let mut tx_bytes = 0u64;
         loop {
             match a_reader.read(&mut buf) {
@@ -301,7 +307,7 @@ pub fn bidirectional_splice(stream_a: &mut TcpStream, stream_b: &mut TcpStream) 
         tx_bytes
     });
 
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; SPLICE_BUF_SIZE];
     let mut rx_bytes = 0u64;
     loop {
         match b_reader.read(&mut buf) {

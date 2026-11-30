@@ -320,6 +320,7 @@ fn init_proxies(
 fn start_optional_proxy_server(proxy_port: Option<u16>, service: Arc<ProxyGuardService>) {
     if let Some(port) = proxy_port {
         if port > 0 {
+            service.enable_daemon_batching();
             let default_upstream = service.list_proxies().first().map(|p| p.url.clone());
             let server = ProxyServer::new(port, default_upstream, service);
             match server.start_background() {

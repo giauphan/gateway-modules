@@ -258,6 +258,26 @@ impl Rule {
         }
     }
 
+    /// Zero-allocation matcher against pre-normalized lowercase host, full URL, and URL path.
+    pub fn matches_normalized(&self, lower_host: &str, lower_url: &str, lower_path: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+
+        match self.pattern_type {
+            PatternType::ExactDomain => lower_host == self.pattern,
+            PatternType::DomainSuffix => {
+                lower_host == self.pattern
+                    || (lower_host.ends_with(&self.pattern)
+                        && lower_host
+                            .strip_suffix(&self.pattern)
+                            .is_some_and(|prefix| prefix.ends_with('.')))
+            }
+            PatternType::UrlContains => lower_url.contains(&self.pattern),
+            PatternType::Extension => lower_path.ends_with(&self.pattern),
+        }
+    }
+
     /// Tests if this rule matches a given host and URL path.
     pub fn matches(&self, host: &str, full_url: &str) -> bool {
         if !self.enabled {
@@ -265,22 +285,9 @@ impl Rule {
         }
 
         let clean_host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
-
-        match self.pattern_type {
-            PatternType::ExactDomain => clean_host == self.pattern,
-            PatternType::DomainSuffix => {
-                clean_host == self.pattern
-                    || (clean_host.ends_with(&self.pattern)
-                        && clean_host
-                            .strip_suffix(&self.pattern)
-                            .is_some_and(|prefix| prefix.ends_with('.')))
-            }
-            PatternType::UrlContains => full_url.to_ascii_lowercase().contains(&self.pattern),
-            PatternType::Extension => {
-                let path = full_url.split('?').next().unwrap_or(full_url);
-                path.to_ascii_lowercase().ends_with(&self.pattern)
-            }
-        }
+        let lower_url = full_url.to_ascii_lowercase();
+        let lower_path = lower_url.split('?').next().unwrap_or(&lower_url);
+        self.matches_normalized(&clean_host, &lower_url, lower_path)
     }
 }
 
