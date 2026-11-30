@@ -348,20 +348,11 @@ impl ProxyPoolStoragePort for FileStorageAdapter {
     }
 
     fn save_proxies(&self, proxies: &[UpstreamProxy]) -> Result<(), String> {
-        if self.proxies_corrupted.load(Ordering::SeqCst) {
-            return Err(format!(
-                "Cannot overwrite unreadable/corrupted proxies file {:?}; manual recovery required",
-                self.proxies_file()
-            ));
-        }
-        let mut lock = self
-            .proxies_cache
-            .write()
-            .map_err(|e| format!("Lock acquisition error: {e}"))?;
-        let json = serde_json::to_string(proxies).map_err(|e| e.to_string())?;
-        atomic_write_file_opts(&self.proxies_file(), &json, true)?;
-        *lock = proxies.to_vec();
-        Ok(())
+        self.write_proxies_internal(proxies, true)
+    }
+
+    fn save_proxy_health(&self, proxies: &[UpstreamProxy]) -> Result<(), String> {
+        self.write_proxies_internal(proxies, false)
     }
 
     fn load_rr_counter(&self) -> usize {
@@ -373,5 +364,28 @@ impl ProxyPoolStoragePort for FileStorageAdapter {
 
     fn save_rr_counter(&self, counter: usize) -> Result<(), String> {
         atomic_write_file_opts(&self.rr_counter_file(), &counter.to_string(), false)
+    }
+}
+
+impl FileStorageAdapter {
+    fn write_proxies_internal(
+        &self,
+        proxies: &[UpstreamProxy],
+        sync_to_disk: bool,
+    ) -> Result<(), String> {
+        if self.proxies_corrupted.load(Ordering::SeqCst) {
+            return Err(format!(
+                "Cannot overwrite unreadable/corrupted proxies file {:?}; manual recovery required",
+                self.proxies_file()
+            ));
+        }
+        let json = serde_json::to_string(proxies).map_err(|e| e.to_string())?;
+        atomic_write_file_opts(&self.proxies_file(), &json, sync_to_disk)?;
+        let mut lock = self
+            .proxies_cache
+            .write()
+            .map_err(|e| format!("Lock acquisition error: {e}"))?;
+        *lock = proxies.to_vec();
+        Ok(())
     }
 }

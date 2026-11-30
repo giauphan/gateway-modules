@@ -222,19 +222,40 @@ impl MetricsPort for ProxyGuardService {
 
     fn log_request(&self, entry: RequestLogEntry) {
         let _persist_guard = self.logs_persist_lock.lock();
-        let snapshot: Option<Vec<RequestLogEntry>> = if let Ok(mut logs) = self.request_logs.write()
-        {
+        if let Ok(mut logs) = self.request_logs.write() {
             if logs.len() >= 100 {
                 logs.pop_front();
             }
             logs.push_back(entry);
-            Some(logs.iter().cloned().collect())
-        } else {
-            None
-        };
-        if let Some(items) = snapshot {
+        }
+
+        let dirty = self.dirty_logs_count.fetch_add(1, Ordering::Relaxed) + 1;
+        let threshold = self.logs_batch_threshold.load(Ordering::Relaxed).max(1);
+        let flush_due = dirty >= threshold
+            || self
+                .last_logs_flush
+                .lock()
+                .map(|t| {
+                    t.elapsed()
+                        >= std::time::Duration::from_millis(
+                            self.metrics_flush_interval_ms.load(Ordering::Relaxed),
+                        )
+                })
+                .unwrap_or(false);
+        if !flush_due {
+            return;
+        }
+
+        if let Ok(logs) = self.request_logs.read() {
+            let items: Vec<RequestLogEntry> = logs.iter().cloned().collect();
+            drop(logs);
             if let Err(e) = self.metrics_repo.save_request_logs(&items) {
                 eprintln!("[proxy-guard] Warning: Failed to persist request logs: {e}");
+            } else {
+                self.dirty_logs_count.store(0, Ordering::Relaxed);
+                if let Ok(mut last) = self.last_logs_flush.lock() {
+                    *last = std::time::Instant::now();
+                }
             }
         }
     }
@@ -253,6 +274,7 @@ impl MetricsPort for ProxyGuardService {
         if let Ok(mut logs) = self.request_logs.write() {
             logs.clear();
         }
+        self.dirty_logs_count.store(0, Ordering::Relaxed);
         if let Err(e) = self.metrics_repo.save_request_logs(&[]) {
             eprintln!("[proxy-guard] Warning: Failed to clear persisted request logs: {e}");
         }

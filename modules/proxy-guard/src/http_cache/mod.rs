@@ -5,15 +5,17 @@
 //! school/organization lookups) with strict opt-in configuration, bounded LRU eviction,
 //! `ETag` / `If-None-Match` revalidation, and mandatory bypass rules for auth/write/sensitive flows.
 
+mod headers;
+
+pub use headers::is_not_modified_response;
+use headers::{
+    has_auth_or_cookie_header, has_sensitive_path, host_matches_domain, is_cacheable_status,
+    parse_response_cache_headers, request_has_no_store, resolve_ttl_secs,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
-
-const SENSITIVE_PATH_KEYWORDS: &[&str] = &[
-    "login", "signin", "signup", "auth", "oauth", "token", "verify", "submit", "checkout",
-    "password", "session",
-];
 
 fn default_max_entries() -> usize {
     512
@@ -141,15 +143,12 @@ impl HttpResponseCache {
         if !state.config.enabled {
             return false;
         }
-        // Only GET and HEAD are safe to cache
         if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
             return false;
         }
-        // Mandatory bypass for sensitive URL paths
         if has_sensitive_path(url) {
             return false;
         }
-        // Mandatory bypass if Authorization or Cookie header is present (unless host whitelisted)
         if has_auth_or_cookie_header(request_headers) {
             let host = crate::rules_engine::extract_host(url);
             let whitelisted = state
@@ -161,7 +160,6 @@ impl HttpResponseCache {
                 return false;
             }
         }
-        // Respect client Cache-Control: no-store
         if request_has_no_store(request_headers) {
             return false;
         }
@@ -321,143 +319,4 @@ fn evict_to_limit(entries: &mut HashMap<String, CachedHttpResponse>, max_entries
             None => break,
         }
     }
-}
-
-fn host_matches_domain(host: &str, domain: &str) -> bool {
-    let clean = domain.trim().trim_start_matches("*.").to_ascii_lowercase();
-    if clean.is_empty() {
-        return false;
-    }
-    host.eq_ignore_ascii_case(&clean)
-        || (host.ends_with(&clean)
-            && host
-                .strip_suffix(&clean)
-                .is_some_and(|prefix| prefix.ends_with('.')))
-}
-
-fn has_sensitive_path(url: &str) -> bool {
-    let without_proto = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    let path_and_query = without_proto
-        .find('/')
-        .map(|idx| &without_proto[idx..])
-        .unwrap_or("");
-    let path_only = path_and_query
-        .split('?')
-        .next()
-        .unwrap_or(path_and_query)
-        .to_ascii_lowercase();
-
-    SENSITIVE_PATH_KEYWORDS
-        .iter()
-        .any(|kw| path_only.contains(kw))
-}
-
-fn has_auth_or_cookie_header(request_headers: &[u8]) -> bool {
-    let Ok(s) = std::str::from_utf8(request_headers) else {
-        return true; // Fail closed on non-UTF8 headers
-    };
-    for line in s.lines().skip(1) {
-        if let Some((name, _)) = line.split_once(':') {
-            let lower = name.trim().to_ascii_lowercase();
-            if lower == "authorization" || lower == "cookie" {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn request_has_no_store(request_headers: &[u8]) -> bool {
-    let Ok(s) = std::str::from_utf8(request_headers) else {
-        return true;
-    };
-    for line in s.lines().skip(1) {
-        if let Some((name, val)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("cache-control")
-                && val.to_ascii_lowercase().contains("no-store")
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn is_cacheable_status(status_line: &str) -> bool {
-    let mut parts = status_line.split_whitespace();
-    let _proto = parts.next();
-    matches!(parts.next(), Some("200"))
-}
-
-fn parse_response_cache_headers(header_str: &str) -> (bool, Option<u64>, Option<String>) {
-    let mut allow = true;
-    let mut max_age: Option<u64> = None;
-    let mut etag: Option<String> = None;
-
-    for line in header_str.lines().skip(1) {
-        if let Some((name, val)) = line.split_once(':') {
-            let name_lower = name.trim().to_ascii_lowercase();
-            let val_trimmed = val.trim();
-            match name_lower.as_str() {
-                "cache-control" => {
-                    let lower = val_trimmed.to_ascii_lowercase();
-                    for directive in lower.split(',') {
-                        let d = directive.trim();
-                        if d == "no-store" || d == "private" {
-                            allow = false;
-                        } else if let Some(secs_str) = d.strip_prefix("max-age=") {
-                            if let Ok(secs) = secs_str.trim().parse::<u64>() {
-                                if secs == 0 {
-                                    allow = false;
-                                } else {
-                                    max_age = Some(secs);
-                                }
-                            }
-                        }
-                    }
-                }
-                "pragma" => {
-                    if val_trimmed.to_ascii_lowercase().contains("no-cache") {
-                        allow = false;
-                    }
-                }
-                "etag" => {
-                    if !val_trimmed.is_empty() {
-                        etag = Some(val_trimmed.to_string());
-                    }
-                }
-                "set-cookie" => {
-                    // Never cache responses that set session/auth cookies
-                    allow = false;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    (allow, max_age, etag)
-}
-
-fn resolve_ttl_secs(config: &HttpCacheConfig, host: &str, max_age_opt: Option<u64>) -> u64 {
-    for (domain, ttl) in &config.domain_ttl_overrides {
-        if host_matches_domain(host, domain) {
-            return *ttl;
-        }
-    }
-    max_age_opt
-        .map(|m| m.min(config.default_ttl_secs.max(60)))
-        .unwrap_or(config.default_ttl_secs)
-}
-
-/// Checks if a raw HTTP response starts with status `304 Not Modified`.
-pub fn is_not_modified_response(raw_response: &[u8]) -> bool {
-    let Ok(s) = std::str::from_utf8(raw_response) else {
-        return false;
-    };
-    let Some(first_line) = s.lines().next() else {
-        return false;
-    };
-    let mut parts = first_line.split_whitespace();
-    let _proto = parts.next();
-    matches!(parts.next(), Some("304"))
 }

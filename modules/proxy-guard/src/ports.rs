@@ -181,6 +181,9 @@ pub trait ProxyPoolManagementPort: Send + Sync {
 
     /// Returns the current rotation strategy.
     fn get_strategy(&self) -> ProxyRotationStrategy;
+
+    /// Enables batched non-blocking health/cursor persistence for long-lived proxy daemons.
+    fn enable_daemon_batching(&self) {}
 }
 
 /// Outward Port: Storage abstraction for upstream proxy pool persistence.
@@ -188,8 +191,13 @@ pub trait ProxyPoolStoragePort: Send + Sync {
     /// Loads configured upstream proxies from storage.
     fn load_proxies(&self) -> Vec<UpstreamProxy>;
 
-    /// Persists upstream proxies to storage.
+    /// Persists upstream proxies to storage (durable config update).
     fn save_proxies(&self, proxies: &[UpstreamProxy]) -> Result<(), String>;
+
+    /// Persists high-frequency proxy health counters without forced `fsync` stalls.
+    fn save_proxy_health(&self, proxies: &[UpstreamProxy]) -> Result<(), String> {
+        self.save_proxies(proxies)
+    }
 
     /// Loads persisted round-robin cursor index (defaults to 0).
     fn load_rr_counter(&self) -> usize {

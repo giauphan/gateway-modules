@@ -25,6 +25,7 @@ const DEFAULT_METRICS_FLUSH_BATCH_THRESHOLD: u64 = 1;
 const DEFAULT_METRICS_FLUSH_INTERVAL_MS: u64 = 1_000;
 const DAEMON_METRICS_FLUSH_BATCH_THRESHOLD: u64 = 16;
 const DAEMON_METRICS_FLUSH_INTERVAL_MS: u64 = 500;
+const DAEMON_LOGS_FLUSH_BATCH_THRESHOLD: u64 = 8;
 
 pub struct ProxyGuardService {
     pub(super) rule_repo: Arc<dyn RuleRepositoryPort>,
@@ -39,6 +40,9 @@ pub struct ProxyGuardService {
     metrics_flush_interval_ms: AtomicU64,
     last_metrics_flush: Mutex<Instant>,
     pub(super) request_logs: RwLock<VecDeque<RequestLogEntry>>,
+    pub(super) dirty_logs_count: AtomicU64,
+    pub(super) logs_batch_threshold: AtomicU64,
+    pub(super) last_logs_flush: Mutex<Instant>,
     http_cache: Arc<dyn HttpCachePort>,
     pub(super) rule_edit_lock: Mutex<()>,
     pub(super) metrics_lock: Mutex<()>,
@@ -101,6 +105,13 @@ impl ProxyGuardService {
                     .unwrap_or_else(Instant::now),
             ),
             request_logs: RwLock::new(initial_logs),
+            dirty_logs_count: AtomicU64::new(0),
+            logs_batch_threshold: AtomicU64::new(DEFAULT_METRICS_FLUSH_BATCH_THRESHOLD),
+            last_logs_flush: Mutex::new(
+                Instant::now()
+                    .checked_sub(default_interval)
+                    .unwrap_or_else(Instant::now),
+            ),
             http_cache,
             rule_edit_lock: Mutex::new(()),
             metrics_lock: Mutex::new(()),
@@ -108,13 +119,16 @@ impl ProxyGuardService {
         }
     }
 
-    /// Switches metrics persistence to batched daemon mode (flush every 16 updates or 500ms)
+    /// Switches metrics, logs, and pool health persistence to batched daemon mode
     /// when serving high-concurrency HTTP/CONNECT traffic on `--proxy-port`.
     pub fn enable_daemon_batching(&self) {
         self.metrics_batch_threshold
             .store(DAEMON_METRICS_FLUSH_BATCH_THRESHOLD, Ordering::Relaxed);
+        self.logs_batch_threshold
+            .store(DAEMON_LOGS_FLUSH_BATCH_THRESHOLD, Ordering::Relaxed);
         self.metrics_flush_interval_ms
             .store(DAEMON_METRICS_FLUSH_INTERVAL_MS, Ordering::Relaxed);
+        self.proxy_pool.enable_daemon_batching();
     }
 
     pub fn proxy_pool(&self) -> &Arc<dyn ProxyPoolManagementPort> {
@@ -141,14 +155,31 @@ impl ProxyGuardService {
             }
         }
         if let Some(fresh_logs) = self.metrics_repo.reload_request_logs_from_disk() {
-            if let Ok(mut lock) = self.request_logs.write() {
-                lock.clear();
-                let skip = fresh_logs.len().saturating_sub(100);
-                for entry in fresh_logs.into_iter().skip(skip) {
-                    lock.push_back(entry);
+            if self.dirty_logs_count.load(Ordering::Relaxed) == 0 {
+                if let Ok(mut lock) = self.request_logs.write() {
+                    lock.clear();
+                    let skip = fresh_logs.len().saturating_sub(100);
+                    for entry in fresh_logs.into_iter().skip(skip) {
+                        lock.push_back(entry);
+                    }
                 }
             }
         }
+    }
+
+    pub fn flush_request_logs(&self) -> Result<(), String> {
+        let _persist_guard = self.logs_persist_lock.lock().map_err(|e| e.to_string())?;
+        let items: Vec<RequestLogEntry> = self
+            .request_logs
+            .read()
+            .map(|l| l.iter().cloned().collect())
+            .map_err(|e| e.to_string())?;
+        self.metrics_repo.save_request_logs(&items)?;
+        self.dirty_logs_count.store(0, Ordering::Relaxed);
+        if let Ok(mut last) = self.last_logs_flush.lock() {
+            *last = Instant::now();
+        }
+        Ok(())
     }
 
     pub fn flush_metrics(&self) -> Result<(), String> {
@@ -390,6 +421,11 @@ impl Drop for ProxyGuardService {
                 eprintln!("[proxy-guard] Warning: Failed to flush metrics on shutdown: {e}");
             }
         }
+        if self.dirty_logs_count.load(Ordering::Relaxed) > 0 {
+            if let Err(e) = self.flush_request_logs() {
+                eprintln!("[proxy-guard] Warning: Failed to flush request logs on shutdown: {e}");
+            }
+        }
     }
 }
 
@@ -436,5 +472,9 @@ impl ProxyPoolManagementPort for ProxyGuardService {
 
     fn get_strategy(&self) -> ProxyRotationStrategy {
         self.proxy_pool.get_strategy()
+    }
+
+    fn enable_daemon_batching(&self) {
+        self.proxy_pool.enable_daemon_batching();
     }
 }
