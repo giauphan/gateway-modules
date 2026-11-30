@@ -697,3 +697,58 @@ fn test_v1_17_0_daemon_batching_reduces_writes_and_flushes_on_drop() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_v1_18_0_daemon_batches_proxy_health_and_logs_while_407_flushes_immediately() {
+    use proxy_guard::FlowOptimizerPort;
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_daemon_health_log_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let _ = std::fs::create_dir_all(&temp_dir);
+
+    {
+        let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+        let pool = Arc::new(ProxyPool::new(
+            Arc::clone(&storage) as Arc<_>,
+            ProxyRotationStrategy::RoundRobin,
+        ));
+        let service = ProxyGuardService::new(
+            Arc::clone(&storage) as Arc<_>,
+            Arc::clone(&storage) as Arc<_>,
+            pool,
+            3.5,
+        );
+        let p = UpstreamProxy::parse(
+            "http://u:p@pr.oxylabs.io:7777",
+            Some("Oxy"),
+            Some("US"),
+            None,
+        )
+        .unwrap();
+        let pid = service.add_proxy(p).unwrap();
+
+        service.enable_daemon_batching();
+
+        // 3 routine successes + 2 evaluated log entries stay batched cleanly until flush/drop
+        for _ in 0..3 {
+            service.record_proxy_result(&pid, true);
+        }
+        let _ = service.evaluate_url("https://www.google-analytics.com/g/collect", "GET", None);
+        let _ = service.evaluate_url("https://services.sheerid.com/verify", "GET", None);
+
+        // Critical HTTP 407 failure MUST flush immediately even in daemon batch mode
+        service.record_proxy_auth_failure(&pid);
+        let mid_disk = FileStorageAdapter::new(&temp_dir);
+        let mid_proxies = proxy_guard::ports::ProxyPoolStoragePort::load_proxies(&mid_disk);
+        assert_eq!(mid_proxies[0].failure_count, 3);
+        assert!(mid_proxies[0].quarantined_until_epoch_secs.is_some());
+    }
+
+    // Shutdown Drop flushes remaining logs & health counts to disk
+    let reader = FileStorageAdapter::new(&temp_dir);
+    let logs = proxy_guard::ports::MetricsStoragePort::load_request_logs(&reader);
+    assert_eq!(logs.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

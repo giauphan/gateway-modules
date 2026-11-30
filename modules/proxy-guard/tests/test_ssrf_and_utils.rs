@@ -218,3 +218,21 @@ fn test_proxy_authorization_session_priority_over_header() {
         Some(b"session-alpha99:x".as_slice())
     );
 }
+
+#[test]
+fn test_v1_18_0_dns_cache_preserves_ssrf_blocking_for_localhost() {
+    use proxy_guard::proxy_server::utils::{try_connect_socket, try_connect_target_socket};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+
+    // Outbound direct target MUST still block loopback via SSRF even through cached DNS ("localhost")
+    assert!(try_connect_target_socket(&format!("localhost:{port}")).is_none());
+    assert!(try_connect_target_socket(&format!("127.0.0.1:{port}")).is_none());
+
+    // Configured proxy socket (`try_connect_socket`) allows local/Docker proxy with TCP_NODELAY
+    let stream = try_connect_socket(&format!("127.0.0.1:{port}"));
+    assert!(stream.is_some());
+    assert!(stream.unwrap().nodelay().unwrap_or(false));
+}

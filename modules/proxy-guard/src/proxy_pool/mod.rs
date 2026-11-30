@@ -17,10 +17,12 @@ use identity::{
 };
 use selection::{filter_candidates, select_fallback_candidate};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use sticky::{StickyAssignment, DEFAULT_STICKY_TTL_SECS};
+
+const DAEMON_HEALTH_PERSIST_BATCH: usize = 16;
 
 pub struct ProxyPool {
     storage: Arc<dyn ProxyPoolStoragePort>,
@@ -30,6 +32,9 @@ pub struct ProxyPool {
     session_epoch: AtomicU64,
     sticky_sessions: RwLock<HashMap<String, StickyAssignment>>,
     mutation_lock: Mutex<()>,
+    batch_daemon_mode: AtomicBool,
+    dirty_health_count: AtomicUsize,
+    dirty_rr_count: AtomicUsize,
 }
 
 impl ProxyPool {
@@ -47,6 +52,22 @@ impl ProxyPool {
             session_epoch: AtomicU64::new(1),
             sticky_sessions: RwLock::new(HashMap::new()),
             mutation_lock: Mutex::new(()),
+            batch_daemon_mode: AtomicBool::new(false),
+            dirty_health_count: AtomicUsize::new(0),
+            dirty_rr_count: AtomicUsize::new(0),
+        }
+    }
+
+    fn persist_rr_counter_if_due(&self, next: usize) {
+        if self.batch_daemon_mode.load(Ordering::Relaxed) {
+            let count = self.dirty_rr_count.fetch_add(1, Ordering::Relaxed) + 1;
+            if count < DAEMON_HEALTH_PERSIST_BATCH {
+                return;
+            }
+        }
+        self.dirty_rr_count.store(0, Ordering::Relaxed);
+        if let Err(e) = self.storage.save_rr_counter(next) {
+            eprintln!("[proxy-guard] Warning: Failed to persist round-robin counter: {e}");
         }
     }
 
@@ -128,9 +149,7 @@ impl ProxyPool {
                 }
                 let current = self.rr_counter.fetch_add(1, Ordering::Relaxed);
                 let next = current.wrapping_add(1);
-                if let Err(e) = self.storage.save_rr_counter(next) {
-                    eprintln!("[proxy-guard] Warning: Failed to persist round-robin counter: {e}");
-                }
+                self.persist_rr_counter_if_due(next);
                 let idx = current % tied.len();
                 Some(tied[idx].clone())
             }
@@ -150,9 +169,7 @@ impl ProxyPool {
             ProxyRotationStrategy::RoundRobin => {
                 let current = self.rr_counter.fetch_add(1, Ordering::Relaxed);
                 let next = current.wrapping_add(1);
-                if let Err(e) = self.storage.save_rr_counter(next) {
-                    eprintln!("[proxy-guard] Warning: Failed to persist round-robin counter: {e}");
-                }
+                self.persist_rr_counter_if_due(next);
                 let idx = current % active.len();
                 Some(active[idx].clone())
             }
@@ -166,6 +183,10 @@ impl ProxyPool {
         failure_weight: u32,
         quarantine_ttl_secs: Option<u64>,
     ) {
+        let mut flush_now = !success
+            || quarantine_ttl_secs.is_some()
+            || !self.batch_daemon_mode.load(Ordering::Relaxed);
+
         let updated_snapshot = if let Ok(mut list) = self.proxies.write() {
             let target_pos = list
                 .iter()
@@ -181,6 +202,9 @@ impl ProxyPool {
             if let Some(pos) = target_pos {
                 let p = &mut list[pos];
                 if success {
+                    if p.failure_count > 0 || p.quarantined_until_epoch_secs.is_some() {
+                        flush_now = true;
+                    }
                     p.success_count = p.success_count.saturating_add(1);
                     if p.failure_count > 0 {
                         p.failure_count = p.failure_count.saturating_sub(1);
@@ -192,7 +216,18 @@ impl ProxyPool {
                         p.quarantined_until_epoch_secs = Some(now_epoch_secs().saturating_add(ttl));
                     }
                 }
-                Some(list.clone())
+                if !flush_now {
+                    let dirty = self.dirty_health_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    if dirty >= DAEMON_HEALTH_PERSIST_BATCH {
+                        flush_now = true;
+                    }
+                }
+                if flush_now {
+                    self.dirty_health_count.store(0, Ordering::Relaxed);
+                    Some(list.clone())
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -201,8 +236,28 @@ impl ProxyPool {
         };
 
         if let Some(snapshot) = updated_snapshot {
-            if let Err(e) = self.storage.save_proxies(&snapshot) {
+            if let Err(e) = self.storage.save_proxy_health(&snapshot) {
                 eprintln!("[proxy-guard] Warning: Failed to persist proxy health result: {e}");
+            }
+        }
+    }
+}
+
+impl Drop for ProxyPool {
+    fn drop(&mut self) {
+        if self.dirty_health_count.load(Ordering::Relaxed) > 0 {
+            if let Ok(list) = self.proxies.read() {
+                let snapshot = list.clone();
+                drop(list);
+                if let Err(e) = self.storage.save_proxy_health(&snapshot) {
+                    eprintln!("[proxy-guard] Warning: Failed to flush proxy health on drop: {e}");
+                }
+            }
+        }
+        if self.dirty_rr_count.load(Ordering::Relaxed) > 0 {
+            let current = self.rr_counter.load(Ordering::Relaxed);
+            if let Err(e) = self.storage.save_rr_counter(current) {
+                eprintln!("[proxy-guard] Warning: Failed to flush rr_counter on drop: {e}");
             }
         }
     }
@@ -356,5 +411,9 @@ impl ProxyPoolManagementPort for ProxyPool {
             .read()
             .map(|s| *s)
             .unwrap_or(ProxyRotationStrategy::RoundRobin)
+    }
+
+    fn enable_daemon_batching(&self) {
+        self.batch_daemon_mode.store(true, Ordering::Relaxed);
     }
 }

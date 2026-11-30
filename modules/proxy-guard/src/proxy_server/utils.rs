@@ -3,9 +3,52 @@
 //! Clean Architecture: Infrastructure Adapter Layer.
 
 use crate::domain::{ProxyAuth, ProxyRotationStrategy, ProxySelectionQuery};
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_MAX_ENTRIES: usize = 512;
+
+type DnsCacheMap = HashMap<String, (Vec<SocketAddr>, Instant)>;
+
+fn dns_cache() -> &'static RwLock<DnsCacheMap> {
+    static CACHE: OnceLock<RwLock<DnsCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::with_capacity(64)))
+}
+
+/// Resolves `host_port` using a fast O(1) numeric IP fast-path and a 60s bounded TTL DNS cache
+/// to avoid blocking `getaddrinfo()` calls on every CONNECT / HTTP request.
+pub(super) fn resolve_cached_addrs(host_port: &str) -> Option<Vec<SocketAddr>> {
+    if let Ok(addr) = host_port.parse::<SocketAddr>() {
+        return Some(vec![addr]);
+    }
+    let key = host_port.to_ascii_lowercase();
+    let now = Instant::now();
+    if let Ok(cache) = dns_cache().read() {
+        if let Some((addrs, expires_at)) = cache.get(&key) {
+            if now < *expires_at {
+                return Some(addrs.clone());
+            }
+        }
+    }
+    let addrs: Vec<SocketAddr> = host_port.to_socket_addrs().ok()?.collect();
+    if addrs.is_empty() {
+        return None;
+    }
+    if let Ok(mut cache) = dns_cache().write() {
+        if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+            cache.retain(|_, (_, exp)| now < *exp);
+            if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(key, (addrs.clone(), now + DNS_CACHE_TTL));
+    }
+    Some(addrs)
+}
 
 /// Returns true if an IP address belongs to loopback, private, link-local,
 /// cloud instance metadata, carrier-grade NAT, or multicast ranges (SSRF protection).
@@ -233,7 +276,7 @@ pub fn is_chunked_transfer_encoding(header_bytes: &[u8]) -> bool {
 
 /// Connects to a user-configured upstream proxy socket (may be in local subnet or Docker).
 pub fn try_connect_socket(host_port: &str) -> Option<TcpStream> {
-    let addrs: Vec<_> = host_port.to_socket_addrs().ok()?.collect();
+    let addrs = resolve_cached_addrs(host_port)?;
     for addr in &addrs {
         if let Ok(stream) = TcpStream::connect_timeout(addr, Duration::from_secs(15)) {
             let _ = stream.set_nodelay(true);
@@ -248,7 +291,7 @@ pub fn try_connect_socket(host_port: &str) -> Option<TcpStream> {
 /// Connects direct to an outbound destination target with strict SSRF filtering.
 /// Fails closed if the destination IP is in private, loopback, or metadata ranges.
 pub fn try_connect_target_socket(host_port: &str) -> Option<TcpStream> {
-    let addrs: Vec<_> = host_port.to_socket_addrs().ok()?.collect();
+    let addrs = resolve_cached_addrs(host_port)?;
     for addr in &addrs {
         if is_private_or_restricted(&addr.ip()) {
             eprintln!(
