@@ -1,6 +1,6 @@
 # Proxy Guard & Multi-Proxy API Payload Reference
 
-> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.18.0).**  
+> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.18.1).**  
 > Covers REST endpoints, query parameters, JSON payloads, auto-detection rules, dashboard UI, and MCP tool arguments.
 
 ---
@@ -45,7 +45,7 @@ All endpoints are reachable under either direct paths (e.g. `http://127.0.0.1:31
 | **GET** | `/proxies/list` | List all registered proxies with credentials masked | *(none)* |
 | **POST** | `/proxies/strategy` | Update global default rotation strategy | `{"strategy": "..."}` |
 | **POST** | `/proxies/report` | Report proxy health (`success: true` restores/unquarantines; `status_code: 407` triggers 300s quarantine) | `{"id": "...", "success": true}` |
-| **GET** | `/ui` | Interactive HTML dashboard with `⚡ Actions` menu, inline SVG charts, 407 quarantine restore & split-routing editor | *(none)* |
+| **GET** | `/ui` or `/` | Interactive HTML dashboard (`GET /custom/proxy-guard` or `/custom/proxy-guard/ui`) with `⚡ Actions` menu, inline SVG charts, 407 quarantine restore & split-routing editor | *(none)* |
 | **GET** | `/logs` | Get recent intercepted request audit trail & reduction % | Query `?limit=50` |
 | **POST** | `/logs/clear` | Clear the in-memory request audit ring buffer | *(none)* |
 | **GET** | `/metrics` | Get cumulative bandwidth and dollar savings counters | *(none)* |
@@ -518,14 +518,22 @@ Returns cumulative counters for bandwidth, requests, and cost savings.
   "total_requests": 1520,
   "blocked_requests": 1180,
   "forwarded_requests": 340,
+  "direct_bypassed_requests": 420,
   "bytes_saved": 142606336,
   "upstream_bytes_used": 15728640,
+  "direct_bytes_used": 12451840,
+  "cache_hits": 85,
+  "cache_misses": 40,
+  "cache_bytes_saved": 8388608,
   "gb_saved": 0.1328,
   "gb_upstream_used": 0.0146,
   "gb_total_original": 0.1475,
   "data_reduction_percentage": 90.1,
   "estimated_cost_saved_usd": 0.4991,
-  "request_reduction_percentage": 77.63
+  "request_reduction_percentage": 77.63,
+  "pool_stats": {
+    "residential": { "requests": 120, "bytes_tx": 180000, "bytes_rx": 4200000, "errors_407": 0 }
+  }
 }
 ```
 

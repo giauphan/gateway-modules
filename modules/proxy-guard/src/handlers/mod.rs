@@ -104,7 +104,10 @@ fn handle_core_route(
         ));
     }
 
-    if clean_path == "/ui" || clean_path == "/custom/proxy-guard/ui" || clean_path.ends_with("/ui")
+    if clean_path.is_empty()
+        || clean_path == "/ui"
+        || clean_path == "/custom/proxy-guard/ui"
+        || clean_path.ends_with("/ui")
     {
         let html = crate::ui::render_dashboard_html(service);
         return Some(crate::rpc::make_text_resp(

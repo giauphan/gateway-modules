@@ -114,7 +114,10 @@ fn test_adapter_ui_endpoint() {
         .as_str()
         .unwrap()
         .contains("text/html"));
-    assert!(resp["body"].as_str().unwrap().contains("Daily News"));
+    let body = resp["body"].as_str().unwrap();
+    assert!(body.contains("Daily News"));
+    assert!(body.contains(env!("CARGO_PKG_VERSION")));
+    assert!(body.contains("/custom/daily-news/flow"));
 }
 
 #[test]
@@ -144,6 +147,11 @@ fn test_adapter_flowchart_endpoint() {
         assert!(
             body.contains("Clean Architecture"),
             "path {} missing clean arch tab",
+            path
+        );
+        assert!(
+            body.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))),
+            "path {} should display current crate version",
             path
         );
     }

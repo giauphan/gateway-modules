@@ -318,6 +318,17 @@ fn test_dashboard_ui_endpoint() {
     assert!(body_str.contains("Traffic by Route / Proxy Pool"));
     assert!(body_str.contains("Proxy Pool Health"));
     assert!(body_str.contains("Split-Routing &amp; Filter Rules"));
+    assert!(body_str.contains(env!("CARGO_PKG_VERSION")));
+
+    // Base stripped mount paths (`""` and `"/"`) from gateway reverse proxy must also render UI
+    for root_path in ["", "/"] {
+        let root_resp = handle_request(json!({ "method": "GET", "path": root_path }), &service);
+        assert_eq!(root_resp["status"], 200);
+        assert!(root_resp["body"]
+            .as_str()
+            .unwrap()
+            .contains("Proxy Guard Dashboard"));
+    }
 }
 
 #[test]

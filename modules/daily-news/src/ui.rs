@@ -128,7 +128,7 @@ pub fn render_dashboard_html(
         <header>
             <h1>📰 Daily News & Content Discovery Service <span class="badge-engine">{safe_engine}</span></h1>
             <div style="display: flex; align-items: center; gap: 1rem;">
-                <a href="/flow" target="_blank" rel="noopener noreferrer" class="badge-engine" style="text-decoration: none; padding: 0.3rem 0.75rem;">Interactive Flowchart ➔</a>
+                <a href="/custom/daily-news/flow" target="_blank" rel="noopener noreferrer" class="badge-engine" style="text-decoration: none; padding: 0.3rem 0.75rem;">Interactive Flowchart ➔</a>
                 <div>Version {safe_version}</div>
             </div>
         </header>
