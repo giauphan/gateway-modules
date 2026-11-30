@@ -1,0 +1,65 @@
+//! Proxy Identity Normalization and Epoch Helpers.
+//!
+//! Clean Architecture: Application Layer Submodule (`proxy_pool`).
+
+use crate::domain::UpstreamProxy;
+
+pub(super) const UNHEALTHY_FAILURE_THRESHOLD: u32 = 3;
+/// Cooldown duration (seconds) to cache HTTP 407 auth/quota failures and avoid redialing dead proxies.
+pub(super) const AUTH_407_QUARANTINE_TTL_SECS: u64 = 300;
+
+pub(super) fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Returns true if `proxy` refers to the same underlying upstream account as `candidate_id`,
+/// even when `candidate_id` has dynamic country (`-cc-jp`, `-country-US`) or sticky (`-sessid-...`)
+/// suffixes appended.
+pub(super) fn same_proxy_identity(proxy: &UpstreamProxy, candidate_id: &str) -> bool {
+    let trimmed = candidate_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if proxy.id.eq_ignore_ascii_case(trimmed) {
+        return true;
+    }
+    let mut parts = trimmed.splitn(3, ':');
+    let Some(host) = parts.next() else {
+        return false;
+    };
+    let Some(port) = parts.next().and_then(|p| p.parse::<u16>().ok()) else {
+        return false;
+    };
+    if !proxy.host.eq_ignore_ascii_case(host) || proxy.port != port {
+        return false;
+    }
+    match (parts.next(), proxy.auth.as_ref()) {
+        (Some(cand_user), Some(auth)) => strip_dynamic_username_suffixes(cand_user)
+            .eq_ignore_ascii_case(strip_dynamic_username_suffixes(&auth.username)),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn strip_dynamic_username_suffixes(username: &str) -> &str {
+    let lower = username.to_ascii_lowercase();
+    let mut cut = username.len();
+    for marker in [
+        "-sessid-",
+        "-cc-",
+        "_cc_",
+        "-country-",
+        "_country-",
+        "-zone-",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            if pos < cut {
+                cut = pos;
+            }
+        }
+    }
+    &username[..cut]
+}

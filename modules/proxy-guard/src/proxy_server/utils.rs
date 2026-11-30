@@ -236,6 +236,7 @@ pub fn try_connect_socket(host_port: &str) -> Option<TcpStream> {
     let addrs: Vec<_> = host_port.to_socket_addrs().ok()?.collect();
     for addr in &addrs {
         if let Ok(stream) = TcpStream::connect_timeout(addr, Duration::from_secs(15)) {
+            let _ = stream.set_nodelay(true);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
             return Some(stream);
@@ -257,6 +258,7 @@ pub fn try_connect_target_socket(host_port: &str) -> Option<TcpStream> {
             continue;
         }
         if let Ok(stream) = TcpStream::connect_timeout(addr, Duration::from_secs(15)) {
+            let _ = stream.set_nodelay(true);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
             return Some(stream);

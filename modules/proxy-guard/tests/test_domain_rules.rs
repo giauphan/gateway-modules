@@ -468,3 +468,34 @@ fn test_v1_16_4_safe_bloat_rules_and_activation_domains_preserved() {
         );
     }
 }
+
+#[test]
+fn test_v1_17_0_normalized_zero_alloc_rule_matching_and_mixed_case_whitelist() {
+    use proxy_guard::domain::{DefaultRoute, PatternType, Rule, RuleCategory};
+
+    let custom_pool = Rule::new(
+        "pool-sheerid",
+        "SheerID Mixed Case",
+        RuleCategory::Custom,
+        PatternType::ExactDomain,
+        "services.sheerid.com",
+        RuleAction::RoutePool("residential".to_string()),
+        130,
+        "Mixed case domain test",
+    );
+    let custom_wl = vec!["  API.Trusted.Example.COM  ".to_string()];
+    let mut rules = RulesEngine::builtin_rules();
+    rules.push(custom_pool);
+
+    let engine = RulesEngine::with_default_route(rules, custom_wl, DefaultRoute::Direct);
+
+    let d_pool = engine.evaluate("HTTPS://SERVICES.SHEERID.COM:443/verify", "connect", None);
+    assert_eq!(d_pool.target_pool(), Some("residential"));
+    assert_eq!(d_pool.method, "CONNECT");
+
+    let d_wl = engine.evaluate("https://sub.api.trusted.example.com/pixel.png", "GET", None);
+    assert_eq!(d_wl.action, RuleAction::ForwardUpstream);
+
+    let d_block = engine.evaluate("https://WWW.GOOGLE-ANALYTICS.COM/Analytics.JS", "GET", None);
+    assert!(d_block.is_blocked());
+}

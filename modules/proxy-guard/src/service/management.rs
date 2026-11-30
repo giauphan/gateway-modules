@@ -221,6 +221,7 @@ impl MetricsPort for ProxyGuardService {
     }
 
     fn log_request(&self, entry: RequestLogEntry) {
+        let _persist_guard = self.logs_persist_lock.lock();
         let snapshot: Option<Vec<RequestLogEntry>> = if let Ok(mut logs) = self.request_logs.write()
         {
             if logs.len() >= 100 {
@@ -248,6 +249,7 @@ impl MetricsPort for ProxyGuardService {
     }
 
     fn clear_request_logs(&self) {
+        let _persist_guard = self.logs_persist_lock.lock();
         if let Ok(mut logs) = self.request_logs.write() {
             logs.clear();
         }

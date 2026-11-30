@@ -13,6 +13,7 @@ pub use catalog::builtin_rules;
 
 pub struct RulesEngine {
     rules: Vec<Rule>,
+    pool_rule_indices: Vec<usize>,
     whitelist: Vec<String>,
     default_route: DefaultRoute,
 }
@@ -38,9 +39,20 @@ impl RulesEngine {
                 std::cmp::Reverse(r.pattern.len()),
             )
         });
+        let pool_rule_indices: Vec<usize> = rules
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, r)| matches!(r.action, RuleAction::RoutePool(_)).then_some(idx))
+            .collect();
+        let normalized_whitelist: Vec<String> = whitelist
+            .into_iter()
+            .map(|wl| wl.trim().to_ascii_lowercase())
+            .filter(|wl| !wl.is_empty())
+            .collect();
         Self {
             rules,
-            whitelist,
+            pool_rule_indices,
+            whitelist: normalized_whitelist,
             default_route,
         }
     }
@@ -62,36 +74,40 @@ impl RulesEngine {
     pub fn evaluate(&self, url: &str, method: &str, resource_hint: Option<&str>) -> FilterDecision {
         let clean_url = url.trim();
         let host = extract_host(clean_url);
+        let lower_host = host.split(':').next().unwrap_or(&host).to_ascii_lowercase();
+        let lower_url = clean_url.to_ascii_lowercase();
+        let lower_path = lower_url.split('?').next().unwrap_or(&lower_url);
         let resource_type = ResourceType::infer(clean_url, resource_hint);
         let method_upper = method.to_ascii_uppercase();
 
         // 1. Explicit user-defined Pool split-routing rules take precedence over generic whitelist
-        for rule in &self.rules {
-            if matches!(rule.action, RuleAction::RoutePool(_)) && rule.matches(&host, clean_url) {
-                return FilterDecision {
-                    url: clean_url.to_string(),
-                    method: method_upper,
-                    resource_type,
-                    action: rule.action.clone(),
-                    matched_rule_id: Some(rule.id.clone()),
-                    category: Some(rule.category),
-                    estimated_bytes_saved: 0,
-                    mock: None,
-                    reason: format!(
-                        "Matched split-routing rule '{}' ({:?})",
-                        rule.name, rule.action
-                    ),
-                };
+        for &idx in &self.pool_rule_indices {
+            if let Some(rule) = self.rules.get(idx) {
+                if rule.matches_normalized(&lower_host, &lower_url, lower_path) {
+                    return FilterDecision {
+                        url: clean_url.to_string(),
+                        method: method_upper,
+                        resource_type,
+                        action: rule.action.clone(),
+                        matched_rule_id: Some(rule.id.clone()),
+                        category: Some(rule.category),
+                        estimated_bytes_saved: 0,
+                        mock: None,
+                        reason: format!(
+                            "Matched split-routing rule '{}' ({:?})",
+                            rule.name, rule.action
+                        ),
+                    };
+                }
             }
         }
 
-        // 2. Whitelist check (overrides all blocking rules)
-        for wl in &self.whitelist {
-            let clean_wl = wl.trim().to_ascii_lowercase();
-            if host.eq_ignore_ascii_case(&clean_wl)
-                || (host.ends_with(&clean_wl)
-                    && host
-                        .strip_suffix(&clean_wl)
+        // 2. Whitelist check (overrides all blocking rules; entries pre-normalized to lowercase)
+        for clean_wl in &self.whitelist {
+            if lower_host == *clean_wl
+                || (lower_host.ends_with(clean_wl.as_str())
+                    && lower_host
+                        .strip_suffix(clean_wl.as_str())
                         .is_some_and(|p| p.ends_with('.')))
             {
                 return FilterDecision {
@@ -110,7 +126,7 @@ impl RulesEngine {
 
         // 3. Iterate through pre-sorted rules (higher priority first, exact before suffix)
         for rule in &self.rules {
-            if rule.matches(&host, clean_url) {
+            if rule.matches_normalized(&lower_host, &lower_url, lower_path) {
                 let mock = MockFactory::create_mock(&rule.action, clean_url);
                 let saved = if matches!(
                     rule.action,

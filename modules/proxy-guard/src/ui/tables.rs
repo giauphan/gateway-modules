@@ -1,0 +1,152 @@
+//! HTML Table Row Renderers for Upstream Proxies and Live Logs.
+//!
+//! Clean Architecture: Presentation / Interface Adapters Layer.
+
+use crate::domain::UpstreamProxy;
+use crate::ports::MetricsPort;
+use crate::service::ProxyGuardService;
+use crate::ui::html_escape;
+
+pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> String {
+    if proxies.is_empty() {
+        return "<tr><td colspan='10' style='text-align:center;color:#888;padding:24px;'>No upstream proxies registered in pool. Add proxies using the form below.</td></tr>".to_string();
+    }
+
+    let mut proxy_rows = String::with_capacity(proxies.len() * 420);
+    for p in proxies {
+        let masked = p.to_masked();
+        let user_display = masked
+            .auth
+            .as_ref()
+            .map(|a| html_escape(&a.username))
+            .unwrap_or_else(|| "-".to_string());
+        let country_display = p.country.as_deref().unwrap_or("-");
+        let pool_display = p.pool_name.as_deref().unwrap_or("default");
+        let tags_display = if p.tags.is_empty() {
+            "-".to_string()
+        } else {
+            p.tags
+                .iter()
+                .map(|t| format!("<span class='tag'>{}</span>", html_escape(t)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        let is_quarantined = p.is_auth_quarantined(now_secs);
+        let status_badge = if is_quarantined {
+            let rem = p
+                .quarantined_until_epoch_secs
+                .unwrap_or(now_secs)
+                .saturating_sub(now_secs);
+            format!("<span class='badge quarantine'>407 Quarantined ({rem}s)</span>")
+        } else if p.failure_count == 0 {
+            "<span class='badge ok'>Healthy</span>".to_string()
+        } else if p.failure_count < 3 {
+            "<span class='badge warn'>Recovering</span>".to_string()
+        } else {
+            "<span class='badge err'>Failing</span>".to_string()
+        };
+
+        let escaped_id = html_escape(&p.id);
+        let restore_btn = if is_quarantined || p.failure_count > 0 {
+            format!(
+                "<button class='btn-sm btn-restore' data-proxy-id='{escaped_id}' onclick='unquarantineProxy(this.dataset.proxyId)' title='Clear 407 quarantine & reset failure count'>Restore</button> "
+            )
+        } else {
+            String::new()
+        };
+
+        proxy_rows.push_str(&format!(
+            r#"<tr>
+                <td><strong>{}</strong></td>
+                <td><span class='badge info'>{}</span></td>
+                <td><span class='proto'>{:?}</span></td>
+                <td>{}</td>
+                <td>{}</td>
+                <td>{}</td>
+                <td>{}</td>
+                <td><span class='success-count'>{}</span> / <span class='fail-count'>{}</span></td>
+                <td>{}</td>
+                <td style='white-space:nowrap;'>{}<button class='btn-sm btn-del' data-proxy-id='{}' onclick='removeProxy(this.dataset.proxyId)'>Remove</button></td>
+            </tr>"#,
+            html_escape(&p.name),
+            html_escape(pool_display),
+            p.protocol,
+            html_escape(&format!("{}:{}", p.host, p.port)),
+            user_display,
+            html_escape(country_display),
+            tags_display,
+            p.success_count,
+            p.failure_count,
+            status_badge,
+            restore_btn,
+            escaped_id,
+        ));
+    }
+    proxy_rows
+}
+
+pub(super) fn render_log_rows(service: &ProxyGuardService) -> (usize, String) {
+    let recent_logs = service.get_request_logs(30);
+    let logs_count = recent_logs.len();
+    if recent_logs.is_empty() {
+        return (
+            0,
+            "<tr><td colspan='6' style='text-align:center;color:#888;padding:24px;'>No requests intercepted yet. Active traffic will stream here in real time.</td></tr>".to_string(),
+        );
+    }
+
+    let mut log_rows = String::with_capacity(recent_logs.len() * 340);
+    for log in &recent_logs {
+        let action_badge = if log.action.starts_with("Blocked")
+            || log.action.starts_with("Report Fail")
+            || log.action.starts_with("Quarantined")
+        {
+            format!(
+                "<span class='badge err'>{}</span>",
+                html_escape(&log.action)
+            )
+        } else if log.action.starts_with("Mocked") {
+            format!(
+                "<span class='badge warn'>{}</span>",
+                html_escape(&log.action)
+            )
+        } else if log.action.contains("Direct") || log.action.starts_with("Leased") {
+            format!(
+                "<span class='badge info'>{}</span>",
+                html_escape(&log.action)
+            )
+        } else {
+            format!("<span class='badge ok'>{}</span>", html_escape(&log.action))
+        };
+
+        let saved_str = if log.bytes_saved >= 1024 * 1024 {
+            format!("{:.2} MB", log.bytes_saved as f64 / (1024.0 * 1024.0))
+        } else if log.bytes_saved > 0 {
+            format!("{:.1} KB", log.bytes_saved as f64 / 1024.0)
+        } else {
+            "-".to_string()
+        };
+
+        log_rows.push_str(&format!(
+            r#"<tr data-log-row="1">
+                <td style='white-space:nowrap;font-family:monospace;font-size:12px;color:#8b949e;'>{}</td>
+                <td><span class='proto'>{}</span></td>
+                <td style='max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' title='{}'><strong>{}</strong><br><span style='font-size:11px;color:#8b949e;'>{}</span></td>
+                <td><span class='tag'>{}</span></td>
+                <td>{}</td>
+                <td><strong style='color:var(--green);'>{}</strong></td>
+            </tr>"#,
+            html_escape(&log.timestamp),
+            html_escape(&log.method),
+            html_escape(&log.url),
+            html_escape(&log.host),
+            html_escape(&log.reason),
+            html_escape(&log.category),
+            action_badge,
+            html_escape(&saved_str),
+        ));
+    }
+
+    (logs_count, log_rows)
+}
