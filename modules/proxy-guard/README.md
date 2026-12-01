@@ -24,13 +24,13 @@ When running automated browser workflows (Playwright, Puppeteer, Selenium), scra
 
 ---
 
-## 2. Architecture & Clean Architecture Layers (v1.18.1)
+## 2. Architecture & Clean Architecture Layers (v1.19.0)
 
 `proxy-guard` is authored in **100% Native Rust** following Clean Architecture and Domain-Driven Design (DDD) principles:
 
 ```text
 modules/proxy-guard/
-├── Cargo.toml          # Single source of truth (v1.18.1)
+├── Cargo.toml          # Single source of truth (v1.19.0)
 ├── module.json         # Declarative gateway manifest & MCP schemas
 ├── run.sh              # Sub-millisecond precompiled binary launcher
 ├── proxy-guard         # Native prebuilt release binary
@@ -60,8 +60,8 @@ modules/proxy-guard/
 │   │   ├── utils.rs    # SSRF verification, 60s TTL DNS cache, Proxy-Authorization & SOCKS5 handshake
 │   │   └── mod.rs      # Server loop & atomic RAII connection guard
 │   ├── mock_factory.rs # Synthetic mock generation (prevents client JS crashes)
-│   ├── script_generator.rs # Persistent-context Playwright (no page.route() by default), Puppeteer, mitmproxy
-│   ├── storage/        # File & In-Memory storage (0o600 permissions, non-blocking health persistence & config sync)
+│   ├── script_generator/ # Persistent-context Playwright (TS/Py + optional cache/browser_assets), Puppeteer, mitmproxy
+│   ├── storage/        # File & In-Memory storage (0o600 permissions, cache/rules persistence & config sync)
 │   ├── ui/             # Embedded interactive dashboard (0 external CDN bytes)
 │   │   ├── mod.rs      # Sticky top action bar, KPI cards, proxy pool, split-routing & logs UI
 │   │   ├── charts.rs   # Inline SVG charts (disposition donut, bandwidth bars, per-pool & 407 health)
@@ -71,7 +71,7 @@ modules/proxy-guard/
 │   ├── handlers/       # Interface adapters (HTTP routes, MCP schema generation & dispatcher)
 │   ├── rpc.rs          # stdio-stream framing helpers
 │   └── mcp/            # Model Context Protocol tools adapter
-└── tests/              # Automated integration & unit test suite (117 tests)
+└── tests/              # Automated integration & unit test suite (119 tests)
 ```
 
 > [!NOTE]
@@ -152,4 +152,4 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
 ```
 
-All 117 automated tests pass with zero warnings, zero `unsafe`, and zero host dependencies.
+All 119 automated tests pass with zero warnings, zero `unsafe`, and zero host dependencies.

@@ -499,3 +499,53 @@ fn test_v1_17_0_normalized_zero_alloc_rule_matching_and_mixed_case_whitelist() {
     let d_block = engine.evaluate("https://WWW.GOOGLE-ANALYTICS.COM/Analytics.JS", "GET", None);
     assert!(d_block.is_blocked());
 }
+
+#[test]
+fn test_v1_19_0_december_telemetry_and_cdn_split_routing() {
+    let engine = RulesEngine::with_builtin_rules();
+
+    // 1. Newly covered bloat & ad domains from Nov 2 - Dec 1 report must be blocked
+    for url in [
+        "https://scripts.mediavine.com/tags/wrapper.js",
+        "https://eu-us-cdn.consentmanager.net/delivery/cmp.js",
+        "https://usync.ingage.tech/?p=123",
+        "https://app.launchdarkly.com/sdk/evalx/abc/contexts/xyz",
+        "https://clientstream.launchdarkly.com/eval/abc",
+        "https://bam.nr-data.net/1/abc",
+        "https://fonts.gstatic.com/s/inter/v18/font.woff2",
+    ] {
+        let d = engine.evaluate(url, "GET", None);
+        assert!(d.is_blocked(), "Expected bloat domain to be blocked: {url}");
+    }
+
+    // 2. Public static CDNs & connectivity checks must route DIRECT (0 GB paid proxy)
+    for url in [
+        "https://cdn.jsdelivr.net/npm/lucide@latest/dist/umd/lucide.min.js",
+        "https://gstatic.com/firebasejs/10.0.0/firebase-app.js",
+        "https://ssl.gstatic.com/accounts/ui/logo_2x.png",
+        "https://connectivitycheck.gstatic.com/generate_204",
+        "https://static.xx.fbcdn.net/rsrc.php/v3/yA/r/bundle.js",
+        "https://js.stripe.com/v3/",
+    ] {
+        let d = engine.evaluate(url, "GET", None);
+        assert_eq!(
+            d.action,
+            RuleAction::BypassDirect,
+            "Expected CDN/connectivity host to bypass paid proxy directly: {url}"
+        );
+    }
+
+    // 3. Payment, Auth, Captcha, Activation & IP check endpoints must stay forwarded (non-blocked)
+    for url in [
+        "https://services.sheerid.com/verify/123",
+        "https://my.sheerid.com/org/abc",
+        "https://challenges.cloudflare.com/turnstile/v0/api.js",
+        "https://api.ipify.org/?format=json",
+        "https://auth.meta.com/login",
+        "https://auth.muse.ai/token",
+        "https://api.muse.ai/v1/projects",
+    ] {
+        let d = engine.evaluate(url, "GET", None);
+        assert_eq!(d.action, RuleAction::ForwardUpstream, "Must preserve {url}");
+    }
+}

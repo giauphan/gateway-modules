@@ -7,6 +7,7 @@ mod config_sync;
 mod io;
 
 use crate::domain::{DefaultRoute, FlowMetrics, RequestLogEntry, Rule, UpstreamProxy};
+use crate::http_cache::HttpCacheConfig;
 use crate::ports::{MetricsStoragePort, ProxyPoolStoragePort, RuleRepositoryPort};
 use crate::rules_engine::RulesEngine;
 use io::atomic_write_file_opts;
@@ -21,12 +22,14 @@ pub struct FileStorageAdapter {
     rules_cache: RwLock<Vec<Rule>>,
     whitelist_cache: RwLock<Vec<String>>,
     default_route_cache: RwLock<DefaultRoute>,
+    cache_config_cache: RwLock<HttpCacheConfig>,
     metrics_cache: RwLock<FlowMetrics>,
     request_logs_cache: RwLock<Vec<RequestLogEntry>>,
     proxies_cache: RwLock<Vec<UpstreamProxy>>,
     rules_corrupted: AtomicBool,
     whitelist_corrupted: AtomicBool,
     default_route_corrupted: AtomicBool,
+    cache_config_corrupted: AtomicBool,
     metrics_corrupted: AtomicBool,
     request_logs_corrupted: AtomicBool,
     proxies_corrupted: AtomicBool,
@@ -70,12 +73,14 @@ impl FileStorageAdapter {
             rules_cache: RwLock::new(RulesEngine::builtin_rules()),
             whitelist_cache: RwLock::new(Vec::new()),
             default_route_cache: RwLock::new(DefaultRoute::ForwardUpstream),
+            cache_config_cache: RwLock::new(HttpCacheConfig::default()),
             metrics_cache: RwLock::new(FlowMetrics::new(3.5)),
             request_logs_cache: RwLock::new(Vec::new()),
             proxies_cache: RwLock::new(Vec::new()),
             rules_corrupted: AtomicBool::new(false),
             whitelist_corrupted: AtomicBool::new(false),
             default_route_corrupted: AtomicBool::new(false),
+            cache_config_corrupted: AtomicBool::new(false),
             metrics_corrupted: AtomicBool::new(false),
             request_logs_corrupted: AtomicBool::new(false),
             proxies_corrupted: AtomicBool::new(false),
@@ -95,6 +100,10 @@ impl FileStorageAdapter {
 
     fn default_route_file(&self) -> PathBuf {
         self.base_dir.join(".state").join("default_route.json")
+    }
+
+    fn cache_config_file(&self) -> PathBuf {
+        self.base_dir.join(".state").join("http_cache.json")
     }
 
     fn metrics_file(&self) -> PathBuf {
@@ -139,7 +148,27 @@ impl FileStorageAdapter {
             "rules",
             &self.rules_cache,
             &self.rules_corrupted,
-            |_| {},
+            |loaded: &mut Vec<Rule>| {
+                for r in loaded.iter_mut() {
+                    if (r.id == "fonts-google" || r.id == "fonts-gstatic") && r.priority < 85 {
+                        r.priority = 85;
+                    }
+                }
+                for mut builtin in RulesEngine::builtin_rules() {
+                    if !loaded.iter().any(|r| r.id == builtin.id) {
+                        let has_cat = loaded.iter().any(|r| r.category == builtin.category);
+                        if has_cat
+                            && loaded
+                                .iter()
+                                .filter(|r| r.category == builtin.category)
+                                .all(|r| !r.enabled)
+                        {
+                            builtin.enabled = false;
+                        }
+                        loaded.push(builtin);
+                    }
+                }
+            },
         );
         load_json_state(
             &self.whitelist_file(),
@@ -153,6 +182,13 @@ impl FileStorageAdapter {
             "default_route",
             &self.default_route_cache,
             &self.default_route_corrupted,
+            |_| {},
+        );
+        load_json_state(
+            &self.cache_config_file(),
+            "http_cache",
+            &self.cache_config_cache,
+            &self.cache_config_corrupted,
             |_| {},
         );
         load_json_state(
@@ -267,6 +303,30 @@ impl RuleRepositoryPort for FileStorageAdapter {
         let json = serde_json::to_string_pretty(route).map_err(|e| e.to_string())?;
         atomic_write_file_opts(&self.default_route_file(), &json, true)?;
         *lock = route.clone();
+        Ok(())
+    }
+
+    fn load_cache_config(&self) -> HttpCacheConfig {
+        self.cache_config_cache
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_default()
+    }
+
+    fn save_cache_config(&self, config: &HttpCacheConfig) -> Result<(), String> {
+        if self.cache_config_corrupted.load(Ordering::SeqCst) {
+            return Err(format!(
+                "Cannot overwrite unreadable/corrupted http_cache file {:?}; manual recovery required",
+                self.cache_config_file()
+            ));
+        }
+        let mut lock = self
+            .cache_config_cache
+            .write()
+            .map_err(|e| format!("Lock acquisition error: {e}"))?;
+        let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+        atomic_write_file_opts(&self.cache_config_file(), &json, true)?;
+        *lock = config.clone();
         Ok(())
     }
 }

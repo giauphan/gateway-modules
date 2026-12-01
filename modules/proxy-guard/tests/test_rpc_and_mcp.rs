@@ -318,7 +318,44 @@ fn test_dashboard_ui_endpoint() {
     assert!(body_str.contains("Traffic by Route / Proxy Pool"));
     assert!(body_str.contains("Proxy Pool Health"));
     assert!(body_str.contains("Split-Routing &amp; Filter Rules"));
+    assert!(body_str.contains("toggleHttpCache(this.checked)"));
     assert!(body_str.contains(env!("CARGO_PKG_VERSION")));
+
+    // Partial cache toggle via POST /rules preserves existing max_entries and domain_ttl_overrides
+    let init_cache = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/rules",
+            "body": {
+                "cache": {
+                    "enabled": true,
+                    "max_entries": 2048,
+                    "domain_ttl_overrides": { "orgsearch.sheerid.net": 3600 }
+                }
+            }
+        }),
+        &service,
+    );
+    assert_eq!(init_cache["status"], 200);
+    let toggle_cache = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/rules",
+            "body": { "cache": { "enabled": false } }
+        }),
+        &service,
+    );
+    assert_eq!(toggle_cache["status"], 200);
+    let current_cache = service.http_cache().config();
+    assert!(!current_cache.enabled);
+    assert_eq!(current_cache.max_entries, 2048);
+    assert_eq!(
+        current_cache
+            .domain_ttl_overrides
+            .get("orgsearch.sheerid.net")
+            .copied(),
+        Some(3600)
+    );
 
     // Base stripped mount paths (`""` and `"/"`) from gateway reverse proxy must also render UI
     for root_path in ["", "/"] {

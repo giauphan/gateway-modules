@@ -5,7 +5,6 @@
 use crate::domain::{
     parse_country_input, DefaultRoute, ProxyRotationStrategy, RuleCategory, UpstreamProxy,
 };
-use crate::http_cache::HttpCacheConfig;
 use crate::ports::{MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use crate::rpc::{extract_request_body, make_error_resp, make_json_resp, make_text_resp};
 use crate::service::ProxyGuardService;
@@ -189,9 +188,11 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
         }
     }
     if let Some(cache_val) = body.get("cache") {
-        if let Ok(cache_cfg) = serde_json::from_value::<HttpCacheConfig>(cache_val.clone()) {
-            service.configure_cache(cache_cfg);
-        }
+        let merged = match service.http_cache().config().merge_from_json(cache_val) {
+            Ok(cfg) => cfg,
+            Err(e) => return make_error_resp(400, &e),
+        };
+        service.configure_cache(merged);
     }
 
     make_json_resp(

@@ -81,6 +81,26 @@ pub fn browser_noise_rules() -> Vec<Rule> {
             75,
             "Blocks LaunchDarkly analytics event beacons",
         ),
+        Rule::new(
+            "launchdarkly-app-flags",
+            "LaunchDarkly App Flag Polling",
+            RuleCategory::Telemetry,
+            PatternType::DomainSuffix,
+            "app.launchdarkly.com",
+            RuleAction::BlockEmptyJson,
+            75,
+            "Returns empty JSON for app.launchdarkly.com flag polls so SDKs resolve without proxy traffic",
+        ),
+        Rule::new(
+            "launchdarkly-clientstream",
+            "LaunchDarkly EventStream",
+            RuleCategory::Telemetry,
+            PatternType::DomainSuffix,
+            "clientstream.launchdarkly.com",
+            RuleAction::Block204,
+            75,
+            "Blocks persistent LaunchDarkly SSE flag streams over paid proxies",
+        ),
         // ── Meta AI VM & 3rd-Party Marketing Pixels ──────────────────────────
         Rule::new(
             "meta-hatch-ai-assets",

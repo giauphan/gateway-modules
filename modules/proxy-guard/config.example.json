@@ -154,6 +154,16 @@
       "name": "Stripe Public JS SDK"
     },
     {
+      "domain": "cdn.jsdelivr.net",
+      "action": "direct",
+      "name": "jsDelivr Public Static CDN (0 GB paid proxy)"
+    },
+    {
+      "domain": "ssl.gstatic.com",
+      "action": "direct",
+      "name": "Google SSL Static CDN (0 GB paid proxy)"
+    },
+    {
       "domain": "gstatic.com",
       "action": "direct",
       "name": "Google Static Public CDN (0 GB paid proxy)"
@@ -182,13 +192,28 @@
       "domain": "*.fonts.gstatic.com",
       "action": "reject",
       "name": "Reject Web Fonts"
+    },
+    {
+      "domain": "app.launchdarkly.com",
+      "action": "reject",
+      "name": "Reject LaunchDarkly Flag Polls"
+    },
+    {
+      "domain": "bam.nr-data.net",
+      "action": "reject",
+      "name": "Reject New Relic Telemetry"
+    },
+    {
+      "domain": "scripts.mediavine.com",
+      "action": "reject",
+      "name": "Reject Mediavine Ad Wrapper"
     }
   ],
   "cache": {
     "enabled": true,
-    "max_entries": 512,
-    "max_body_bytes": 1048576,
-    "default_ttl_secs": 300,
+    "max_entries": 1024,
+    "max_body_bytes": 4194304,
+    "default_ttl_secs": 900,
     "domain_ttl_overrides": {
       "orgsearch.sheerid.net": 3600
     },
