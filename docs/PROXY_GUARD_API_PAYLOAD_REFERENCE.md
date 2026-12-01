@@ -1,6 +1,6 @@
 # Proxy Guard & Multi-Proxy API Payload Reference
 
-> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.20.1).**  
+> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.20.2).**  
 > Covers REST endpoints, query parameters, JSON payloads, Toolcase Gateway `gateway.db` persistence (`mod_proxy_guard__*` tables), auto-detection rules, dashboard UI, and MCP tool arguments.
 
 ---
@@ -230,6 +230,7 @@ async function fetchProxy(country = 'VN') {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ country, strategy: 'lowest_failures' }),
+    signal: AbortSignal.timeout(15_000),
   });
   if (res.ok) {
     const data = await res.json();

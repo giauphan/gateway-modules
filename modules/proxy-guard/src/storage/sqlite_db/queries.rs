@@ -37,7 +37,46 @@ fn rule_action_label(action: &RuleAction) -> String {
     }
 }
 
+pub(super) fn configure_connection_pragmas(conn: &Connection) -> Result<(), String> {
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+        .unwrap_or_default();
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        conn.execute_batch("PRAGMA journal_mode = WAL;")
+            .map_err(|e| format!("Failed to enable SQLite WAL mode: {e}"))?;
+    }
+    conn.execute_batch(
+        "PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;",
+    )
+    .map_err(|e| format!("Failed to configure SQLite PRAGMAs: {e}"))
+}
+
 pub(super) fn init_gateway_tables(conn: &Connection) -> Result<(), String> {
+    let tables_exist = [TBL_METRICS, TBL_LOGS, TBL_PROXIES, TBL_RULES, TBL_SETTINGS]
+        .iter()
+        .all(|tbl| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                params![tbl],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+                == 1
+        });
+    if tables_exist {
+        let reg_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM module_tables WHERE module_id = ?1",
+                params![MODULE_ID],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if reg_count == 5 {
+            return Ok(());
+        }
+    }
+
     conn.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS module_tables (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -188,11 +227,11 @@ fn register_schema_metadata(conn: &Connection) -> Result<(), String> {
 }
 
 pub(super) fn table_is_empty(conn: &Connection, table: &str) -> Result<bool, String> {
-    let sql = format!("SELECT COUNT(*) FROM \"{table}\"");
-    let count: i64 = conn
+    let sql = format!("SELECT NOT EXISTS(SELECT 1 FROM \"{table}\" LIMIT 1)");
+    let empty: bool = conn
         .query_row(&sql, [], |r| r.get(0))
-        .map_err(|e| format!("Count query failed on {table}: {e}"))?;
-    Ok(count == 0)
+        .map_err(|e| format!("Exists query failed on {table}: {e}"))?;
+    Ok(empty)
 }
 
 pub(super) fn save_metrics_conn(conn: &Connection, metrics: &FlowMetrics) -> Result<(), String> {
