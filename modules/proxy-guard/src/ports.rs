@@ -123,6 +123,11 @@ pub trait RuleRepositoryPort: Send + Sync {
     fn save_cache_config(&self, _config: &HttpCacheConfig) -> Result<(), String> {
         Ok(())
     }
+
+    /// Optional `(rules_epoch, cache_epoch)` monotonicity tokens for zero-copy reload skipping.
+    fn state_epochs(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// Outward Port: Storage abstraction for cumulative metrics and recent request audit logs.

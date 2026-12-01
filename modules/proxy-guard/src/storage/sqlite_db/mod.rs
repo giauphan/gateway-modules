@@ -13,11 +13,11 @@ use crate::http_cache::HttpCacheConfig;
 use crate::ports::{MetricsStoragePort, ProxyPoolStoragePort, RuleRepositoryPort};
 use crate::rules_engine::RulesEngine;
 use queries::{
-    configure_connection_pragmas, init_gateway_tables, load_cache_config_setting,
-    load_default_route_setting, load_logs_conn, load_metrics_conn, load_proxies_conn,
-    load_rules_conn, load_setting_conn, save_logs_conn, save_metrics_conn, save_proxies_conn,
-    save_rules_conn, save_setting_conn, table_is_empty, TBL_LOGS, TBL_METRICS, TBL_PROXIES,
-    TBL_RULES, TBL_SETTINGS,
+    bump_setting_epoch, configure_connection_pragmas, init_gateway_tables,
+    load_cache_config_setting, load_default_route_setting, load_logs_conn, load_metrics_conn,
+    load_proxies_conn, load_rules_conn, load_setting_conn, load_state_epochs_conn, save_logs_conn,
+    save_metrics_conn, save_proxies_conn, save_proxy_health_conn, save_rules_conn,
+    save_setting_conn, table_is_empty, TBL_LOGS, TBL_METRICS, TBL_PROXIES, TBL_RULES, TBL_SETTINGS,
 };
 use rusqlite::Connection;
 use serde::de::DeserializeOwned;
@@ -242,12 +242,15 @@ impl GatewaySqliteStorage {
         }
         if outcome.whitelist_changed {
             save_setting_conn(&conn, "whitelist", &whitelist)?;
+            bump_setting_epoch(&conn, "rules_epoch")?;
         }
         if outcome.rules_changed {
             save_rules_conn(&mut conn, &rules)?;
+            bump_setting_epoch(&conn, "rules_epoch")?;
         }
         if outcome.cache_changed {
             save_setting_conn(&conn, "http_cache_config", &cache_config)?;
+            bump_setting_epoch(&conn, "cache_epoch")?;
         }
         save_setting_conn(&conn, "config_sync_hash", &cfg_hash)?;
         Ok(())
@@ -264,7 +267,8 @@ impl RuleRepositoryPort for GatewaySqliteStorage {
 
     fn save_rules(&self, rules: &[Rule]) -> Result<(), String> {
         let mut conn = self.lock_conn()?;
-        save_rules_conn(&mut conn, rules)
+        save_rules_conn(&mut conn, rules)?;
+        bump_setting_epoch(&conn, "rules_epoch")
     }
 
     fn load_whitelist(&self) -> Vec<String> {
@@ -276,7 +280,8 @@ impl RuleRepositoryPort for GatewaySqliteStorage {
 
     fn save_whitelist(&self, whitelist: &[String]) -> Result<(), String> {
         let conn = self.lock_conn()?;
-        save_setting_conn(&conn, "whitelist", &whitelist)
+        save_setting_conn(&conn, "whitelist", &whitelist)?;
+        bump_setting_epoch(&conn, "rules_epoch")
     }
 
     fn load_default_route(&self) -> DefaultRoute {
@@ -288,7 +293,8 @@ impl RuleRepositoryPort for GatewaySqliteStorage {
 
     fn save_default_route(&self, route: &DefaultRoute) -> Result<(), String> {
         let conn = self.lock_conn()?;
-        save_setting_conn(&conn, "default_route", route)
+        save_setting_conn(&conn, "default_route", route)?;
+        bump_setting_epoch(&conn, "rules_epoch")
     }
 
     fn load_cache_config(&self) -> HttpCacheConfig {
@@ -300,7 +306,13 @@ impl RuleRepositoryPort for GatewaySqliteStorage {
 
     fn save_cache_config(&self, config: &HttpCacheConfig) -> Result<(), String> {
         let conn = self.lock_conn()?;
-        save_setting_conn(&conn, "http_cache_config", config)
+        save_setting_conn(&conn, "http_cache_config", config)?;
+        bump_setting_epoch(&conn, "cache_epoch")
+    }
+
+    fn state_epochs(&self) -> Option<(u64, u64)> {
+        let conn = self.lock_conn().ok()?;
+        Some(load_state_epochs_conn(&conn))
     }
 }
 
@@ -359,7 +371,7 @@ impl ProxyPoolStoragePort for GatewaySqliteStorage {
 
     fn save_proxy_health(&self, proxies: &[UpstreamProxy]) -> Result<(), String> {
         let mut conn = self.lock_conn()?;
-        save_proxies_conn(&mut conn, proxies)
+        save_proxy_health_conn(&mut conn, proxies)
     }
 
     fn load_rr_counter(&self) -> usize {

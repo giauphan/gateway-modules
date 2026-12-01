@@ -56,16 +56,30 @@ impl RedditFeedProvider {
     }
 
     pub fn fetch_posts(&self, limit: usize) -> Vec<RawNewsItem> {
-        if self.subreddits.is_empty() {
+        if self.subreddits.is_empty() || limit == 0 {
             return Vec::new();
         }
 
         let per_sub_limit = (limit / self.subreddits.len()).clamp(3, 25);
-        let mut items = Vec::new();
+        if self.subreddits.len() == 1 {
+            let mut items = self.fetch_subreddit(&self.subreddits[0], per_sub_limit);
+            items.truncate(limit);
+            return items;
+        }
 
-        for sub in &self.subreddits {
-            let sub_items = self.fetch_subreddit(sub, per_sub_limit);
-            items.extend(sub_items);
+        let mut items = Vec::with_capacity(limit.min(self.subreddits.len() * per_sub_limit));
+        for chunk in self.subreddits.chunks(4) {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|sub| s.spawn(move || self.fetch_subreddit(sub, per_sub_limit)))
+                    .collect();
+                for h in handles {
+                    if let Ok(sub_items) = h.join() {
+                        items.extend(sub_items);
+                    }
+                }
+            });
             if items.len() >= limit {
                 break;
             }

@@ -22,7 +22,7 @@ use std::thread;
 use std::time::Duration;
 
 const MAX_ACTIVE_CONNECTIONS: usize = 256;
-const IDLE_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const IDLE_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 pub struct ProxyServer {
     listener_port: u16,
