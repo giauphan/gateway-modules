@@ -99,5 +99,13 @@ impl FileStorageAdapter {
                 }
             }
         }
+
+        if let Some(cache_val) = val.get("cache") {
+            if let Ok(mut lock) = self.cache_config_cache.write() {
+                if let Ok(merged) = lock.merge_from_json(cache_val) {
+                    *lock = merged;
+                }
+            }
+        }
     }
 }

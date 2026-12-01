@@ -109,6 +109,16 @@ pub trait RuleRepositoryPort: Send + Sync {
     fn save_default_route(&self, _route: &DefaultRoute) -> Result<(), String> {
         Ok(())
     }
+
+    /// Loads persisted HTTP response cache configuration.
+    fn load_cache_config(&self) -> HttpCacheConfig {
+        HttpCacheConfig::default()
+    }
+
+    /// Persists HTTP response cache configuration.
+    fn save_cache_config(&self, _config: &HttpCacheConfig) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Outward Port: Storage abstraction for cumulative metrics and recent request audit logs.

@@ -93,6 +93,19 @@ async function toggleCategory(field, enabled) {
   }
 }
 
+async function toggleHttpCache(enabled) {
+  try {
+    const data = await postJson('/rules', { cache: { enabled } });
+    if (data.status === 'ok') {
+      showToast('HTTP Cache (GET/HEAD) ' + (enabled ? 'enabled' : 'disabled'), false);
+    } else {
+      showToast('Failed to update HTTP cache: ' + (data.error || JSON.stringify(data)), true);
+    }
+  } catch (err) {
+    showToast('Request failed: ' + err, true);
+  }
+}
+
 async function submitQuickRule() {
   const domain = document.getElementById('ruleDomain').value.trim();
   const mode = document.getElementById('ruleAction').value;

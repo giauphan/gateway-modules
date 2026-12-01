@@ -114,6 +114,8 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
     let chk_telemetry = checked_attr(category_enabled(&rules, RuleCategory::Telemetry));
     let chk_media = checked_attr(category_enabled(&rules, RuleCategory::HeavyMedia));
     let chk_fonts = checked_attr(category_enabled(&rules, RuleCategory::Font));
+    let chk_http_cache = checked_attr(service.http_cache().config().enabled);
+    let mb_cache_saved = (metrics.cache_bytes_saved as f64) / 1_048_576.0;
 
     let version = env!("CARGO_PKG_VERSION");
     let css = styles::DASHBOARD_CSS;
@@ -195,7 +197,7 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
     <div class="card">
       <div class="card-sub" style="margin-top:0;">Upstream Used (GB)</div>
       <div class="metric" style="color:#79c0ff;">{gb_upstream:.4} GB</div>
-      <div class="card-sub">{mb_upstream:.2} MB forwarded &middot; {cache_hits} cache hits</div>
+      <div class="card-sub">{mb_upstream:.2} MB forwarded &middot; {cache_hits} cache hits ({mb_cache_saved:.2} MB)</div>
     </div>
     <div class="card card-green">
       <div class="card-sub" style="margin-top:0;">Cost Saved (USD)</div>
@@ -259,6 +261,7 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
       <label class="toggle-chip"><input type="checkbox" {chk_telemetry} onchange="toggleCategory('block_telemetry', this.checked)"> Block Telemetry</label>
       <label class="toggle-chip"><input type="checkbox" {chk_media} onchange="toggleCategory('block_media', this.checked)"> Block Heavy Media</label>
       <label class="toggle-chip"><input type="checkbox" {chk_fonts} onchange="toggleCategory('block_fonts', this.checked)"> Block Fonts</label>
+      <label class="toggle-chip"><input type="checkbox" {chk_http_cache} onchange="toggleHttpCache(this.checked)"> HTTP Cache (GET/HEAD)</label>
     </div>
     <div class="row-flex">
       <input type="text" id="ruleDomain" placeholder="Domain (e.g. services.sheerid.com or cdn.example.com)" style="flex:2;min-width:220px;">

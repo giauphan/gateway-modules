@@ -17,22 +17,26 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
+fn default_enabled() -> bool {
+    true
+}
+
 fn default_max_entries() -> usize {
-    512
+    1024
 }
 
 fn default_max_body_bytes() -> usize {
-    1_048_576 // 1 MiB
+    4_194_304 // 4 MiB
 }
 
 fn default_ttl_secs() -> u64 {
-    300
+    900
 }
 
-/// Opt-in configuration for the bounded HTTP response cache.
+/// Configuration for the bounded HTTP response cache.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpCacheConfig {
-    #[serde(default)]
+    #[serde(default = "default_enabled")]
     pub enabled: bool,
     #[serde(default = "default_max_entries")]
     pub max_entries: usize,
@@ -49,13 +53,30 @@ pub struct HttpCacheConfig {
 impl Default for HttpCacheConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: default_enabled(),
             max_entries: default_max_entries(),
             max_body_bytes: default_max_body_bytes(),
             default_ttl_secs: default_ttl_secs(),
             domain_ttl_overrides: HashMap::new(),
             auth_whitelisted_domains: Vec::new(),
         }
+    }
+}
+
+impl HttpCacheConfig {
+    /// Merges partial JSON updates (e.g. `{"enabled": false}`) onto the current configuration.
+    pub fn merge_from_json(&self, patch: &serde_json::Value) -> Result<Self, String> {
+        let mut base = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        let base_obj = base
+            .as_object_mut()
+            .ok_or_else(|| "Internal cache serialization error".to_string())?;
+        let patch_obj = patch
+            .as_object()
+            .ok_or_else(|| "Cache config must be a JSON object".to_string())?;
+        for (k, v) in patch_obj {
+            base_obj.insert(k.clone(), v.clone());
+        }
+        serde_json::from_value::<Self>(base).map_err(|e| format!("Invalid cache config: {e}"))
     }
 }
 

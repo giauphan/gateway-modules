@@ -3,7 +3,6 @@
 //! Clean Architecture: Interface Adapters.
 
 use crate::domain::{DefaultRoute, RuleCategory};
-use crate::http_cache::HttpCacheConfig;
 use crate::ports::{FlowOptimizerPort, MetricsPort, RuleManagementPort};
 use crate::rpc::{make_error_resp, make_json_resp, make_text_resp};
 use crate::service::ProxyGuardService;
@@ -86,9 +85,11 @@ pub fn handle_update_rules(body: &Value, service: &ProxyGuardService) -> Value {
         }
     }
     if let Some(cache_val) = body.get("cache") {
-        if let Ok(cache_cfg) = serde_json::from_value::<HttpCacheConfig>(cache_val.clone()) {
-            service.configure_cache(cache_cfg);
-        }
+        let merged = match service.http_cache().config().merge_from_json(cache_val) {
+            Ok(cfg) => cfg,
+            Err(e) => return make_error_resp(400, &e),
+        };
+        service.configure_cache(merged);
     }
     if let Some(rate) = body.get("cost_per_gb_usd").and_then(|v| v.as_f64()) {
         if let Err(e) = service.set_cost_per_gb(rate) {

@@ -28,6 +28,9 @@ fn test_script_generation_targets() {
     assert!(pw_ts.contains("locale"));
     assert!(pw_ts.contains("userDataDir"));
     assert!(pw_ts.contains("sessionId"));
+    assert!(pw_ts.contains("cache/browser_assets"));
+    assert!(pw_ts.contains("hatch.metaaivm.com"));
+    assert!(pw_ts.contains("FIREFOX_CAMOUFOX_PREFS"));
 
     let pw_py = service.generate_client_script("playwright_py").unwrap();
     assert!(pw_py.contains("def launch_with_proxy_guard"));
@@ -37,9 +40,13 @@ fn test_script_generation_targets() {
     assert!(pw_py.contains("timezone_id"));
     assert!(pw_py.contains("user_data_dir"));
     assert!(pw_py.contains("session_id"));
+    assert!(pw_py.contains("cache/browser_assets"));
+    assert!(pw_py.contains("ciscobinary.openh264.org"));
+    assert!(pw_py.contains("FIREFOX_CAMOUFOX_PREFS"));
 
     let puppeteer = service.generate_client_script("puppeteer_ts").unwrap();
     assert!(puppeteer.contains("setRequestInterception(true)"));
+    assert!(puppeteer.contains("mediavine.com"));
 
     let mitm = service.generate_client_script("mitmproxy_py").unwrap();
     assert!(mitm.contains("class ProxyGuard"));
@@ -47,6 +54,7 @@ fn test_script_generation_targets() {
     assert!(mitm.contains("204"));
     assert!(mitm.contains("--ignore-hosts"));
     assert!(mitm.contains("services\\.sheerid\\.com"));
+    assert!(mitm.contains("hatch.metaaivm.com"));
 
     assert!(service.generate_client_script("invalid_target").is_err());
 }

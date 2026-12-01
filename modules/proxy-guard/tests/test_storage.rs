@@ -175,3 +175,100 @@ fn test_storage_corrupted_file_recovery() {
     let proxies = storage.load_proxies();
     assert!(proxies.is_empty());
 }
+
+#[test]
+fn test_v1_19_0_legacy_rules_merge_and_cache_config_persistence() {
+    use proxy_guard::domain::{PatternType, Rule, RuleAction, RuleCategory};
+    use proxy_guard::http_cache::HttpCacheConfig;
+    use proxy_guard::ports::RuleRepositoryPort;
+    use std::collections::HashMap;
+
+    let temp = TempStorageDir::new("v1_19_merge");
+    let state_dir = temp.path.join(".state");
+    fs::create_dir_all(&state_dir).expect("state dir");
+
+    // 1. Seed a legacy rules.json containing only old fonts-gstatic (priority 68) & disabled analytics
+    let legacy_rules = vec![
+        Rule::new(
+            "fonts-gstatic",
+            "Google Static Font Files",
+            RuleCategory::Font,
+            PatternType::DomainSuffix,
+            "fonts.gstatic.com",
+            RuleAction::Block204,
+            68,
+            "Legacy priority",
+        ),
+        Rule {
+            enabled: false,
+            ..Rule::new(
+                "ga-analytics-domain",
+                "Google Analytics Domain",
+                RuleCategory::Analytics,
+                PatternType::DomainSuffix,
+                "google-analytics.com",
+                RuleAction::MockScript,
+                95,
+                "Disabled by user",
+            )
+        },
+    ];
+    fs::write(
+        state_dir.join("rules.json"),
+        serde_json::to_string(&legacy_rules).expect("serialize legacy rules"),
+    )
+    .expect("write legacy rules");
+
+    let storage = FileStorageAdapter::new(&temp.path);
+    let merged = storage.load_rules();
+    let fg = merged
+        .iter()
+        .find(|r| r.id == "fonts-gstatic")
+        .expect("fonts-gstatic present");
+    assert!(
+        fg.priority >= 85,
+        "Legacy fonts-gstatic priority should upgrade to >= 85"
+    );
+    assert!(
+        merged.iter().any(|r| r.id == "mediavine-ads"),
+        "New built-in catalog rule should be merged"
+    );
+    assert!(
+        merged.iter().any(|r| r.id == "split-gstatic"),
+        "New gstatic.com Direct bypass rule should be merged"
+    );
+    let ga_new = merged
+        .iter()
+        .find(|r| r.id == "ga-gtm-js")
+        .expect("new analytics rule merged");
+    assert!(
+        !ga_new.enabled,
+        "Newly merged Analytics rule should inherit user's disabled Analytics state"
+    );
+
+    // 2. Verify HTTP cache config persists across FileStorageAdapter reloads
+    let mut overrides = HashMap::new();
+    overrides.insert("orgsearch.sheerid.net".to_string(), 3600);
+    let cfg = HttpCacheConfig {
+        enabled: true,
+        max_entries: 2048,
+        max_body_bytes: 2_097_152,
+        default_ttl_secs: 600,
+        domain_ttl_overrides: overrides,
+        auth_whitelisted_domains: vec![],
+    };
+    storage.save_cache_config(&cfg).expect("save cache config");
+
+    let reloaded = FileStorageAdapter::new(&temp.path);
+    let loaded_cfg = reloaded.load_cache_config();
+    assert!(loaded_cfg.enabled);
+    assert_eq!(loaded_cfg.max_entries, 2048);
+    assert_eq!(loaded_cfg.max_body_bytes, 2_097_152);
+    assert_eq!(
+        loaded_cfg
+            .domain_ttl_overrides
+            .get("orgsearch.sheerid.net")
+            .copied(),
+        Some(3600)
+    );
+}

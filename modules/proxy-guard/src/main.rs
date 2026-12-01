@@ -8,7 +8,6 @@ use proxy_guard::domain::{
     parse_country_input, DefaultRoute, ProxyRotationStrategy, StickySessionConfig, UpstreamProxy,
 };
 use proxy_guard::handlers::handle_request;
-use proxy_guard::http_cache::HttpCacheConfig;
 use proxy_guard::ports::{ProxyPoolManagementPort, RuleManagementPort};
 use proxy_guard::proxy_pool::ProxyPool;
 use proxy_guard::proxy_server::ProxyServer;
@@ -277,10 +276,9 @@ fn init_proxies(
                         }
                     }
                     if let Some(cache_val) = val.get("cache") {
-                        if let Ok(cache_cfg) =
-                            serde_json::from_value::<HttpCacheConfig>(cache_val.clone())
+                        if let Ok(merged) = service.http_cache().config().merge_from_json(cache_val)
                         {
-                            service.configure_cache(cache_cfg);
+                            service.configure_cache(merged);
                         }
                     }
                     break;

@@ -56,7 +56,8 @@ impl ProxyGuardService {
         proxy_pool: Arc<dyn ProxyPoolManagementPort>,
         cost_per_gb_usd: f64,
     ) -> Self {
-        let default_cache = Arc::new(HttpResponseCache::new(HttpCacheConfig::default()));
+        let initial_cache_cfg = rule_repo.load_cache_config();
+        let default_cache = Arc::new(HttpResponseCache::new(initial_cache_cfg));
         Self::with_http_cache(
             rule_repo,
             metrics_repo,
@@ -140,7 +141,10 @@ impl ProxyGuardService {
     }
 
     pub fn configure_cache(&self, config: HttpCacheConfig) {
-        self.http_cache.update_config(config);
+        self.http_cache.update_config(config.clone());
+        if let Err(e) = self.rule_repo.save_cache_config(&config) {
+            eprintln!("[proxy-guard] Warning: Failed to persist HTTP cache config: {e}");
+        }
     }
 
     /// Reloads persisted metrics and request logs from disk when available, so

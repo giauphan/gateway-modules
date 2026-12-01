@@ -6,7 +6,6 @@
 mod proxy_tools;
 
 use crate::domain::{DefaultRoute, FlowRequestDto, RuleCategory};
-use crate::http_cache::HttpCacheConfig;
 use crate::ports::{FlowOptimizerPort, MetricsPort, RuleManagementPort};
 use crate::service::ProxyGuardService;
 use proxy_tools::{
@@ -261,9 +260,11 @@ fn tool_configure_rules(arguments: &Value, service: &ProxyGuardService) -> Value
         }
     }
     if let Some(cache_val) = arguments.get("cache") {
-        if let Ok(cache_cfg) = serde_json::from_value::<HttpCacheConfig>(cache_val.clone()) {
-            service.configure_cache(cache_cfg);
-        }
+        let merged = match service.http_cache().config().merge_from_json(cache_val) {
+            Ok(cfg) => cfg,
+            Err(e) => return make_mcp_error(&e),
+        };
+        service.configure_cache(merged);
     }
     if let Some(rate) = arguments.get("cost_per_gb_usd").and_then(|v| v.as_f64()) {
         if let Err(e) = service.set_cost_per_gb(rate) {
