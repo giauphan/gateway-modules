@@ -31,22 +31,45 @@ pub struct HttpSourceCaptureAdapter {
     max_bytes: usize,
     timeout: Duration,
     allow_http_for_tests: bool,
+    agent: ureq::Agent,
+}
+
+fn build_capture_agent(timeout: Duration, allow_http_for_tests: bool) -> ureq::Agent {
+    let mut builder = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(timeout));
+    if !allow_http_for_tests {
+        builder = builder.tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        );
+    }
+    let config = builder.build();
+    let resolver = SsrfSafeResolver {
+        allow_loopback: allow_http_for_tests,
+    };
+    ureq::Agent::with_parts(config, DefaultConnector::default(), resolver)
 }
 
 impl HttpSourceCaptureAdapter {
     pub fn new(base_dir: &Path) -> Self {
         let state_dir = crate::storage::resolve_state_dir(base_dir);
         let evidence_dir = state_dir.join("evidence");
+        let timeout = Duration::from_secs(DEFAULT_CAPTURE_TIMEOUT_SECS);
         Self {
             evidence_dir,
             max_bytes: DEFAULT_MAX_CAPTURE_BYTES,
-            timeout: Duration::from_secs(DEFAULT_CAPTURE_TIMEOUT_SECS),
+            timeout,
             allow_http_for_tests: false,
+            agent: build_capture_agent(timeout, false),
         }
     }
 
     pub fn with_allow_http(mut self, allow: bool) -> Self {
         self.allow_http_for_tests = allow;
+        self.agent = build_capture_agent(self.timeout, allow);
         self
     }
     pub fn with_max_bytes(mut self, max: usize) -> Self {
@@ -55,6 +78,7 @@ impl HttpSourceCaptureAdapter {
     }
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self.agent = build_capture_agent(timeout, self.allow_http_for_tests);
         self
     }
 
@@ -344,32 +368,11 @@ fn resolve_redirect_url(current_url: &str, loc: &str) -> Result<String, String> 
     }
 }
 
-impl HttpSourceCaptureAdapter {
-    fn build_client(&self) -> ureq::Agent {
-        let mut builder = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .timeout_global(Some(self.timeout));
-        if !self.allow_http_for_tests {
-            builder = builder.tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                    .build(),
-            );
-        }
-        let config = builder.build();
-        let resolver = SsrfSafeResolver {
-            allow_loopback: self.allow_http_for_tests,
-        };
-        ureq::Agent::with_parts(config, DefaultConnector::default(), resolver)
-    }
-}
-
 impl SourceCapturePort for HttpSourceCaptureAdapter {
     fn capture_source(&self, url: &str) -> Result<PrimarySourceEvidence, String> {
         self.is_safe_capture_url(url)?;
 
-        let agent = self.build_client();
+        let agent = &self.agent;
         let mut current_url = url.to_string();
         let mut redirects_followed = 0;
 

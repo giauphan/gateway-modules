@@ -24,13 +24,13 @@ When running automated browser workflows (Playwright, Puppeteer, Selenium), scra
 
 ---
 
-## 2. Architecture & Clean Architecture Layers (v1.21.0)
+## 2. Architecture & Clean Architecture Layers (v1.22.0)
 
 `proxy-guard` is authored in **100% Native Rust** following Clean Architecture and Domain-Driven Design (DDD) principles:
 
 ```text
 modules/proxy-guard/
-├── Cargo.toml          # Single source of truth (v1.21.0)
+├── Cargo.toml          # Single source of truth (v1.22.0)
 ├── module.json         # Declarative gateway manifest & MCP schemas
 ├── run.sh              # Sub-millisecond precompiled binary launcher
 ├── proxy-guard         # Native prebuilt release binary
@@ -152,4 +152,4 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
 ```
 
-All 122 automated tests pass with zero warnings, zero `unsafe`, and zero host dependencies.
+All 123 automated tests pass with zero warnings, zero `unsafe`, and zero host dependencies.

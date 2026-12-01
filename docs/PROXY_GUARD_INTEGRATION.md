@@ -57,7 +57,7 @@ Proxy Guard sits between your automation tools and the paid proxy providers as a
 └─────────────────────────────────────────────────────────────┘
 ```
 
-### 1.1 Persistent Storage in Toolcase Gateway (`gateway.db`, v1.21.0+)
+### 1.1 Persistent Storage in Toolcase Gateway (`gateway.db`, v1.22.0+)
 
 When running inside Toolcase Gateway (or alongside `.gw_state/gateway.db`), `proxy-guard` automatically resolves the gateway SQLite database (`PROXY_GUARD_DB_PATH` → `GW_MODULE_DB_PATH` → `GW_STATE_DIR/gateway.db` → `.gw_state/gateway.db`) and persists all live state across invocations, restarts, and upgrades:
 

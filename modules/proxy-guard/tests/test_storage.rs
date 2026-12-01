@@ -416,3 +416,54 @@ fn test_gateway_sqlite_storage_migrates_legacy_state_when_tables_empty() {
     assert_eq!(loaded.bytes_saved, 123_456);
     assert_eq!(sqlite.load_request_logs().len(), 1);
 }
+
+#[test]
+fn test_gateway_sqlite_storage_epochs_and_incremental_proxy_health() {
+    use proxy_guard::domain::DefaultRoute;
+    use proxy_guard::http_cache::HttpCacheConfig;
+    use proxy_guard::storage::GatewaySqliteStorage;
+
+    let temp = TempStorageDir::new("sqlite_epochs");
+    let db_path = temp.path.join("gateway.db");
+    let sqlite = GatewaySqliteStorage::open(&db_path, &temp.path).expect("open gateway sqlite");
+
+    let (r0, c0) = sqlite.state_epochs().expect("sqlite epochs");
+    sqlite
+        .save_default_route(&DefaultRoute::Direct)
+        .expect("save route");
+    sqlite
+        .save_cache_config(&HttpCacheConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .expect("save cache config");
+    let (r1, c1) = sqlite.state_epochs().expect("epochs after update");
+    assert!(
+        r1 > r0,
+        "rules_epoch should advance when default_route changes"
+    );
+    assert!(
+        c1 > c0,
+        "cache_epoch should advance when cache config changes"
+    );
+
+    let mut p1 = UpstreamProxy::parse("http://u1:p1@127.0.0.1:8081", Some("p1"), Some("US"), None)
+        .expect("parse p1");
+    let p2 = UpstreamProxy::parse("http://u2:p2@127.0.0.1:8082", Some("p2"), Some("JP"), None)
+        .expect("parse p2");
+    sqlite
+        .save_proxies(&[p1.clone(), p2.clone()])
+        .expect("save initial proxies");
+
+    p1.success_count = 7;
+    p1.failure_count = 2;
+    sqlite
+        .save_proxy_health(&[p1, p2])
+        .expect("incremental proxy health update");
+
+    let reloaded = sqlite.load_proxies();
+    assert_eq!(reloaded.len(), 2);
+    assert_eq!(reloaded[0].success_count, 7);
+    assert_eq!(reloaded[0].failure_count, 2);
+    assert_eq!(reloaded[1].success_count, 0);
+}

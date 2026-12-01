@@ -400,6 +400,52 @@ pub(super) fn save_proxies_conn(
     tx.commit().map_err(|e| e.to_string())
 }
 
+pub(super) fn save_proxy_health_conn(
+    conn: &mut Connection,
+    proxies: &[UpstreamProxy],
+) -> Result<(), String> {
+    let existing_count: i64 = conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM \"{TBL_PROXIES}\""),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(-1);
+    if existing_count != i64::try_from(proxies.len()).unwrap_or(-1) {
+        return save_proxies_conn(conn, proxies);
+    }
+
+    let now = now_epoch_secs();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare(&format!(
+                "UPDATE \"{TBL_PROXIES}\"
+                 SET enabled = ?2,
+                     failure_count = ?3,
+                     success_count = ?4,
+                     proxy_json = ?5,
+                     updated_at = ?6
+                 WHERE id = ?1
+                   AND (enabled != ?2 OR failure_count != ?3 OR success_count != ?4 OR proxy_json != ?5)"
+            ))
+            .map_err(|e| e.to_string())?;
+        for proxy in proxies {
+            let proxy_json = serde_json::to_string(proxy).map_err(|e| e.to_string())?;
+            stmt.execute(params![
+                proxy.id,
+                i64::from(u8::from(proxy.enabled)),
+                i64::from(proxy.failure_count),
+                i64::try_from(proxy.success_count).unwrap_or(i64::MAX),
+                proxy_json,
+                now,
+            ])
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
 pub(super) fn load_proxies_conn(conn: &Connection) -> Vec<UpstreamProxy> {
     let Ok(mut stmt) = conn.prepare(&format!(
         "SELECT proxy_json FROM \"{TBL_PROXIES}\" ORDER BY rowid ASC"
@@ -529,4 +575,41 @@ pub(super) fn load_default_route_setting(conn: &Connection) -> DefaultRoute {
 
 pub(super) fn load_cache_config_setting(conn: &Connection) -> HttpCacheConfig {
     load_setting_conn(conn, "http_cache_config").unwrap_or_default()
+}
+
+pub(super) fn bump_setting_epoch(conn: &Connection, key: &str) -> Result<(), String> {
+    conn.execute(
+        &format!(
+            "INSERT INTO \"{TBL_SETTINGS}\" (key, value_json, updated_at)
+             VALUES (?1, '1', ?2)
+             ON CONFLICT(key) DO UPDATE SET
+                value_json = CAST(COALESCE(CAST(value_json AS INTEGER), 0) + 1 AS TEXT),
+                updated_at = excluded.updated_at"
+        ),
+        params![key, now_epoch_secs()],
+    )
+    .map_err(|e| format!("Failed to bump epoch '{key}': {e}"))?;
+    Ok(())
+}
+
+pub(super) fn load_state_epochs_conn(conn: &Connection) -> (u64, u64) {
+    let rules_epoch = conn
+        .query_row(
+            &format!("SELECT CAST(value_json AS INTEGER) FROM \"{TBL_SETTINGS}\" WHERE key = 'rules_epoch'"),
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0);
+    let cache_epoch = conn
+        .query_row(
+            &format!("SELECT CAST(value_json AS INTEGER) FROM \"{TBL_SETTINGS}\" WHERE key = 'cache_epoch'"),
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0);
+    (rules_epoch, cache_epoch)
 }

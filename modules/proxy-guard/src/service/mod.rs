@@ -47,6 +47,8 @@ pub struct ProxyGuardService {
     pub(super) rule_edit_lock: Mutex<()>,
     pub(super) metrics_lock: Mutex<()>,
     pub(super) logs_persist_lock: Mutex<()>,
+    last_rules_epoch: AtomicU64,
+    last_cache_epoch: AtomicU64,
 }
 
 impl ProxyGuardService {
@@ -88,6 +90,7 @@ impl ProxyGuardService {
             initial_logs.push_back(entry);
         }
 
+        let (init_rules_epoch, init_cache_epoch) = rule_repo.state_epochs().unwrap_or((0, 0));
         let default_interval = Duration::from_millis(DEFAULT_METRICS_FLUSH_INTERVAL_MS);
         Self {
             rule_repo,
@@ -117,6 +120,8 @@ impl ProxyGuardService {
             rule_edit_lock: Mutex::new(()),
             metrics_lock: Mutex::new(()),
             logs_persist_lock: Mutex::new(()),
+            last_rules_epoch: AtomicU64::new(init_rules_epoch),
+            last_cache_epoch: AtomicU64::new(init_cache_epoch),
         }
     }
 
@@ -174,14 +179,32 @@ impl ProxyGuardService {
             }
         }
         self.proxy_pool.reload_from_storage();
-        self.http_cache
-            .update_config(self.rule_repo.load_cache_config());
-        if let Ok(_guard) = self.rule_edit_lock.try_lock() {
-            let loaded_route = self.rule_repo.load_default_route();
-            if let Ok(mut route_lock) = self.default_route.write() {
-                *route_lock = loaded_route;
+        if let Some((rules_epoch, cache_epoch)) = self.rule_repo.state_epochs() {
+            if cache_epoch != self.last_cache_epoch.load(Ordering::Acquire) {
+                self.http_cache
+                    .update_config(self.rule_repo.load_cache_config());
+                self.last_cache_epoch.store(cache_epoch, Ordering::Release);
             }
-            self.rebuild_engine_locked();
+            if rules_epoch != self.last_rules_epoch.load(Ordering::Acquire) {
+                if let Ok(_guard) = self.rule_edit_lock.try_lock() {
+                    let loaded_route = self.rule_repo.load_default_route();
+                    if let Ok(mut route_lock) = self.default_route.write() {
+                        *route_lock = loaded_route;
+                    }
+                    self.rebuild_engine_locked();
+                    self.last_rules_epoch.store(rules_epoch, Ordering::Release);
+                }
+            }
+        } else {
+            self.http_cache
+                .update_config(self.rule_repo.load_cache_config());
+            if let Ok(_guard) = self.rule_edit_lock.try_lock() {
+                let loaded_route = self.rule_repo.load_default_route();
+                if let Ok(mut route_lock) = self.default_route.write() {
+                    *route_lock = loaded_route;
+                }
+                self.rebuild_engine_locked();
+            }
         }
     }
 
