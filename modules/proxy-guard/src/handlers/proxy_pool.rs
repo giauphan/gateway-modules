@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 /// GET /proxies/list
 pub fn handle_list_proxies(service: &ProxyGuardService) -> Value {
+    service.reload_live_state();
     let list: Vec<_> = service
         .list_proxies()
         .into_iter()

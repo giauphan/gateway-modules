@@ -147,9 +147,8 @@ impl ProxyGuardService {
         }
     }
 
-    /// Reloads persisted metrics and request logs from disk when available, so
-    /// `/custom/proxy-guard/ui` reflects real live traffic written by sibling processes
-    /// sharing the same `.state/` directory.
+    /// Reloads persisted metrics, logs, proxies, rules, and cache settings from storage
+    /// so `/custom/proxy-guard/*` reflects live updates from sibling processes.
     pub fn reload_live_state(&self) {
         if self.dirty_metrics_count.load(Ordering::Relaxed) == 0 {
             if let Some(fresh_metrics) = self.metrics_repo.reload_metrics_from_disk() {
@@ -158,8 +157,8 @@ impl ProxyGuardService {
                 }
             }
         }
-        if let Some(fresh_logs) = self.metrics_repo.reload_request_logs_from_disk() {
-            if self.dirty_logs_count.load(Ordering::Relaxed) == 0 {
+        if self.dirty_logs_count.load(Ordering::Relaxed) == 0 {
+            if let Some(fresh_logs) = self.metrics_repo.reload_request_logs_from_disk() {
                 if let Ok(mut lock) = self.request_logs.write() {
                     lock.clear();
                     let skip = fresh_logs.len().saturating_sub(100);
@@ -169,6 +168,28 @@ impl ProxyGuardService {
                 }
             }
         }
+        self.proxy_pool.reload_from_storage();
+        self.http_cache
+            .update_config(self.rule_repo.load_cache_config());
+        if let Ok(_guard) = self.rule_edit_lock.try_lock() {
+            let loaded_route = self.rule_repo.load_default_route();
+            if let Ok(mut route_lock) = self.default_route.write() {
+                *route_lock = loaded_route;
+            }
+            self.rebuild_engine_locked();
+        }
+    }
+
+    /// Flushes pending in-memory metrics or logs only when mutations actually occurred,
+    /// avoiding overwriting newer sibling-process state during read-only invocations.
+    pub fn flush_dirty_state(&self) -> Result<(), String> {
+        if self.dirty_metrics_count.load(Ordering::Relaxed) > 0 {
+            self.flush_metrics()?;
+        }
+        if self.dirty_logs_count.load(Ordering::Relaxed) > 0 {
+            self.flush_request_logs()?;
+        }
+        Ok(())
     }
 
     pub fn flush_request_logs(&self) -> Result<(), String> {
@@ -480,5 +501,9 @@ impl ProxyPoolManagementPort for ProxyGuardService {
 
     fn enable_daemon_batching(&self) {
         self.proxy_pool.enable_daemon_batching();
+    }
+
+    fn reload_from_storage(&self) {
+        self.proxy_pool.reload_from_storage();
     }
 }

@@ -189,6 +189,9 @@ pub trait ProxyPoolManagementPort: Send + Sync {
     /// Updates the rotation strategy (e.g. round_robin, random, sticky_session, lowest_failures).
     fn set_strategy(&self, strategy: ProxyRotationStrategy) -> Result<(), String>;
 
+    /// Reloads persisted proxies and counters from backing storage when idle.
+    fn reload_from_storage(&self) {}
+
     /// Returns the current rotation strategy.
     fn get_strategy(&self) -> ProxyRotationStrategy;
 

@@ -2,7 +2,7 @@
   "id": "proxy-guard",
   "name": "Proxy Guard",
   "short_name": "Proxy Guard",
-  "version": "1.19.0",
+  "version": "1.20.0",
   "namespace": "/custom/proxy-guard",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -376,5 +376,72 @@
         "properties": {}
       }
     }
-  ]
+  ],
+  "database": {
+    "tables": [
+      {
+        "name": "metrics",
+        "columns": [
+          { "name": "id", "type": "TEXT", "primary_key": true, "not_null": true },
+          { "name": "total_requests", "type": "INTEGER", "not_null": true },
+          { "name": "blocked_requests", "type": "INTEGER", "not_null": true },
+          { "name": "saved_bytes", "type": "INTEGER", "not_null": true },
+          { "name": "upstream_bytes", "type": "INTEGER", "not_null": true },
+          { "name": "metrics_json", "type": "TEXT", "not_null": true },
+          { "name": "updated_at", "type": "INTEGER", "not_null": true }
+        ]
+      },
+      {
+        "name": "request_logs",
+        "columns": [
+          { "name": "id", "type": "TEXT", "primary_key": true, "not_null": true },
+          { "name": "timestamp", "type": "TEXT", "not_null": true },
+          { "name": "method", "type": "TEXT", "not_null": true },
+          { "name": "url", "type": "TEXT", "not_null": true },
+          { "name": "host", "type": "TEXT", "not_null": true },
+          { "name": "action", "type": "TEXT", "not_null": true },
+          { "name": "category", "type": "TEXT", "not_null": true },
+          { "name": "reason", "type": "TEXT", "not_null": true },
+          { "name": "bytes_saved", "type": "INTEGER", "not_null": true },
+          { "name": "upstream_proxy", "type": "TEXT" }
+        ]
+      },
+      {
+        "name": "proxies",
+        "columns": [
+          { "name": "id", "type": "TEXT", "primary_key": true, "not_null": true },
+          { "name": "name", "type": "TEXT", "not_null": true },
+          { "name": "host", "type": "TEXT", "not_null": true },
+          { "name": "port", "type": "INTEGER", "not_null": true },
+          { "name": "country", "type": "TEXT" },
+          { "name": "weight", "type": "INTEGER", "not_null": true },
+          { "name": "enabled", "type": "INTEGER", "not_null": true },
+          { "name": "failure_count", "type": "INTEGER", "not_null": true },
+          { "name": "success_count", "type": "INTEGER", "not_null": true },
+          { "name": "proxy_json", "type": "TEXT", "not_null": true },
+          { "name": "updated_at", "type": "INTEGER", "not_null": true }
+        ]
+      },
+      {
+        "name": "rules",
+        "columns": [
+          { "name": "id", "type": "TEXT", "primary_key": true, "not_null": true },
+          { "name": "pattern", "type": "TEXT", "not_null": true },
+          { "name": "action", "type": "TEXT", "not_null": true },
+          { "name": "category", "type": "TEXT", "not_null": true },
+          { "name": "enabled", "type": "INTEGER", "not_null": true },
+          { "name": "rule_json", "type": "TEXT", "not_null": true },
+          { "name": "updated_at", "type": "INTEGER", "not_null": true }
+        ]
+      },
+      {
+        "name": "settings",
+        "columns": [
+          { "name": "key", "type": "TEXT", "primary_key": true, "not_null": true },
+          { "name": "value_json", "type": "TEXT", "not_null": true },
+          { "name": "updated_at", "type": "INTEGER", "not_null": true }
+        ]
+      }
+    ]
+  }
 }
