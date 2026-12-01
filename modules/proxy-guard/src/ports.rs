@@ -5,7 +5,8 @@
 
 use crate::domain::{
     DefaultRoute, FilterDecision, FlowMetrics, FlowOptimizationResult, FlowRequestDto,
-    ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, Rule, RuleCategory, UpstreamProxy,
+    ProxyReportMetrics, ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, Rule,
+    RuleCategory, UpstreamProxy,
 };
 use crate::http_cache::{CacheLookup, CachedHttpResponse, HttpCacheConfig};
 
@@ -84,6 +85,9 @@ pub trait MetricsPort: Send + Sync {
 
     /// Records a safe HTTP response cache miss.
     fn record_cache_miss(&self);
+
+    /// Records completion telemetry and pool activity reported by `POST /proxies/report`.
+    fn record_proxy_report_metrics(&self, _report: &ProxyReportMetrics) {}
 }
 
 /// Outward Port: Storage abstraction for persisting and loading rules and configuration.

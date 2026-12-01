@@ -303,4 +303,12 @@ impl MetricsPort for ProxyGuardService {
             self.mark_metrics_dirty();
         }
     }
+
+    fn record_proxy_report_metrics(&self, report: &crate::domain::ProxyReportMetrics) {
+        if let Ok(mut metrics) = self.cached_metrics.write() {
+            metrics.record_client_report(report);
+            drop(metrics);
+            self.mark_metrics_dirty();
+        }
+    }
 }

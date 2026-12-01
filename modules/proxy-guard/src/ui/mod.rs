@@ -95,6 +95,8 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
         .iter()
         .filter(|p| p.is_auth_quarantined(now_secs))
         .count();
+    let pool_total_ok: u64 = proxies.iter().map(|p| p.success_count).sum();
+    let pool_total_fail: u64 = proxies.iter().map(|p| u64::from(p.failure_count)).sum();
 
     let charts_html = charts::render_charts_section(&metrics, &proxies, now_secs);
     let proxy_rows = render_proxy_rows(&proxies, now_secs);
@@ -179,7 +181,7 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
     <div class="card">
       <div class="card-sub" style="margin-top:0;">Active Proxies</div>
       <div class="metric">{total_proxies}</div>
-      <div class="card-sub">{quarantined_count} in 407 quarantine</div>
+      <div class="card-sub">{quarantined_count} in 407 quarantine &middot; {pool_total_ok} OK / {pool_total_fail} fails</div>
     </div>
     <div class="card">
       <div class="card-sub" style="margin-top:0;">Strategy / Default Route</div>

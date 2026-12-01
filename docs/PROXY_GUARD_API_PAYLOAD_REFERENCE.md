@@ -1,6 +1,6 @@
 # Proxy Guard & Multi-Proxy API Payload Reference
 
-> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.20.2).**  
+> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.21.0).**  
 > Covers REST endpoints, query parameters, JSON payloads, Toolcase Gateway `gateway.db` persistence (`mod_proxy_guard__*` tables), auto-detection rules, dashboard UI, and MCP tool arguments.
 
 ---
@@ -430,22 +430,31 @@ Updates the global rotation strategy for the pool.
 ---
 
 ### 4.4 `POST /proxies/report`
-Reports proxy health feedback (`success: true | false`) from clients so `lowest_failures` routing avoids blocked or failing proxies.
+Reports proxy health feedback (`success: true | false`) from clients so `lowest_failures` routing avoids blocked or failing proxies, and records run/traffic telemetry into `mod_proxy_guard__metrics` (supporting both bare health reports and optional Playwright/Camoufox byte counters).
 
 #### Request Payload:
 ```json
 {
   "id": "pr.oxylabs.io:7777:customer-resi_f4012494",
-  "success": false
+  "success": true,
+  "blocked_requests": 24,
+  "forwarded_requests": 8,
+  "direct_bypassed_requests": 6,
+  "bytes_saved": 12450000,
+  "bytes_tx": 140000,
+  "bytes_rx": 820000
 }
 ```
+*(All traffic fields `blocked_requests`, `forwarded_requests`, `direct_bypassed_requests`, `bytes_saved`, `upstream_bytes_used`, `bytes_tx`, `bytes_rx`, `cache_hits`, `cache_bytes_saved`, and `pool` are optional; omitting them still records 1 completed session request for the proxy's pool.)*
 
 #### Response (HTTP 200):
 ```json
 {
   "status": "ok",
   "id": "pr.oxylabs.io:7777:customer-resi_f4012494",
-  "success": false,
+  "success": true,
+  "quarantined": false,
+  "metrics_recorded": true,
   "message": "Proxy health result recorded"
 }
 ```
