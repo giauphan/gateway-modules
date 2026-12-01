@@ -57,6 +57,14 @@ Proxy Guard sits between your automation tools and the paid proxy providers as a
 └─────────────────────────────────────────────────────────────┘
 ```
 
+### 1.1 Persistent Storage in Toolcase Gateway (`gateway.db`, v1.20.1+)
+
+When running inside Toolcase Gateway (or alongside `.gw_state/gateway.db`), `proxy-guard` automatically resolves the gateway SQLite database (`PROXY_GUARD_DB_PATH` → `GW_MODULE_DB_PATH` → `GW_STATE_DIR/gateway.db` → `.gw_state/gateway.db`) and persists all live state across invocations, restarts, and upgrades:
+
+- Registered tables in `module_tables`: `mod_proxy_guard__metrics`, `mod_proxy_guard__request_logs`, `mod_proxy_guard__proxies`, `mod_proxy_guard__rules`, and `mod_proxy_guard__settings`.
+- Any existing `.state/*.json` files are automatically migrated on first boot when tables are empty.
+- Standalone invocations without a gateway database fall back transparently to `.state/*.json`.
+
 ---
 
 ## 2. Multi-Proxy Pool Configuration

@@ -326,6 +326,10 @@ impl MetricsStoragePort for GatewaySqliteStorage {
         let conn = self.lock_conn().ok()?;
         load_logs_conn(&conn)
     }
+
+    fn storage_backend_label(&self) -> &'static str {
+        "SQLite (gateway.db)"
+    }
 }
 
 impl ProxyPoolStoragePort for GatewaySqliteStorage {

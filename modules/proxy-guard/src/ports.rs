@@ -150,6 +150,11 @@ pub trait MetricsStoragePort: Send + Sync {
     fn reload_request_logs_from_disk(&self) -> Option<Vec<RequestLogEntry>> {
         None
     }
+
+    /// Human-readable storage backend label shown in UI diagnostics.
+    fn storage_backend_label(&self) -> &'static str {
+        "File (.state)"
+    }
 }
 
 /// Inbound Port: Managing upstream multi-proxy pool and rotation strategies.

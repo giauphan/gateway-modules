@@ -118,6 +118,7 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
     let mb_cache_saved = (metrics.cache_bytes_saved as f64) / 1_048_576.0;
 
     let version = env!("CARGO_PKG_VERSION");
+    let storage_label = html_escape(service.storage_backend_label());
     let css = styles::DASHBOARD_CSS;
     let js = scripts::DASHBOARD_JS;
 
@@ -136,6 +137,7 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
     <div class="brand">
       <h1>🛡️ Proxy Guard Dashboard</h1>
       <span class="ver-pill">v{version}</span>
+      <span class="ver-pill" title="Active Persistence Storage">{storage_label}</span>
     </div>
     <nav class="nav-links" aria-label="Dashboard sections">
       <a class="nav-link" href="#overview">Overview</a>
