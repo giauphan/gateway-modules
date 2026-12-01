@@ -18,7 +18,7 @@ pub fn render_charts_section(
 ) -> String {
     let disposition_card = render_disposition_donut(metrics);
     let bandwidth_card = render_bandwidth_chart(metrics);
-    let pool_card = render_pool_traffic_chart(metrics);
+    let pool_card = render_pool_traffic_chart(metrics, proxies);
     let health_card = render_proxy_health_chart(proxies, now_secs);
 
     format!(
@@ -159,8 +159,56 @@ fn render_bandwidth_chart(metrics: &FlowMetrics) -> String {
     )
 }
 
-fn render_pool_traffic_chart(metrics: &FlowMetrics) -> String {
+fn render_pool_traffic_chart(metrics: &FlowMetrics, proxies: &[UpstreamProxy]) -> String {
     if metrics.pool_stats.is_empty() {
+        let mut pool_health: std::collections::BTreeMap<&str, (u64, u64)> =
+            std::collections::BTreeMap::new();
+        for p in proxies {
+            let runs = p.success_count.saturating_add(u64::from(p.failure_count));
+            if runs > 0 {
+                let pool = p.pool_name.as_deref().unwrap_or("direct-proxy");
+                let entry = pool_health.entry(pool).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(p.success_count);
+                entry.1 = entry.1.saturating_add(u64::from(p.failure_count));
+            }
+        }
+        if !pool_health.is_empty() {
+            let max_runs = pool_health
+                .values()
+                .map(|(ok, fail)| ok.saturating_add(*fail))
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let mut bars = String::with_capacity(pool_health.len() * 180);
+            for (pool_name, (ok, fail)) in &pool_health {
+                let ok_pct = ((*ok as f64 / max_runs as f64) * 100.0).clamp(0.0, 100.0);
+                let fail_pct = ((*fail as f64 / max_runs as f64) * 100.0).clamp(0.0, 100.0);
+                let total = ok.saturating_add(*fail);
+                bars.push_str(&format!(
+                    r#"<div>
+  <div class="bar-item-head">
+    <span><strong>{}</strong> <span class="muted">({total} runs)</span></span>
+    <span><span style="color:#3fb950;">{ok} OK</span> / <span style="color:#f85149;">{fail} fail</span></span>
+  </div>
+  <div class="bar-track">
+    <div class="bar-seg" style="width:{ok_pct:.1}%;background:#3fb950;" title="Success"></div>
+    <div class="bar-seg" style="width:{fail_pct:.1}%;background:#f85149;" title="Failures"></div>
+  </div>
+</div>"#,
+                    html_escape(pool_name)
+                ));
+            }
+            return format!(
+                r#"<div class="card">
+  <div class="chart-title">
+    <span>🔀 Traffic by Route / Proxy Pool</span>
+    <span class="muted">{} pools active</span>
+  </div>
+  <div class="bar-list">{bars}</div>
+</div>"#,
+                pool_health.len()
+            );
+        }
         return r#"<div class="card">
   <div class="chart-title">
     <span>🔀 Traffic by Route / Proxy Pool</span>

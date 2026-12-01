@@ -670,3 +670,121 @@ fn test_request_logs_api_and_mcp() {
     assert_eq!(clear_resp["status"], 200);
     assert_eq!(service.get_request_logs(10).len(), 0);
 }
+
+#[test]
+fn test_v1_21_0_report_proxy_updates_metrics_gateway_db_and_ui() {
+    use proxy_guard::domain::{ProxyRotationStrategy, UpstreamProxy};
+    use proxy_guard::ports::ProxyPoolManagementPort;
+    use proxy_guard::proxy_pool::ProxyPool;
+    use proxy_guard::service::ProxyGuardService;
+    use proxy_guard::storage::GatewaySqliteStorage;
+    use std::sync::Arc;
+
+    let temp_dir = std::env::temp_dir().join(format!("pg_v121_report_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let db_path = temp_dir.join("gateway.db");
+
+    {
+        let sqlite =
+            Arc::new(GatewaySqliteStorage::open(&db_path, &temp_dir).expect("open gateway sqlite"));
+        let pool = Arc::new(ProxyPool::new(
+            Arc::clone(&sqlite) as Arc<_>,
+            ProxyRotationStrategy::LowestFailures,
+        ));
+        let svc = ProxyGuardService::new(
+            Arc::clone(&sqlite) as Arc<_>,
+            Arc::clone(&sqlite) as Arc<_>,
+            pool,
+            3.5,
+        );
+        let proxy = UpstreamProxy::parse(
+            "http://user:pass@pr.oxylabs.io:7777",
+            Some("oxy-1"),
+            Some("JP"),
+            None,
+        )
+        .expect("parse proxy")
+        .with_pool_and_sticky(Some("oxylabs-lade1".to_string()), None);
+        let proxy_id = svc.add_proxy(proxy).expect("add proxy");
+
+        // 1. Bare /proxies/report without explicit byte counters still updates pool & request metrics
+        let bare = handle_request(
+            json!({
+                "method": "POST",
+                "path": "/custom/proxy-guard/proxies/report",
+                "body": { "id": proxy_id, "success": true }
+            }),
+            &svc,
+        );
+        assert_eq!(bare["status"], 200);
+        let bare_body: Value = serde_json::from_str(bare["body"].as_str().unwrap()).unwrap();
+        assert_eq!(bare_body["metrics_recorded"], true);
+
+        // 2. Telemetry-enriched /proxies/report updates blocked, saved bytes, and TX/RX
+        let rich = handle_request(
+            json!({
+                "method": "POST",
+                "path": "/custom/proxy-guard/proxies/report",
+                "body": {
+                    "id": proxy_id,
+                    "success": true,
+                    "blocked_requests": 20,
+                    "forwarded_requests": 5,
+                    "direct_bypassed_requests": 5,
+                    "bytes_saved": 8_500_000,
+                    "bytes_tx": 120_000,
+                    "bytes_rx": 480_000
+                }
+            }),
+            &svc,
+        );
+        assert_eq!(rich["status"], 200);
+        svc.flush_dirty_state().expect("flush metrics & logs");
+    }
+
+    // 3. Reopen from gateway.db in fresh service instance and inspect /metrics and /ui
+    let sqlite2 =
+        Arc::new(GatewaySqliteStorage::open(&db_path, &temp_dir).expect("reopen gateway sqlite"));
+    let pool2 = Arc::new(ProxyPool::new(
+        Arc::clone(&sqlite2) as Arc<_>,
+        ProxyRotationStrategy::LowestFailures,
+    ));
+    let reader = ProxyGuardService::new(
+        Arc::clone(&sqlite2) as Arc<_>,
+        Arc::clone(&sqlite2) as Arc<_>,
+        pool2,
+        3.5,
+    );
+
+    let metrics_resp = handle_request(
+        json!({
+            "method": "GET",
+            "path": "/custom/proxy-guard/metrics"
+        }),
+        &reader,
+    );
+    assert_eq!(metrics_resp["status"], 200);
+    let m: Value = serde_json::from_str(metrics_resp["body"].as_str().unwrap()).unwrap();
+    assert_eq!(m["total_requests"], 31);
+    assert_eq!(m["blocked_requests"], 20);
+    assert_eq!(m["bytes_saved"], 8_500_000);
+    assert_eq!(m["pool_stats"]["oxylabs-lade1"]["requests"], 31);
+    assert_eq!(m["pool_stats"]["oxylabs-lade1"]["bytes_tx"], 120_000);
+    assert_eq!(m["pool_stats"]["oxylabs-lade1"]["bytes_rx"], 480_000);
+
+    let ui_resp = handle_request(
+        json!({
+            "method": "GET",
+            "path": "/custom/proxy-guard/ui"
+        }),
+        &reader,
+    );
+    assert_eq!(ui_resp["status"], 200);
+    let html = ui_resp["body"].as_str().unwrap();
+    assert!(html.contains("oxylabs-lade1"));
+    assert!(html.contains("2 OK / 0 fails"));
+    assert!(html.contains("8.11 MB saved"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

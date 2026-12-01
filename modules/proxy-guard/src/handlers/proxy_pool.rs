@@ -4,7 +4,8 @@
 //! Provides endpoints to register, list, query, and balance multiple upstream proxies.
 
 use crate::domain::{
-    ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, StickySessionConfig, UpstreamProxy,
+    ProxyReportMetrics, ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry,
+    StickySessionConfig, UpstreamProxy,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::rpc::{make_error_resp, make_json_resp};
@@ -331,6 +332,51 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         Some(code) => format!("Client health report (HTTP {code})"),
         None => "Client health report".to_string(),
     };
+    let explicit_pool = body
+        .get("pool")
+        .or_else(|| body.get("pool_name"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let resolved_pool = explicit_pool.unwrap_or_else(|| {
+        service
+            .list_proxies()
+            .into_iter()
+            .find(|p| p.id == id || id.starts_with(&format!("{}:", p.host)))
+            .and_then(|p| p.pool_name)
+            .unwrap_or_else(|| "direct-proxy".to_string())
+    });
+    let report_metrics = ProxyReportMetrics {
+        pool_key: resolved_pool,
+        blocked_requests: body
+            .get("blocked_requests")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        forwarded_requests: body
+            .get("forwarded_requests")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        direct_bypassed_requests: body
+            .get("direct_bypassed_requests")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        bytes_saved: body
+            .get("bytes_saved")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        upstream_bytes_used: body
+            .get("upstream_bytes_used")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        bytes_tx: body.get("bytes_tx").and_then(|v| v.as_u64()).unwrap_or(0),
+        bytes_rx: body.get("bytes_rx").and_then(|v| v.as_u64()).unwrap_or(0),
+        cache_hits: body.get("cache_hits").and_then(|v| v.as_u64()).unwrap_or(0),
+        cache_bytes_saved: body
+            .get("cache_bytes_saved")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+    };
+    service.record_proxy_report_metrics(&report_metrics);
     service.log_request(RequestLogEntry {
         id: format!("report_{id}"),
         timestamp: current_utc_time_str(),
@@ -340,7 +386,7 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         action: report_action.to_string(),
         category: "ProxyHealth".to_string(),
         reason: report_reason,
-        bytes_saved: 0,
+        bytes_saved: report_metrics.bytes_saved,
         upstream_proxy: Some(id.to_string()),
     });
     make_json_resp(
@@ -350,6 +396,7 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             "id": id,
             "success": success,
             "quarantined": !success && is_auth_error,
+            "metrics_recorded": true,
             "message": "Proxy health result recorded"
         }),
     )

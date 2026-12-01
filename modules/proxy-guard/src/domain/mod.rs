@@ -9,7 +9,9 @@ mod proxy_parser;
 mod proxy_types;
 pub mod rules;
 
-pub use metrics::{FlowMetrics, FlowOptimizationResult, PoolTrafficStats, RequestLogEntry};
+pub use metrics::{
+    FlowMetrics, FlowOptimizationResult, PoolTrafficStats, ProxyReportMetrics, RequestLogEntry,
+};
 pub use proxy::{
     parse_country_input, PlaywrightProxyConfig, ProxyAuth, ProxyProtocol, ProxyRotationStrategy,
     ProxySelectionQuery, StickySessionConfig, UpstreamProxy,

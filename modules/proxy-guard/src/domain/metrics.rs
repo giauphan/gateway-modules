@@ -17,6 +17,21 @@ pub struct PoolTrafficStats {
     pub bytes_rx: u64,
 }
 
+/// Client-supplied or direct-proxy completion report aggregated into [`FlowMetrics`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyReportMetrics {
+    pub pool_key: String,
+    pub blocked_requests: u64,
+    pub forwarded_requests: u64,
+    pub direct_bypassed_requests: u64,
+    pub bytes_saved: u64,
+    pub upstream_bytes_used: u64,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+    pub cache_hits: u64,
+    pub cache_bytes_saved: u64,
+}
+
 /// Cumulative flow optimization metrics and cost savings.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FlowMetrics {
@@ -97,6 +112,59 @@ impl FlowMetrics {
 
     pub fn record_cache_miss(&mut self) {
         self.cache_misses = self.cache_misses.saturating_add(1);
+    }
+
+    /// Aggregates proxy health/run feedback (and optional client-side route-blocking
+    /// telemetry) from `POST /proxies/report` into cumulative [`FlowMetrics`].
+    pub fn record_client_report(&mut self, report: &ProxyReportMetrics) {
+        let explicit_events = report
+            .blocked_requests
+            .saturating_add(report.forwarded_requests)
+            .saturating_add(report.direct_bypassed_requests);
+        let pool_name = if report.pool_key.trim().is_empty() {
+            "direct-proxy"
+        } else {
+            report.pool_key.trim()
+        };
+
+        let entry = self.pool_stats.entry(pool_name.to_string()).or_default();
+        if explicit_events == 0 {
+            self.total_requests = self.total_requests.saturating_add(1);
+            self.forwarded_requests = self.forwarded_requests.saturating_add(1);
+            entry.requests = entry.requests.saturating_add(1);
+        } else {
+            self.total_requests = self.total_requests.saturating_add(explicit_events);
+            self.blocked_requests = self
+                .blocked_requests
+                .saturating_add(report.blocked_requests);
+            self.forwarded_requests = self
+                .forwarded_requests
+                .saturating_add(report.forwarded_requests);
+            self.direct_bypassed_requests = self
+                .direct_bypassed_requests
+                .saturating_add(report.direct_bypassed_requests);
+            entry.requests = entry.requests.saturating_add(explicit_events);
+        }
+
+        let transfer_bytes = report.bytes_tx.saturating_add(report.bytes_rx);
+        let upstream_used = if report.upstream_bytes_used > 0 {
+            report.upstream_bytes_used
+        } else {
+            transfer_bytes
+        };
+        self.bytes_saved = self.bytes_saved.saturating_add(report.bytes_saved);
+        self.upstream_bytes_used = self.upstream_bytes_used.saturating_add(upstream_used);
+        self.bytes_tx = self.bytes_tx.saturating_add(report.bytes_tx);
+        self.bytes_rx = self.bytes_rx.saturating_add(report.bytes_rx);
+        self.cache_hits = self.cache_hits.saturating_add(report.cache_hits);
+        self.cache_bytes_saved = self
+            .cache_bytes_saved
+            .saturating_add(report.cache_bytes_saved);
+
+        entry.bytes_tx = entry.bytes_tx.saturating_add(report.bytes_tx);
+        entry.bytes_rx = entry.bytes_rx.saturating_add(report.bytes_rx);
+
+        self.recompute_cost_saved();
     }
 
     fn recompute_cost_saved(&mut self) {
