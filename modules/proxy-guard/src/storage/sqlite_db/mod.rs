@@ -13,13 +13,15 @@ use crate::http_cache::HttpCacheConfig;
 use crate::ports::{MetricsStoragePort, ProxyPoolStoragePort, RuleRepositoryPort};
 use crate::rules_engine::RulesEngine;
 use queries::{
-    init_gateway_tables, load_cache_config_setting, load_default_route_setting, load_logs_conn,
-    load_metrics_conn, load_proxies_conn, load_rules_conn, load_setting_conn, save_logs_conn,
-    save_metrics_conn, save_proxies_conn, save_rules_conn, save_setting_conn, table_is_empty,
-    TBL_LOGS, TBL_METRICS, TBL_PROXIES, TBL_RULES, TBL_SETTINGS,
+    configure_connection_pragmas, init_gateway_tables, load_cache_config_setting,
+    load_default_route_setting, load_logs_conn, load_metrics_conn, load_proxies_conn,
+    load_rules_conn, load_setting_conn, save_logs_conn, save_metrics_conn, save_proxies_conn,
+    save_rules_conn, save_setting_conn, table_is_empty, TBL_LOGS, TBL_METRICS, TBL_PROXIES,
+    TBL_RULES, TBL_SETTINGS,
 };
 use rusqlite::Connection;
 use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -104,12 +106,7 @@ impl GatewaySqliteStorage {
             .map_err(|e| format!("Failed to open gateway database {db_path:?}: {e}"))?;
         conn.busy_timeout(Duration::from_millis(5000))
             .map_err(|e| format!("Failed to set SQLite busy_timeout: {e}"))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
-        )
-        .map_err(|e| format!("Failed to configure SQLite PRAGMAs: {e}"))?;
+        configure_connection_pragmas(&conn)?;
 
         init_gateway_tables(&conn)?;
 
@@ -203,11 +200,25 @@ impl GatewaySqliteStorage {
         let Ok(raw) = fs::read_to_string(&cfg_path) else {
             return Ok(());
         };
+        let digest = Sha256::digest(raw.as_bytes());
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut cfg_hash = String::with_capacity(digest.len() * 2);
+        for &b in digest.as_slice() {
+            cfg_hash.push(HEX[(b >> 4) as usize] as char);
+            cfg_hash.push(HEX[(b & 0x0f) as usize] as char);
+        }
+
+        let mut conn = self.lock_conn()?;
+        if load_setting_conn::<String>(&conn, "config_sync_hash").as_deref()
+            == Some(cfg_hash.as_str())
+        {
+            return Ok(());
+        }
+
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
             return Ok(());
         };
 
-        let mut conn = self.lock_conn()?;
         let mut proxies = load_proxies_conn(&conn);
         let mut metrics = load_metrics_conn(&conn).unwrap_or_else(|| FlowMetrics::new(3.5));
         let mut whitelist: Vec<String> = load_setting_conn(&conn, "whitelist").unwrap_or_default();
@@ -238,6 +249,7 @@ impl GatewaySqliteStorage {
         if outcome.cache_changed {
             save_setting_conn(&conn, "http_cache_config", &cache_config)?;
         }
+        save_setting_conn(&conn, "config_sync_hash", &cfg_hash)?;
         Ok(())
     }
 }
