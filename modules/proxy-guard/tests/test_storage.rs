@@ -272,3 +272,147 @@ fn test_v1_19_0_legacy_rules_merge_and_cache_config_persistence() {
         Some(3600)
     );
 }
+
+#[test]
+fn test_gateway_sqlite_storage_registers_tables_and_persists_service_data() {
+    use proxy_guard::domain::ProxyRotationStrategy;
+    use proxy_guard::ports::{FlowOptimizerPort, MetricsPort, ProxyPoolManagementPort};
+    use proxy_guard::proxy_pool::ProxyPool;
+    use proxy_guard::service::ProxyGuardService;
+    use proxy_guard::storage::GatewaySqliteStorage;
+    use std::sync::Arc;
+
+    let temp = TempStorageDir::new("sqlite_persist");
+    let db_path = temp.path.join("gateway.db");
+
+    {
+        let sqlite = Arc::new(
+            GatewaySqliteStorage::open(&db_path, &temp.path).expect("open gateway sqlite"),
+        );
+        let pool = Arc::new(ProxyPool::new(
+            Arc::clone(&sqlite) as Arc<_>,
+            ProxyRotationStrategy::RoundRobin,
+        ));
+        let svc = ProxyGuardService::new(
+            Arc::clone(&sqlite) as Arc<_>,
+            Arc::clone(&sqlite) as Arc<_>,
+            pool,
+            3.5,
+        );
+
+        let proxy = UpstreamProxy::parse(
+            "http://user:pass@127.0.0.1:8080",
+            Some("local-p"),
+            Some("US"),
+            None,
+        )
+        .expect("parse proxy");
+        svc.add_proxy(proxy).expect("add proxy");
+
+        let blocked = svc.evaluate_url(
+            "https://www.google-analytics.com/analytics.js",
+            "GET",
+            Some("script"),
+        );
+        assert!(blocked.is_blocked());
+        svc.evaluate_url("https://api.muse.ai/v1/chat", "POST", Some("xhr"));
+        svc.flush_dirty_state().expect("flush dirty state");
+    }
+
+    // Read back via a brand new GatewaySqliteStorage + ProxyGuardService instance
+    {
+        let sqlite2 = Arc::new(
+            GatewaySqliteStorage::open(&db_path, &temp.path).expect("reopen gateway sqlite"),
+        );
+        let pool2 = Arc::new(ProxyPool::new(
+            Arc::clone(&sqlite2) as Arc<_>,
+            ProxyRotationStrategy::RoundRobin,
+        ));
+        let svc2 = ProxyGuardService::new(
+            Arc::clone(&sqlite2) as Arc<_>,
+            Arc::clone(&sqlite2) as Arc<_>,
+            pool2,
+            3.5,
+        );
+        svc2.reload_live_state();
+
+        let metrics = svc2.get_metrics();
+        assert_eq!(metrics.total_requests, 2);
+        assert_eq!(metrics.blocked_requests, 1);
+        assert!(metrics.bytes_saved > 0);
+
+        let logs = svc2.get_request_logs(10);
+        assert_eq!(logs.len(), 2);
+        assert_eq!(svc2.list_proxies().len(), 1);
+    }
+
+    // Verify physical tables & module_tables registry inside gateway.db
+    let raw_conn = rusqlite::Connection::open(&db_path).expect("raw sqlite open");
+    let reg_count: i64 = raw_conn
+        .query_row(
+            "SELECT COUNT(*) FROM module_tables WHERE module_id = 'proxy-guard'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("query module_tables");
+    assert_eq!(reg_count, 5);
+
+    let db_total: i64 = raw_conn
+        .query_row(
+            "SELECT total_requests FROM mod_proxy_guard__metrics WHERE id = 'global'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("query mod_proxy_guard__metrics");
+    assert_eq!(db_total, 2);
+}
+
+#[test]
+fn test_gateway_sqlite_storage_migrates_legacy_state_when_tables_empty() {
+    use proxy_guard::domain::RequestLogEntry;
+    use proxy_guard::storage::GatewaySqliteStorage;
+
+    let temp = TempStorageDir::new("sqlite_legacy_mig");
+    let state_dir = temp.path.join(".state");
+    fs::create_dir_all(&state_dir).expect("create legacy .state dir");
+
+    let legacy_metrics = FlowMetrics {
+        total_requests: 42,
+        blocked_requests: 30,
+        forwarded_requests: 12,
+        bytes_saved: 123_456,
+        cost_per_gb_usd: 4.0,
+        ..Default::default()
+    };
+    fs::write(
+        state_dir.join("metrics.json"),
+        serde_json::to_string(&legacy_metrics).expect("serialize metrics"),
+    )
+    .expect("write metrics.json");
+
+    let legacy_logs = vec![RequestLogEntry {
+        id: "req_42".to_string(),
+        timestamp: "10:00:00 UTC".to_string(),
+        method: "GET".to_string(),
+        url: "https://www.google-analytics.com/collect".to_string(),
+        host: "www.google-analytics.com".to_string(),
+        action: "Mocked (JS Stub)".to_string(),
+        category: "Analytics".to_string(),
+        reason: "Legacy log".to_string(),
+        bytes_saved: 4096,
+        upstream_proxy: None,
+    }];
+    fs::write(
+        state_dir.join("request_logs.json"),
+        serde_json::to_string(&legacy_logs).expect("serialize logs"),
+    )
+    .expect("write request_logs.json");
+
+    let db_path = temp.path.join("gateway.db");
+    let sqlite = GatewaySqliteStorage::open(&db_path, &temp.path).expect("open gateway sqlite");
+    let loaded = sqlite.load_metrics();
+    assert_eq!(loaded.total_requests, 42);
+    assert_eq!(loaded.blocked_requests, 30);
+    assert_eq!(loaded.bytes_saved, 123_456);
+    assert_eq!(sqlite.load_request_logs().len(), 1);
+}

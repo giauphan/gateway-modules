@@ -1,0 +1,360 @@
+//! Toolcase Gateway SQLite (`gateway.db`) Storage Adapter.
+//!
+//! Clean Architecture: Interface Adapters / Infrastructure Layer.
+//! Persists Proxy Guard rules, metrics, request logs, upstream proxy pool health,
+//! and cache/routing settings directly inside Toolcase Gateway's SQLite database
+//! (`mod_proxy_guard__*` tables registered in `module_tables`).
+
+mod queries;
+
+use super::config_sync::{apply_config_json, resolve_config_file};
+use crate::domain::{DefaultRoute, FlowMetrics, RequestLogEntry, Rule, UpstreamProxy};
+use crate::http_cache::HttpCacheConfig;
+use crate::ports::{MetricsStoragePort, ProxyPoolStoragePort, RuleRepositoryPort};
+use crate::rules_engine::RulesEngine;
+use queries::{
+    init_gateway_tables, load_cache_config_setting, load_default_route_setting, load_logs_conn,
+    load_metrics_conn, load_proxies_conn, load_rules_conn, load_setting_conn, save_logs_conn,
+    save_metrics_conn, save_proxies_conn, save_rules_conn, save_setting_conn, table_is_empty,
+    TBL_LOGS, TBL_METRICS, TBL_PROXIES, TBL_RULES, TBL_SETTINGS,
+};
+use rusqlite::Connection;
+use serde::de::DeserializeOwned;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// Resolves the active Toolcase Gateway `gateway.db` path, if running inside or alongside
+/// a Toolcase Gateway installation.
+pub fn resolve_gateway_db_path(base_dir: &Path) -> Option<PathBuf> {
+    for env_key in ["PROXY_GUARD_DB_PATH", "GW_MODULE_DB_PATH"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+
+    if let Ok(state_dir) = std::env::var("GW_STATE_DIR") {
+        let trimmed = state_dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("gateway.db"));
+        }
+    }
+
+    for start in [
+        Some(base_dir.to_path_buf()),
+        std::env::current_dir().ok(),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for ancestor in start.ancestors().take(5) {
+            let direct = ancestor.join("gateway.db");
+            if direct.is_file() {
+                return Some(direct);
+            }
+            let gw_state = ancestor.join(".gw_state").join("gateway.db");
+            if gw_state.is_file() {
+                return Some(gw_state);
+            }
+            if !base_dir.starts_with(std::env::temp_dir()) {
+                let sibling_gw = ancestor
+                    .join("toolcase-gateway-rs")
+                    .join(".gw_state")
+                    .join("gateway.db");
+                if sibling_gw.is_file() {
+                    return Some(sibling_gw);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Persistent SQLite adapter backed by Toolcase Gateway's shared `gateway.db`.
+pub struct GatewaySqliteStorage {
+    conn: Mutex<Connection>,
+    base_dir: PathBuf,
+}
+
+impl GatewaySqliteStorage {
+    /// Opens (or initializes) Proxy Guard tables inside `db_path`, registers schemas in
+    /// `module_tables`, imports legacy `.state/*.json` files when tables are empty, and
+    /// applies `config.json` overrides.
+    pub fn open(db_path: &Path, base_dir: &Path) -> Result<Self, String> {
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "Failed to create database parent directory {:?}: {e}",
+                        parent
+                    )
+                })?;
+            }
+        }
+
+        let conn = Connection::open(db_path)
+            .map_err(|e| format!("Failed to open gateway database {db_path:?}: {e}"))?;
+        conn.busy_timeout(Duration::from_millis(5000))
+            .map_err(|e| format!("Failed to set SQLite busy_timeout: {e}"))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(|e| format!("Failed to configure SQLite PRAGMAs: {e}"))?;
+
+        init_gateway_tables(&conn)?;
+
+        let storage = Self {
+            conn: Mutex::new(conn),
+            base_dir: base_dir.to_path_buf(),
+        };
+        storage.migrate_legacy_state_if_empty()?;
+        storage.sync_config_json()?;
+        Ok(storage)
+    }
+
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        self.conn
+            .lock()
+            .map_err(|e| format!("Gateway SQLite mutex poisoned: {e}"))
+    }
+
+    fn read_legacy_json<T: DeserializeOwned>(&self, filename: &str) -> Option<T> {
+        let path = self.base_dir.join(".state").join(filename);
+        let raw = fs::read_to_string(path).ok()?;
+        serde_json::from_str::<T>(&raw).ok()
+    }
+
+    fn migrate_legacy_state_if_empty(&self) -> Result<(), String> {
+        let mut conn = self.lock_conn()?;
+
+        if table_is_empty(&conn, TBL_RULES)? {
+            let initial_rules = self
+                .read_legacy_json::<Vec<Rule>>("rules.json")
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(RulesEngine::builtin_rules);
+            save_rules_conn(&mut conn, &initial_rules)?;
+        }
+
+        if table_is_empty(&conn, TBL_PROXIES)? {
+            if let Some(legacy_proxies) =
+                self.read_legacy_json::<Vec<UpstreamProxy>>("proxies.json")
+            {
+                if !legacy_proxies.is_empty() {
+                    save_proxies_conn(&mut conn, &legacy_proxies)?;
+                }
+            }
+        }
+
+        if table_is_empty(&conn, TBL_METRICS)? {
+            let initial_metrics = self
+                .read_legacy_json::<FlowMetrics>("metrics.json")
+                .unwrap_or_else(|| FlowMetrics::new(3.5));
+            save_metrics_conn(&conn, &initial_metrics)?;
+        }
+
+        if table_is_empty(&conn, TBL_LOGS)? {
+            if let Some(legacy_logs) =
+                self.read_legacy_json::<Vec<RequestLogEntry>>("request_logs.json")
+            {
+                if !legacy_logs.is_empty() {
+                    save_logs_conn(&mut conn, &legacy_logs)?;
+                }
+            }
+        }
+
+        if table_is_empty(&conn, TBL_SETTINGS)? {
+            let whitelist = self
+                .read_legacy_json::<Vec<String>>("whitelist.json")
+                .unwrap_or_default();
+            save_setting_conn(&conn, "whitelist", &whitelist)?;
+
+            let default_route = self
+                .read_legacy_json::<DefaultRoute>("default_route.json")
+                .unwrap_or_default();
+            save_setting_conn(&conn, "default_route", &default_route)?;
+
+            let cache_cfg = self
+                .read_legacy_json::<HttpCacheConfig>("http_cache.json")
+                .unwrap_or_default();
+            save_setting_conn(&conn, "http_cache_config", &cache_cfg)?;
+
+            let rr = fs::read_to_string(self.base_dir.join(".state").join("rr_counter.txt"))
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            save_setting_conn(&conn, "rr_counter", &rr)?;
+        }
+
+        Ok(())
+    }
+
+    fn sync_config_json(&self) -> Result<(), String> {
+        let cfg_path = resolve_config_file(&self.base_dir);
+        let Ok(raw) = fs::read_to_string(&cfg_path) else {
+            return Ok(());
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Ok(());
+        };
+
+        let mut conn = self.lock_conn()?;
+        let mut proxies = load_proxies_conn(&conn);
+        let mut metrics = load_metrics_conn(&conn).unwrap_or_else(|| FlowMetrics::new(3.5));
+        let mut whitelist: Vec<String> = load_setting_conn(&conn, "whitelist").unwrap_or_default();
+        let mut rules = load_rules_conn(&conn);
+        let mut cache_config = load_cache_config_setting(&conn);
+
+        let outcome = apply_config_json(
+            &val,
+            &mut proxies,
+            &mut metrics,
+            &mut whitelist,
+            &mut rules,
+            &mut cache_config,
+        );
+
+        if outcome.proxies_changed {
+            save_proxies_conn(&mut conn, &proxies)?;
+        }
+        if outcome.metrics_changed {
+            save_metrics_conn(&conn, &metrics)?;
+        }
+        if outcome.whitelist_changed {
+            save_setting_conn(&conn, "whitelist", &whitelist)?;
+        }
+        if outcome.rules_changed {
+            save_rules_conn(&mut conn, &rules)?;
+        }
+        if outcome.cache_changed {
+            save_setting_conn(&conn, "http_cache_config", &cache_config)?;
+        }
+        Ok(())
+    }
+}
+
+impl RuleRepositoryPort for GatewaySqliteStorage {
+    fn load_rules(&self) -> Vec<Rule> {
+        match self.lock_conn() {
+            Ok(conn) => load_rules_conn(&conn),
+            Err(_) => RulesEngine::builtin_rules(),
+        }
+    }
+
+    fn save_rules(&self, rules: &[Rule]) -> Result<(), String> {
+        let mut conn = self.lock_conn()?;
+        save_rules_conn(&mut conn, rules)
+    }
+
+    fn load_whitelist(&self) -> Vec<String> {
+        match self.lock_conn() {
+            Ok(conn) => load_setting_conn(&conn, "whitelist").unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn save_whitelist(&self, whitelist: &[String]) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        save_setting_conn(&conn, "whitelist", &whitelist)
+    }
+
+    fn load_default_route(&self) -> DefaultRoute {
+        match self.lock_conn() {
+            Ok(conn) => load_default_route_setting(&conn),
+            Err(_) => DefaultRoute::default(),
+        }
+    }
+
+    fn save_default_route(&self, route: &DefaultRoute) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        save_setting_conn(&conn, "default_route", route)
+    }
+
+    fn load_cache_config(&self) -> HttpCacheConfig {
+        match self.lock_conn() {
+            Ok(conn) => load_cache_config_setting(&conn),
+            Err(_) => HttpCacheConfig::default(),
+        }
+    }
+
+    fn save_cache_config(&self, config: &HttpCacheConfig) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        save_setting_conn(&conn, "http_cache_config", config)
+    }
+}
+
+impl MetricsStoragePort for GatewaySqliteStorage {
+    fn load_metrics(&self) -> FlowMetrics {
+        match self.lock_conn() {
+            Ok(conn) => load_metrics_conn(&conn).unwrap_or_else(|| FlowMetrics::new(3.5)),
+            Err(_) => FlowMetrics::new(3.5),
+        }
+    }
+
+    fn save_metrics(&self, metrics: &FlowMetrics) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        save_metrics_conn(&conn, metrics)
+    }
+
+    fn load_request_logs(&self) -> Vec<RequestLogEntry> {
+        match self.lock_conn() {
+            Ok(conn) => load_logs_conn(&conn).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn save_request_logs(&self, logs: &[RequestLogEntry]) -> Result<(), String> {
+        let mut conn = self.lock_conn()?;
+        save_logs_conn(&mut conn, logs)
+    }
+
+    fn reload_metrics_from_disk(&self) -> Option<FlowMetrics> {
+        let conn = self.lock_conn().ok()?;
+        load_metrics_conn(&conn)
+    }
+
+    fn reload_request_logs_from_disk(&self) -> Option<Vec<RequestLogEntry>> {
+        let conn = self.lock_conn().ok()?;
+        load_logs_conn(&conn)
+    }
+}
+
+impl ProxyPoolStoragePort for GatewaySqliteStorage {
+    fn load_proxies(&self) -> Vec<UpstreamProxy> {
+        match self.lock_conn() {
+            Ok(conn) => load_proxies_conn(&conn),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn save_proxies(&self, proxies: &[UpstreamProxy]) -> Result<(), String> {
+        let mut conn = self.lock_conn()?;
+        save_proxies_conn(&mut conn, proxies)
+    }
+
+    fn save_proxy_health(&self, proxies: &[UpstreamProxy]) -> Result<(), String> {
+        let mut conn = self.lock_conn()?;
+        save_proxies_conn(&mut conn, proxies)
+    }
+
+    fn load_rr_counter(&self) -> usize {
+        match self.lock_conn() {
+            Ok(conn) => load_setting_conn(&conn, "rr_counter").unwrap_or(0),
+            Err(_) => 0,
+        }
+    }
+
+    fn save_rr_counter(&self, counter: usize) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        save_setting_conn(&conn, "rr_counter", &counter)
+    }
+}

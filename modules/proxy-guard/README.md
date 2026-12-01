@@ -24,13 +24,13 @@ When running automated browser workflows (Playwright, Puppeteer, Selenium), scra
 
 ---
 
-## 2. Architecture & Clean Architecture Layers (v1.19.0)
+## 2. Architecture & Clean Architecture Layers (v1.20.0)
 
 `proxy-guard` is authored in **100% Native Rust** following Clean Architecture and Domain-Driven Design (DDD) principles:
 
 ```text
 modules/proxy-guard/
-├── Cargo.toml          # Single source of truth (v1.19.0)
+├── Cargo.toml          # Single source of truth (v1.20.0)
 ├── module.json         # Declarative gateway manifest & MCP schemas
 ├── run.sh              # Sub-millisecond precompiled binary launcher
 ├── proxy-guard         # Native prebuilt release binary
@@ -61,7 +61,7 @@ modules/proxy-guard/
 │   │   └── mod.rs      # Server loop & atomic RAII connection guard
 │   ├── mock_factory.rs # Synthetic mock generation (prevents client JS crashes)
 │   ├── script_generator/ # Persistent-context Playwright (TS/Py + optional cache/browser_assets), Puppeteer, mitmproxy
-│   ├── storage/        # File & In-Memory storage (0o600 permissions, cache/rules persistence & config sync)
+│   ├── storage/        # Gateway SQLite (`gateway.db` `mod_proxy_guard__*` tables) + File fallback & legacy `.state` migration
 │   ├── ui/             # Embedded interactive dashboard (0 external CDN bytes)
 │   │   ├── mod.rs      # Sticky top action bar, KPI cards, proxy pool, split-routing & logs UI
 │   │   ├── charts.rs   # Inline SVG charts (disposition donut, bandwidth bars, per-pool & 407 health)
@@ -152,4 +152,4 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
 ```
 
-All 119 automated tests pass with zero warnings, zero `unsafe`, and zero host dependencies.
+All 121 automated tests pass with zero warnings, zero `unsafe`, and zero host dependencies.

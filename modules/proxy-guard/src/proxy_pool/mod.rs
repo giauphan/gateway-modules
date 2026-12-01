@@ -416,4 +416,17 @@ impl ProxyPoolManagementPort for ProxyPool {
     fn enable_daemon_batching(&self) {
         self.batch_daemon_mode.store(true, Ordering::Relaxed);
     }
+
+    fn reload_from_storage(&self) {
+        if self.dirty_health_count.load(Ordering::Relaxed) == 0 {
+            let loaded = self.storage.load_proxies();
+            if let Ok(mut lock) = self.proxies.write() {
+                *lock = loaded;
+            }
+        }
+        if self.dirty_rr_count.load(Ordering::Relaxed) == 0 {
+            let counter = self.storage.load_rr_counter();
+            self.rr_counter.store(counter, Ordering::Relaxed);
+        }
+    }
 }

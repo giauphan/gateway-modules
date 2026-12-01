@@ -8,12 +8,15 @@ use proxy_guard::domain::{
     parse_country_input, DefaultRoute, ProxyRotationStrategy, StickySessionConfig, UpstreamProxy,
 };
 use proxy_guard::handlers::handle_request;
-use proxy_guard::ports::{ProxyPoolManagementPort, RuleManagementPort};
+use proxy_guard::ports::{
+    MetricsStoragePort, ProxyPoolManagementPort, ProxyPoolStoragePort, RuleManagementPort,
+    RuleRepositoryPort,
+};
 use proxy_guard::proxy_pool::ProxyPool;
 use proxy_guard::proxy_server::ProxyServer;
 use proxy_guard::rpc::make_json_resp;
 use proxy_guard::service::ProxyGuardService;
-use proxy_guard::storage::FileStorageAdapter;
+use proxy_guard::storage::{resolve_gateway_db_path, FileStorageAdapter, GatewaySqliteStorage};
 use serde_json::{json, Value};
 use std::io::{self, BufRead};
 use std::path::PathBuf;
@@ -370,20 +373,54 @@ fn main() {
     };
 
     let base_dir = resolve_base_dir();
-    let storage = Arc::new(FileStorageAdapter::new(&base_dir));
+    let (rule_repo, metrics_repo, proxy_storage): (
+        Arc<dyn RuleRepositoryPort>,
+        Arc<dyn MetricsStoragePort>,
+        Arc<dyn ProxyPoolStoragePort>,
+    ) = if let Some(db_path) = resolve_gateway_db_path(&base_dir) {
+        match GatewaySqliteStorage::open(&db_path, &base_dir) {
+            Ok(sqlite_storage) => {
+                let shared = Arc::new(sqlite_storage);
+                (
+                    Arc::clone(&shared) as Arc<dyn RuleRepositoryPort>,
+                    Arc::clone(&shared) as Arc<dyn MetricsStoragePort>,
+                    shared as Arc<dyn ProxyPoolStoragePort>,
+                )
+            }
+            Err(e) => {
+                eprintln!(
+                    "[proxy-guard] Warning: Falling back to file storage (SQLite open {db_path:?} failed: {e})"
+                );
+                let file_storage = Arc::new(FileStorageAdapter::new(&base_dir));
+                (
+                    Arc::clone(&file_storage) as Arc<dyn RuleRepositoryPort>,
+                    Arc::clone(&file_storage) as Arc<dyn MetricsStoragePort>,
+                    file_storage as Arc<dyn ProxyPoolStoragePort>,
+                )
+            }
+        }
+    } else {
+        let file_storage = Arc::new(FileStorageAdapter::new(&base_dir));
+        (
+            Arc::clone(&file_storage) as Arc<dyn RuleRepositoryPort>,
+            Arc::clone(&file_storage) as Arc<dyn MetricsStoragePort>,
+            file_storage as Arc<dyn ProxyPoolStoragePort>,
+        )
+    };
+
     let cost_usd = std::env::var("PROXY_GUARD_COST_PER_GB")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(3.5);
 
     let proxy_pool = Arc::new(ProxyPool::new(
-        Arc::clone(&storage) as Arc<_>,
+        proxy_storage,
         ProxyRotationStrategy::RoundRobin,
     ));
 
     let service = Arc::new(ProxyGuardService::new(
-        Arc::clone(&storage) as Arc<_>,
-        Arc::clone(&storage) as Arc<_>,
+        rule_repo,
+        metrics_repo,
         proxy_pool,
         cost_usd,
     ));
@@ -397,7 +434,7 @@ fn main() {
     );
     start_optional_proxy_server(effective_port, Arc::clone(&service));
     run_stdio_loop(&service);
-    if let Err(e) = service.flush_metrics() {
+    if let Err(e) = service.flush_dirty_state() {
         eprintln!("[proxy-guard] Warning: Failed to flush metrics on exit: {e}");
     }
 }

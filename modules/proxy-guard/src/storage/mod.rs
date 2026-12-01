@@ -5,6 +5,9 @@
 
 mod config_sync;
 mod io;
+pub mod sqlite_db;
+
+pub use sqlite_db::{resolve_gateway_db_path, GatewaySqliteStorage};
 
 use crate::domain::{DefaultRoute, FlowMetrics, RequestLogEntry, Rule, UpstreamProxy};
 use crate::http_cache::HttpCacheConfig;
@@ -123,23 +126,7 @@ impl FileStorageAdapter {
     }
 
     pub fn config_file(&self) -> PathBuf {
-        if let Ok(env_path) = std::env::var("PROXY_GUARD_CONFIG_PATH") {
-            let p = PathBuf::from(env_path);
-            if p.is_file() {
-                return p;
-            }
-        }
-        let local_cfg = self.base_dir.join("config.json");
-        if local_cfg.is_file() {
-            return local_cfg;
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            let cwd_cfg = cwd.join("config.json");
-            if cwd_cfg.is_file() {
-                return cwd_cfg;
-            }
-        }
-        self.base_dir.join("config.json")
+        config_sync::resolve_config_file(&self.base_dir)
     }
 
     fn load_persisted_state(&self) {
