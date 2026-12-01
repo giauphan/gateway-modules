@@ -1,7 +1,7 @@
 # Proxy Guard & Multi-Proxy API Payload Reference
 
-> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.19.0).**  
-> Covers REST endpoints, query parameters, JSON payloads, auto-detection rules, dashboard UI, and MCP tool arguments.
+> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.20.1).**  
+> Covers REST endpoints, query parameters, JSON payloads, Toolcase Gateway `gateway.db` persistence (`mod_proxy_guard__*` tables), auto-detection rules, dashboard UI, and MCP tool arguments.
 
 ---
 

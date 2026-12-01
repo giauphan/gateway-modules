@@ -140,6 +140,11 @@ impl ProxyGuardService {
         &self.http_cache
     }
 
+    /// Returns the active persistence backend label (e.g. `"SQLite (gateway.db)"`).
+    pub fn storage_backend_label(&self) -> &'static str {
+        self.metrics_repo.storage_backend_label()
+    }
+
     pub fn configure_cache(&self, config: HttpCacheConfig) {
         self.http_cache.update_config(config.clone());
         if let Err(e) = self.rule_repo.save_cache_config(&config) {
