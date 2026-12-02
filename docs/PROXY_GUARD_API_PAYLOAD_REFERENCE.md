@@ -1,6 +1,6 @@
 # Proxy Guard & Multi-Proxy API Payload Reference
 
-> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.22.0).**  
+> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.24.0).**  
 > Covers REST endpoints, query parameters, JSON payloads, Toolcase Gateway `gateway.db` persistence (`mod_proxy_guard__*` tables), auto-detection rules, dashboard UI, and MCP tool arguments.
 
 ---
@@ -90,7 +90,7 @@ This is the primary endpoint used by automation runners, web crawlers, and headl
 ### 2.2 Field Specifications & Behaviors
 
 #### `strategy` Options:
-1. **`round_robin`**: Sequences requests across all eligible upstream proxies sequentially.
+1. **`round_robin`**: Sequences requests across all eligible upstream proxies sequentially. Also supports **1-IP pools**: if only 1 healthy enabled proxy matches the query, `exclude_ids` will reuse it instead of returning `404` (while still failing closed on HTTP 407 quarantine or `>= 3` failures), and gateways with `sticky_session.enabled = true` automatically rotate a fresh `auto-rr-<epoch>` session token on every call when `session_id` is omitted.
 2. **`sticky_session`**: Hashes `session_id` and binds it to a dedicated proxy. If that proxy fails 3 consecutive times, it automatically migrates the session to the next healthy proxy.
 3. **`lowest_failures`**: Selects candidate proxy with `min(failure_count)` and ties broken by `max(success_count)`. Ideal for high-stakes flows like account verification.
 4. **`random`**: Cryptographically pseudo-random uniform selection across eligible candidates.
@@ -325,6 +325,8 @@ Add an array of proxy objects or raw strings:
 
 | Format Syntax | Example | Protocol |
 | :--- | :--- | :--- |
+| **Bare IPv4 / IPv6 (Default `:8080`)** | `1.2.3.4`, `1.2.3.4#US`, `[2001:db8::1]` | HTTP (`:8080`) |
+| **User/Pass + Bare IP (Default `:8080`)** | `user:pass@1.2.3.4`, `user:pass@2001:db8::1` | HTTP (`:8080`) |
 | **Standard HTTP URL** | `http://user:pass@pr.oxylabs.io:7777` | HTTP |
 | **SOCKS5 URL** | `socks5://user:pass@127.0.0.1:1080` | SOCKS5 (RFC 1928) |
 | **Vendor Shorthand** | `pr.oxylabs.io:7777:user:pass` | HTTP |
