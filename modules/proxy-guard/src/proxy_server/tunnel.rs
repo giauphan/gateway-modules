@@ -112,6 +112,7 @@ pub fn handle_https_connect(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnectError {
     Auth407,
+    UnsupportedHttpsUpstream,
     Other,
 }
 
@@ -174,6 +175,9 @@ fn try_dial_connect_proxy(
     proxy: &UpstreamProxy,
     host_port: &str,
 ) -> Result<(TcpStream, Vec<u8>), ConnectError> {
+    if proxy.protocol == ProxyProtocol::Https {
+        return Err(ConnectError::UnsupportedHttpsUpstream);
+    }
     let addr = format!("{}:{}", proxy.host, proxy.port);
     let stream = try_connect_socket(&addr).ok_or(ConnectError::Other)?;
     if proxy.protocol == ProxyProtocol::Socks5 {
@@ -191,6 +195,10 @@ fn record_connect_failure(service: &ProxyGuardService, proxy_id: &str, err: Conn
         ConnectError::Auth407 => service.record_proxy_auth_failure_with_reason(
             proxy_id,
             Some("HTTP 407 Proxy Authentication Required (CONNECT)"),
+        ),
+        ConnectError::UnsupportedHttpsUpstream => service.record_proxy_failure_with_reason(
+            proxy_id,
+            Some("HTTPS upstream proxy (https://) requires TLS; use /proxies/next direct-proxy mode or http:///socks5:// for local :3128 forwarder"),
         ),
         ConnectError::Other => service.record_proxy_failure_with_reason(
             proxy_id,

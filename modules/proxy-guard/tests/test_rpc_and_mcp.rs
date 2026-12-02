@@ -906,7 +906,30 @@ fn test_v1_26_0_request_logs_capture_and_render_client_ip() {
         .unwrap()
         .contains("Upstream connection refused by 1.2.3.4:8080"));
 
-    // Recovering back to failure_count == 0 clears last_error
+    // Accumulate multiple failures (e.g. 5 failures -> Failing), then a single success must reset failure_count to 0
+    for _ in 0..4 {
+        let _ = handle_request(
+            json!({
+                "method": "POST",
+                "path": "/custom/proxy-guard/proxies/report",
+                "body": {
+                    "id": "1.2.3.4:8080:user",
+                    "success": false,
+                    "error": "Upstream connection refused by 1.2.3.4:8080"
+                }
+            }),
+            &svc,
+        );
+    }
+    let list_failing = handle_request(
+        json!({ "method": "GET", "path": "/custom/proxy-guard/proxies/list" }),
+        &svc,
+    );
+    let list_failing_body: Value =
+        serde_json::from_str(list_failing["body"].as_str().unwrap()).unwrap();
+    assert_eq!(list_failing_body["proxies"][0]["failure_count"], 5);
+
+    // A single verified success (Test OK / Restore) resets failure_count to 0 and clears last_error
     let ok_resp = handle_request(
         json!({
             "method": "POST",
@@ -922,6 +945,7 @@ fn test_v1_26_0_request_logs_capture_and_render_client_ip() {
     );
     let list_after_body: Value =
         serde_json::from_str(list_after["body"].as_str().unwrap()).unwrap();
+    assert_eq!(list_after_body["proxies"][0]["failure_count"], 0);
     assert!(list_after_body["proxies"][0].get("last_error").is_none());
 
     let _ = std::fs::remove_dir_all(&temp_dir);

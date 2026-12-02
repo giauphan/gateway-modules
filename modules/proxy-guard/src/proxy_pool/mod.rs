@@ -213,14 +213,10 @@ impl ProxyPool {
                         flush_now = true;
                     }
                     p.success_count = p.success_count.saturating_add(1);
-                    if p.failure_count > 0 {
-                        p.failure_count = p.failure_count.saturating_sub(1);
-                    }
+                    p.failure_count = 0;
                     p.quarantined_until_epoch_secs = None;
-                    if p.failure_count == 0 {
-                        p.last_error = None;
-                        p.last_error_at = None;
-                    }
+                    p.last_error = None;
+                    p.last_error_at = None;
                 } else {
                     p.failure_count = p.failure_count.saturating_add(failure_weight);
                     if let Some(ttl) = quarantine_ttl_secs {
