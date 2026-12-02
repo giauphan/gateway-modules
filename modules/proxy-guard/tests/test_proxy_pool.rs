@@ -1600,5 +1600,26 @@ fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
         Some("7rbbQ57XMxMecT4mRQD6C7Es")
     );
 
+    // 7. Scheme + colon-separated `https://host:443:user:pass[:CC]` must preserve auth (not silently drop it)
+    let scheme_colon = UpstreamProxy::parse(
+        "https://vn-hcm.prod.surfshark.com:443:7rbbQ57XMxMecT4mRQD6C7Es:surf_secret_password:VN",
+        None,
+        None,
+        None,
+    )
+    .expect("parse https://host:443:user:pass:CC");
+    assert_eq!(scheme_colon.protocol, ProxyProtocol::Https);
+    assert_eq!(scheme_colon.host, "vn-hcm.prod.surfshark.com");
+    assert_eq!(scheme_colon.port, 443);
+    assert_eq!(scheme_colon.country.as_deref(), Some("VN"));
+    assert_eq!(
+        scheme_colon.auth.as_ref().map(|a| a.username.as_str()),
+        Some("7rbbQ57XMxMecT4mRQD6C7Es")
+    );
+    assert_eq!(
+        scheme_colon.auth.as_ref().map(|a| a.password.as_str()),
+        Some("surf_secret_password")
+    );
+
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

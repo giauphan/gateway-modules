@@ -280,7 +280,7 @@ impl ProxyPoolManagementPort for ProxyPool {
         let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
         let proxy_id = proxy.id.clone();
 
-        let mut list = self.proxies.read().map(|p| p.clone()).unwrap_or_default();
+        let mut list = self.storage.load_proxies();
 
         if let Some(pos) = list.iter().position(|p| p.id == proxy_id) {
             list[pos] = proxy;
@@ -302,7 +302,7 @@ impl ProxyPoolManagementPort for ProxyPool {
             return Ok(Vec::new());
         }
         let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
-        let mut list = self.proxies.read().map(|p| p.clone()).unwrap_or_default();
+        let mut list = self.storage.load_proxies();
         let mut added_ids = Vec::with_capacity(proxies.len());
 
         for proxy in proxies {
@@ -342,7 +342,7 @@ impl ProxyPoolManagementPort for ProxyPool {
 
     fn remove_proxy(&self, id: &str) -> Result<(), String> {
         let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
-        let mut list = self.proxies.read().map(|p| p.clone()).unwrap_or_default();
+        let mut list = self.storage.load_proxies();
 
         let initial_len = list.len();
         list.retain(|p| p.id != id);
