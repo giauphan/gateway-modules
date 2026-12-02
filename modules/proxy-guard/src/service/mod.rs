@@ -49,6 +49,7 @@ pub struct ProxyGuardService {
     pub(super) logs_persist_lock: Mutex<()>,
     last_rules_epoch: AtomicU64,
     last_cache_epoch: AtomicU64,
+    next_req_seq: AtomicU64,
 }
 
 impl ProxyGuardService {
@@ -91,6 +92,7 @@ impl ProxyGuardService {
         }
 
         let (init_rules_epoch, init_cache_epoch) = rule_repo.state_epochs().unwrap_or((0, 0));
+        let initial_req_seq = metrics.total_requests;
         let default_interval = Duration::from_millis(DEFAULT_METRICS_FLUSH_INTERVAL_MS);
         Self {
             rule_repo,
@@ -122,6 +124,7 @@ impl ProxyGuardService {
             logs_persist_lock: Mutex::new(()),
             last_rules_epoch: AtomicU64::new(init_rules_epoch),
             last_cache_epoch: AtomicU64::new(init_cache_epoch),
+            next_req_seq: AtomicU64::new(initial_req_seq),
         }
     }
 
@@ -355,10 +358,7 @@ impl FlowOptimizerPort for ProxyGuardService {
 
         let req_id = format!(
             "req_{}",
-            self.cached_metrics
-                .read()
-                .map(|m| m.total_requests)
-                .unwrap_or(0)
+            self.next_req_seq.fetch_add(1, Ordering::Relaxed) + 1
         );
 
         let log_entry = RequestLogEntry {
@@ -487,6 +487,10 @@ impl ProxyPoolManagementPort for ProxyGuardService {
         self.proxy_pool.add_proxy(proxy)
     }
 
+    fn add_proxies_batch(&self, proxies: Vec<UpstreamProxy>) -> Result<Vec<String>, String> {
+        self.proxy_pool.add_proxies_batch(proxies)
+    }
+
     fn replace_proxies(&self, proxies: Vec<UpstreamProxy>) -> Result<(), String> {
         self.proxy_pool.replace_proxies(proxies)
     }
@@ -497,6 +501,14 @@ impl ProxyPoolManagementPort for ProxyGuardService {
 
     fn list_proxies(&self) -> Vec<UpstreamProxy> {
         self.proxy_pool.list_proxies()
+    }
+
+    fn has_proxies(&self) -> bool {
+        self.proxy_pool.has_proxies()
+    }
+
+    fn find_proxy_pool(&self, id: &str) -> Option<String> {
+        self.proxy_pool.find_proxy_pool(id)
     }
 
     fn select_proxy(&self, query: &ProxySelectionQuery) -> Option<UpstreamProxy> {

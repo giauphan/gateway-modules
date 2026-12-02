@@ -79,7 +79,7 @@ pub fn handle_http_request(
     } else {
         None
     };
-    let mut revalidate_state: Option<(String, Vec<u8>)> = None;
+    let mut revalidate_state: Option<(String, std::sync::Arc<Vec<u8>>)> = None;
 
     if let Some(ref key) = cache_key {
         match cache.lookup(key) {

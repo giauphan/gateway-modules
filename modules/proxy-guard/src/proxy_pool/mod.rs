@@ -16,6 +16,7 @@ use identity::{
     now_epoch_secs, same_proxy_identity, AUTH_407_QUARANTINE_TTL_SECS, UNHEALTHY_FAILURE_THRESHOLD,
 };
 use selection::{filter_candidates, select_fallback_candidate};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -82,7 +83,7 @@ impl ProxyPool {
     fn apply_strategy(
         &self,
         strategy: ProxyRotationStrategy,
-        candidates: &[UpstreamProxy],
+        candidates: &[Cow<'_, UpstreamProxy>],
         session_id: Option<&String>,
     ) -> Option<UpstreamProxy> {
         if candidates.is_empty() {
@@ -90,12 +91,13 @@ impl ProxyPool {
         }
         let healthy: Vec<&UpstreamProxy> = candidates
             .iter()
+            .map(Cow::as_ref)
             .filter(|p| p.failure_count < UNHEALTHY_FAILURE_THRESHOLD)
             .collect();
         let active: Vec<&UpstreamProxy> = if !healthy.is_empty() {
             healthy
         } else {
-            candidates.iter().collect()
+            candidates.iter().map(Cow::as_ref).collect()
         };
 
         match strategy {
@@ -142,6 +144,7 @@ impl ProxyPool {
                 let min_failures = candidates.iter().map(|p| p.failure_count).min()?;
                 let tied: Vec<&UpstreamProxy> = candidates
                     .iter()
+                    .map(Cow::as_ref)
                     .filter(|p| p.failure_count == min_failures)
                     .collect();
                 if tied.len() == 1 {
@@ -285,6 +288,33 @@ impl ProxyPoolManagementPort for ProxyPool {
         Ok(proxy_id)
     }
 
+    fn add_proxies_batch(&self, proxies: Vec<UpstreamProxy>) -> Result<Vec<String>, String> {
+        if proxies.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
+        let mut list = self.proxies.read().map(|p| p.clone()).unwrap_or_default();
+        let mut added_ids = Vec::with_capacity(proxies.len());
+
+        for proxy in proxies {
+            let proxy_id = proxy.id.clone();
+            if let Some(pos) = list.iter().position(|p| p.id == proxy_id) {
+                list[pos] = proxy;
+            } else {
+                list.push(proxy);
+            }
+            added_ids.push(proxy_id);
+        }
+
+        self.storage.save_proxies(&list)?;
+
+        if let Ok(mut write_lock) = self.proxies.write() {
+            *write_lock = list;
+        }
+
+        Ok(added_ids)
+    }
+
     fn replace_proxies(&self, proxies: Vec<UpstreamProxy>) -> Result<(), String> {
         let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
         let mut unique_proxies: Vec<UpstreamProxy> = Vec::with_capacity(proxies.len());
@@ -329,15 +359,30 @@ impl ProxyPoolManagementPort for ProxyPool {
         self.proxies.read().map(|p| p.clone()).unwrap_or_default()
     }
 
+    fn has_proxies(&self) -> bool {
+        self.proxies
+            .read()
+            .map(|p| !p.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn find_proxy_pool(&self, id: &str) -> Option<String> {
+        let guard = self.proxies.read().ok()?;
+        guard
+            .iter()
+            .find(|p| p.id == id || id.starts_with(&format!("{}:", p.host)))
+            .and_then(|p| p.pool_name.clone())
+    }
+
     fn select_proxy(&self, query: &ProxySelectionQuery) -> Option<UpstreamProxy> {
-        let all_proxies = self.list_proxies();
-        if all_proxies.is_empty() {
+        let guard = self.proxies.read().ok()?;
+        if guard.is_empty() {
             return None;
         }
 
         let now_secs = now_epoch_secs();
         if let Some(ref pref_id) = query.preferred_id {
-            if let Some(found) = all_proxies.iter().find(|p| {
+            if let Some(found) = guard.iter().find(|p| {
                 p.id == *pref_id
                     && p.enabled
                     && !p.is_auth_quarantined(now_secs)
@@ -355,7 +400,7 @@ impl ProxyPoolManagementPort for ProxyPool {
             }
         }
 
-        let candidates = filter_candidates(all_proxies, query);
+        let candidates = filter_candidates(&guard, query);
         if candidates.is_empty() {
             return None;
         }
@@ -368,6 +413,9 @@ impl ProxyPoolManagementPort for ProxyPool {
         });
 
         let selected = self.apply_strategy(strategy, &candidates, query.session_id.as_ref())?;
+        drop(candidates);
+        drop(guard);
+
         let effective_session = self.resolve_effective_session_token(&selected, query);
         if let Some(token) = effective_session {
             Some(selected.with_sticky_session_for(&token, query.country.as_deref()))
@@ -381,7 +429,8 @@ impl ProxyPoolManagementPort for ProxyPool {
         failed_id: &str,
         query: &ProxySelectionQuery,
     ) -> Option<UpstreamProxy> {
-        select_fallback_candidate(self.list_proxies(), failed_id, query)
+        let guard = self.proxies.read().ok()?;
+        select_fallback_candidate(&guard, failed_id, query)
     }
 
     fn record_proxy_result(&self, id: &str, success: bool) {

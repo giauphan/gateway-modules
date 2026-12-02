@@ -2,7 +2,7 @@
   "id": "proxy-guard",
   "name": "Proxy Guard",
   "short_name": "Proxy Guard",
-  "version": "1.22.0",,,
+  "version": "1.23.0",
   "namespace": "/custom/proxy-guard",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -14,7 +14,8 @@
     "proxy_interception",
     "analytics_filtering",
     "bandwidth_saving",
-    "mcp"
+    "mcp",
+    "persistent_stdio"
   ],
   "icon": "🛡️",
   "config_schema": {

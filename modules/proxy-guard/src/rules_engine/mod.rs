@@ -10,11 +10,18 @@ use crate::domain::{
 };
 use crate::mock_factory::MockFactory;
 pub use catalog::builtin_rules;
+use std::collections::{HashMap, HashSet};
 
 pub struct RulesEngine {
     rules: Vec<Rule>,
-    pool_rule_indices: Vec<usize>,
-    whitelist: Vec<String>,
+    pool_exact_best: HashMap<String, usize>,
+    pool_suffix_best: HashMap<String, usize>,
+    pool_non_domain_indices: Vec<usize>,
+    exact_best: HashMap<String, usize>,
+    suffix_best: HashMap<String, usize>,
+    extension_best: HashMap<String, usize>,
+    non_domain_indices: Vec<usize>,
+    whitelist: HashSet<String>,
     default_route: DefaultRoute,
 }
 
@@ -39,19 +46,67 @@ impl RulesEngine {
                 std::cmp::Reverse(r.pattern.len()),
             )
         });
-        let pool_rule_indices: Vec<usize> = rules
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, r)| matches!(r.action, RuleAction::RoutePool(_)).then_some(idx))
-            .collect();
-        let normalized_whitelist: Vec<String> = whitelist
+
+        let mut pool_exact_best = HashMap::new();
+        let mut pool_suffix_best = HashMap::new();
+        let mut pool_non_domain_indices = Vec::new();
+        let mut exact_best = HashMap::new();
+        let mut suffix_best = HashMap::new();
+        let mut extension_best = HashMap::new();
+        let mut non_domain_indices = Vec::new();
+
+        for (idx, rule) in rules.iter().enumerate() {
+            if !rule.enabled {
+                continue;
+            }
+            let is_pool_rule = matches!(rule.action, RuleAction::RoutePool(_));
+            match rule.pattern_type {
+                PatternType::ExactDomain if !rule.pattern.is_empty() => {
+                    exact_best.entry(rule.pattern.clone()).or_insert(idx);
+                    if is_pool_rule {
+                        pool_exact_best.entry(rule.pattern.clone()).or_insert(idx);
+                    }
+                }
+                PatternType::DomainSuffix
+                    if !rule.pattern.is_empty() && !rule.pattern.starts_with('.') =>
+                {
+                    suffix_best.entry(rule.pattern.clone()).or_insert(idx);
+                    if is_pool_rule {
+                        pool_suffix_best.entry(rule.pattern.clone()).or_insert(idx);
+                    }
+                }
+                PatternType::Extension
+                    if rule.pattern.starts_with('.') && !rule.pattern[1..].contains('.') =>
+                {
+                    extension_best.entry(rule.pattern.clone()).or_insert(idx);
+                    if is_pool_rule {
+                        pool_non_domain_indices.push(idx);
+                    }
+                }
+                _ => {
+                    non_domain_indices.push(idx);
+                    if is_pool_rule {
+                        pool_non_domain_indices.push(idx);
+                    }
+                }
+            }
+        }
+
+        let normalized_whitelist: HashSet<String> = whitelist
             .into_iter()
             .map(|wl| wl.trim().to_ascii_lowercase())
             .filter(|wl| !wl.is_empty())
             .collect();
+
         Self {
             rules,
-            pool_rule_indices,
+            pool_exact_best,
+            pool_suffix_best,
+            pool_non_domain_indices,
+            exact_best,
+            suffix_best,
+            extension_best,
+            non_domain_indices,
             whitelist: normalized_whitelist,
             default_route,
         }
@@ -69,64 +124,141 @@ impl RulesEngine {
         &self.default_route
     }
 
+    fn best_domain_index(
+        lower_host: &str,
+        exact_map: &HashMap<String, usize>,
+        suffix_map: &HashMap<String, usize>,
+    ) -> Option<usize> {
+        let mut best = exact_map.get(lower_host).copied();
+        if !suffix_map.is_empty() && !lower_host.is_empty() {
+            let mut candidate = lower_host;
+            loop {
+                if let Some(&idx) = suffix_map.get(candidate) {
+                    best = Some(best.map_or(idx, |prev| prev.min(idx)));
+                }
+                match candidate.find('.') {
+                    Some(dot_pos) => candidate = &candidate[dot_pos + 1..],
+                    None => break,
+                }
+            }
+        }
+        best
+    }
+
+    fn is_whitelisted(&self, lower_host: &str) -> bool {
+        if self.whitelist.is_empty() || lower_host.is_empty() {
+            return false;
+        }
+        let mut candidate = lower_host;
+        loop {
+            if self.whitelist.contains(candidate) {
+                return true;
+            }
+            match candidate.find('.') {
+                Some(dot_pos) => candidate = &candidate[dot_pos + 1..],
+                None => return false,
+            }
+        }
+    }
+
+    fn find_first_matching(
+        &self,
+        indices: &[usize],
+        upper_bound: Option<usize>,
+        lower_host: &str,
+        lower_url: &str,
+        lower_path: &str,
+    ) -> Option<usize> {
+        for &idx in indices {
+            if let Some(bound) = upper_bound {
+                if idx >= bound {
+                    break;
+                }
+            }
+            if let Some(rule) = self.rules.get(idx) {
+                if rule.matches_normalized(lower_host, lower_url, lower_path) {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
     /// Evaluates a request against explicit split-routing rules, whitelist, built-in catalog,
     /// and configurable default fallback route.
     pub fn evaluate(&self, url: &str, method: &str, resource_hint: Option<&str>) -> FilterDecision {
         let clean_url = url.trim();
-        let host = extract_host(clean_url);
-        let lower_host = host.split(':').next().unwrap_or(&host).to_ascii_lowercase();
+        let lower_host = extract_host(clean_url);
         let lower_url = clean_url.to_ascii_lowercase();
         let lower_path = lower_url.split('?').next().unwrap_or(&lower_url);
         let resource_type = ResourceType::infer(clean_url, resource_hint);
         let method_upper = method.to_ascii_uppercase();
 
         // 1. Explicit user-defined Pool split-routing rules take precedence over generic whitelist
-        for &idx in &self.pool_rule_indices {
-            if let Some(rule) = self.rules.get(idx) {
-                if rule.matches_normalized(&lower_host, &lower_url, lower_path) {
-                    return FilterDecision {
-                        url: clean_url.to_string(),
-                        method: method_upper,
-                        resource_type,
-                        action: rule.action.clone(),
-                        matched_rule_id: Some(rule.id.clone()),
-                        category: Some(rule.category),
-                        estimated_bytes_saved: 0,
-                        mock: None,
-                        reason: format!(
-                            "Matched split-routing rule '{}' ({:?})",
-                            rule.name, rule.action
-                        ),
-                    };
-                }
-            }
-        }
-
-        // 2. Whitelist check (overrides all blocking rules; entries pre-normalized to lowercase)
-        for clean_wl in &self.whitelist {
-            if lower_host == *clean_wl
-                || (lower_host.ends_with(clean_wl.as_str())
-                    && lower_host
-                        .strip_suffix(clean_wl.as_str())
-                        .is_some_and(|p| p.ends_with('.')))
-            {
+        let pool_dom_idx = Self::best_domain_index(
+            &lower_host,
+            &self.pool_exact_best,
+            &self.pool_suffix_best,
+        );
+        let pool_other_idx = self.find_first_matching(
+            &self.pool_non_domain_indices,
+            pool_dom_idx,
+            &lower_host,
+            &lower_url,
+            lower_path,
+        );
+        if let Some(best_idx) = min_option(pool_dom_idx, pool_other_idx) {
+            if let Some(rule) = self.rules.get(best_idx) {
                 return FilterDecision {
                     url: clean_url.to_string(),
                     method: method_upper,
                     resource_type,
-                    action: RuleAction::ForwardUpstream,
-                    matched_rule_id: None,
-                    category: None,
+                    action: rule.action.clone(),
+                    matched_rule_id: Some(rule.id.clone()),
+                    category: Some(rule.category),
                     estimated_bytes_saved: 0,
                     mock: None,
-                    reason: format!("Host '{host}' is explicitly whitelisted"),
+                    reason: format!(
+                        "Matched split-routing rule '{}' ({:?})",
+                        rule.name, rule.action
+                    ),
                 };
             }
         }
 
-        // 3. Iterate through pre-sorted rules (higher priority first, exact before suffix)
-        for rule in &self.rules {
-            if rule.matches_normalized(&lower_host, &lower_url, lower_path) {
+        // 2. Whitelist check (overrides all blocking rules; entries pre-normalized to lowercase)
+        if self.is_whitelisted(&lower_host) {
+            return FilterDecision {
+                url: clean_url.to_string(),
+                method: method_upper,
+                resource_type,
+                action: RuleAction::ForwardUpstream,
+                matched_rule_id: None,
+                category: None,
+                estimated_bytes_saved: 0,
+                mock: None,
+                reason: format!("Host '{lower_host}' is explicitly whitelisted"),
+            };
+        }
+
+        // 3. Indexed lookup over pre-sorted rules (higher priority first, exact before suffix)
+        let dom_idx = Self::best_domain_index(&lower_host, &self.exact_best, &self.suffix_best);
+        let ext_idx = if !self.extension_best.is_empty() {
+            extract_dotted_extension(lower_path).and_then(|ext| self.extension_best.get(ext).copied())
+        } else {
+            None
+        };
+        let bound = min_option(dom_idx, ext_idx);
+        let other_idx = self.find_first_matching(
+            &self.non_domain_indices,
+            bound,
+            &lower_host,
+            &lower_url,
+            lower_path,
+        );
+
+        if let Some(best_idx) = min_option(bound, other_idx) {
+            if let Some(rule) = self.rules.get(best_idx) {
                 let mock = MockFactory::create_mock(&rule.action, clean_url);
                 let saved = if matches!(
                     rule.action,
@@ -199,6 +331,20 @@ impl RulesEngine {
             },
         }
     }
+}
+
+fn min_option(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn extract_dotted_extension(lower_path: &str) -> Option<&str> {
+    let last_segment = lower_path.rsplit('/').next()?;
+    let dot_idx = last_segment.rfind('.')?;
+    Some(&last_segment[dot_idx..])
 }
 
 /// Helper to parse host from full URL.

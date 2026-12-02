@@ -39,28 +39,16 @@ fn fetch_item_top_comments(base: &str, val: &Value) -> Vec<String> {
         return Vec::new();
     };
 
-    let kid_ids: Vec<u64> = kids.iter().filter_map(|v| v.as_u64()).take(3).collect();
-    if kid_ids.is_empty() {
-        return Vec::new();
-    }
-    if kid_ids.len() == 1 {
-        return fetch_single_comment(base, kid_ids[0]).into_iter().collect();
-    }
-
-    let results = std::thread::scope(|s| {
-        let handles: Vec<_> = kid_ids
-            .iter()
-            .map(|&kid| s.spawn(move || fetch_single_comment(base, kid)))
-            .collect();
-        let mut out = Vec::with_capacity(handles.len());
-        for h in handles {
-            if let Ok(Some(c)) = h.join() {
-                out.push(c);
+    let mut out = Vec::with_capacity(2);
+    for kid in kids.iter().filter_map(|v| v.as_u64()).take(3) {
+        if let Some(comment) = fetch_single_comment(base, kid) {
+            out.push(comment);
+            if out.len() >= 2 {
+                break;
             }
         }
-        out
-    });
-    results.into_iter().take(2).collect()
+    }
+    out
 }
 
 pub fn fetch_hn_item_with_base(base_url: Option<&str>, id: u64) -> Option<RawNewsItem> {
@@ -91,28 +79,37 @@ pub fn fetch_hackernews_top(limit: usize) -> Vec<RawNewsItem> {
     };
 
     let target_ids: Vec<u64> = ids.into_iter().take(limit.saturating_add(5)).collect();
-    let mut items = Vec::with_capacity(limit);
-    for chunk in target_ids.chunks(8) {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|&id| s.spawn(move || fetch_hn_item(id)))
-                .collect();
-            for h in handles {
-                if items.len() >= limit {
-                    break;
-                }
-                if let Ok(Some(item)) = h.join() {
-                    items.push(item);
-                }
-            }
-        });
-        if items.len() >= limit {
-            break;
-        }
+    if target_ids.is_empty() {
+        return Vec::new();
     }
-    items.truncate(limit);
-    items
+
+    let worker_count = target_ids.len().min(8);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<(usize, RawNewsItem)>> =
+        std::sync::Mutex::new(Vec::with_capacity(limit.min(target_ids.len())));
+
+    std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            s.spawn(|| {
+                while let Some(pos) = {
+                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    (i < target_ids.len()).then_some(i)
+                } {
+                    if let Some(item) = fetch_hn_item(target_ids[pos]) {
+                        if let Ok(mut guard) = results.lock() {
+                            guard.push((pos, item));
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let mut items = results
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    items.sort_by_key(|(pos, _)| *pos);
+    items.into_iter().take(limit).map(|(_, item)| item).collect()
 }
 
 pub fn parse_hn_item_json(val: &Value, id: u64, top_comments: &[String]) -> Option<RawNewsItem> {

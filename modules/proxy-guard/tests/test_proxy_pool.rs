@@ -1065,3 +1065,53 @@ fn test_v1_15_5_adapted_id_407_quarantine_exclude_ids_and_tag_fallback() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_batch_add_proxies_has_proxies_and_find_proxy_pool() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "proxy_guard_test_batch_pool_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(storage, ProxyRotationStrategy::RoundRobin));
+    let service = ProxyGuardService::new(
+        Arc::new(FileStorageAdapter::new(&temp_dir)),
+        Arc::new(FileStorageAdapter::new(&temp_dir)),
+        pool,
+        3.5,
+    );
+
+    assert!(!service.has_proxies());
+
+    let req = json!({
+        "method": "POST",
+        "path": "/proxies/add",
+        "body": {
+            "proxies": [
+                { "url": "http://u1:p1@10.0.0.1:8001", "pool_name": "pool_alpha" },
+                { "url": "http://u2:p2@10.0.0.2:8002", "pool_name": "pool_beta" },
+                { "url": "http://u3:p3@10.0.0.3:8003", "pool_name": "pool_alpha" }
+            ]
+        }
+    });
+    let resp = handle_request(req, &service);
+    assert_eq!(resp["status"], 200);
+    assert!(service.has_proxies());
+    assert_eq!(service.list_proxies().len(), 3);
+    assert_eq!(
+        service.find_proxy_pool("10.0.0.2:8002:u2").as_deref(),
+        Some("pool_beta")
+    );
+    assert_eq!(
+        service.find_proxy_pool("10.0.0.99:9999:none"),
+        None
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
