@@ -38,6 +38,17 @@ pub struct FileStorageAdapter {
     proxies_corrupted: AtomicBool,
 }
 
+fn normalize_legacy_proxy_ids(loaded: &mut [UpstreamProxy]) {
+    for p in loaded {
+        if let Some(ref a) = p.auth {
+            let expected_id = format!("{}:{}:{}", p.host, p.port, a.username);
+            if p.id == format!("{}:{}", p.host, p.port) {
+                p.id = expected_id;
+            }
+        }
+    }
+}
+
 fn load_json_state<T: DeserializeOwned>(
     path: &Path,
     label: &str,
@@ -197,16 +208,7 @@ impl FileStorageAdapter {
             "proxies",
             &self.proxies_cache,
             &self.proxies_corrupted,
-            |loaded: &mut Vec<UpstreamProxy>| {
-                for p in loaded {
-                    if let Some(ref a) = p.auth {
-                        let expected_id = format!("{}:{}:{}", p.host, p.port, a.username);
-                        if p.id == format!("{}:{}", p.host, p.port) {
-                            p.id = expected_id;
-                        }
-                    }
-                }
-            },
+            |loaded: &mut Vec<UpstreamProxy>| normalize_legacy_proxy_ids(loaded),
         );
 
         let cfg_path = self.config_file();
@@ -388,6 +390,15 @@ impl MetricsStoragePort for FileStorageAdapter {
 
 impl ProxyPoolStoragePort for FileStorageAdapter {
     fn load_proxies(&self) -> Vec<UpstreamProxy> {
+        if let Ok(data) = fs::read_to_string(self.proxies_file()) {
+            if let Ok(mut loaded) = serde_json::from_str::<Vec<UpstreamProxy>>(&data) {
+                normalize_legacy_proxy_ids(&mut loaded);
+                if let Ok(mut lock) = self.proxies_cache.write() {
+                    *lock = loaded.clone();
+                }
+                return loaded;
+            }
+        }
         self.proxies_cache
             .read()
             .map(|p| p.clone())

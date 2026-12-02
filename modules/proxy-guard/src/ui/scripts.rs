@@ -226,11 +226,15 @@ async function submitMultiProxy() {
   const proxies = lines.map(url => ({ url, country, tags, pool_name }));
   try {
     const data = await postJson('/proxies/add', { proxies });
-    if (data.status === 'ok') {
-      showToast('Added ' + data.added_count + ' proxies to pool!', false);
+    if (data.status === 'ok' && data.added_count > 0) {
+      const warn = (data.errors && data.errors.length) ? (' (' + data.errors.length + ' failed: ' + data.errors[0] + ')') : '';
+      showToast('Added ' + data.added_count + ' proxies to pool!' + warn, false);
       setTimeout(() => location.reload(), 500);
+    } else if (data.status === 'ok') {
+      const errMsg = (data.errors && data.errors.length) ? data.errors.join('; ') : 'No valid proxies could be added';
+      showToast('Error adding proxies: ' + errMsg, true);
     } else {
-      showToast('Error adding proxies: ' + JSON.stringify(data), true);
+      showToast('Error adding proxies: ' + (data.error || JSON.stringify(data)), true);
     }
   } catch (err) {
     showToast('Request failed: ' + err, true);
