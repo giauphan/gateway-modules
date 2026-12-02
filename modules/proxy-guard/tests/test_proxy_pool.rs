@@ -1554,5 +1554,51 @@ fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
     assert_eq!(at_pass.host, "us-mia.prod.surfshark.com");
     assert_eq!(at_pass.auth.as_ref().map(|a| a.password.as_str()), Some("p@ss"));
 
+    // 6. MCP proxy-guard__add_upstream_proxy preserves separate username/password and curl -U before -x
+    let mcp_add = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/tools/call",
+            "body": {
+                "name": "proxy-guard__add_upstream_proxy",
+                "arguments": {
+                    "url": "https://us-slc.prod.surfshark.com:443",
+                    "username": "7rbbQ57XMxMecT4mRQD6C7Es",
+                    "password": "surf_secret_password",
+                    "country": "US",
+                    "pool_name": "surfshark"
+                }
+            }
+        }),
+        &service,
+    );
+    assert_eq!(mcp_add["status"], 200);
+    let slc = service
+        .list_proxies()
+        .into_iter()
+        .find(|p| p.host == "us-slc.prod.surfshark.com")
+        .expect("us-slc proxy added via MCP");
+    assert_eq!(
+        slc.auth.as_ref().map(|a| a.username.as_str()),
+        Some("7rbbQ57XMxMecT4mRQD6C7Es")
+    );
+    assert_eq!(
+        slc.auth.as_ref().map(|a| a.password.as_str()),
+        Some("surf_secret_password")
+    );
+
+    let curl_reordered = UpstreamProxy::parse(
+        "curl -U 7rbbQ57XMxMecT4mRQD6C7Es:surf_secret_password -x https://ca-tor.prod.surfshark.com:443",
+        None,
+        Some("CA"),
+        None,
+    )
+    .expect("parse curl with -U before -x");
+    assert_eq!(curl_reordered.host, "ca-tor.prod.surfshark.com");
+    assert_eq!(
+        curl_reordered.auth.as_ref().map(|a| a.username.as_str()),
+        Some("7rbbQ57XMxMecT4mRQD6C7Es")
+    );
+
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

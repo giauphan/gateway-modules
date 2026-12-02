@@ -59,6 +59,14 @@ pub(crate) fn strip_cli_proxy_prefix(raw: &str) -> &str {
         .filter(|r| r.starts_with(char::is_whitespace))
     {
         s = rest.trim_start();
+        // If `-x` / `--proxy` appears later in the curl command (e.g. `curl -U u:p -x https://...`),
+        // jump directly to the proxy flag argument.
+        for marker in [" --proxy=", " -x=", " --proxy ", " -x "] {
+            if let Some(idx) = s.find(marker) {
+                s = s[idx + 1..].trim_start();
+                break;
+            }
+        }
     }
     for flag in ["--proxy=", "-x="] {
         if let Some(rest) = s.strip_prefix(flag) {

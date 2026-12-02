@@ -28,8 +28,11 @@ fn parse_proxy_item(item: &Value, idx: usize) -> Result<UpstreamProxy, String> {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
             let sticky = StickySessionConfig::parse_optional_from_json(item)?;
-            UpstreamProxy::parse(url, name, country, tags)
-                .map(|p| p.with_pool_and_sticky(pool_name, sticky))
+            let explicit_auth = UpstreamProxy::extract_auth_from_json(item);
+            UpstreamProxy::parse(url, name, country, tags).map(|p| {
+                p.with_auth(explicit_auth)
+                    .with_pool_and_sticky(pool_name, sticky)
+            })
         }
         _ => Err(format!("Item at index {idx} has invalid format")),
     }
@@ -75,9 +78,11 @@ pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardSer
             Err(e) => return make_mcp_error(&e),
         };
 
-        match UpstreamProxy::parse(url, name, country, tags)
-            .map(|p| p.with_pool_and_sticky(pool_name, sticky))
-        {
+        let explicit_auth = UpstreamProxy::extract_auth_from_json(arguments);
+        match UpstreamProxy::parse(url, name, country, tags).map(|p| {
+            p.with_auth(explicit_auth)
+                .with_pool_and_sticky(pool_name, sticky)
+        }) {
             Ok(proxy) => match service.add_proxy(proxy) {
                 Ok(id) => make_mcp_success(&json!({
                     "status": "success",
