@@ -244,7 +244,7 @@ fn dial_connect_tunnel(
     }
 
     // 2. Try static fallback CLI proxy ONLY when no pool proxies are configured
-    if service.list_proxies().is_empty() {
+    if !service.has_proxies() {
         if let Some(up) = fallback_url {
             if let Ok(parsed) = UpstreamProxy::parse(up, None, None, None) {
                 if let Ok((s, leftover)) = try_dial_connect_proxy(&parsed, host_port) {
@@ -255,7 +255,7 @@ fn dial_connect_tunnel(
     }
 
     // 3. Direct connection to target with SSRF protection (only when pool is empty)
-    if service.list_proxies().is_empty() {
+    if !service.has_proxies() {
         return try_connect_target_socket(host_port).map(|s| (s, Vec::new()));
     }
     None

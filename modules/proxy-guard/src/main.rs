@@ -163,7 +163,7 @@ fn init_proxies(
                             }
                         }
                     }
-                    if service.list_proxies().is_empty() {
+                    if !service.has_proxies() {
                         if let Some(pool_raw) =
                             val.get("upstream_proxy_pool").and_then(|v| v.as_str())
                         {
@@ -205,7 +205,7 @@ fn init_proxies(
                         }
                     }
                     // Structured upstream_proxies with pool_name & sticky_session support
-                    if service.list_proxies().is_empty() {
+                    if !service.has_proxies() {
                         if let Some(arr) = val.get("upstream_proxies").and_then(|v| v.as_array()) {
                             for item in arr {
                                 if let Some(url) = item.get("url").and_then(|v| v.as_str()) {

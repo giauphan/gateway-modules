@@ -4,14 +4,15 @@
 
 use super::identity::{now_epoch_secs, same_proxy_identity, UNHEALTHY_FAILURE_THRESHOLD};
 use crate::domain::{ProxySelectionQuery, UpstreamProxy};
+use std::borrow::Cow;
 
-pub(super) fn filter_candidates(
-    all_proxies: Vec<UpstreamProxy>,
+pub(super) fn filter_candidates<'a>(
+    all_proxies: &'a [UpstreamProxy],
     query: &ProxySelectionQuery,
-) -> Vec<UpstreamProxy> {
+) -> Vec<Cow<'a, UpstreamProxy>> {
     let now_secs = now_epoch_secs();
-    let mut candidates: Vec<UpstreamProxy> = all_proxies
-        .into_iter()
+    let mut candidates: Vec<Cow<'a, UpstreamProxy>> = all_proxies
+        .iter()
         .filter(|p| {
             p.enabled
                 && !p.is_auth_quarantined(now_secs)
@@ -20,6 +21,7 @@ pub(super) fn filter_candidates(
                     .iter()
                     .any(|ex| same_proxy_identity(p, ex))
         })
+        .map(Cow::Borrowed)
         .collect();
 
     // Explicit named pool filter (strict / fail-closed so sensitive traffic never leaks to wrong pool)
@@ -35,7 +37,7 @@ pub(super) fn filter_candidates(
 
     if let Some(ref c) = query.country {
         let target_country = c.trim().to_ascii_uppercase();
-        let mut matched: Vec<UpstreamProxy> = Vec::with_capacity(candidates.len());
+        let mut matched: Vec<Cow<'a, UpstreamProxy>> = Vec::with_capacity(candidates.len());
         for p in &candidates {
             if p.country
                 .as_ref()
@@ -44,16 +46,16 @@ pub(super) fn filter_candidates(
                 matched.push(p.clone());
             } else if p.country.is_none() {
                 if let Some(adapted) = p.adapt_country(&target_country) {
-                    matched.push(adapted);
+                    matched.push(Cow::Owned(adapted));
                 }
             }
         }
         if !matched.is_empty() {
             candidates = matched;
         } else {
-            let adapted: Vec<UpstreamProxy> = candidates
+            let adapted: Vec<Cow<'a, UpstreamProxy>> = candidates
                 .iter()
-                .filter_map(|p| p.adapt_country(&target_country))
+                .filter_map(|p| p.adapt_country(&target_country).map(Cow::Owned))
                 .collect();
             if !adapted.is_empty() {
                 candidates = adapted;
@@ -64,7 +66,7 @@ pub(super) fn filter_candidates(
     }
 
     if let Some(ref tag) = query.tag {
-        let tag_matches: Vec<UpstreamProxy> = candidates
+        let tag_matches: Vec<Cow<'a, UpstreamProxy>> = candidates
             .iter()
             .filter(|p| p.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)))
             .cloned()
@@ -86,13 +88,13 @@ pub(super) fn filter_candidates(
 }
 
 pub(super) fn select_fallback_candidate(
-    all_proxies: Vec<UpstreamProxy>,
+    all_proxies: &[UpstreamProxy],
     failed_id: &str,
     query: &ProxySelectionQuery,
 ) -> Option<UpstreamProxy> {
     let now_secs = now_epoch_secs();
-    let mut fallback_candidates: Vec<UpstreamProxy> = all_proxies
-        .into_iter()
+    let mut fallback_candidates: Vec<&UpstreamProxy> = all_proxies
+        .iter()
         .filter(|p| {
             p.enabled
                 && !p.is_auth_quarantined(now_secs)
@@ -115,10 +117,10 @@ pub(super) fn select_fallback_candidate(
         return None;
     }
 
-    let healthy: Vec<UpstreamProxy> = fallback_candidates
+    let healthy: Vec<&UpstreamProxy> = fallback_candidates
         .iter()
+        .copied()
         .filter(|p| p.failure_count < UNHEALTHY_FAILURE_THRESHOLD)
-        .cloned()
         .collect();
     if !healthy.is_empty() {
         fallback_candidates = healthy;
@@ -131,7 +133,7 @@ pub(super) fn select_fallback_candidate(
             .filter(|p| p.country.as_deref() == Some(&target_country))
             .min_by_key(|p| p.failure_count)
         {
-            return Some(p.clone());
+            return Some((*p).clone());
         }
         if let Some(p) = fallback_candidates
             .iter()
@@ -145,4 +147,5 @@ pub(super) fn select_fallback_candidate(
     fallback_candidates
         .into_iter()
         .min_by_key(|p| p.failure_count)
+        .cloned()
 }

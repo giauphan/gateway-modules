@@ -171,6 +171,15 @@ pub trait ProxyPoolManagementPort: Send + Sync {
     /// Adds or updates an upstream proxy in the pool.
     fn add_proxy(&self, proxy: UpstreamProxy) -> Result<String, String>;
 
+    /// Adds or updates multiple upstream proxies in a single persistence batch.
+    fn add_proxies_batch(&self, proxies: Vec<UpstreamProxy>) -> Result<Vec<String>, String> {
+        let mut ids = Vec::with_capacity(proxies.len());
+        for proxy in proxies {
+            ids.push(self.add_proxy(proxy)?);
+        }
+        Ok(ids)
+    }
+
     /// Replaces the active proxy pool with a new set of proxies.
     fn replace_proxies(&self, proxies: Vec<UpstreamProxy>) -> Result<(), String>;
 
@@ -179,6 +188,19 @@ pub trait ProxyPoolManagementPort: Send + Sync {
 
     /// Lists all registered upstream proxies with their health status.
     fn list_proxies(&self) -> Vec<UpstreamProxy>;
+
+    /// Fast O(1) check indicating whether at least one upstream proxy is configured.
+    fn has_proxies(&self) -> bool {
+        !self.list_proxies().is_empty()
+    }
+
+    /// Resolves the configured pool name for a given proxy ID without cloning the full pool.
+    fn find_proxy_pool(&self, id: &str) -> Option<String> {
+        self.list_proxies()
+            .into_iter()
+            .find(|p| p.id == id || id.starts_with(&format!("{}:", p.host)))
+            .and_then(|p| p.pool_name)
+    }
 
     /// Selects an upstream proxy from the pool based on criteria (Round-Robin, Sticky, Country, Tag).
     fn select_proxy(&self, query: &ProxySelectionQuery) -> Option<UpstreamProxy>;

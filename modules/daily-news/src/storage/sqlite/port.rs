@@ -5,6 +5,7 @@ use crate::domain::{IdempotencyRecord, ModuleConfig, NormalizedCandidate};
 use crate::ports::StoragePort;
 use crate::storage::merge::merge_candidate_entry;
 use rusqlite::{params, TransactionBehavior};
+use std::collections::HashMap;
 
 impl StoragePort for SqliteStorageAdapter {
     fn try_is_consumed(&self, candidate_id: &str) -> Result<bool, String> {
@@ -154,6 +155,9 @@ impl StoragePort for SqliteStorageAdapter {
     }
 
     fn save_candidates(&self, candidates: &[NormalizedCandidate]) -> Result<usize, String> {
+        if candidates.is_empty() {
+            return Ok(0);
+        }
         let mut conn = self.conn.lock().map_err(|_| "Poisoned SQLite lock")?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -163,35 +167,57 @@ impl StoragePort for SqliteStorageAdapter {
             .unwrap_or_default()
             .as_secs() as i64;
 
+        let mut existing_map: HashMap<String, NormalizedCandidate> =
+            HashMap::with_capacity(candidates.len());
+        for chunk in candidates.chunks(100) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT candidate_id, json_val FROM candidates WHERE candidate_id IN ({placeholders})"
+            );
+            let mut select_stmt = tx
+                .prepare(&sql)
+                .map_err(|e| format!("Failed to prepare batch candidate lookup: {e}"))?;
+            let id_params: Vec<&dyn rusqlite::ToSql> = chunk
+                .iter()
+                .map(|c| &c.candidate_id as &dyn rusqlite::ToSql)
+                .collect();
+            let rows = select_stmt
+                .query_map(id_params.as_slice(), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| format!("Failed to batch-load candidates: {e}"))?;
+            for row in rows.flatten() {
+                if let Ok(parsed) = serde_json::from_str::<NormalizedCandidate>(&row.1) {
+                    existing_map.insert(row.0, parsed);
+                }
+            }
+        }
+
+        let mut upsert_stmt = tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO candidates (candidate_id, json_val, updated_at) VALUES (?, ?, ?)",
+            )
+            .map_err(|e| format!("Failed to prepare candidate upsert: {e}"))?;
+
         let mut saved = 0;
         for c in candidates {
-            let existing_json: Option<String> = tx
-                .query_row(
-                    "SELECT json_val FROM candidates WHERE candidate_id = ?",
-                    params![c.candidate_id],
-                    |r| r.get(0),
-                )
-                .ok();
-
-            let merged = if let Some(ej) = existing_json {
-                if let Ok(mut ex) = serde_json::from_str::<NormalizedCandidate>(&ej) {
-                    merge_candidate_entry(&mut ex, c);
-                    ex
-                } else {
-                    c.clone()
-                }
+            let merged = if let Some(mut ex) = existing_map.remove(&c.candidate_id) {
+                merge_candidate_entry(&mut ex, c);
+                existing_map.insert(c.candidate_id.clone(), ex.clone());
+                ex
             } else {
+                existing_map.insert(c.candidate_id.clone(), c.clone());
                 c.clone()
             };
 
             let json = serde_json::to_string(&merged)
                 .map_err(|e| format!("Failed to serialize candidate: {e}"))?;
-            tx.execute(
-                "INSERT OR REPLACE INTO candidates (candidate_id, json_val, updated_at) VALUES (?, ?, ?)",
-                params![merged.candidate_id, json, now],
-            ).map_err(|e| format!("Failed to upsert candidate {}: {e}", merged.candidate_id))?;
+            upsert_stmt
+                .execute(params![merged.candidate_id, json, now])
+                .map_err(|e| format!("Failed to upsert candidate {}: {e}", merged.candidate_id))?;
             saved += 1;
         }
+        drop(upsert_stmt);
 
         tx.commit()
             .map_err(|e| format!("Failed to commit candidates: {e}"))?;

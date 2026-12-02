@@ -14,7 +14,8 @@ use headers::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 fn default_enabled() -> bool {
@@ -83,10 +84,14 @@ impl HttpCacheConfig {
 /// Cached raw HTTP/1.1 response bytes with expiration and optional `ETag`.
 #[derive(Debug, Clone)]
 pub struct CachedHttpResponse {
-    pub raw_response: Vec<u8>,
+    pub raw_response: Arc<Vec<u8>>,
     pub etag: Option<String>,
     pub expires_at: Instant,
-    last_access_seq: u64,
+}
+
+struct CacheEntry {
+    response: CachedHttpResponse,
+    last_access_seq: AtomicU64,
 }
 
 /// Result of querying the HTTP cache for a request key.
@@ -102,13 +107,13 @@ pub enum CacheLookup {
 
 struct CacheState {
     config: HttpCacheConfig,
-    entries: HashMap<String, CachedHttpResponse>,
-    access_seq: u64,
+    entries: HashMap<String, CacheEntry>,
 }
 
 /// Thread-safe bounded LRU HTTP response cache.
 pub struct HttpResponseCache {
     state: RwLock<CacheState>,
+    access_seq: AtomicU64,
 }
 
 impl HttpResponseCache {
@@ -118,8 +123,8 @@ impl HttpResponseCache {
             state: RwLock::new(CacheState {
                 config,
                 entries: HashMap::with_capacity(cap),
-                access_seq: 0,
             }),
+            access_seq: AtomicU64::new(0),
         }
     }
 
@@ -194,36 +199,41 @@ impl HttpResponseCache {
 
     /// Looks up a cached response, returning `Hit`, `Revalidate` (if expired with ETag), or `Miss`.
     pub fn lookup(&self, key: &str) -> CacheLookup {
-        let mut state = match self.state.write() {
-            Ok(s) => s,
-            Err(_) => return CacheLookup::Miss,
-        };
-        if !state.config.enabled {
-            return CacheLookup::Miss;
-        }
-        let now = Instant::now();
-        let next_seq = state.access_seq.wrapping_add(1);
-        state.access_seq = next_seq;
-
-        let expired_without_etag = match state.entries.get_mut(key) {
-            Some(entry) => {
-                entry.last_access_seq = next_seq;
-                if now < entry.expires_at {
-                    return CacheLookup::Hit(entry.clone());
+        let mut expired_without_etag = false;
+        {
+            let state = match self.state.read() {
+                Ok(s) => s,
+                Err(_) => return CacheLookup::Miss,
+            };
+            if !state.config.enabled {
+                return CacheLookup::Miss;
+            }
+            let now = Instant::now();
+            if let Some(entry) = state.entries.get(key) {
+                let next_seq = self.access_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                entry.last_access_seq.fetch_max(next_seq, Ordering::Relaxed);
+                if now < entry.response.expires_at {
+                    return CacheLookup::Hit(entry.response.clone());
                 }
-                if let Some(ref etag) = entry.etag {
+                if let Some(ref etag) = entry.response.etag {
                     return CacheLookup::Revalidate {
                         etag: etag.clone(),
-                        entry: entry.clone(),
+                        entry: entry.response.clone(),
                     };
                 }
-                true
+                expired_without_etag = true;
             }
-            None => false,
-        };
+        }
 
         if expired_without_etag {
-            state.entries.remove(key);
+            if let Ok(mut state) = self.state.write() {
+                if let Some(entry) = state.entries.get(key) {
+                    if Instant::now() >= entry.response.expires_at && entry.response.etag.is_none()
+                    {
+                        state.entries.remove(key);
+                    }
+                }
+            }
         }
         CacheLookup::Miss
     }
@@ -264,8 +274,7 @@ impl HttpResponseCache {
             return false;
         }
 
-        let next_seq = state.access_seq.wrapping_add(1);
-        state.access_seq = next_seq;
+        let next_seq = self.access_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let max_entries = state.config.max_entries;
         if state.entries.len() >= max_entries && !state.entries.contains_key(key) {
             evict_to_limit(&mut state.entries, max_entries.saturating_sub(1));
@@ -273,11 +282,13 @@ impl HttpResponseCache {
 
         state.entries.insert(
             key.to_string(),
-            CachedHttpResponse {
-                raw_response: raw_response.to_vec(),
-                etag,
-                expires_at: Instant::now() + Duration::from_secs(ttl_secs),
-                last_access_seq: next_seq,
+            CacheEntry {
+                response: CachedHttpResponse {
+                    raw_response: Arc::new(raw_response.to_vec()),
+                    etag,
+                    expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+                },
+                last_access_seq: AtomicU64::new(next_seq),
             },
         );
         true
@@ -288,12 +299,11 @@ impl HttpResponseCache {
         let mut state = self.state.write().ok()?;
         let host = crate::rules_engine::extract_host(url);
         let ttl_secs = resolve_ttl_secs(&state.config, &host, None);
-        let next_seq = state.access_seq.wrapping_add(1);
-        state.access_seq = next_seq;
+        let next_seq = self.access_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let entry = state.entries.get_mut(key)?;
-        entry.expires_at = Instant::now() + Duration::from_secs(ttl_secs.max(1));
-        entry.last_access_seq = next_seq;
-        Some(entry.clone())
+        entry.response.expires_at = Instant::now() + Duration::from_secs(ttl_secs.max(1));
+        entry.last_access_seq.store(next_seq, Ordering::Relaxed);
+        Some(entry.response.clone())
     }
 }
 
@@ -327,17 +337,65 @@ impl crate::ports::HttpCachePort for HttpResponseCache {
     }
 }
 
-fn evict_to_limit(entries: &mut HashMap<String, CachedHttpResponse>, max_entries: usize) {
-    while entries.len() > max_entries {
+fn evict_to_limit(entries: &mut HashMap<String, CacheEntry>, max_entries: usize) {
+    if entries.len() <= max_entries {
+        return;
+    }
+    let remove_count = entries.len() - max_entries;
+    if remove_count == 1 {
         let oldest_key = entries
             .iter()
-            .min_by_key(|(_, v)| v.last_access_seq)
+            .min_by_key(|(_, v)| v.last_access_seq.load(Ordering::Relaxed))
             .map(|(k, _)| k.clone());
-        match oldest_key {
-            Some(k) => {
-                entries.remove(&k);
-            }
-            None => break,
+        if let Some(k) = oldest_key {
+            entries.remove(&k);
         }
+        return;
+    }
+
+    let mut ranked: Vec<(u64, String)> = entries
+        .iter()
+        .map(|(k, v)| (v.last_access_seq.load(Ordering::Relaxed), k.clone()))
+        .collect();
+    if remove_count < ranked.len() {
+        ranked.select_nth_unstable_by_key(remove_count, |(seq, _)| *seq);
+    }
+    for (_, k) in ranked.into_iter().take(remove_count) {
+        entries.remove(&k);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_http_cache_read_lookup_and_multi_eviction() {
+        let cfg = HttpCacheConfig {
+            enabled: true,
+            max_entries: 4,
+            ..Default::default()
+        };
+        let cache = HttpResponseCache::new(cfg);
+        let body = b"HTTP/1.1 200 OK\r\nCache-Control: public, max-age=60\r\nETag: \"v1\"\r\nContent-Length: 2\r\n\r\nok";
+
+        for i in 0..4 {
+            assert!(cache.store(&format!("GET:https://example.com/{i}"), "https://example.com/", body));
+        }
+        assert_eq!(cache.len(), 4);
+
+        match cache.lookup("GET:https://example.com/0") {
+            CacheLookup::Hit(hit) => assert_eq!(&*hit.raw_response, body),
+            other => panic!("expected cache hit, got {other:?}"),
+        }
+
+        // Trigger multi-eviction down to max_entries=2 keeping the most recently accessed keys
+        cache.update_config(HttpCacheConfig {
+            enabled: true,
+            max_entries: 2,
+            ..Default::default()
+        });
+        assert_eq!(cache.len(), 2);
+        assert!(matches!(cache.lookup("GET:https://example.com/0"), CacheLookup::Hit(_)));
     }
 }

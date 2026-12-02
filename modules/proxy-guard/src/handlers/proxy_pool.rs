@@ -37,7 +37,7 @@ pub fn handle_list_proxies(service: &ProxyGuardService) -> Value {
 pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
     // Check if batch array provided: { "proxies": [ "...", { "url": "..." } ] }
     if let Some(arr) = body.get("proxies").and_then(|v| v.as_array()) {
-        let mut added_ids = Vec::with_capacity(arr.len());
+        let mut parsed_proxies = Vec::with_capacity(arr.len());
         let mut errors = Vec::new();
 
         for (idx, item) in arr.iter().enumerate() {
@@ -67,13 +67,23 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             };
 
             match proxy_res {
-                Ok(proxy) => match service.add_proxy(proxy) {
-                    Ok(id) => added_ids.push(id),
-                    Err(e) => errors.push(format!("Index {idx}: {e}")),
-                },
+                Ok(proxy) => parsed_proxies.push((idx, proxy)),
                 Err(e) => errors.push(format!("Index {idx}: {e}")),
             }
         }
+
+        let batch_indices: Vec<usize> = parsed_proxies.iter().map(|(idx, _)| *idx).collect();
+        let batch_items: Vec<UpstreamProxy> =
+            parsed_proxies.into_iter().map(|(_, p)| p).collect();
+        let added_ids = match service.add_proxies_batch(batch_items) {
+            Ok(ids) => ids,
+            Err(e) => {
+                for idx in batch_indices {
+                    errors.push(format!("Index {idx}: {e}"));
+                }
+                Vec::new()
+            }
+        };
 
         return make_json_resp(
             200,
@@ -340,10 +350,7 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         .filter(|s| !s.is_empty());
     let resolved_pool = explicit_pool.unwrap_or_else(|| {
         service
-            .list_proxies()
-            .into_iter()
-            .find(|p| p.id == id || id.starts_with(&format!("{}:", p.host)))
-            .and_then(|p| p.pool_name)
+            .find_proxy_pool(id)
             .unwrap_or_else(|| "direct-proxy".to_string())
     });
     let report_metrics = ProxyReportMetrics {

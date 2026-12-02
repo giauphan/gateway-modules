@@ -78,7 +78,9 @@ impl SqliteStorageAdapter {
                 candidate_id TEXT NOT NULL,
                 action TEXT NOT NULL,
                 created_at INTEGER NOT NULL
-            );",
+            );
+            CREATE INDEX IF NOT EXISTS idx_candidates_updated_at
+                ON candidates(updated_at DESC);",
         )
         .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
 
