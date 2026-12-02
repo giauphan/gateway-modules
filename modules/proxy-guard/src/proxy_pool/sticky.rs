@@ -3,7 +3,7 @@
 //! Clean Architecture: Application Layer Submodule (`proxy_pool`).
 
 use super::ProxyPool;
-use crate::domain::{ProxySelectionQuery, UpstreamProxy};
+use crate::domain::{ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,7 @@ impl ProxyPool {
         &self,
         selected: &UpstreamProxy,
         query: &ProxySelectionQuery,
+        strategy: ProxyRotationStrategy,
     ) -> Option<String> {
         let now = Instant::now();
         let sticky_cfg = selected.sticky_session.as_ref().filter(|c| c.enabled);
@@ -80,6 +81,10 @@ impl ProxyPool {
         }
 
         if let Some(cfg) = sticky_cfg {
+            if strategy == ProxyRotationStrategy::RoundRobin {
+                let epoch = self.session_epoch.fetch_add(1, Ordering::Relaxed);
+                return Some(format!("auto-rr-{epoch}"));
+            }
             let auto_key = format!(
                 "auto:{}",
                 selected.pool_name.as_deref().unwrap_or(&selected.id)

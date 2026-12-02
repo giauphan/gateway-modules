@@ -1108,10 +1108,219 @@ fn test_batch_add_proxies_has_proxies_and_find_proxy_pool() {
         service.find_proxy_pool("10.0.0.2:8002:u2").as_deref(),
         Some("pool_beta")
     );
+    assert_eq!(service.find_proxy_pool("10.0.0.99:9999:none"), None);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_single_ip_proxy_parsing_and_round_robin_reuse() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_single_ip_rr_{}_{}", std::process::id(), unique));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let service = make_service_with_pool(&temp_dir);
+
+    // 1. Bare single-IP inputs (IPv4, IPv6, inline country, user:pass@ip, password with '@')
+    let p_bare = UpstreamProxy::parse("1.2.3.4", None, None, None).expect("bare ipv4");
+    assert_eq!(p_bare.host, "1.2.3.4");
+    assert_eq!(p_bare.port, 8080);
+    assert_eq!(p_bare.url, "http://1.2.3.4:8080");
+
+    let p_cc = UpstreamProxy::parse("1.2.3.4#US", None, None, None).expect("bare ipv4#US");
+    assert_eq!(p_cc.host, "1.2.3.4");
+    assert_eq!(p_cc.port, 8080);
+    assert_eq!(p_cc.country.as_deref(), Some("US"));
+
+    let p_prefix_cc = UpstreamProxy::parse("vn|5.6.7.8", None, None, None).expect("vn|ipv4");
+    assert_eq!(p_prefix_cc.host, "5.6.7.8");
+    assert_eq!(p_prefix_cc.country.as_deref(), Some("VN"));
+
+    let p_auth_bare =
+        UpstreamProxy::parse("alice:secret@9.9.9.9", None, None, None).expect("user:pass@ip");
+    assert_eq!(p_auth_bare.host, "9.9.9.9");
+    assert_eq!(p_auth_bare.port, 8080);
     assert_eq!(
-        service.find_proxy_pool("10.0.0.99:9999:none"),
-        None
+        p_auth_bare.auth.as_ref().map(|a| a.username.as_str()),
+        Some("alice")
     );
+
+    let p_v6_bare = UpstreamProxy::parse("[2001:db8::1]", None, None, None).expect("bare [ipv6]");
+    assert_eq!(p_v6_bare.host, "[2001:db8::1]");
+    assert_eq!(p_v6_bare.port, 8080);
+
+    let p_auth_v6_unbracketed = UpstreamProxy::parse("alice:secret@2001:db8::1", None, None, None)
+        .expect("user:pass@unbracketed_ipv6");
+    assert_eq!(p_auth_v6_unbracketed.host, "[2001:db8::1]");
+    assert_eq!(p_auth_v6_unbracketed.port, 8080);
+
+    let p_vendor_at_pass =
+        UpstreamProxy::parse("1.2.3.4:8080:alice:p@ss", None, None, None).expect("vendor @ pass");
+    assert_eq!(p_vendor_at_pass.host, "1.2.3.4");
+    assert_eq!(p_vendor_at_pass.port, 8080);
+    assert_eq!(
+        p_vendor_at_pass.auth.as_ref().map(|a| a.password.as_str()),
+        Some("p@ss")
+    );
+
+    assert!(UpstreamProxy::parse("invalid_no_port", None, None, None).is_err());
+    assert!(UpstreamProxy::parse("alice:secret@invalid_no_port", None, None, None).is_err());
+
+    // 2. Register 1 single bare IP via POST /config and verify round-robin selection + exclude_ids reuse
+    let cfg_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/config",
+            "body": {
+                "upstream_proxy_url": "203.0.113.10",
+                "rotation_strategy": "round_robin"
+            }
+        }),
+        &service,
+    );
+    assert_eq!(cfg_resp["status"], 200);
+    assert_eq!(service.list_proxies().len(), 1);
+
+    for attempt in 0..3 {
+        let next_resp = handle_request(
+            json!({
+                "method": "POST",
+                "path": "/proxies/next",
+                "body": {
+                    "strategy": "round_robin",
+                    "exclude_ids": if attempt == 0 { json!([]) } else { json!(["203.0.113.10:8080"]) }
+                }
+            }),
+            &service,
+        );
+        assert_eq!(
+            next_resp["status"], 200,
+            "1-IP pool must continue serving round-robin even when exclude_ids includes the sole proxy"
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(next_resp["body"].as_str().unwrap_or("{}")).expect("json");
+        assert_eq!(body["proxy"]["id"], "203.0.113.10:8080");
+        assert_eq!(body["strategy_applied"], "round_robin");
+    }
+
+    // 3. HTTP 407 quarantine on the single IP must still fail closed (404)
+    let rep_407 = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/report",
+            "body": { "id": "203.0.113.10:8080", "success": false, "status_code": 407 }
+        }),
+        &service,
+    );
+    assert_eq!(rep_407["status"], 200);
+    let quarantined_next = handle_request(
+        json!({
+            "method": "GET",
+            "path": "/proxies/next"
+        }),
+        &service,
+    );
+    assert_eq!(quarantined_next["status"], 404);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_single_ip_sticky_gateway_rotates_sessions_in_round_robin_mode() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pg_single_ip_sess_rr_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let service = make_service_with_pool(&temp_dir);
+
+    let resi = UpstreamProxy::parse(
+        "http://di_user:di_pass@198.51.100.25:823",
+        Some("single-gateway-ip"),
+        Some("US"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse")
+    .with_pool_and_sticky(
+        Some("residential".to_string()),
+        Some(proxy_guard::domain::StickySessionConfig {
+            enabled: true,
+            ttl_secs: 600,
+            username_template: Some("{base_user}_cr.{country}_sid.{session_id}".to_string()),
+        }),
+    );
+    service.add_proxy(resi).expect("add");
+    service
+        .set_strategy(ProxyRotationStrategy::RoundRobin)
+        .expect("set round_robin");
+
+    let q_rr = ProxySelectionQuery {
+        pool: Some("residential".to_string()),
+        ..Default::default()
+    };
+    let s1 = service
+        .select_proxy(&q_rr)
+        .and_then(|p| p.auth)
+        .expect("auth1")
+        .username;
+    let s2 = service
+        .select_proxy(&q_rr)
+        .and_then(|p| p.auth)
+        .expect("auth2")
+        .username;
+    let s3 = service
+        .select_proxy(&q_rr)
+        .and_then(|p| p.auth)
+        .expect("auth3")
+        .username;
+
+    assert_ne!(
+        s1, s2,
+        "RoundRobin on 1-IP rotating gateway must rotate session token per call"
+    );
+    assert_ne!(s2, s3);
+    assert_ne!(s1, s3);
+
+    // preferred_id under RoundRobin on a 1-IP sticky gateway also rotates auto-rr tokens
+    let q_pref = ProxySelectionQuery {
+        preferred_id: Some("198.51.100.25:823:di_user".to_string()),
+        ..Default::default()
+    };
+    let pref1 = service
+        .select_proxy(&q_pref)
+        .and_then(|p| p.auth)
+        .expect("pref1")
+        .username;
+    let pref2 = service
+        .select_proxy(&q_pref)
+        .and_then(|p| p.auth)
+        .expect("pref2")
+        .username;
+    assert_ne!(pref1, pref2);
+
+    // StickySession strategy on the same 1-IP proxy still pins session token within TTL
+    service
+        .set_strategy(ProxyRotationStrategy::StickySession)
+        .expect("set sticky");
+    let st1 = service
+        .select_proxy(&q_rr)
+        .and_then(|p| p.auth)
+        .expect("st1")
+        .username;
+    let st2 = service
+        .select_proxy(&q_rr)
+        .and_then(|p| p.auth)
+        .expect("st2")
+        .username;
+    assert_eq!(st1, st2);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

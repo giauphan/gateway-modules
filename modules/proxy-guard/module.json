@@ -2,7 +2,7 @@
   "id": "proxy-guard",
   "name": "Proxy Guard",
   "short_name": "Proxy Guard",
-  "version": "1.23.0",
+  "version": "1.24.0",
   "namespace": "/custom/proxy-guard",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -25,10 +25,10 @@
     "fields": [
       {
         "key": "upstream_proxy_pool",
-        "label": "Upstream Multi-Proxy Pool (1 per line)",
+        "label": "Upstream Proxy Pool (1 IP or Multi-Proxy, 1 per line)",
         "type": "textarea",
-        "placeholder": "http://username:password@host:port\nsocks5://username:password@host:port",
-        "description": "Enter unique upstream proxies (1 per line, e.g. http://username:password@host:port). Duplicate entries are automatically deduplicated."
+        "placeholder": "1.2.3.4\nhttp://username:password@host:port\nsocks5://username:password@host:port",
+        "description": "Enter 1 or more upstream proxies (1 per line, e.g. 1.2.3.4, host:port, or http://username:password@host:port). Single IP works seamlessly with Round-Robin; duplicates are automatically deduplicated."
       },
       {
         "key": "default_country",
@@ -55,10 +55,10 @@
       },
       {
         "key": "upstream_proxy_url",
-        "label": "Single Upstream Proxy URL (Fallback)",
+        "label": "Single Upstream Proxy IP / URL",
         "type": "text",
-        "placeholder": "http://user:pass@pr.oxylabs.io:7777",
-        "description": "Single upstream proxy URL fallback if multi-proxy pool is empty"
+        "placeholder": "1.2.3.4 or http://user:pass@pr.oxylabs.io:7777",
+        "description": "Single upstream proxy IP or URL (supports Round-Robin reuse and session rotation)"
       },
       {
         "key": "proxy_listener_port",

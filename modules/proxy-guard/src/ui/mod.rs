@@ -308,8 +308,8 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
 
   <section id="add-proxies" class="form-box">
     <h3>➕ Add Multiple Upstream Proxies</h3>
-    <p class="muted" style="font-size:13px;margin-top:0;">Enter one unique proxy per line using <code>http://username:password@host:port</code> (or <code>socks5://username:password@host:port</code>).</p>
-    <textarea id="proxyLines" placeholder="http://username:password@host:port&#10;socks5://username:password@host:port"></textarea>
+    <p class="muted" style="font-size:13px;margin-top:0;">Enter one or more proxies (even a single IP works with Round-Robin) using <code>1.2.3.4</code>, <code>host:port</code>, <code>http://user:pass@host:port</code>, or <code>socks5://user:pass@host:port</code>.</p>
+    <textarea id="proxyLines" placeholder="1.2.3.4 (defaults to port 8080)&#10;http://username:password@host:port&#10;socks5://username:password@host:port"></textarea>
     <div class="row-flex" style="margin-bottom:12px;">
       <input type="text" id="countryCode" value="VN" placeholder="Country (e.g. VN, US)" style="max-width:180px;">
       <input type="text" id="proxyPoolName" placeholder="Pool (e.g. residential, static_isp_us)" style="max-width:230px;">
