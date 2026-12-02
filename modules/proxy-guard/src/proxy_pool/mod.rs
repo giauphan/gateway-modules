@@ -360,10 +360,7 @@ impl ProxyPoolManagementPort for ProxyPool {
     }
 
     fn has_proxies(&self) -> bool {
-        self.proxies
-            .read()
-            .map(|p| !p.is_empty())
-            .unwrap_or(false)
+        self.proxies.read().map(|p| !p.is_empty()).unwrap_or(false)
     }
 
     fn find_proxy_pool(&self, id: &str) -> Option<String> {
@@ -381,7 +378,14 @@ impl ProxyPoolManagementPort for ProxyPool {
         }
 
         let now_secs = now_epoch_secs();
-        if let Some(ref pref_id) = query.preferred_id {
+        let strategy = query.strategy.unwrap_or_else(|| {
+            self.strategy
+                .read()
+                .map(|s| *s)
+                .unwrap_or(ProxyRotationStrategy::RoundRobin)
+        });
+
+        let selected = if let Some(ref pref_id) = query.preferred_id {
             if let Some(found) = guard.iter().find(|p| {
                 p.id == *pref_id
                     && p.enabled
@@ -391,32 +395,21 @@ impl ProxyPoolManagementPort for ProxyPool {
                         .iter()
                         .any(|ex| same_proxy_identity(p, ex))
             }) {
-                let selected = if let Some(ref sid) = query.session_id {
-                    found.with_sticky_session(sid)
-                } else {
-                    found.clone()
-                };
-                return Some(selected);
+                found.clone()
+            } else {
+                let candidates = filter_candidates(&guard, query, strategy);
+                self.apply_strategy(strategy, &candidates, query.session_id.as_ref())?
             }
-        }
-
-        let candidates = filter_candidates(&guard, query);
-        if candidates.is_empty() {
-            return None;
-        }
-
-        let strategy = query.strategy.unwrap_or_else(|| {
-            self.strategy
-                .read()
-                .map(|s| *s)
-                .unwrap_or(ProxyRotationStrategy::RoundRobin)
-        });
-
-        let selected = self.apply_strategy(strategy, &candidates, query.session_id.as_ref())?;
-        drop(candidates);
+        } else {
+            let candidates = filter_candidates(&guard, query, strategy);
+            if candidates.is_empty() {
+                return None;
+            }
+            self.apply_strategy(strategy, &candidates, query.session_id.as_ref())?
+        };
         drop(guard);
 
-        let effective_session = self.resolve_effective_session_token(&selected, query);
+        let effective_session = self.resolve_effective_session_token(&selected, query, strategy);
         if let Some(token) = effective_session {
             Some(selected.with_sticky_session_for(&token, query.country.as_deref()))
         } else {

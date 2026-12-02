@@ -3,15 +3,16 @@
 //! Clean Architecture: Application Layer Submodule (`proxy_pool`).
 
 use super::identity::{now_epoch_secs, same_proxy_identity, UNHEALTHY_FAILURE_THRESHOLD};
-use crate::domain::{ProxySelectionQuery, UpstreamProxy};
+use crate::domain::{ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy};
 use std::borrow::Cow;
 
 pub(super) fn filter_candidates<'a>(
     all_proxies: &'a [UpstreamProxy],
     query: &ProxySelectionQuery,
+    strategy: ProxyRotationStrategy,
 ) -> Vec<Cow<'a, UpstreamProxy>> {
     let now_secs = now_epoch_secs();
-    let mut candidates: Vec<Cow<'a, UpstreamProxy>> = all_proxies
+    let strict_base: Vec<Cow<'a, UpstreamProxy>> = all_proxies
         .iter()
         .filter(|p| {
             p.enabled
@@ -24,6 +25,36 @@ pub(super) fn filter_candidates<'a>(
         .map(Cow::Borrowed)
         .collect();
 
+    let strict_matches = apply_pool_country_tag_filters(strict_base, query);
+    if !strict_matches.is_empty()
+        || query.exclude_ids.is_empty()
+        || strategy != ProxyRotationStrategy::RoundRobin
+    {
+        return strict_matches;
+    }
+
+    // Single-IP / 1-proxy Round-Robin allowance: only when the entire enabled pool matching
+    // this query consists of 1 healthy, non-quarantined proxy, reuse it instead of 404ing.
+    let single_pool_base: Vec<Cow<'a, UpstreamProxy>> = all_proxies
+        .iter()
+        .filter(|p| p.enabled)
+        .map(Cow::Borrowed)
+        .collect();
+    let eligible = apply_pool_country_tag_filters(single_pool_base, query);
+    if eligible.len() == 1
+        && !eligible[0].is_auth_quarantined(now_secs)
+        && eligible[0].failure_count < UNHEALTHY_FAILURE_THRESHOLD
+    {
+        return eligible;
+    }
+
+    Vec::new()
+}
+
+fn apply_pool_country_tag_filters<'a>(
+    mut candidates: Vec<Cow<'a, UpstreamProxy>>,
+    query: &ProxySelectionQuery,
+) -> Vec<Cow<'a, UpstreamProxy>> {
     // Explicit named pool filter (strict / fail-closed so sensitive traffic never leaks to wrong pool)
     if let Some(ref pool) = query.pool {
         let trimmed = pool.trim();

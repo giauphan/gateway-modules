@@ -79,6 +79,13 @@ pub(crate) fn split_inline_country_and_tag(s: &str) -> (&str, Option<String>, Op
     (s, None, None)
 }
 
+fn format_ip_host(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+    }
+}
+
 /// Helper to parse URL or vendor string `host:port:user:pass[:CC]`
 pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, String> {
     if s.contains("://") {
@@ -107,13 +114,24 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
         let (host, port) = parse_host_port(clean_hp)?;
 
         Ok((protocol, host, port, auth, None))
+    } else if let Ok(ip) = s.parse::<std::net::IpAddr>() {
+        Ok((ProxyProtocol::Http, format_ip_host(ip), 8080, None, None))
     } else if s.starts_with('[') {
         let (host, remainder) = if let Some(close_idx) = s.find(']') {
             (s[..=close_idx].to_string(), &s[close_idx + 1..])
         } else {
             return Err("Mismatched brackets in IPv6 address".to_string());
         };
-        let rest = remainder.strip_prefix(':').unwrap_or(remainder);
+        if remainder.is_empty() {
+            let inner = &host[1..host.len().saturating_sub(1)];
+            inner
+                .parse::<std::net::Ipv6Addr>()
+                .map_err(|_| "Invalid IPv6 proxy address".to_string())?;
+            return Ok((ProxyProtocol::Http, host, 8080, None, None));
+        }
+        let rest = remainder
+            .strip_prefix(':')
+            .ok_or_else(|| "Invalid IPv6 proxy format".to_string())?;
         let segments: Vec<&str> = rest.split(':').collect();
         match segments.len() {
             1 => {
@@ -153,6 +171,32 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
                     .to_string(),
             ),
         }
+    } else if let Some(at_idx) = s
+        .rfind('@')
+        .filter(|&idx| s[..idx].matches(':').count() == 1)
+    {
+        let auth_part = &s[..at_idx];
+        let hp = &s[at_idx + 1..];
+        let creds: Vec<&str> = auth_part.splitn(2, ':').collect();
+        let auth = if creds.len() == 2 && !creds[0].is_empty() {
+            Some(ProxyAuth {
+                username: url_decode(creds[0]),
+                password: url_decode(creds[1]),
+            })
+        } else {
+            return Err("Invalid proxy credentials before '@'".to_string());
+        };
+        let (host, port) = if let Ok(ip) = hp.parse::<std::net::IpAddr>() {
+            (format_ip_host(ip), 8080)
+        } else if hp.contains(':') || hp.starts_with('[') {
+            parse_host_port(hp)?
+        } else {
+            return Err(
+                "Invalid proxy format. Expected 'protocol://host:port' or 'host:port:user:pass[:CC]'"
+                    .to_string(),
+            );
+        };
+        Ok((ProxyProtocol::Http, host, port, auth, None))
     } else {
         let segments: Vec<&str> = s.split(':').collect();
         match segments.len() {
