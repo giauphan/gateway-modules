@@ -11,7 +11,7 @@ use super::utils::{
 };
 use crate::domain::{ProxyProtocol, ProxySelectionQuery, RuleAction, UpstreamProxy};
 use crate::http_cache::{is_not_modified_response, CacheLookup, HttpResponseCache};
-use crate::ports::{FlowOptimizerPort, MetricsPort, ProxyPoolManagementPort};
+use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::request_optimizer::optimize_request_headers;
 use crate::service::ProxyGuardService;
 use std::io::Write;
@@ -65,7 +65,8 @@ pub fn handle_http_request(
     query: &ProxySelectionQuery,
     fallback_upstream: Option<String>,
 ) {
-    let decision = service.evaluate_url(target, method, None);
+    let client_ip = client.peer_addr().ok().map(|a| a.ip().to_string());
+    let decision = service.evaluate_url_with_client(target, method, None, client_ip.as_deref());
     if decision.is_blocked() {
         send_blocked_response(client, &decision);
         return;

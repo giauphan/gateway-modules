@@ -1,6 +1,6 @@
 # Proxy Guard & Multi-Proxy API Payload Reference
 
-> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.25.0).**  
+> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.26.0).**  
 > Covers REST endpoints, query parameters, JSON payloads, Toolcase Gateway `gateway.db` persistence (`mod_proxy_guard__*` tables), auto-detection rules, dashboard UI, and MCP tool arguments.
 
 ---
@@ -491,6 +491,7 @@ Retrieves live entries from the in-memory circular ring buffer (up to 100 entrie
       "action": "Blocked (204 No Content)",
       "category": "Browser Bloat (Codecs)",
       "bytes_saved": 535552,
+      "client_ip": "198.51.100.42",
       "is_blocked": true
     },
     {
@@ -502,11 +503,13 @@ Retrieves live entries from the in-memory circular ring buffer (up to 100 entrie
       "action": "Mocked (JS Stub)",
       "category": "Analytics & Trackers",
       "bytes_saved": 47104,
+      "client_ip": "127.0.0.1",
       "is_blocked": true
     }
   ]
 }
 ```
+*(Each log entry includes `client_ip` when available: TCP `peer_addr` for local HTTP/CONNECT proxy traffic, or `CF-Connecting-IP` / `X-Real-IP` / `X-Forwarded-For` / `X-Client-IP` / `remote_addr` for REST & JSON-RPC requests.)*
 
 ---
 

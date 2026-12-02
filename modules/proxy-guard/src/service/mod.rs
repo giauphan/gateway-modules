@@ -316,8 +316,15 @@ pub fn current_utc_time_str() -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02} UTC")
 }
 
-impl FlowOptimizerPort for ProxyGuardService {
-    fn evaluate_url(&self, url: &str, method: &str, resource_type: Option<&str>) -> FilterDecision {
+impl ProxyGuardService {
+    /// Evaluates a request URL and records the originating `client_ip` (if known) in live logs.
+    pub fn evaluate_url_with_client(
+        &self,
+        url: &str,
+        method: &str,
+        resource_type: Option<&str>,
+        client_ip: Option<&str>,
+    ) -> FilterDecision {
         let decision = if let Ok(engine) = self.cached_engine.read() {
             engine.evaluate(url, method, resource_type)
         } else {
@@ -371,11 +378,21 @@ impl FlowOptimizerPort for ProxyGuardService {
             category: format!("{:?}", decision.category),
             reason: decision.reason.clone(),
             bytes_saved: decision.estimated_bytes_saved,
+            client_ip: client_ip
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             upstream_proxy: None,
         };
         self.log_request(log_entry);
 
         decision
+    }
+}
+
+impl FlowOptimizerPort for ProxyGuardService {
+    fn evaluate_url(&self, url: &str, method: &str, resource_type: Option<&str>) -> FilterDecision {
+        self.evaluate_url_with_client(url, method, resource_type, None)
     }
 
     fn optimize_flow(&self, requests: &[FlowRequestDto]) -> FlowOptimizationResult {

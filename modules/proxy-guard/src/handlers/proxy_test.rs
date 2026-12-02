@@ -120,6 +120,12 @@ pub fn execute_proxy_test(
             (None, Some(err)) => err.chars().take(120).collect(),
             (None, None) => format!("status={}", result.http_status.unwrap_or(0)),
         };
+        let client_ip = body
+            .get("client_ip")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         service.log_request(RequestLogEntry {
             id: format!("test_{}", proxy.host),
             timestamp: current_utc_time_str(),
@@ -130,6 +136,7 @@ pub fn execute_proxy_test(
             category: "ProxyTest".to_string(),
             reason,
             bytes_saved: 0,
+            client_ip,
             upstream_proxy: Some(proxy.id.clone()),
         });
     }

@@ -400,6 +400,7 @@ fn test_gateway_sqlite_storage_migrates_legacy_state_when_tables_empty() {
         category: "Analytics".to_string(),
         reason: "Legacy log".to_string(),
         bytes_saved: 4096,
+        client_ip: Some("203.0.113.5".to_string()),
         upstream_proxy: None,
     }];
     fs::write(
@@ -414,7 +415,9 @@ fn test_gateway_sqlite_storage_migrates_legacy_state_when_tables_empty() {
     assert_eq!(loaded.total_requests, 42);
     assert_eq!(loaded.blocked_requests, 30);
     assert_eq!(loaded.bytes_saved, 123_456);
-    assert_eq!(sqlite.load_request_logs().len(), 1);
+    let loaded_logs = sqlite.load_request_logs();
+    assert_eq!(loaded_logs.len(), 1);
+    assert_eq!(loaded_logs[0].client_ip.as_deref(), Some("203.0.113.5"));
 }
 
 #[test]

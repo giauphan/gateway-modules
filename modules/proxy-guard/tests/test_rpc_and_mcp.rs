@@ -788,3 +788,85 @@ fn test_v1_21_0_report_proxy_updates_metrics_gateway_db_and_ui() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_v1_26_0_request_logs_capture_and_render_client_ip() {
+    use proxy_guard::storage::GatewaySqliteStorage;
+    let temp_dir = std::env::temp_dir().join("pg_test_v1_26_0_client_ip_logs");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("mkdir");
+    let db_path = temp_dir.join("gateway.db");
+
+    let sqlite = Arc::new(GatewaySqliteStorage::open(&db_path, &temp_dir).expect("open sqlite"));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&sqlite) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let svc = ProxyGuardService::new(
+        Arc::clone(&sqlite) as Arc<_>,
+        Arc::clone(&sqlite) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    // 1. /evaluate extracts client IP from X-Forwarded-For (first hop)
+    let eval_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/evaluate",
+            "headers": { "X-Forwarded-For": "198.51.100.42, 10.0.0.1" },
+            "body": { "url": "https://www.google-analytics.com/analytics.js", "method": "GET" }
+        }),
+        &svc,
+    );
+    assert_eq!(eval_resp["status"], 200);
+
+    // 2. /proxies/add + /proxies/next records client IP from X-Real-IP on LEASE log
+    let add_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/add",
+            "body": { "url": "http://user:pass@1.2.3.4:8080" }
+        }),
+        &svc,
+    );
+    assert_eq!(add_resp["status"], 200);
+
+    let next_resp = handle_request(
+        json!({
+            "method": "GET",
+            "path": "/custom/proxy-guard/proxies/next",
+            "headers": [["x-real-ip", "203.0.113.77:54321"]]
+        }),
+        &svc,
+    );
+    assert_eq!(next_resp["status"], 200);
+
+    // 3. /logs returns client_ip on each entry (persisted in SQLite)
+    let logs_resp = handle_request(
+        json!({ "method": "GET", "path": "/custom/proxy-guard/logs" }),
+        &svc,
+    );
+    assert_eq!(logs_resp["status"], 200);
+    let logs_body: Value = serde_json::from_str(logs_resp["body"].as_str().unwrap()).unwrap();
+    let logs = logs_body["logs"].as_array().expect("logs array");
+    assert!(logs
+        .iter()
+        .any(|l| l["client_ip"] == "198.51.100.42" && l["method"] == "GET"));
+    assert!(logs
+        .iter()
+        .any(|l| l["client_ip"] == "203.0.113.77" && l["method"] == "LEASE"));
+
+    // 4. /ui renders Client IP column and displays both client IPs
+    let ui_resp = handle_request(
+        json!({ "method": "GET", "path": "/custom/proxy-guard/ui" }),
+        &svc,
+    );
+    assert_eq!(ui_resp["status"], 200);
+    let html = ui_resp["body"].as_str().unwrap();
+    assert!(html.contains("<th>Client IP</th>"));
+    assert!(html.contains("198.51.100.42"));
+    assert!(html.contains("203.0.113.77"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
