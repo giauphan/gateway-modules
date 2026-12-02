@@ -10,11 +10,13 @@ use super::utils::{
     base64_encode, extract_host_port, perform_socks5_connect, split_host_port, try_connect_socket,
     try_connect_target_socket,
 };
-use crate::domain::{ProxyProtocol, ProxySelectionQuery, RuleAction, UpstreamProxy};
+use crate::domain::{
+    ProxyProtocol, ProxySelectionQuery, RequestLogEntry, RuleAction, UpstreamProxy,
+};
 use crate::http_cache::{is_not_modified_response, CacheLookup, HttpResponseCache};
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::request_optimizer::optimize_request_headers;
-use crate::service::ProxyGuardService;
+use crate::service::{current_utc_time_str, ProxyGuardService};
 use std::io::Write;
 use std::net::{Shutdown, TcpStream};
 
@@ -106,6 +108,19 @@ pub fn handle_http_request(
             RuleAction::BypassDirect => match try_connect_target_socket(&target_host_port) {
                 Some(s) => (UpstreamStream::Plain(s), None, "direct".to_string()),
                 None => {
+                    service.log_request(RequestLogEntry {
+                        id: format!("err_http_{target_host_port}"),
+                        timestamp: current_utc_time_str(),
+                        method: method.to_ascii_uppercase(),
+                        url: target.to_string(),
+                        host: target_host_port.clone(),
+                        action: "Upstream Failed (502)".to_string(),
+                        category: "ProxyError".to_string(),
+                        reason: format!("Direct TCP connect failed to {target_host_port}"),
+                        bytes_saved: 0,
+                        client_ip: client_ip.clone(),
+                        upstream_proxy: None,
+                    });
                     let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
                     return;
                 }
@@ -116,6 +131,21 @@ pub fn handle_http_request(
                 match dial_named_pool_upstream(service, &pool_query, &target_host_port) {
                     Some((s, p)) => (s, Some(p), pool_name.clone()),
                     None => {
+                        service.log_request(RequestLogEntry {
+                            id: format!("err_http_{pool_name}"),
+                            timestamp: current_utc_time_str(),
+                            method: method.to_ascii_uppercase(),
+                            url: target.to_string(),
+                            host: target_host_port.clone(),
+                            action: "Upstream Failed (502)".to_string(),
+                            category: "ProxyError".to_string(),
+                            reason: format!(
+                                "All upstream proxies in pool '{pool_name}' failed or unavailable"
+                            ),
+                            bytes_saved: 0,
+                            client_ip: client_ip.clone(),
+                            upstream_proxy: None,
+                        });
                         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
                         return;
                     }
@@ -131,6 +161,21 @@ pub fn handle_http_request(
                 ) {
                     Some((s, p)) => (s, p, label),
                     None => {
+                        service.log_request(RequestLogEntry {
+                            id: format!("err_http_{target_host_port}"),
+                            timestamp: current_utc_time_str(),
+                            method: method.to_ascii_uppercase(),
+                            url: target.to_string(),
+                            host: target_host_port.clone(),
+                            action: "Upstream Failed (502)".to_string(),
+                            category: "ProxyError".to_string(),
+                            reason: format!(
+                                "Upstream proxy dial failed for {target_host_port} (pool={label})"
+                            ),
+                            bytes_saved: 0,
+                            client_ip: client_ip.clone(),
+                            upstream_proxy: None,
+                        });
                         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
                         return;
                     }
