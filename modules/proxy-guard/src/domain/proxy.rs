@@ -6,7 +6,8 @@
 pub use super::proxy_parser::parse_country_input;
 use super::proxy_parser::{
     extract_country_from_username, infer_proxy_tier_tag, parse_proxy_components,
-    replace_country_in_username, split_inline_country_and_tag, url_encode_userinfo,
+    replace_country_in_username, split_inline_country_and_tag, strip_cli_proxy_prefix,
+    url_encode_userinfo,
 };
 pub use super::proxy_types::{
     PlaywrightProxyConfig, ProxyRotationStrategy, ProxySelectionQuery, StickySessionConfig,
@@ -87,7 +88,7 @@ impl UpstreamProxy {
         country: Option<&str>,
         tags: Option<Vec<String>>,
     ) -> Result<Self, String> {
-        let trimmed = raw_url.trim();
+        let trimmed = strip_cli_proxy_prefix(raw_url);
         if trimmed.is_empty() {
             return Err("Proxy URL cannot be empty".to_string());
         }

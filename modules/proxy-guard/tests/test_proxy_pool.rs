@@ -1324,3 +1324,93 @@ fn test_single_ip_sticky_gateway_rotates_sessions_in_round_robin_mode() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_curl_prefix_https_proxy_parsing_and_sibling_visibility() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pg_curl_https_vis_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    // 1. Parse curl -x, --proxy, quoted snippets, and HTTPS port 443 cleanly
+    let parsed_curl = UpstreamProxy::parse(
+        "curl -x https://myuser:mypass@us-buf-v037.prod.surfshark.com:443",
+        None,
+        None,
+        None,
+    )
+    .expect("parse curl -x https");
+    assert_eq!(
+        parsed_curl.protocol,
+        proxy_guard::domain::ProxyProtocol::Https
+    );
+    assert_eq!(parsed_curl.host, "us-buf-v037.prod.surfshark.com");
+    assert_eq!(parsed_curl.port, 443);
+    assert_eq!(
+        parsed_curl.url,
+        "https://myuser:mypass@us-buf-v037.prod.surfshark.com:443"
+    );
+
+    let parsed_quoted = UpstreamProxy::parse(
+        "curl --proxy 'https://u:p@example.com:443' https://api.ipify.org",
+        None,
+        None,
+        None,
+    )
+    .expect("parse curl --proxy quoted");
+    assert_eq!(
+        parsed_quoted.protocol,
+        proxy_guard::domain::ProxyProtocol::Https
+    );
+    assert_eq!(parsed_quoted.host, "example.com");
+    assert_eq!(parsed_quoted.port, 443);
+
+    // 2. Adding via POST /proxies/add is immediately visible in a sibling instance (/ui & /proxies/list)
+    let writer_service = make_service_with_pool(&temp_dir);
+    let reader_service = make_service_with_pool(&temp_dir);
+
+    let add_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/add",
+            "body": {
+                "proxies": [
+                    { "url": "curl -x https://surf_u:surf_p@us-buf-v037.prod.surfshark.com:443" }
+                ]
+            }
+        }),
+        &writer_service,
+    );
+    assert_eq!(add_resp["status"], 200);
+    let add_body: serde_json::Value =
+        serde_json::from_str(add_resp["body"].as_str().unwrap_or("{}")).expect("json");
+    assert_eq!(add_body["added_count"], 1);
+
+    let list_resp = handle_request(
+        json!({ "method": "GET", "path": "/proxies/list" }),
+        &reader_service,
+    );
+    assert_eq!(list_resp["status"], 200);
+    let list_body: serde_json::Value =
+        serde_json::from_str(list_resp["body"].as_str().unwrap_or("{}")).expect("json");
+    assert_eq!(list_body["total_proxies"], 1);
+    assert_eq!(
+        list_body["proxies"][0]["host"],
+        "us-buf-v037.prod.surfshark.com"
+    );
+
+    let ui_resp = handle_request(json!({ "method": "GET", "path": "/ui" }), &reader_service);
+    assert_eq!(ui_resp["status"], 200);
+    assert!(ui_resp["body"]
+        .as_str()
+        .unwrap_or("")
+        .contains("us-buf-v037.prod.surfshark.com:443"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

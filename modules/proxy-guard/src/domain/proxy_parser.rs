@@ -50,6 +50,42 @@ pub fn parse_country_input(raw: &str) -> Option<(String, bool)> {
 
 /// Extracts an optional inline 2-letter country acronym (`#CC`, `|CC`, `CC|`)
 /// or non-country `#tag` fragment (e.g. `#oxylabs`) from the host/URL tail.
+/// Strips optional `curl -x` / `-x` / `--proxy` CLI wrappers and matching surrounding quotes
+/// so users can paste copy-pasted curl proxy snippets directly.
+pub(crate) fn strip_cli_proxy_prefix(raw: &str) -> &str {
+    let mut s = raw.trim();
+    if let Some(rest) = s
+        .strip_prefix("curl")
+        .filter(|r| r.starts_with(char::is_whitespace))
+    {
+        s = rest.trim_start();
+    }
+    for flag in ["--proxy=", "-x="] {
+        if let Some(rest) = s.strip_prefix(flag) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    for flag in ["--proxy", "-x"] {
+        if let Some(rest) = s
+            .strip_prefix(flag)
+            .filter(|r| r.starts_with(char::is_whitespace))
+        {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    if s.starts_with('"') || s.starts_with('\'') {
+        let quote = s.as_bytes()[0] as char;
+        if let Some(end_idx) = s[1..].find(quote) {
+            s = s[1..1 + end_idx].trim();
+        }
+    } else if s.contains(char::is_whitespace) {
+        s = s.split_whitespace().next().unwrap_or(s);
+    }
+    s
+}
+
 pub(crate) fn split_inline_country_and_tag(s: &str) -> (&str, Option<String>, Option<String>) {
     if let Some((base, frag)) = s.rsplit_once('#') {
         let after_userinfo = base.rfind('@').map(|idx| &base[idx + 1..]).unwrap_or(base);
