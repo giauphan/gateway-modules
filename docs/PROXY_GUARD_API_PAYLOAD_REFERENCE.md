@@ -327,6 +327,7 @@ Add an array of proxy objects or raw strings:
 | :--- | :--- | :--- |
 | **Bare IPv4 / IPv6 (Default `:8080`)** | `1.2.3.4`, `1.2.3.4#US`, `[2001:db8::1]` | HTTP (`:8080`) |
 | **User/Pass + Bare IP (Default `:8080`)** | `user:pass@1.2.3.4`, `user:pass@2001:db8::1` | HTTP (`:8080`) |
+| **Copy-Pasted `curl` Proxy Snippet** | `curl -x https://user:pass@host:443`, `--proxy=...` | Auto-stripped (`HTTP` / `HTTPS` / `SOCKS5`) |
 | **Standard HTTP URL** | `http://user:pass@pr.oxylabs.io:7777` | HTTP |
 | **SOCKS5 URL** | `socks5://user:pass@127.0.0.1:1080` | SOCKS5 (RFC 1928) |
 | **Vendor Shorthand** | `pr.oxylabs.io:7777:user:pass` | HTTP |
