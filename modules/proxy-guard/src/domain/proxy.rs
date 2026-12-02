@@ -340,6 +340,48 @@ impl UpstreamProxy {
         self.tags.iter().any(|t| t.eq_ignore_ascii_case(target))
     }
 
+    /// Extracts optional explicit proxy credentials from a JSON object supporting
+    /// `username`/`user` + `password`/`pass` or nested `auth: { username, password }`.
+    pub fn extract_auth_from_json(obj: &serde_json::Value) -> Option<ProxyAuth> {
+        if let Some(auth_obj) = obj.get("auth").and_then(|v| v.as_object()) {
+            let user = auth_obj
+                .get("username")
+                .or_else(|| auth_obj.get("user"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let pass = auth_obj
+                .get("password")
+                .or_else(|| auth_obj.get("pass"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !user.is_empty() {
+                return Some(ProxyAuth {
+                    username: user.to_string(),
+                    password: pass.to_string(),
+                });
+            }
+        }
+        let user = obj
+            .get("username")
+            .or_else(|| obj.get("user"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let pass = obj
+            .get("password")
+            .or_else(|| obj.get("pass"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !user.is_empty() {
+            return Some(ProxyAuth {
+                username: user.to_string(),
+                password: pass.to_string(),
+            });
+        }
+        None
+    }
+
     /// Attaches or overrides upstream proxy authentication credentials (e.g. from separate
     /// `username`/`password` or `auth` JSON fields) and rebuilds `id`, `name`, and `url`.
     pub fn with_auth(mut self, auth: Option<ProxyAuth>) -> Self {

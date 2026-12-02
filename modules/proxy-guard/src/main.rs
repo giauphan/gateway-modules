@@ -232,9 +232,12 @@ fn init_proxies(
                                             continue;
                                         }
                                     };
+                                    let explicit_auth = UpstreamProxy::extract_auth_from_json(item);
                                     if let Ok(parsed) =
-                                        UpstreamProxy::parse(url, name, country, tags)
-                                            .map(|p| p.with_pool_and_sticky(pool_name, sticky))
+                                        UpstreamProxy::parse(url, name, country, tags).map(|p| {
+                                            p.with_auth(explicit_auth)
+                                                .with_pool_and_sticky(pool_name, sticky)
+                                        })
                                     {
                                         let _ = service.add_proxy(parsed);
                                     }
