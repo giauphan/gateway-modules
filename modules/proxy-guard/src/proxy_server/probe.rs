@@ -189,6 +189,22 @@ fn build_proxy_auth_header(proxy: &UpstreamProxy) -> String {
     }
 }
 
+fn format_407_error(proxy: &UpstreamProxy) -> String {
+    if proxy.has_likely_unintended_cc_suffix() {
+        let user = proxy
+            .auth
+            .as_ref()
+            .map(|a| a.username.as_str())
+            .unwrap_or("");
+        let suffix = user.get(user.len().saturating_sub(6)..).unwrap_or("-cc-XX");
+        format!(
+            "HTTP 407 Proxy Authentication Required (username ends with '{suffix}' on a non-residential host; remove and re-add proxy without '-cc-<country>' suffix)"
+        )
+    } else {
+        "HTTP 407 Proxy Authentication Required".to_string()
+    }
+}
+
 fn make_result_base(proxy: &UpstreamProxy, target_url: &str, started: Instant) -> ProxyProbeResult {
     ProxyProbeResult {
         ok: false,
@@ -305,7 +321,7 @@ fn probe_via_http_proxy(
             res.ok = true;
         }
         Some(407) => {
-            res.error = Some("HTTP 407 Proxy Authentication Required".to_string());
+            res.error = Some(format_407_error(proxy));
         }
         Some(code) => {
             res.error = Some(format!("Upstream proxy returned HTTP {code}"));
@@ -422,7 +438,7 @@ fn probe_via_https_proxy(
             if stderr.contains("407") || code_opt == Some(407) {
                 res.auth_error = true;
                 res.http_status = Some(407);
-                res.error = Some("HTTP 407 Proxy Authentication Required".to_string());
+                res.error = Some(format_407_error(proxy));
                 return res;
             }
             if !body_part.is_empty() {

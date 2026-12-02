@@ -849,6 +849,29 @@ fn test_v1_25_0_live_proxy_test_endpoint_ssrf_407_and_mcp() {
     let mcp_text = mcp_resp["body"].as_str().unwrap_or("");
     assert!(mcp_text.contains("198.51.100.77"));
 
+    // 5. HTTP 407 on a non-residential proxy whose username ends with `-cc-us` surfaces actionable hint
+    let cc_407_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/test",
+            "body": {
+                "url": format!("http://7rbbQ57XMxMecT4mRQD6C7Es-cc-us:bad@127.0.0.1:{auth_port}"),
+                "target_url": "http://93.184.216.34/ip",
+                "timeout_secs": 3
+            }
+        }),
+        &service,
+    );
+    assert_eq!(cc_407_resp["status"], 200);
+    let cc_407_json: serde_json::Value =
+        serde_json::from_str(cc_407_resp["body"].as_str().unwrap_or("{}")).expect("json");
+    assert_eq!(cc_407_json["result"]["http_status"], 407);
+    let err_msg = cc_407_json["result"]["error"].as_str().unwrap_or("");
+    assert!(
+        err_msg.contains("-cc-us") && err_msg.contains("re-add"),
+        "407 on non-residential -cc-us username should include diagnostic hint, got: {err_msg}"
+    );
+
     stop_flag.store(true, Ordering::Relaxed);
     let _ = ok_thread.join();
     let _ = auth_thread.join();

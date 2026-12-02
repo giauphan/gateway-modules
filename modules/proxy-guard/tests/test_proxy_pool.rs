@@ -1414,3 +1414,89 @@ fn test_curl_prefix_https_proxy_parsing_and_sibling_visibility() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
+    let temp_dir = std::env::temp_dir().join("pg_test_v1_25_1_surfshark_cc");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let service = make_service_with_pool(&temp_dir);
+
+    // 1. Empty pool GET /config must default append_cc_to_username to false
+    let cfg_get = handle_request(json!({ "method": "GET", "path": "/config" }), &service);
+    assert_eq!(cfg_get["status"], 200);
+    let cfg_json: serde_json::Value =
+        serde_json::from_str(cfg_get["body"].as_str().unwrap_or("{}")).expect("json");
+    assert_eq!(cfg_json["append_cc_to_username"], false);
+
+    // 2. Saving mixed pool (Surfshark + Oxylabs) with append_cc_to_username=true & default_country=US
+    // must NOT append `-cc-us` to Surfshark's fixed credential username, while still adapting Oxylabs.
+    let cfg_post = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/config",
+            "body": {
+                "upstream_proxy_pool": "https://7rbbQ57XMxMecT4mRQD6C7Es:surfpass@us-buf-v030.prod.surfshark.com:443\nhttp://customer-resi_abc:oxypass@pr.oxylabs.io:7777",
+                "default_country": "US",
+                "append_cc_to_username": true
+            }
+        }),
+        &service,
+    );
+    assert_eq!(cfg_post["status"], 200);
+
+    let proxies = service.list_proxies();
+    assert_eq!(proxies.len(), 2);
+
+    let surfshark = proxies
+        .iter()
+        .find(|p| p.host == "us-buf-v030.prod.surfshark.com")
+        .expect("surfshark proxy");
+    assert_eq!(
+        surfshark.auth.as_ref().map(|a| a.username.as_str()),
+        Some("7rbbQ57XMxMecT4mRQD6C7Es"),
+        "Surfshark username must never have -cc-us appended"
+    );
+    assert_eq!(
+        surfshark.id,
+        "us-buf-v030.prod.surfshark.com:443:7rbbQ57XMxMecT4mRQD6C7Es"
+    );
+    assert_eq!(surfshark.country.as_deref(), Some("US"));
+    assert!(!surfshark.supports_cc_username_suffix());
+
+    let oxylabs = proxies
+        .iter()
+        .find(|p| p.host == "pr.oxylabs.io")
+        .expect("oxylabs proxy");
+    assert_eq!(
+        oxylabs.auth.as_ref().map(|a| a.username.as_str()),
+        Some("customer-resi_abc-cc-us"),
+        "Oxylabs residential proxy must still receive -cc-us suffix"
+    );
+
+    // 3. Direct UpstreamProxy::parse with `-cc-us` country input also leaves Surfshark username intact
+    let parsed = UpstreamProxy::parse(
+        "https://7rbbQ57XMxMecT4mRQD6C7Es:surfpass@us-buf-v030.prod.surfshark.com:443",
+        None,
+        Some("-cc-us"),
+        None,
+    )
+    .expect("parse surfshark");
+    assert_eq!(
+        parsed.auth.as_ref().map(|a| a.username.as_str()),
+        Some("7rbbQ57XMxMecT4mRQD6C7Es")
+    );
+    assert_eq!(parsed.country.as_deref(), Some("US"));
+
+    // 4. Detecting an already-persisted unintended -cc-us suffix on Surfshark
+    let corrupted = UpstreamProxy::parse(
+        "https://7rbbQ57XMxMecT4mRQD6C7Es-cc-us:surfpass@us-buf-v030.prod.surfshark.com:443",
+        None,
+        None,
+        None,
+    )
+    .expect("parse corrupted");
+    assert!(corrupted.has_likely_unintended_cc_suffix());
+    assert!(!oxylabs.has_likely_unintended_cc_suffix());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
