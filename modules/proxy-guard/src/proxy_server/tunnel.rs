@@ -2,6 +2,7 @@
 //!
 //! Clean Architecture: Interface Adapters / Infrastructure Layer.
 
+use super::upstream_stream::{bidirectional_splice_tls, UpstreamStream};
 use super::utils::{
     base64_encode, find_header_end, perform_socks5_connect, split_host_port, try_connect_socket,
     try_connect_target_socket,
@@ -33,41 +34,41 @@ pub fn handle_https_connect(
         return;
     }
 
-    let (mut upstream, leftover, pool_label): (TcpStream, Vec<u8>, String) = match &decision.action
-    {
-        RuleAction::BypassDirect => match try_connect_target_socket(host_port) {
-            Some(s) => (s, Vec::new(), "direct".to_string()),
-            None => {
-                let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
-                return;
-            }
-        },
-        RuleAction::RoutePool(pool_name) => {
-            let mut pool_query = query.clone();
-            pool_query.pool = Some(pool_name.clone());
-            match dial_named_pool_connect_tunnel(service, &pool_query, host_port) {
-                Some((s, l)) => (s, l, pool_name.clone()),
+    let (mut upstream, leftover, pool_label): (UpstreamStream, Vec<u8>, String) =
+        match &decision.action {
+            RuleAction::BypassDirect => match try_connect_target_socket(host_port) {
+                Some(s) => (UpstreamStream::Plain(s), Vec::new(), "direct".to_string()),
                 None => {
                     let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
                     return;
                 }
-            }
-        }
-        _ => {
-            let label = query.pool.clone().unwrap_or_else(|| "default".to_string());
-            match dial_connect_tunnel(service, query, fallback_upstream.as_deref(), host_port) {
-                Some((s, l)) => (s, l, label),
-                None => {
-                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
-                    return;
+            },
+            RuleAction::RoutePool(pool_name) => {
+                let mut pool_query = query.clone();
+                pool_query.pool = Some(pool_name.clone());
+                match dial_named_pool_connect_tunnel(service, &pool_query, host_port) {
+                    Some((s, l)) => (s, l, pool_name.clone()),
+                    None => {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                        return;
+                    }
                 }
             }
-        }
-    };
+            _ => {
+                let label = query.pool.clone().unwrap_or_else(|| "default".to_string());
+                match dial_connect_tunnel(service, query, fallback_upstream.as_deref(), host_port) {
+                    Some((s, l)) => (s, l, label),
+                    None => {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                        return;
+                    }
+                }
+            }
+        };
 
     // Disable Nagle's algorithm to avoid 40ms delayed-ACK stalls during TLS handshakes
     let _ = client.set_nodelay(true);
-    let _ = upstream.set_nodelay(true);
+    upstream.set_nodelay(true);
 
     // RFC 9110: Write complete success response to client FIRST
     if client
@@ -90,7 +91,11 @@ pub fn handle_https_connect(
 
     // Forward pipelined client data (e.g. TLS ClientHello) to upstream
     if !client_prefix.is_empty() {
-        if upstream.write_all(client_prefix).is_err() {
+        if upstream
+            .write_all(client_prefix)
+            .and_then(|()| upstream.flush())
+            .is_err()
+        {
             return;
         }
         total_tx = total_tx.saturating_add(client_prefix.len() as u64);
@@ -100,29 +105,32 @@ pub fn handle_https_connect(
     let idle_timeout = Some(Duration::from_secs(120));
     let _ = client.set_read_timeout(idle_timeout);
     let _ = client.set_write_timeout(idle_timeout);
-    let _ = upstream.set_read_timeout(idle_timeout);
-    let _ = upstream.set_write_timeout(idle_timeout);
+    upstream.set_read_timeout(idle_timeout);
+    upstream.set_write_timeout(idle_timeout);
 
-    let (spliced_tx, spliced_rx) = bidirectional_splice(client, &mut upstream);
+    let (spliced_tx, spliced_rx) = match &mut upstream {
+        UpstreamStream::Plain(tcp) => bidirectional_splice(client, tcp),
+        UpstreamStream::Tls(tls) => bidirectional_splice_tls(client, tls),
+    };
     total_tx = total_tx.saturating_add(spliced_tx);
     total_rx = total_rx.saturating_add(spliced_rx);
     service.record_upstream_transfer(&pool_label, total_tx, total_rx);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ConnectError {
     Auth407,
-    UnsupportedHttpsUpstream,
+    TlsFailed(String),
     Other,
 }
 
 const MAX_CONNECT_FAILOVER_ATTEMPTS: usize = 5;
 
 fn perform_connect_handshake(
-    mut stream: TcpStream,
+    mut stream: UpstreamStream,
     host_port: &str,
     auth: Option<&crate::domain::ProxyAuth>,
-) -> Result<(TcpStream, Vec<u8>), ConnectError> {
+) -> Result<(UpstreamStream, Vec<u8>), ConnectError> {
     let auth_hdr = match auth {
         Some(a) => {
             let creds = format!("{}:{}", a.username, a.password);
@@ -136,7 +144,11 @@ fn perform_connect_handshake(
 
     let connect_req =
         format!("CONNECT {host_port} HTTP/1.1\r\nHost: {host_port}\r\n{auth_hdr}\r\n");
-    if stream.write_all(connect_req.as_bytes()).is_err() {
+    if stream
+        .write_all(connect_req.as_bytes())
+        .and_then(|()| stream.flush())
+        .is_err()
+    {
         return Err(ConnectError::Other);
     }
 
@@ -174,19 +186,24 @@ fn perform_connect_handshake(
 fn try_dial_connect_proxy(
     proxy: &UpstreamProxy,
     host_port: &str,
-) -> Result<(TcpStream, Vec<u8>), ConnectError> {
-    if proxy.protocol == ProxyProtocol::Https {
-        return Err(ConnectError::UnsupportedHttpsUpstream);
-    }
+) -> Result<(UpstreamStream, Vec<u8>), ConnectError> {
     let addr = format!("{}:{}", proxy.host, proxy.port);
     let stream = try_connect_socket(&addr).ok_or(ConnectError::Other)?;
-    if proxy.protocol == ProxyProtocol::Socks5 {
-        let (th, port_num) = split_host_port(host_port, 443);
-        perform_socks5_connect(stream, th, port_num, proxy.auth.as_ref())
-            .map(|s| (s, Vec::new()))
-            .ok_or(ConnectError::Other)
-    } else {
-        perform_connect_handshake(stream, host_port, proxy.auth.as_ref())
+    match proxy.protocol {
+        ProxyProtocol::Socks5 => {
+            let (th, port_num) = split_host_port(host_port, 443);
+            perform_socks5_connect(stream, th, port_num, proxy.auth.as_ref())
+                .map(|s| (UpstreamStream::Plain(s), Vec::new()))
+                .ok_or(ConnectError::Other)
+        }
+        ProxyProtocol::Https => {
+            let tls_stream = UpstreamStream::connect_tls(stream, &proxy.host)
+                .map_err(ConnectError::TlsFailed)?;
+            perform_connect_handshake(tls_stream, host_port, proxy.auth.as_ref())
+        }
+        ProxyProtocol::Http => {
+            perform_connect_handshake(UpstreamStream::Plain(stream), host_port, proxy.auth.as_ref())
+        }
     }
 }
 
@@ -196,10 +213,9 @@ fn record_connect_failure(service: &ProxyGuardService, proxy_id: &str, err: Conn
             proxy_id,
             Some("HTTP 407 Proxy Authentication Required (CONNECT)"),
         ),
-        ConnectError::UnsupportedHttpsUpstream => service.record_proxy_failure_with_reason(
-            proxy_id,
-            Some("HTTPS upstream proxy (https://) requires TLS; use /proxies/next direct-proxy mode or http:///socks5:// for local :3128 forwarder"),
-        ),
+        ConnectError::TlsFailed(msg) => {
+            service.record_proxy_failure_with_reason(proxy_id, Some(&msg));
+        }
         ConnectError::Other => service.record_proxy_failure_with_reason(
             proxy_id,
             Some("Upstream CONNECT tunnel dial/handshake failed"),
@@ -212,7 +228,7 @@ fn dial_named_pool_connect_tunnel(
     service: &ProxyGuardService,
     query: &ProxySelectionQuery,
     host_port: &str,
-) -> Option<(TcpStream, Vec<u8>)> {
+) -> Option<(UpstreamStream, Vec<u8>)> {
     let mut attempt_query = query.clone();
     let mut current = service.select_proxy(&attempt_query)?;
 
@@ -237,7 +253,7 @@ fn dial_connect_tunnel(
     query: &ProxySelectionQuery,
     fallback_url: Option<&str>,
     host_port: &str,
-) -> Option<(TcpStream, Vec<u8>)> {
+) -> Option<(UpstreamStream, Vec<u8>)> {
     // 1. Try pool proxy selection with multi-hop failover across all remaining healthy proxies
     let mut attempt_query = query.clone();
     if let Some(mut current) = service.select_proxy(&attempt_query) {
@@ -272,7 +288,8 @@ fn dial_connect_tunnel(
 
     // 3. Direct connection to target with SSRF protection (only when pool is empty)
     if !service.has_proxies() {
-        return try_connect_target_socket(host_port).map(|s| (s, Vec::new()));
+        return try_connect_target_socket(host_port)
+            .map(|s| (UpstreamStream::Plain(s), Vec::new()));
     }
     None
 }

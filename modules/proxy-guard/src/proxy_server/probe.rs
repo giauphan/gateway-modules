@@ -4,6 +4,7 @@
 //! Executes bounded, SSRF-safe connectivity & authentication probes through an upstream proxy
 //! (`http://`, `https://`, or `socks5://`) and reports HTTP status, latency, and exit IP.
 
+use super::upstream_stream::UpstreamStream;
 use super::utils::{
     base64_encode, extract_host_port, find_header_end, is_private_or_restricted,
     perform_socks5_connect, resolve_cached_addrs, split_host_port,
@@ -12,7 +13,6 @@ use crate::domain::{ProxyProtocol, UpstreamProxy};
 use serde::Serialize;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_PROBE_TARGET_URL: &str = "http://api.ipify.org?format=json";
@@ -156,7 +156,7 @@ fn extract_exit_ip_from_body(body: &str) -> Option<String> {
     None
 }
 
-fn read_bounded_bytes(stream: &mut TcpStream) -> Vec<u8> {
+fn read_bounded_bytes<R: Read>(stream: &mut R) -> Vec<u8> {
     let mut out = Vec::with_capacity(1024);
     let mut buf = [0u8; 2048];
     loop {
@@ -229,20 +229,33 @@ struct ProbeTarget<'a> {
     path_and_query: &'a str,
 }
 
-fn probe_via_http_proxy(
+fn probe_via_http_or_https_proxy(
     proxy: &UpstreamProxy,
     target: &ProbeTarget<'_>,
     timeout: Duration,
     started: Instant,
+    use_tls: bool,
 ) -> ProxyProbeResult {
     let mut res = make_result_base(proxy, target.url, started);
-    let mut stream = match connect_proxy_with_timeout(proxy, timeout) {
+    let tcp = match connect_proxy_with_timeout(proxy, timeout) {
         Ok(s) => s,
         Err(e) => {
             res.latency_ms = started.elapsed().as_millis() as u64;
             res.error = Some(e);
             return res;
         }
+    };
+    let mut stream = if use_tls {
+        match UpstreamStream::connect_tls(tcp, &proxy.host) {
+            Ok(tls) => tls,
+            Err(e) => {
+                res.latency_ms = started.elapsed().as_millis() as u64;
+                res.error = Some(e);
+                return res;
+            }
+        }
+    } else {
+        UpstreamStream::Plain(tcp)
     };
 
     let auth_hdr = build_proxy_auth_header(proxy);
@@ -405,65 +418,6 @@ fn probe_via_socks5_proxy(
     res
 }
 
-fn probe_via_https_proxy(
-    proxy: &UpstreamProxy,
-    target_url: &str,
-    timeout_secs: u64,
-    started: Instant,
-) -> ProxyProbeResult {
-    let mut res = make_result_base(proxy, target_url, started);
-    let output = Command::new("curl")
-        .arg("-sS")
-        .arg("--max-time")
-        .arg(timeout_secs.to_string())
-        .arg("-x")
-        .arg(&proxy.url)
-        .arg("-w")
-        .arg("\n__PG_HTTP_CODE__:%{http_code}")
-        .arg(target_url)
-        .output();
-
-    res.latency_ms = started.elapsed().as_millis() as u64;
-    match output {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let (body_part, code_opt) =
-                if let Some((b, c)) = stdout.rsplit_once("__PG_HTTP_CODE__:") {
-                    (b.trim(), c.trim().parse::<u16>().ok().filter(|&n| n > 0))
-                } else {
-                    (stdout.trim(), None)
-                };
-            res.http_status = code_opt;
-            if stderr.contains("407") || code_opt == Some(407) {
-                res.auth_error = true;
-                res.http_status = Some(407);
-                res.error = Some(format_407_error(proxy));
-                return res;
-            }
-            if !body_part.is_empty() {
-                res.exit_ip = extract_exit_ip_from_body(body_part);
-                res.body_preview = Some(body_part.chars().take(240).collect());
-            }
-            if out.status.success() && code_opt.is_some_and(|c| (200..400).contains(&c)) {
-                res.ok = true;
-            } else {
-                res.error = Some(if !stderr.is_empty() {
-                    stderr
-                } else if let Some(code) = code_opt {
-                    format!("HTTPS proxy returned HTTP {code}")
-                } else {
-                    "HTTPS proxy probe failed".to_string()
-                });
-            }
-        }
-        Err(e) => {
-            res.error = Some(format!("HTTPS proxy probe requires 'curl' on host: {e}"));
-        }
-    }
-    res
-}
-
 /// Probes an upstream proxy against `target_url` with SSRF validation and bounded timeout.
 pub fn probe_upstream_proxy(
     proxy: &UpstreamProxy,
@@ -485,9 +439,9 @@ pub fn probe_upstream_proxy(
     };
 
     let result = match proxy.protocol {
-        ProxyProtocol::Http => probe_via_http_proxy(proxy, &target, timeout, started),
+        ProxyProtocol::Http => probe_via_http_or_https_proxy(proxy, &target, timeout, started, false),
+        ProxyProtocol::Https => probe_via_http_or_https_proxy(proxy, &target, timeout, started, true),
         ProxyProtocol::Socks5 => probe_via_socks5_proxy(proxy, &target, timeout, started),
-        ProxyProtocol::Https => probe_via_https_proxy(proxy, target.url, clamped_secs, started),
     };
 
     Ok(result)

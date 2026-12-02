@@ -100,7 +100,9 @@ impl UpstreamProxy {
         }
 
         let (stripped_url, inline_tag_country, inline_tag) = split_inline_country_and_tag(trimmed);
-        let (protocol, host, port, auth, vendor_country) = parse_proxy_components(stripped_url)?;
+        let (protocol, host, port, parsed_auth, vendor_country) =
+            parse_proxy_components(stripped_url)?;
+        let auth = parsed_auth.or_else(|| super::proxy_parser::extract_cli_proxy_auth(raw_url));
 
         let id = match &auth {
             Some(a) => format!("{}:{}:{}", host, port, a.username),
@@ -336,6 +338,36 @@ impl UpstreamProxy {
             }
         }
         self.tags.iter().any(|t| t.eq_ignore_ascii_case(target))
+    }
+
+    /// Attaches or overrides upstream proxy authentication credentials (e.g. from separate
+    /// `username`/`password` or `auth` JSON fields) and rebuilds `id`, `name`, and `url`.
+    pub fn with_auth(mut self, auth: Option<ProxyAuth>) -> Self {
+        let Some(a) = auth else {
+            return self;
+        };
+        if a.username.is_empty() {
+            return self;
+        }
+        let old_id = self.id.clone();
+        let new_id = format!("{}:{}:{}", self.host, self.port, a.username);
+        self.id = new_id.clone();
+        if self.name == old_id {
+            self.name = new_id;
+        }
+        self.url = format!(
+            "{}://{}:{}@{}:{}",
+            self.protocol.scheme(),
+            url_encode_userinfo(&a.username),
+            url_encode_userinfo(&a.password),
+            self.host,
+            self.port
+        );
+        if self.country.is_none() {
+            self.country = extract_country_from_username(&a.username);
+        }
+        self.auth = Some(a);
+        self
     }
 
     /// Returns a copy of this proxy with an explicit pool name and optional sticky session config.
