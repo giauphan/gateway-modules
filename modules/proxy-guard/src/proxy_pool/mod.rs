@@ -277,6 +277,7 @@ impl Drop for ProxyPool {
 
 impl ProxyPoolManagementPort for ProxyPool {
     fn add_proxy(&self, proxy: UpstreamProxy) -> Result<String, String> {
+        proxy.validate_for_persistence()?;
         let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
         let proxy_id = proxy.id.clone();
 
@@ -300,6 +301,9 @@ impl ProxyPoolManagementPort for ProxyPool {
     fn add_proxies_batch(&self, proxies: Vec<UpstreamProxy>) -> Result<Vec<String>, String> {
         if proxies.is_empty() {
             return Ok(Vec::new());
+        }
+        for proxy in &proxies {
+            proxy.validate_for_persistence()?;
         }
         let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
         let mut list = self.storage.load_proxies();
@@ -325,6 +329,9 @@ impl ProxyPoolManagementPort for ProxyPool {
     }
 
     fn replace_proxies(&self, proxies: Vec<UpstreamProxy>) -> Result<(), String> {
+        for proxy in &proxies {
+            proxy.validate_for_persistence()?;
+        }
         let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
         let mut unique_proxies: Vec<UpstreamProxy> = Vec::with_capacity(proxies.len());
         let mut seen = std::collections::HashSet::with_capacity(proxies.len());

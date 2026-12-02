@@ -876,3 +876,111 @@ fn test_v1_25_0_live_proxy_test_endpoint_ssrf_407_and_mcp() {
     let _ = ok_thread.join();
     let _ = auth_thread.join();
 }
+
+#[test]
+fn test_v1_28_2_live_proxy_server_records_client_ip_and_native_tls_error_handling() {
+    let workspace = TestWorkspace::new("pg_v1_28_2_client_ip_and_tls");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (handle, port) = server.start_background().expect("start proxy server");
+
+    // 1. Plain HTTP blocked request through local proxy server -> records client_ip = 127.0.0.1
+    let mut c1 = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect http");
+    c1.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    c1.write_all(
+        b"GET http://www.google-analytics.com/analytics.js HTTP/1.1\r\nHost: www.google-analytics.com\r\nConnection: close\r\n\r\n",
+    )
+    .expect("write http");
+    let mut resp1 = String::new();
+    let _ = c1.read_to_string(&mut resp1);
+    assert!(resp1.contains("200 OK"));
+
+    // 2. HTTPS CONNECT blocked request through local proxy server -> records client_ip = 127.0.0.1
+    let mut c2 = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect https");
+    c2.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    c2.write_all(b"CONNECT doubleclick.net:443 HTTP/1.1\r\nHost: doubleclick.net:443\r\n\r\n")
+        .expect("write connect");
+    let mut resp2 = String::new();
+    let _ = c2.read_to_string(&mut resp2);
+    assert!(resp2.contains("403 Forbidden"));
+
+    let logs = service.get_request_logs(10);
+    assert!(
+        logs.iter()
+            .any(|l| l.method == "GET" && l.client_ip.as_deref() == Some("127.0.0.1")),
+        "HTTP request through local proxy must record client_ip=127.0.0.1, got: {logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|l| l.method == "CONNECT" && l.client_ip.as_deref() == Some("127.0.0.1")),
+        "CONNECT request through local proxy must record client_ip=127.0.0.1, got: {logs:?}"
+    );
+
+    // 3. Native rustls HTTPS upstream probe against a non-TLS socket returns clean TLS error & saves last_error
+    let plain_listener = TcpListener::bind("127.0.0.1:0").expect("bind non-tls mock");
+    let plain_port = plain_listener.local_addr().expect("addr").port();
+    let plain_thread = thread::spawn(move || {
+        if let Ok((mut s, _)) = plain_listener.accept() {
+            let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+        }
+    });
+
+    let https_proxy_id = service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("https://user:pass@127.0.0.1:{plain_port}"),
+                Some("non-tls-test"),
+                Some("US"),
+                None,
+            )
+            .expect("parse https proxy"),
+        )
+        .expect("add https proxy");
+
+    let test_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/test",
+            "body": {
+                "id": https_proxy_id,
+                "target_url": "http://93.184.216.34/ip",
+                "timeout_secs": 3
+            }
+        }),
+        &service,
+    );
+    assert_eq!(test_resp["status"], 200);
+    let test_json: serde_json::Value =
+        serde_json::from_str(test_resp["body"].as_str().unwrap_or("{}")).expect("json");
+    assert_eq!(test_json["result"]["ok"], false);
+    let tls_err = test_json["result"]["error"].as_str().unwrap_or("");
+    assert!(
+        tls_err.contains("TLS handshake failed"),
+        "Native rustls probe should report clean TLS handshake error, got: {tls_err}"
+    );
+    let stored = service
+        .list_proxies()
+        .into_iter()
+        .find(|p| p.id == https_proxy_id)
+        .expect("stored proxy");
+    assert!(stored
+        .last_error
+        .as_deref()
+        .unwrap_or("")
+        .contains("TLS handshake failed"));
+
+    let _ = plain_thread.join();
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

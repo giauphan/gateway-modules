@@ -69,7 +69,10 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
                 _ => Err(format!("Item at index {idx} has invalid format")),
             };
 
-            match proxy_res {
+            match proxy_res.and_then(|p| {
+                p.validate_for_persistence()?;
+                Ok(p)
+            }) {
                 Ok(proxy) => parsed_proxies.push((idx, proxy)),
                 Err(e) => errors.push(format!("Index {idx}: {e}")),
             }
@@ -124,6 +127,10 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
     let explicit_auth = UpstreamProxy::extract_auth_from_json(body);
     match UpstreamProxy::parse(url, name, country, tags)
         .map(|p| p.with_auth(explicit_auth).with_pool_and_sticky(pool_name, sticky))
+        .and_then(|p| {
+            p.validate_for_persistence()?;
+            Ok(p)
+        })
     {
         Ok(proxy) => match service.add_proxy(proxy) {
             Ok(id) => make_json_resp(
@@ -344,11 +351,23 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let client_ip = body
+        .get("client_ip")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let failure_reason = explicit_error.clone().or_else(|| {
         if is_auth_error {
             Some("HTTP 407 Proxy Authentication Required".to_string())
+        } else if let Some(code) = status_code {
+            Some(format!("Client reported failure (HTTP {code})"))
+        } else if let Some(ref ip) = client_ip {
+            Some(format!(
+                "Client {ip} reported failure (no error detail provided)"
+            ))
         } else {
-            status_code.map(|code| format!("Client reported failure (HTTP {code})"))
+            Some("Client reported failure (no error detail provided)".to_string())
         }
     });
 
@@ -414,12 +433,6 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             .unwrap_or(0),
     };
     service.record_proxy_report_metrics(&report_metrics);
-    let client_ip = body
-        .get("client_ip")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
     service.log_request(RequestLogEntry {
         id: format!("report_{id}"),
         timestamp: current_utc_time_str(),

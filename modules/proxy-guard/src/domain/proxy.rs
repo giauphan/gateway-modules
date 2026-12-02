@@ -187,6 +187,92 @@ impl UpstreamProxy {
         Ok(proxy)
     }
 
+    /// Returns true if the host belongs to a known commercial/VPN proxy provider that
+    /// strictly requires username + password authentication (so saving `auth: None` would
+    /// always produce HTTP 407), unless the proxy is explicitly tagged for IP-whitelist auth
+    /// (`ip_auth` / `ip-auth` / `no_auth`).
+    pub fn host_requires_auth(&self) -> bool {
+        if self.tags.iter().any(|t| {
+            t.eq_ignore_ascii_case("ip_auth")
+                || t.eq_ignore_ascii_case("ip-auth")
+                || t.eq_ignore_ascii_case("no_auth")
+        }) {
+            return false;
+        }
+        const AUTH_REQUIRED_SUFFIXES: &[&str] = &[
+            "surfshark.com",
+            "oxylabs.io",
+            "brightdata.com",
+            "luminati.io",
+            "smartproxy.com",
+            "decodo.com",
+            "iproyal.com",
+            "soax.com",
+            "netnut.io",
+            "nordvpn.com",
+            "protonvpn.net",
+        ];
+        let h = self.host.trim().to_ascii_lowercase();
+        AUTH_REQUIRED_SUFFIXES
+            .iter()
+            .any(|suffix| h == *suffix || h.ends_with(&format!(".{suffix}")))
+    }
+
+    /// Validates all domain invariants before persisting this proxy into storage/database.
+    /// Fails closed on missing required fields, control characters, incomplete credentials,
+    /// invalid country codes, or missing auth on known auth-required commercial/VPN hosts.
+    pub fn validate_for_persistence(&self) -> Result<(), String> {
+        let has_ctrl = |s: &str| s.bytes().any(|b| b.is_ascii_control());
+        if self.id.trim().is_empty() || has_ctrl(&self.id) {
+            return Err("Proxy 'id' cannot be empty or contain control characters".to_string());
+        }
+        if self.host.trim().is_empty() || has_ctrl(&self.host) {
+            return Err("Proxy 'host' cannot be empty or contain control characters".to_string());
+        }
+        if self.port == 0 {
+            return Err(format!(
+                "Proxy '{}' has invalid port 0 (must be 1..=65535)",
+                self.host
+            ));
+        }
+        if self.url.trim().is_empty() || has_ctrl(&self.url) {
+            return Err("Proxy 'url' cannot be empty or contain control characters".to_string());
+        }
+        if let Some(ref cc) = self.country {
+            let trimmed = cc.trim();
+            if trimmed.len() != 2 || !trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+                return Err(format!(
+                    "Proxy '{}' has invalid country code '{trimmed}' (expected 2-letter ISO code, e.g. US, VN)",
+                    self.host
+                ));
+            }
+        }
+        match &self.auth {
+            Some(a) => {
+                if a.username.trim().is_empty() || has_ctrl(&a.username) {
+                    return Err(format!(
+                        "Proxy '{}' has empty or invalid username",
+                        self.host
+                    ));
+                }
+                if a.password.is_empty() || has_ctrl(&a.password) {
+                    return Err(format!(
+                        "Proxy '{}' is missing password (incomplete credentials would cause HTTP 407)",
+                        self.host
+                    ));
+                }
+            }
+            None if self.host_requires_auth() => {
+                return Err(format!(
+                    "Proxy host '{}' requires authentication (username & password); refusing to save without auth to prevent HTTP 407",
+                    self.host
+                ));
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
     /// Returns true if this proxy belongs to a geo-targeted provider whose username
     /// accepts `-cc-<country>` / `-country-<COUNTRY>` suffixes (e.g. Oxylabs residential/DC).
     /// Returns false for fixed-credential VPN or static proxies (e.g. Surfshark) so their

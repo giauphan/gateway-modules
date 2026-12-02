@@ -384,6 +384,14 @@ pub(super) fn save_proxies_conn(
     conn: &mut Connection,
     proxies: &[UpstreamProxy],
 ) -> Result<(), String> {
+    for proxy in proxies {
+        if proxy.id.trim().is_empty() || proxy.host.trim().is_empty() || proxy.port == 0 {
+            return Err(format!(
+                "Refusing to persist malformed proxy record (id='{}', host='{}', port={})",
+                proxy.id, proxy.host, proxy.port
+            ));
+        }
+    }
     let now = now_epoch_secs();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     tx.execute(&format!("DELETE FROM \"{TBL_PROXIES}\""), [])
