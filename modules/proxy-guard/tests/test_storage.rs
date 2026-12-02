@@ -470,3 +470,256 @@ fn test_gateway_sqlite_storage_epochs_and_incremental_proxy_health() {
     assert_eq!(reloaded[0].failure_count, 2);
     assert_eq!(reloaded[1].success_count, 0);
 }
+
+#[test]
+fn test_v1_28_2_multi_instance_sqlite_health_and_mutations_never_overwrite_sibling_proxies() {
+    use proxy_guard::domain::{ProxyRotationStrategy, UpstreamProxy};
+    use proxy_guard::ports::{ProxyPoolManagementPort, ProxyPoolStoragePort};
+    use proxy_guard::proxy_pool::ProxyPool;
+    use proxy_guard::storage::GatewaySqliteStorage;
+    use std::sync::Arc;
+
+    let temp = TempStorageDir::new("sqlite_multi_instance_no_overwrite");
+    let db_path = temp.path.join("gateway.db");
+
+    let sqlite_a = Arc::new(GatewaySqliteStorage::open(&db_path, &temp.path).expect("open A"));
+    let sqlite_b = Arc::new(GatewaySqliteStorage::open(&db_path, &temp.path).expect("open B"));
+
+    let old_no_auth = UpstreamProxy::parse(
+        "https://vn-hcm.prod.surfshark.com:443",
+        None,
+        Some("VN"),
+        None,
+    )
+    .expect("parse old");
+    let keep_proxy = UpstreamProxy::parse(
+        "https://user1:pass1@us-buf-v050.prod.surfshark.com:443",
+        None,
+        Some("US"),
+        None,
+    )
+    .expect("parse keep");
+    sqlite_a
+        .save_proxies(&[old_no_auth.clone(), keep_proxy.clone()])
+        .expect("seed db");
+
+    // Both sibling pools load the initial 2 proxies
+    let pool_a = ProxyPool::new(
+        Arc::clone(&sqlite_a) as Arc<dyn ProxyPoolStoragePort>,
+        ProxyRotationStrategy::RoundRobin,
+    );
+    let pool_b = ProxyPool::new(
+        Arc::clone(&sqlite_b) as Arc<dyn ProxyPoolStoragePort>,
+        ProxyRotationStrategy::RoundRobin,
+    );
+
+    // Process B removes old `auth: None` proxy and adds a new authenticated Surfshark proxy
+    pool_b
+        .remove_proxy(&old_no_auth.id)
+        .expect("remove old in B");
+    let new_with_auth = UpstreamProxy::parse(
+        "https://vn-hcm.prod.surfshark.com:443:7rbbQ57XMxMecT4mRQD6C7Es:secret_pass:VN",
+        None,
+        None,
+        None,
+    )
+    .expect("parse new");
+    pool_b
+        .add_proxy(new_with_auth.clone())
+        .expect("add new in B");
+
+    // Process A (still holding stale in-memory state!) records a failure on `keep_proxy`
+    pool_a.record_proxy_failure_with_reason(&keep_proxy.id, Some("Simulated timeout"));
+
+    // Verify stale health update from A did NOT delete `new_with_auth` or resurrect `old_no_auth`
+    let after_health = sqlite_b.load_proxies();
+    assert_eq!(after_health.len(), 2);
+    assert!(
+        after_health.iter().all(|p| p.id != old_no_auth.id),
+        "Deleted auth:None proxy must never be resurrected by stale health report"
+    );
+    let saved_new = after_health
+        .iter()
+        .find(|p| p.id == new_with_auth.id)
+        .expect("new authenticated proxy must remain in DB");
+    assert_eq!(
+        saved_new.auth.as_ref().map(|a| a.username.as_str()),
+        Some("7rbbQ57XMxMecT4mRQD6C7Es")
+    );
+    let saved_keep = after_health
+        .iter()
+        .find(|p| p.id == keep_proxy.id)
+        .expect("keep_proxy in DB");
+    assert_eq!(saved_keep.failure_count, 1);
+    assert_eq!(saved_keep.last_error.as_deref(), Some("Simulated timeout"));
+
+    // Process A now adds a 3rd proxy -> must reload live DB first and preserve `new_with_auth`
+    let third = UpstreamProxy::parse(
+        "https://user3:pass3@ca-tor.prod.surfshark.com:443",
+        None,
+        Some("CA"),
+        None,
+    )
+    .expect("parse third");
+    pool_a.add_proxy(third.clone()).expect("add third in A");
+
+    let final_list = sqlite_b.load_proxies();
+    assert_eq!(final_list.len(), 3);
+    assert!(final_list.iter().any(|p| p.id == new_with_auth.id));
+    assert!(final_list.iter().any(|p| p.id == third.id));
+    assert!(final_list.iter().all(|p| p.id != old_no_auth.id));
+}
+
+#[test]
+fn test_v1_26_0_sqlite_auto_migrates_legacy_request_logs_table_adding_client_ip() {
+    use proxy_guard::domain::RequestLogEntry;
+    use proxy_guard::ports::MetricsStoragePort;
+    use proxy_guard::storage::GatewaySqliteStorage;
+
+    let temp = TempStorageDir::new("sqlite_legacy_client_ip_migration");
+    let db_path = temp.path.join("gateway.db");
+
+    // Seed a pre-v1.26.0 gateway.db WITHOUT the `client_ip` column on mod_proxy_guard__request_logs
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "CREATE TABLE module_tables (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                module_id TEXT NOT NULL,
+                table_name TEXT NOT NULL,
+                physical_table TEXT NOT NULL UNIQUE,
+                columns_json TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(module_id, table_name)
+            );
+            CREATE TABLE mod_proxy_guard__metrics (
+                id TEXT PRIMARY KEY NOT NULL, total_requests INTEGER NOT NULL,
+                blocked_requests INTEGER NOT NULL, saved_bytes INTEGER NOT NULL,
+                upstream_bytes INTEGER NOT NULL, metrics_json TEXT NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE mod_proxy_guard__request_logs (
+                id TEXT PRIMARY KEY NOT NULL, timestamp TEXT NOT NULL, method TEXT NOT NULL,
+                url TEXT NOT NULL, host TEXT NOT NULL, action TEXT NOT NULL,
+                category TEXT NOT NULL, reason TEXT NOT NULL, bytes_saved INTEGER NOT NULL,
+                upstream_proxy TEXT
+            );
+            CREATE TABLE mod_proxy_guard__proxies (
+                id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, host TEXT NOT NULL,
+                port INTEGER NOT NULL, country TEXT, weight INTEGER NOT NULL, enabled INTEGER NOT NULL,
+                failure_count INTEGER NOT NULL, success_count INTEGER NOT NULL,
+                proxy_json TEXT NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE mod_proxy_guard__rules (
+                id TEXT PRIMARY KEY NOT NULL, pattern TEXT NOT NULL, action TEXT NOT NULL,
+                category TEXT NOT NULL, enabled INTEGER NOT NULL, rule_json TEXT NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE mod_proxy_guard__settings (
+                key TEXT PRIMARY KEY NOT NULL, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL
+            );
+            INSERT INTO mod_proxy_guard__request_logs
+                (id, timestamp, method, url, host, action, category, reason, bytes_saved, upstream_proxy)
+            VALUES
+                ('req_old:0', '10:00:00 UTC', 'GET', 'http://example.com/', 'example.com', 'Forwarded', 'Other', 'legacy', 0, NULL);",
+        )
+        .expect("seed legacy tables");
+    }
+
+    // Opening GatewaySqliteStorage must auto-add `client_ip` via ALTER TABLE without losing old rows
+    let sqlite = GatewaySqliteStorage::open(&db_path, &temp.path).expect("open & migrate");
+    let before = sqlite.load_request_logs();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].client_ip, None);
+
+    // Saving a new log with `client_ip` must succeed and round-trip cleanly
+    let mut updated = before;
+    updated.push(RequestLogEntry {
+        id: "req_new".to_string(),
+        timestamp: "10:01:00 UTC".to_string(),
+        method: "CONNECT".to_string(),
+        url: "https://example.com:443/".to_string(),
+        host: "example.com:443".to_string(),
+        action: "Forwarded (Upstream)".to_string(),
+        category: "Other".to_string(),
+        reason: "migrated".to_string(),
+        bytes_saved: 0,
+        client_ip: Some("198.51.100.99".to_string()),
+        upstream_proxy: None,
+    });
+    sqlite.save_request_logs(&updated).expect("save migrated");
+    let after = sqlite.load_request_logs();
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[1].client_ip.as_deref(), Some("198.51.100.99"));
+}
+
+#[test]
+fn test_v1_29_0_persistence_validation_rejects_missing_auth_and_invalid_fields() {
+    use proxy_guard::domain::{ProxyAuth, ProxyRotationStrategy, UpstreamProxy};
+    use proxy_guard::ports::{ProxyPoolManagementPort, ProxyPoolStoragePort};
+    use proxy_guard::proxy_pool::ProxyPool;
+    use proxy_guard::storage::GatewaySqliteStorage;
+    use std::sync::Arc;
+
+    let temp = TempStorageDir::new("sqlite_persistence_validation");
+    let db_path = temp.path.join("gateway.db");
+    let sqlite = Arc::new(GatewaySqliteStorage::open(&db_path, &temp.path).expect("open sqlite"));
+    let pool = ProxyPool::new(
+        Arc::clone(&sqlite) as Arc<dyn ProxyPoolStoragePort>,
+        ProxyRotationStrategy::RoundRobin,
+    );
+
+    // 1. Auth-required Surfshark host without credentials MUST be rejected before saving to DB
+    let surfshark_no_auth = UpstreamProxy::parse(
+        "https://vn-hcm.prod.surfshark.com:443",
+        None,
+        Some("VN"),
+        None,
+    )
+    .expect("parse");
+    let err = pool
+        .add_proxy(surfshark_no_auth)
+        .expect_err("must reject surfshark without auth");
+    assert!(err.contains("requires authentication"));
+    assert!(sqlite.load_proxies().is_empty());
+
+    // 2. Incomplete credentials (empty password) MUST be rejected
+    let mut empty_pass = UpstreamProxy::parse(
+        "https://user:pass@us-slc.prod.surfshark.com:443",
+        None,
+        Some("US"),
+        None,
+    )
+    .expect("parse");
+    empty_pass.auth = Some(ProxyAuth {
+        username: "user".to_string(),
+        password: String::new(),
+    });
+    let err2 = pool
+        .add_proxy(empty_pass)
+        .expect_err("must reject empty password");
+    assert!(err2.contains("missing password"));
+
+    // 3. Invalid country code MUST be rejected
+    let mut bad_cc = UpstreamProxy::parse("http://1.2.3.4:8080", None, None, None).expect("parse");
+    bad_cc.country = Some("USA123".to_string());
+    let err3 = pool
+        .add_proxy(bad_cc)
+        .expect_err("must reject invalid country");
+    assert!(err3.contains("invalid country code"));
+
+    // 4. IP-authorized proxy (Webshare p.webshare.io or explicit `ip_auth` tag) saves without auth
+    let webshare_ip_auth =
+        UpstreamProxy::parse("http://p.webshare.io:80", None, Some("US"), None).expect("parse");
+    pool.add_proxy(webshare_ip_auth)
+        .expect("IP-authorized webshare proxy must be allowed without auth");
+
+    // 5. Valid authenticated Surfshark proxy saves cleanly
+    let valid = UpstreamProxy::parse(
+        "https://vn-hcm.prod.surfshark.com:443:7rbbQ57XMxMecT4mRQD6C7Es:secret_pass:VN",
+        None,
+        None,
+        None,
+    )
+    .expect("parse valid");
+    pool.add_proxy(valid).expect("valid proxy saves cleanly");
+    assert_eq!(sqlite.load_proxies().len(), 2);
+}
