@@ -226,30 +226,33 @@ fn dial_named_pool_upstream(
     target_host_port: &str,
 ) -> Option<(TcpStream, UpstreamProxy)> {
     let proxy = service.select_proxy(query)?;
-    if let Some(stream) = try_dial_proxy(&proxy, target_host_port) {
-        return Some((stream, proxy));
+    match try_dial_proxy(&proxy, target_host_port) {
+        Ok(stream) => return Some((stream, proxy)),
+        Err(reason) => service.record_proxy_failure_with_reason(&proxy.id, Some(reason)),
     }
-    service.record_proxy_failure_with_reason(&proxy.id, Some("Upstream proxy TCP/SOCKS5 dial failed"));
     if let Some(fallback_proxy) = service.select_fallback(&proxy.id, query) {
-        if let Some(stream) = try_dial_proxy(&fallback_proxy, target_host_port) {
-            return Some((stream, fallback_proxy));
+        match try_dial_proxy(&fallback_proxy, target_host_port) {
+            Ok(stream) => return Some((stream, fallback_proxy)),
+            Err(reason) => {
+                service.record_proxy_failure_with_reason(&fallback_proxy.id, Some(reason));
+            }
         }
-        service.record_proxy_failure_with_reason(
-            &fallback_proxy.id,
-            Some("Upstream fallback proxy TCP/SOCKS5 dial failed"),
-        );
     }
     None
 }
 
-fn try_dial_proxy(proxy: &UpstreamProxy, target_host_port: &str) -> Option<TcpStream> {
+fn try_dial_proxy(proxy: &UpstreamProxy, target_host_port: &str) -> Result<TcpStream, &'static str> {
+    if proxy.protocol == ProxyProtocol::Https {
+        return Err("HTTPS upstream proxy (https://) requires TLS; use /proxies/next direct-proxy mode or http:///socks5:// for local :3128 forwarder");
+    }
     let addr = format!("{}:{}", proxy.host, proxy.port);
-    let stream = try_connect_socket(&addr)?;
+    let stream = try_connect_socket(&addr).ok_or("Upstream proxy TCP dial failed")?;
     if proxy.protocol == ProxyProtocol::Socks5 {
         let (th, port_num) = split_host_port(target_host_port, 80);
         perform_socks5_connect(stream, th, port_num, proxy.auth.as_ref())
+            .ok_or("Upstream SOCKS5 handshake failed")
     } else {
-        Some(stream)
+        Ok(stream)
     }
 }
 
@@ -261,25 +264,23 @@ fn dial_upstream(
     target_host_port: &str,
 ) -> Option<(TcpStream, Option<UpstreamProxy>)> {
     if let Some(proxy) = service.select_proxy(query) {
-        if let Some(stream) = try_dial_proxy(&proxy, target_host_port) {
-            return Some((stream, Some(proxy)));
+        match try_dial_proxy(&proxy, target_host_port) {
+            Ok(stream) => return Some((stream, Some(proxy))),
+            Err(reason) => service.record_proxy_failure_with_reason(&proxy.id, Some(reason)),
         }
-
-        service.record_proxy_failure_with_reason(&proxy.id, Some("Upstream proxy TCP/SOCKS5 dial failed"));
         if let Some(fallback_proxy) = service.select_fallback(&proxy.id, query) {
-            if let Some(stream) = try_dial_proxy(&fallback_proxy, target_host_port) {
-                return Some((stream, Some(fallback_proxy)));
+            match try_dial_proxy(&fallback_proxy, target_host_port) {
+                Ok(stream) => return Some((stream, Some(fallback_proxy))),
+                Err(reason) => {
+                    service.record_proxy_failure_with_reason(&fallback_proxy.id, Some(reason));
+                }
             }
-            service.record_proxy_failure_with_reason(
-                &fallback_proxy.id,
-                Some("Upstream fallback proxy TCP/SOCKS5 dial failed"),
-            );
         }
     }
 
     if let Some(up) = fallback_url {
         if let Ok(parsed) = UpstreamProxy::parse(up, None, None, None) {
-            if let Some(stream) = try_dial_proxy(&parsed, target_host_port) {
+            if let Ok(stream) = try_dial_proxy(&parsed, target_host_port) {
                 return Some((stream, Some(parsed)));
             }
         }

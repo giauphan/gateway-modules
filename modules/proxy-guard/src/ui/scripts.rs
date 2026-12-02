@@ -174,6 +174,34 @@ async function testProxy(id, btn) {
         banner.style.color = r.ok ? '#3fb950' : '#f85149';
         banner.textContent = summary;
       }
+      const tr = btn ? btn.closest('tr') : null;
+      if (tr) {
+        const okEl = tr.querySelector('.success-count');
+        const failEl = tr.querySelector('.fail-count');
+        const statusTd = tr.cells && tr.cells[8];
+        if (r.ok) {
+          if (okEl) okEl.textContent = String((parseInt(okEl.textContent || '0', 10) || 0) + 1);
+          if (failEl) failEl.textContent = '0';
+          if (statusTd) statusTd.innerHTML = "<span class='badge ok'>Healthy</span>";
+        } else {
+          const prevFails = parseInt((failEl && failEl.textContent) || '0', 10) || 0;
+          const nextFails = prevFails + (r.auth_error ? 3 : 1);
+          if (failEl) failEl.textContent = String(nextFails);
+          if (statusTd) {
+            statusTd.textContent = '';
+            const badge = document.createElement('span');
+            badge.className = 'badge ' + (r.auth_error ? 'quarantine' : (nextFails >= 3 ? 'err' : 'warn'));
+            badge.textContent = r.auth_error ? '407 Quarantined' : (nextFails >= 3 ? 'Failing' : 'Recovering');
+            statusTd.appendChild(badge);
+            if (r.error) {
+              const errDiv = document.createElement('div');
+              errDiv.style.cssText = 'margin-top:4px;max-width:260px;font-size:11px;color:#f85149;white-space:normal;word-break:break-word;line-height:1.3;';
+              errDiv.textContent = r.error;
+              statusTd.appendChild(errDiv);
+            }
+          }
+        }
+      }
       showToast(summary, !r.ok);
     } else {
       const errMsg = data.error || JSON.stringify(data);
