@@ -86,6 +86,39 @@ pub(crate) fn strip_cli_proxy_prefix(raw: &str) -> &str {
     s
 }
 
+/// Extracts optional `-U user:pass` / `--proxy-user user:pass` credentials from a pasted `curl` snippet.
+pub(crate) fn extract_cli_proxy_auth(raw: &str) -> Option<ProxyAuth> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        let cred_raw = if let Some(rest) = tok
+            .strip_prefix("--proxy-user=")
+            .or_else(|| tok.strip_prefix("-U="))
+        {
+            Some(rest)
+        } else if (tok == "-U" || tok == "--proxy-user") && i + 1 < tokens.len() {
+            i += 1;
+            Some(tokens[i])
+        } else {
+            None
+        };
+        if let Some(raw_cred) = cred_raw {
+            let unquoted = raw_cred.trim_matches(['"', '\'']);
+            if let Some((u, p)) = unquoted.split_once(':') {
+                if !u.is_empty() {
+                    return Some(ProxyAuth {
+                        username: url_decode(u),
+                        password: url_decode(p),
+                    });
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 pub(crate) fn split_inline_country_and_tag(s: &str) -> (&str, Option<String>, Option<String>) {
     if let Some((base, frag)) = s.rsplit_once('#') {
         let after_userinfo = base.rfind('@').map(|idx| &base[idx + 1..]).unwrap_or(base);
@@ -129,7 +162,7 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
         let protocol = ProxyProtocol::parse(parts[0]);
         let rest = parts[1];
 
-        let (auth, host_port) = if let Some(idx) = rest.find('@') {
+        let (auth, host_port) = if let Some(idx) = rest.rfind('@') {
             let auth_part = &rest[..idx];
             let hp = &rest[idx + 1..];
             let creds: Vec<&str> = auth_part.splitn(2, ':').collect();

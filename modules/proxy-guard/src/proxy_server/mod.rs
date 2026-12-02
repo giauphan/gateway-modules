@@ -8,6 +8,7 @@ pub mod http;
 mod http_stream;
 pub mod probe;
 pub mod tunnel;
+pub mod upstream_stream;
 pub mod utils;
 
 use http::handle_http_request;

@@ -2,7 +2,7 @@
   "id": "proxy-guard",
   "name": "Proxy Guard",
   "short_name": "Proxy Guard",
-  "version": "1.27.1",
+  "version": "1.28.0",
   "namespace": "/custom/proxy-guard",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -276,7 +276,9 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "url": { "type": "string", "description": "Proxy URL (e.g. http://user:pass@host:port or socks5://host:port)" },
+          "url": { "type": "string", "description": "Proxy URL (e.g. http://user:pass@host:port, https://user:pass@host:443, or socks5://host:port)" },
+          "username": { "type": "string", "description": "Optional proxy username (if not embedded in url)" },
+          "password": { "type": "string", "description": "Optional proxy password (if not embedded in url)" },
           "name": { "type": "string", "description": "Friendly name" },
           "country": { "type": "string", "description": "ISO country code (e.g. US, VN, SG)" },
           "pool_name": { "type": "string", "description": "Named split-routing pool (e.g. residential, static_isp_us)" },

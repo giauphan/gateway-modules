@@ -1,0 +1,248 @@
+//! Unified Plain-TCP and Native TLS (`rustls`) Upstream Proxy Stream.
+//!
+//! Clean Architecture: Infrastructure Adapter Layer (`proxy_server`).
+//! Enables `https://` upstream proxies (e.g. Surfshark on port 443) to work natively
+//! in both the local `:3128` HTTP/CONNECT interceptor and the live proxy probe with
+//! zero OpenSSL or external `curl` dependencies.
+
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const TLS_SPLICE_BUF_SIZE: usize = 32 * 1024;
+const TLS_SPLICE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const TLS_WRITE_RETRY_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn shared_tls_config() -> Result<Arc<ClientConfig>, String> {
+    static CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let cfg = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("Failed to configure TLS protocol versions: {e}"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Ok(Arc::new(cfg))
+        })
+        .clone()
+}
+
+/// Transport stream connected to an upstream proxy or direct target.
+pub enum UpstreamStream {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl UpstreamStream {
+    /// Wraps an already-connected `TcpStream` in a verified TLS 1.2/1.3 client session
+    /// using Mozilla's `webpki-roots` CA bundle and SNI for `host`.
+    pub fn connect_tls(mut stream: TcpStream, host: &str) -> Result<Self, String> {
+        let cfg = shared_tls_config()?;
+        let clean_host = host.trim().trim_matches(['[', ']']);
+        let server_name = ServerName::try_from(clean_host.to_string())
+            .map_err(|_| format!("Invalid TLS SNI hostname '{clean_host}'"))?;
+        let mut conn = ClientConnection::new(cfg, server_name)
+            .map_err(|e| format!("Failed to initialize TLS session for '{clean_host}': {e}"))?;
+
+        while conn.is_handshaking() {
+            conn.complete_io(&mut stream)
+                .map_err(|e| format!("TLS handshake failed with '{clean_host}': {e}"))?;
+        }
+
+        Ok(Self::Tls(Box::new(StreamOwned::new(conn, stream))))
+    }
+
+    pub fn set_nodelay(&self, nodelay: bool) {
+        let _ = match self {
+            Self::Plain(s) => s.set_nodelay(nodelay),
+            Self::Tls(tls) => tls.get_ref().set_nodelay(nodelay),
+        };
+    }
+
+    pub fn set_read_timeout(&self, dur: Option<Duration>) {
+        let _ = match self {
+            Self::Plain(s) => s.set_read_timeout(dur),
+            Self::Tls(tls) => tls.get_ref().set_read_timeout(dur),
+        };
+    }
+
+    pub fn set_write_timeout(&self, dur: Option<Duration>) {
+        let _ = match self {
+            Self::Plain(s) => s.set_write_timeout(dur),
+            Self::Tls(tls) => tls.get_ref().set_write_timeout(dur),
+        };
+    }
+
+    pub fn shutdown_write(&mut self) {
+        match self {
+            Self::Plain(s) => {
+                let _ = s.shutdown(Shutdown::Write);
+            }
+            Self::Tls(tls) => {
+                let _ = tls.flush();
+                tls.conn.send_close_notify();
+                let _ = tls.conn.complete_io(&mut tls.sock);
+                let _ = tls.sock.shutdown(Shutdown::Write);
+            }
+        }
+    }
+}
+
+impl Read for UpstreamStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl Write for UpstreamStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(tls) => tls.flush(),
+        }
+    }
+}
+
+fn write_all_nonblocking(writer: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let mut offset = 0usize;
+    let deadline = Instant::now() + TLS_WRITE_RETRY_TIMEOUT;
+    while offset < data.len() {
+        match writer.write(&data[offset..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "write zero during nonblocking splice",
+                ));
+            }
+            Ok(n) => offset += n,
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        ErrorKind::TimedOut,
+                        "write timeout during splice",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Non-blocking single-thread bidirectional splice between a plaintext client `TcpStream`
+/// and a TLS-wrapped upstream proxy stream, returning `(tx_bytes, rx_bytes)`.
+pub fn bidirectional_splice_tls(
+    client: &mut TcpStream,
+    upstream: &mut StreamOwned<ClientConnection, TcpStream>,
+) -> (u64, u64) {
+    let _ = client.set_nonblocking(true);
+    let _ = upstream.get_ref().set_nonblocking(true);
+
+    let mut client_buf = [0u8; TLS_SPLICE_BUF_SIZE];
+    let mut upstream_buf = [0u8; TLS_SPLICE_BUF_SIZE];
+    let mut tx_bytes = 0u64;
+    let mut rx_bytes = 0u64;
+    let mut client_eof = false;
+    let mut upstream_eof = false;
+    let mut last_activity = Instant::now();
+
+    while !(client_eof && upstream_eof) {
+        let mut did_work = false;
+
+        if !client_eof {
+            match client.read(&mut client_buf) {
+                Ok(0) => {
+                    client_eof = true;
+                    upstream.conn.send_close_notify();
+                    let _ = upstream.conn.write_tls(&mut upstream.sock);
+                    let _ = upstream.sock.shutdown(Shutdown::Write);
+                    did_work = true;
+                }
+                Ok(n) => {
+                    if write_all_nonblocking(upstream, &client_buf[..n]).is_err() {
+                        break;
+                    }
+                    tx_bytes = tx_bytes.saturating_add(n as u64);
+                    last_activity = Instant::now();
+                    did_work = true;
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => {
+                    did_work = true;
+                }
+                Err(_) => break,
+            }
+        }
+
+        if upstream.conn.wants_write() {
+            match upstream.conn.write_tls(&mut upstream.sock) {
+                Ok(n) if n > 0 => {
+                    last_activity = Instant::now();
+                    did_work = true;
+                }
+                Ok(_) => {}
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+        }
+
+        if !upstream_eof {
+            match upstream.read(&mut upstream_buf) {
+                Ok(0) => {
+                    upstream_eof = true;
+                    let _ = client.flush();
+                    let _ = client.shutdown(Shutdown::Write);
+                    did_work = true;
+                }
+                Ok(n) => {
+                    if write_all_nonblocking(client, &upstream_buf[..n]).is_err() {
+                        break;
+                    }
+                    rx_bytes = rx_bytes.saturating_add(n as u64);
+                    last_activity = Instant::now();
+                    did_work = true;
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => {
+                    did_work = true;
+                }
+                Err(ref e) if e.kind() == ErrorKind::UnexpectedEof => {
+                    upstream_eof = true;
+                    let _ = client.shutdown(Shutdown::Write);
+                    did_work = true;
+                }
+                Err(_) => break,
+            }
+        }
+
+        if !did_work {
+            if last_activity.elapsed() >= TLS_SPLICE_IDLE_TIMEOUT {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    let _ = client.set_nonblocking(false);
+    let _ = upstream.get_ref().set_nonblocking(false);
+    (tx_bytes, rx_bytes)
+}

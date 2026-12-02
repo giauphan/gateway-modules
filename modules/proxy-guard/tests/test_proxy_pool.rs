@@ -1498,5 +1498,61 @@ fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
     assert!(corrupted.has_likely_unintended_cc_suffix());
     assert!(!oxylabs.has_likely_unintended_cc_suffix());
 
+    // 5. Explicit username/password fields & curl -U / --proxy-user & '@' in password must preserve auth
+    let add_explicit = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/add",
+            "body": {
+                "proxies": [
+                    {
+                        "url": "https://us-mia.prod.surfshark.com:443",
+                        "username": "7rbbQ57XMxMecT4mRQD6C7Es",
+                        "password": "surf_secret_password",
+                        "pool_name": "surfshark",
+                        "country": "US"
+                    },
+                    {
+                        "url": "curl -x https://jp-tok.prod.surfshark.com:443 -U 7rbbQ57XMxMecT4mRQD6C7Es:surf_secret_password",
+                        "pool_name": "surfshark",
+                        "country": "JP"
+                    }
+                ]
+            }
+        }),
+        &service,
+    );
+    assert_eq!(add_explicit["status"], 200);
+    let updated_proxies = service.list_proxies();
+    let mia = updated_proxies
+        .iter()
+        .find(|p| p.host == "us-mia.prod.surfshark.com")
+        .expect("us-mia proxy");
+    assert_eq!(
+        mia.auth.as_ref().map(|a| a.username.as_str()),
+        Some("7rbbQ57XMxMecT4mRQD6C7Es")
+    );
+    assert_eq!(
+        mia.auth.as_ref().map(|a| a.password.as_str()),
+        Some("surf_secret_password")
+    );
+    let tok = updated_proxies
+        .iter()
+        .find(|p| p.host == "jp-tok.prod.surfshark.com")
+        .expect("jp-tok proxy");
+    assert_eq!(
+        tok.auth.as_ref().map(|a| a.username.as_str()),
+        Some("7rbbQ57XMxMecT4mRQD6C7Es")
+    );
+    let at_pass = UpstreamProxy::parse(
+        "https://7rbbQ57XMxMecT4mRQD6C7Es:p@ss@us-mia.prod.surfshark.com:443",
+        None,
+        None,
+        None,
+    )
+    .expect("parse password with @");
+    assert_eq!(at_pass.host, "us-mia.prod.surfshark.com");
+    assert_eq!(at_pass.auth.as_ref().map(|a| a.password.as_str()), Some("p@ss"));
+
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

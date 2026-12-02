@@ -5,6 +5,7 @@
 use super::http_stream::{
     forward_request_body, pipe_response, read_bounded_response, send_blocked_response,
 };
+use super::upstream_stream::UpstreamStream;
 use super::utils::{
     base64_encode, extract_host_port, perform_socks5_connect, split_host_port, try_connect_socket,
     try_connect_target_socket,
@@ -20,7 +21,7 @@ use std::net::{Shutdown, TcpStream};
 fn inject_proxy_auth(headers: &[u8], proxy_opt: Option<&UpstreamProxy>) -> Vec<u8> {
     let mut optimized = optimize_request_headers(headers);
     let proxy = match proxy_opt {
-        Some(p) if p.protocol == ProxyProtocol::Http => p,
+        Some(p) if matches!(p.protocol, ProxyProtocol::Http | ProxyProtocol::Https) => p,
         _ => return optimized,
     };
 
@@ -100,10 +101,10 @@ pub fn handle_http_request(
     }
 
     let target_host_port = extract_host_port(target, 80);
-    let (mut upstream, proxy_opt, pool_label): (TcpStream, Option<UpstreamProxy>, String) =
+    let (mut upstream, proxy_opt, pool_label): (UpstreamStream, Option<UpstreamProxy>, String) =
         match &decision.action {
             RuleAction::BypassDirect => match try_connect_target_socket(&target_host_port) {
-                Some(s) => (s, None, "direct".to_string()),
+                Some(s) => (UpstreamStream::Plain(s), None, "direct".to_string()),
                 None => {
                     let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
                     return;
@@ -171,8 +172,9 @@ pub fn handle_http_request(
         service.record_proxy_result(&proxy.id, true);
     }
 
+    let _ = upstream.flush();
     let _ = client.shutdown(Shutdown::Read);
-    let _ = upstream.shutdown(Shutdown::Write);
+    upstream.shutdown_write();
 
     let cache_cfg = cache.config();
     let max_capture = if cacheable {
@@ -224,35 +226,36 @@ fn dial_named_pool_upstream(
     service: &ProxyGuardService,
     query: &ProxySelectionQuery,
     target_host_port: &str,
-) -> Option<(TcpStream, UpstreamProxy)> {
+) -> Option<(UpstreamStream, UpstreamProxy)> {
     let proxy = service.select_proxy(query)?;
     match try_dial_proxy(&proxy, target_host_port) {
         Ok(stream) => return Some((stream, proxy)),
-        Err(reason) => service.record_proxy_failure_with_reason(&proxy.id, Some(reason)),
+        Err(reason) => service.record_proxy_failure_with_reason(&proxy.id, Some(&reason)),
     }
     if let Some(fallback_proxy) = service.select_fallback(&proxy.id, query) {
         match try_dial_proxy(&fallback_proxy, target_host_port) {
             Ok(stream) => return Some((stream, fallback_proxy)),
             Err(reason) => {
-                service.record_proxy_failure_with_reason(&fallback_proxy.id, Some(reason));
+                service.record_proxy_failure_with_reason(&fallback_proxy.id, Some(&reason));
             }
         }
     }
     None
 }
 
-fn try_dial_proxy(proxy: &UpstreamProxy, target_host_port: &str) -> Result<TcpStream, &'static str> {
-    if proxy.protocol == ProxyProtocol::Https {
-        return Err("HTTPS upstream proxy (https://) requires TLS; use /proxies/next direct-proxy mode or http:///socks5:// for local :3128 forwarder");
-    }
+fn try_dial_proxy(proxy: &UpstreamProxy, target_host_port: &str) -> Result<UpstreamStream, String> {
     let addr = format!("{}:{}", proxy.host, proxy.port);
-    let stream = try_connect_socket(&addr).ok_or("Upstream proxy TCP dial failed")?;
-    if proxy.protocol == ProxyProtocol::Socks5 {
-        let (th, port_num) = split_host_port(target_host_port, 80);
-        perform_socks5_connect(stream, th, port_num, proxy.auth.as_ref())
-            .ok_or("Upstream SOCKS5 handshake failed")
-    } else {
-        Ok(stream)
+    let stream =
+        try_connect_socket(&addr).ok_or_else(|| "Upstream proxy TCP dial failed".to_string())?;
+    match proxy.protocol {
+        ProxyProtocol::Socks5 => {
+            let (th, port_num) = split_host_port(target_host_port, 80);
+            perform_socks5_connect(stream, th, port_num, proxy.auth.as_ref())
+                .map(UpstreamStream::Plain)
+                .ok_or_else(|| "Upstream SOCKS5 handshake failed".to_string())
+        }
+        ProxyProtocol::Https => UpstreamStream::connect_tls(stream, &proxy.host),
+        ProxyProtocol::Http => Ok(UpstreamStream::Plain(stream)),
     }
 }
 
@@ -262,17 +265,17 @@ fn dial_upstream(
     query: &ProxySelectionQuery,
     fallback_url: Option<&str>,
     target_host_port: &str,
-) -> Option<(TcpStream, Option<UpstreamProxy>)> {
+) -> Option<(UpstreamStream, Option<UpstreamProxy>)> {
     if let Some(proxy) = service.select_proxy(query) {
         match try_dial_proxy(&proxy, target_host_port) {
             Ok(stream) => return Some((stream, Some(proxy))),
-            Err(reason) => service.record_proxy_failure_with_reason(&proxy.id, Some(reason)),
+            Err(reason) => service.record_proxy_failure_with_reason(&proxy.id, Some(&reason)),
         }
         if let Some(fallback_proxy) = service.select_fallback(&proxy.id, query) {
             match try_dial_proxy(&fallback_proxy, target_host_port) {
                 Ok(stream) => return Some((stream, Some(fallback_proxy))),
                 Err(reason) => {
-                    service.record_proxy_failure_with_reason(&fallback_proxy.id, Some(reason));
+                    service.record_proxy_failure_with_reason(&fallback_proxy.id, Some(&reason));
                 }
             }
         }
@@ -286,5 +289,5 @@ fn dial_upstream(
         }
     }
 
-    try_connect_target_socket(target_host_port).map(|s| (s, None))
+    try_connect_target_socket(target_host_port).map(|s| (UpstreamStream::Plain(s), None))
 }

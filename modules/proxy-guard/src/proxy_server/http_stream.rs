@@ -39,9 +39,9 @@ fn ends_with_chunk_terminator(tail: &[u8], len: usize) -> bool {
     len >= 5 && &tail[len - 5..len] == b"0\r\n\r\n"
 }
 
-fn forward_chunked_body(
+fn forward_chunked_body<W: Write>(
     client: &mut TcpStream,
-    upstream: &mut TcpStream,
+    upstream: &mut W,
     body_prefix: &[u8],
 ) -> Result<(), ()> {
     let mut tail = [0u8; 4];
@@ -90,9 +90,9 @@ fn forward_chunked_body(
     Ok(())
 }
 
-fn forward_content_length_body(
+fn forward_content_length_body<W: Write>(
     client: &mut TcpStream,
-    upstream: &mut TcpStream,
+    upstream: &mut W,
     remaining_bytes: usize,
 ) -> Result<(), ()> {
     let mut remaining = remaining_bytes;
@@ -112,9 +112,9 @@ fn forward_content_length_body(
     Ok(())
 }
 
-pub(super) fn forward_request_body(
+pub(super) fn forward_request_body<W: Write>(
     client: &mut TcpStream,
-    upstream: &mut TcpStream,
+    upstream: &mut W,
     header_bytes: &[u8],
     body_prefix: &[u8],
 ) -> Result<(), ()> {
@@ -142,8 +142,8 @@ fn is_http_407_prefix(chunk: &[u8]) -> bool {
     false
 }
 
-pub(super) fn pipe_response(
-    upstream: &mut TcpStream,
+pub(super) fn pipe_response<R: Read>(
+    upstream: &mut R,
     client: &mut TcpStream,
     max_capture_bytes: usize,
 ) -> (u64, Option<Vec<u8>>, bool) {
@@ -182,7 +182,7 @@ pub(super) fn pipe_response(
     (total_rx, captured, saw_407)
 }
 
-pub(super) fn read_bounded_response(upstream: &mut TcpStream, max_bytes: usize) -> Option<Vec<u8>> {
+pub(super) fn read_bounded_response<R: Read>(upstream: &mut R, max_bytes: usize) -> Option<Vec<u8>> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; HTTP_STREAM_BUF_SIZE];
     loop {

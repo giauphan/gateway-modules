@@ -4,13 +4,53 @@
 //! Provides endpoints to register, list, query, and balance multiple upstream proxies.
 
 use crate::domain::{
-    ProxyReportMetrics, ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry,
+    ProxyAuth, ProxyReportMetrics, ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry,
     StickySessionConfig, UpstreamProxy,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::rpc::{make_error_resp, make_json_resp};
 use crate::service::{current_utc_time_str, ProxyGuardService};
 use serde_json::{json, Value};
+
+fn extract_explicit_auth(obj: &Value) -> Option<ProxyAuth> {
+    if let Some(auth_obj) = obj.get("auth").and_then(|v| v.as_object()) {
+        let user = auth_obj
+            .get("username")
+            .or_else(|| auth_obj.get("user"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let pass = auth_obj
+            .get("password")
+            .or_else(|| auth_obj.get("pass"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !user.is_empty() {
+            return Some(ProxyAuth {
+                username: user.to_string(),
+                password: pass.to_string(),
+            });
+        }
+    }
+    let user = obj
+        .get("username")
+        .or_else(|| obj.get("user"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let pass = obj
+        .get("password")
+        .or_else(|| obj.get("pass"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !user.is_empty() {
+        return Some(ProxyAuth {
+            username: user.to_string(),
+            password: pass.to_string(),
+        });
+    }
+    None
+}
 
 /// GET /proxies/list
 pub fn handle_list_proxies(service: &ProxyGuardService) -> Value {
@@ -57,9 +97,10 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
                         .or_else(|| obj.get("pool"))
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
+                    let explicit_auth = extract_explicit_auth(item);
                     match StickySessionConfig::parse_optional_from_json(item) {
                         Ok(sticky) => UpstreamProxy::parse(url, name, country, tags)
-                            .map(|p| p.with_pool_and_sticky(pool_name, sticky)),
+                            .map(|p| p.with_auth(explicit_auth).with_pool_and_sticky(pool_name, sticky)),
                         Err(e) => Err(e),
                     }
                 }
@@ -118,8 +159,9 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         Err(e) => return make_error_resp(400, &e),
     };
 
+    let explicit_auth = extract_explicit_auth(body);
     match UpstreamProxy::parse(url, name, country, tags)
-        .map(|p| p.with_pool_and_sticky(pool_name, sticky))
+        .map(|p| p.with_auth(explicit_auth).with_pool_and_sticky(pool_name, sticky))
     {
         Ok(proxy) => match service.add_proxy(proxy) {
             Ok(id) => make_json_resp(
