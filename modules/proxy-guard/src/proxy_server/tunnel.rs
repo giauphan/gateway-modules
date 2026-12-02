@@ -188,8 +188,14 @@ fn try_dial_connect_proxy(
 
 fn record_connect_failure(service: &ProxyGuardService, proxy_id: &str, err: ConnectError) {
     match err {
-        ConnectError::Auth407 => service.record_proxy_auth_failure(proxy_id),
-        ConnectError::Other => service.record_proxy_result(proxy_id, false),
+        ConnectError::Auth407 => service.record_proxy_auth_failure_with_reason(
+            proxy_id,
+            Some("HTTP 407 Proxy Authentication Required (CONNECT)"),
+        ),
+        ConnectError::Other => service.record_proxy_failure_with_reason(
+            proxy_id,
+            Some("Upstream CONNECT tunnel dial/handshake failed"),
+        ),
     }
 }
 

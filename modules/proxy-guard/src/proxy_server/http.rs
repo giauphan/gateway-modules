@@ -146,7 +146,10 @@ pub fn handle_http_request(
     let mut bytes_tx = optimized_headers.len() as u64;
     if upstream.write_all(&optimized_headers).is_err() {
         if let Some(ref proxy) = proxy_opt {
-            service.record_proxy_result(&proxy.id, false);
+            service.record_proxy_failure_with_reason(
+                &proxy.id,
+                Some("Failed to write HTTP request headers to upstream proxy"),
+            );
         }
         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
         return;
@@ -154,7 +157,10 @@ pub fn handle_http_request(
 
     if forward_request_body(client, &mut upstream, header_bytes, body_prefix).is_err() {
         if let Some(ref proxy) = proxy_opt {
-            service.record_proxy_result(&proxy.id, false);
+            service.record_proxy_failure_with_reason(
+                &proxy.id,
+                Some("Failed to forward HTTP request body to upstream proxy"),
+            );
         }
         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
         return;
@@ -199,7 +205,10 @@ pub fn handle_http_request(
     let (bytes_rx, captured_opt, saw_407) = pipe_response(&mut upstream, client, max_capture);
     if saw_407 {
         if let Some(ref proxy) = proxy_opt {
-            service.record_proxy_auth_failure(&proxy.id);
+            service.record_proxy_auth_failure_with_reason(
+                &proxy.id,
+                Some("HTTP 407 Proxy Authentication Required"),
+            );
         }
     }
     service.record_upstream_transfer(&pool_label, bytes_tx, bytes_rx);
@@ -220,12 +229,15 @@ fn dial_named_pool_upstream(
     if let Some(stream) = try_dial_proxy(&proxy, target_host_port) {
         return Some((stream, proxy));
     }
-    service.record_proxy_result(&proxy.id, false);
+    service.record_proxy_failure_with_reason(&proxy.id, Some("Upstream proxy TCP/SOCKS5 dial failed"));
     if let Some(fallback_proxy) = service.select_fallback(&proxy.id, query) {
         if let Some(stream) = try_dial_proxy(&fallback_proxy, target_host_port) {
             return Some((stream, fallback_proxy));
         }
-        service.record_proxy_result(&fallback_proxy.id, false);
+        service.record_proxy_failure_with_reason(
+            &fallback_proxy.id,
+            Some("Upstream fallback proxy TCP/SOCKS5 dial failed"),
+        );
     }
     None
 }
@@ -253,12 +265,15 @@ fn dial_upstream(
             return Some((stream, Some(proxy)));
         }
 
-        service.record_proxy_result(&proxy.id, false);
+        service.record_proxy_failure_with_reason(&proxy.id, Some("Upstream proxy TCP/SOCKS5 dial failed"));
         if let Some(fallback_proxy) = service.select_fallback(&proxy.id, query) {
             if let Some(stream) = try_dial_proxy(&fallback_proxy, target_host_port) {
                 return Some((stream, Some(fallback_proxy)));
             }
-            service.record_proxy_result(&fallback_proxy.id, false);
+            service.record_proxy_failure_with_reason(
+                &fallback_proxy.id,
+                Some("Upstream fallback proxy TCP/SOCKS5 dial failed"),
+            );
         }
     }
 

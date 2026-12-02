@@ -46,6 +46,22 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
         } else {
             "<span class='badge err'>Failing</span>".to_string()
         };
+        let error_detail = if let Some(ref err) = p.last_error {
+            let escaped_err = html_escape(err);
+            let time_suffix = p
+                .last_error_at
+                .as_deref()
+                .map(|t| format!(" <span style='color:#8b949e;'>({})</span>", html_escape(t)))
+                .unwrap_or_default();
+            format!(
+                "<div style='margin-top:4px;max-width:260px;font-size:11px;color:#f85149;white-space:normal;word-break:break-word;line-height:1.3;' title='{escaped_err}'>{escaped_err}{time_suffix}</div>"
+            )
+        } else if is_quarantined || p.failure_count > 0 {
+            "<div style='margin-top:3px;font-size:11px;color:#8b949e;'>Click Test to inspect live error</div>".to_string()
+        } else {
+            String::new()
+        };
+        let status_cell = format!("{status_badge}{error_detail}");
 
         let escaped_id = html_escape(&p.id);
         let test_btn = format!(
@@ -81,7 +97,7 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
             tags_display,
             p.success_count,
             p.failure_count,
-            status_badge,
+            status_cell,
             test_btn,
             restore_btn,
             escaped_id,

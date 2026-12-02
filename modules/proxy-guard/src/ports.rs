@@ -215,11 +215,23 @@ pub trait ProxyPoolManagementPort: Send + Sync {
     /// Records the success or failure outcome of forwarding through a proxy.
     fn record_proxy_result(&self, id: &str, success: bool);
 
+    /// Records a proxy failure along with a human-readable diagnostic reason.
+    fn record_proxy_failure_with_reason(&self, id: &str, reason: Option<&str>) {
+        let _ = reason;
+        self.record_proxy_result(id, false);
+    }
+
     /// Immediately quarantines a proxy after a hard authentication/quota failure (e.g. HTTP 407).
     fn record_proxy_auth_failure(&self, id: &str) {
         for _ in 0..3 {
             self.record_proxy_result(id, false);
         }
+    }
+
+    /// Immediately quarantines a proxy after HTTP 407 with a diagnostic reason.
+    fn record_proxy_auth_failure_with_reason(&self, id: &str, reason: Option<&str>) {
+        let _ = reason;
+        self.record_proxy_auth_failure(id);
     }
 
     /// Updates the rotation strategy (e.g. round_robin, random, sticky_session, lowest_failures).

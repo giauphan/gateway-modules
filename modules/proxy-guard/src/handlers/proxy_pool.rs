@@ -332,11 +332,28 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
         || status_code == Some(407);
+    let explicit_error = body
+        .get("error")
+        .or_else(|| body.get("reason"))
+        .or_else(|| body.get("message"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let failure_reason = explicit_error.clone().or_else(|| {
+        if is_auth_error {
+            Some("HTTP 407 Proxy Authentication Required".to_string())
+        } else {
+            status_code.map(|code| format!("Client reported failure (HTTP {code})"))
+        }
+    });
 
     if !success && is_auth_error {
-        service.record_proxy_auth_failure(id);
+        service.record_proxy_auth_failure_with_reason(id, failure_reason.as_deref());
+    } else if !success {
+        service.record_proxy_failure_with_reason(id, failure_reason.as_deref());
     } else {
-        service.record_proxy_result(id, success);
+        service.record_proxy_result(id, true);
     }
     let report_action = if success {
         "Report OK"
@@ -345,9 +362,11 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
     } else {
         "Report Fail"
     };
-    let report_reason = match status_code {
-        Some(code) => format!("Client health report (HTTP {code})"),
-        None => "Client health report".to_string(),
+    let report_reason = match (explicit_error, status_code) {
+        (Some(err), Some(code)) => format!("HTTP {code}: {err}"),
+        (Some(err), None) => err,
+        (None, Some(code)) => format!("Client health report (HTTP {code})"),
+        (None, None) => "Client health report".to_string(),
     };
     let explicit_pool = body
         .get("pool")

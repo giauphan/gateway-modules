@@ -544,8 +544,17 @@ impl ProxyPoolManagementPort for ProxyGuardService {
         self.proxy_pool.record_proxy_result(id, success);
     }
 
+    fn record_proxy_failure_with_reason(&self, id: &str, reason: Option<&str>) {
+        self.proxy_pool.record_proxy_failure_with_reason(id, reason);
+    }
+
     fn record_proxy_auth_failure(&self, id: &str) {
         self.proxy_pool.record_proxy_auth_failure(id);
+    }
+
+    fn record_proxy_auth_failure_with_reason(&self, id: &str, reason: Option<&str>) {
+        self.proxy_pool
+            .record_proxy_auth_failure_with_reason(id, reason);
     }
 
     fn set_strategy(&self, strategy: ProxyRotationStrategy) -> Result<(), String> {

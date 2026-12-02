@@ -72,6 +72,12 @@ pub struct UpstreamProxy {
     /// Unix epoch timestamp (seconds) until which this proxy is quarantined after HTTP 407.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quarantined_until_epoch_secs: Option<u64>,
+    /// Most recent failure reason recorded for this proxy (cleared on recovery).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// UTC timestamp string (HH:MM:SS UTC) of the most recent failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_at: Option<String>,
 }
 
 impl UpstreamProxy {
@@ -166,6 +172,8 @@ impl UpstreamProxy {
             pool_name: inferred_pool,
             sticky_session: None,
             quarantined_until_epoch_secs: None,
+            last_error: None,
+            last_error_at: None,
         };
 
         if force_cc_username && proxy.supports_cc_username_suffix() {
