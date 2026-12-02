@@ -432,17 +432,6 @@ pub(super) fn save_proxy_health_conn(
     conn: &mut Connection,
     proxies: &[UpstreamProxy],
 ) -> Result<(), String> {
-    let existing_count: i64 = conn
-        .query_row(
-            &format!("SELECT COUNT(*) FROM \"{TBL_PROXIES}\""),
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(-1);
-    if existing_count != i64::try_from(proxies.len()).unwrap_or(-1) {
-        return save_proxies_conn(conn, proxies);
-    }
-
     let now = now_epoch_secs();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     {

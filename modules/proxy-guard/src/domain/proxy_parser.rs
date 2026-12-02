@@ -103,9 +103,11 @@ pub(crate) fn extract_cli_proxy_auth(raw: &str) -> Option<ProxyAuth> {
         let cred_raw = if let Some(rest) = tok
             .strip_prefix("--proxy-user=")
             .or_else(|| tok.strip_prefix("-U="))
+            .or_else(|| tok.strip_prefix("--user="))
+            .or_else(|| tok.strip_prefix("-u="))
         {
             Some(rest)
-        } else if (tok == "-U" || tok == "--proxy-user") && i + 1 < tokens.len() {
+        } else if matches!(tok, "-U" | "--proxy-user" | "-u" | "--user") && i + 1 < tokens.len() {
             i += 1;
             Some(tokens[i])
         } else {
@@ -188,6 +190,39 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
         };
 
         let clean_hp = host_port.split(['/', '?', '#']).next().unwrap_or(host_port);
+        if auth.is_none() && !clean_hp.starts_with('[') {
+            let segments: Vec<&str> = clean_hp.split(':').collect();
+            if segments.len() == 4 && !segments[0].is_empty() && !segments[2].is_empty() {
+                let port: u16 = segments[1]
+                    .parse()
+                    .map_err(|_| "Invalid proxy port".to_string())?;
+                let colon_auth = Some(ProxyAuth {
+                    username: url_decode(segments[2]),
+                    password: url_decode(segments[3]),
+                });
+                return Ok((protocol, segments[0].to_string(), port, colon_auth, None));
+            }
+            if segments.len() == 5
+                && !segments[0].is_empty()
+                && !segments[2].is_empty()
+                && is_country_acronym(segments[4])
+            {
+                let port: u16 = segments[1]
+                    .parse()
+                    .map_err(|_| "Invalid proxy port".to_string())?;
+                let colon_auth = Some(ProxyAuth {
+                    username: url_decode(segments[2]),
+                    password: url_decode(segments[3]),
+                });
+                return Ok((
+                    protocol,
+                    segments[0].to_string(),
+                    port,
+                    colon_auth,
+                    Some(segments[4].to_ascii_uppercase()),
+                ));
+            }
+        }
         let (host, port) = parse_host_port(clean_hp)?;
 
         Ok((protocol, host, port, auth, None))
