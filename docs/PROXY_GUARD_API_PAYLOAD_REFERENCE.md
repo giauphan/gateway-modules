@@ -1,6 +1,6 @@
 # Proxy Guard & Multi-Proxy API Payload Reference
 
-> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.24.1).**  
+> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.25.0).**  
 > Covers REST endpoints, query parameters, JSON payloads, Toolcase Gateway `gateway.db` persistence (`mod_proxy_guard__*` tables), auto-detection rules, dashboard UI, and MCP tool arguments.
 
 ---
@@ -45,6 +45,7 @@ All endpoints are reachable under either direct paths (e.g. `http://127.0.0.1:31
 | **GET** | `/proxies/list` | List all registered proxies with credentials masked | *(none)* |
 | **POST** | `/proxies/strategy` | Update global default rotation strategy | `{"strategy": "..."}` |
 | **POST** | `/proxies/report` | Report proxy health (`success: true` restores/unquarantines; `status_code: 407` triggers 300s quarantine) | `{"id": "...", "success": true}` |
+| **POST** / **GET** | `/proxies/test` | Send a live SSRF-protected test request through a registered proxy `id`, ad-hoc `url`, or next Round-Robin proxy | `{"id": "...", "target_url": "http://api.ipify.org?format=json"}` |
 | **GET** | `/ui` or `/` | Interactive HTML dashboard (`GET /custom/proxy-guard` or `/custom/proxy-guard/ui`) with `⚡ Actions` menu, inline SVG charts, 407 quarantine restore & split-routing editor | *(none)* |
 | **GET** | `/logs` | Get recent intercepted request audit trail & reduction % | Query `?limit=50` |
 | **POST** | `/logs/clear` | Clear the in-memory request audit ring buffer | *(none)* |
@@ -619,6 +620,7 @@ When using AI agents (Gemini, Antigravity, Claude, OpenAI), Proxy Guard register
 | `proxy-guard__list_upstream_proxies` | `{}` | JSON array of active proxies with masked secrets. |
 | `proxy-guard__remove_upstream_proxy` | `{"id": "pr.oxylabs.io:7777"}` | Confirmation message. |
 | `proxy-guard__set_rotation_strategy` | `{"strategy": "round_robin"}` | Updated strategy acknowledgment. |
+| `proxy-guard__test_proxy` | `{"id": "...", "target_url": "http://api.ipify.org?format=json"}` | Live probe status, HTTP status code, latency (`ms`), and resolved exit IP. |
 | `proxy-guard__get_request_logs` | `{"limit": 25}` | Ring-buffer logs and request reduction percentage. |
 | `proxy-guard__get_metrics` | `{}` | Cumulative metrics counters and dollar savings. |
 | `proxy-guard__evaluate_url` | `{"url": "...", "method": "GET"}` | Diagnostic match report (`block_204`, `mock_script`, `bypass_direct`, `forward_upstream`). |

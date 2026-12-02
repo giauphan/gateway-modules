@@ -6,6 +6,7 @@
 
 pub mod http;
 mod http_stream;
+pub mod probe;
 pub mod tunnel;
 pub mod utils;
 

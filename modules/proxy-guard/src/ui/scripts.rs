@@ -152,6 +152,46 @@ async function resetMetrics() {
   }
 }
 
+async function testProxy(id, btn) {
+  const targetInput = document.getElementById('testTargetUrl');
+  const target_url = targetInput ? targetInput.value.trim() : '';
+  const banner = document.getElementById('proxyTestResult');
+  const origLabel = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Testing...'; }
+  try {
+    const payload = {};
+    if (id) payload.id = id;
+    if (target_url) payload.target_url = target_url;
+    const data = await postJson('/proxies/test', payload);
+    const r = data.result;
+    if (r) {
+      const ipPart = r.exit_ip ? (' | Exit IP: ' + r.exit_ip) : '';
+      const statusPart = r.http_status ? ('HTTP ' + r.http_status) : 'No HTTP status';
+      const summary = (r.ok ? '✅ OK' : '❌ Failed') + ' [' + r.proxy_id + '] ' + statusPart + ' (' + r.latency_ms + 'ms)' + ipPart + (r.error ? (' — ' + r.error) : '');
+      if (banner) {
+        banner.style.display = 'block';
+        banner.style.background = r.ok ? 'rgba(63,185,80,0.12)' : 'rgba(248,81,73,0.12)';
+        banner.style.color = r.ok ? '#3fb950' : '#f85149';
+        banner.textContent = summary;
+      }
+      showToast(summary, !r.ok);
+    } else {
+      const errMsg = data.error || JSON.stringify(data);
+      if (banner) {
+        banner.style.display = 'block';
+        banner.style.background = 'rgba(248,81,73,0.12)';
+        banner.style.color = '#f85149';
+        banner.textContent = '❌ Test error: ' + errMsg;
+      }
+      showToast('Test error: ' + errMsg, true);
+    }
+  } catch (err) {
+    showToast('Test request failed: ' + err, true);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = origLabel || 'Test'; }
+  }
+}
+
 async function unquarantineProxy(id) {
   if (!id) return;
   try {

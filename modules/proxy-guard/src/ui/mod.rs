@@ -226,6 +226,8 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
     <div class="card-header">
       <h3 style="margin:0;">Registered Upstream Proxies</h3>
       <div class="row-flex">
+        <input type="text" id="testTargetUrl" value="http://api.ipify.org?format=json" placeholder="Test URL (http://...)" style="width:230px;padding:4px 8px;font-size:12px;">
+        <button class="btn btn-sm" onclick="testProxy(null, this)" title="Test next proxy via active rotation strategy">🧪 Test Next</button>
         <span class="muted" style="font-size:13px;">Strategy: <strong>{strat_str}</strong></span>
         <select aria-label="Rotation strategy" onchange="setStrategy(this.value)" style="width:auto;padding:4px 8px;font-size:12px;">
           <option value="round_robin" {rr_sel}>Round-Robin</option>
@@ -235,6 +237,7 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
         </select>
       </div>
     </div>
+    <div id="proxyTestResult" style="display:none;padding:10px 16px;font-size:12px;border-bottom:1px solid #30363d;"></div>
     <table>
       <thead>
         <tr>

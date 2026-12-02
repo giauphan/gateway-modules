@@ -165,6 +165,20 @@ pub(super) fn get_mcp_tools_list() -> Value {
             }
         },
         {
+            "name": "proxy-guard__test_proxy",
+            "description": "Sends a live SSRF-protected test request through a specific proxy ID, ad-hoc proxy URL, or the next pool proxy (Round-Robin) to verify connectivity, HTTP status, latency, and exit IP.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Optional registered proxy ID to test" },
+                    "url": { "type": "string", "description": "Optional ad-hoc proxy URL (or curl -x snippet) to test before adding" },
+                    "target_url": { "type": "string", "description": "Optional public HTTP/HTTPS target URL (default: http://api.ipify.org?format=json)" },
+                    "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (1..=20, default: 8)" },
+                    "record_health": { "type": "boolean", "description": "Record test success/failure/407 to pool health and live logs (default: true)" }
+                }
+            }
+        },
+        {
             "name": "proxy-guard__chat",
             "description": "Send a chat completion prompt, status query, or URL evaluation question to Proxy Guard.",
             "inputSchema": {
