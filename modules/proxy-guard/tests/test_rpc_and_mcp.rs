@@ -868,5 +868,61 @@ fn test_v1_26_0_request_logs_capture_and_render_client_ip() {
     assert!(html.contains("198.51.100.42"));
     assert!(html.contains("203.0.113.77"));
 
+    // 5. Reporting a proxy failure with an error message surfaces last_error in /proxies/list and /ui
+    let fail_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/report",
+            "body": {
+                "id": "1.2.3.4:8080:user",
+                "success": false,
+                "status_code": 502,
+                "error": "Upstream connection refused by 1.2.3.4:8080"
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(fail_resp["status"], 200);
+
+    let list_resp = handle_request(
+        json!({ "method": "GET", "path": "/custom/proxy-guard/proxies/list" }),
+        &svc,
+    );
+    assert_eq!(list_resp["status"], 200);
+    let list_body: Value = serde_json::from_str(list_resp["body"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        list_body["proxies"][0]["last_error"],
+        "Upstream connection refused by 1.2.3.4:8080"
+    );
+    assert!(list_body["proxies"][0]["last_error_at"].is_string());
+
+    let ui_err_resp = handle_request(
+        json!({ "method": "GET", "path": "/custom/proxy-guard/ui" }),
+        &svc,
+    );
+    assert_eq!(ui_err_resp["status"], 200);
+    assert!(ui_err_resp["body"]
+        .as_str()
+        .unwrap()
+        .contains("Upstream connection refused by 1.2.3.4:8080"));
+
+    // Recovering back to failure_count == 0 clears last_error
+    let ok_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/report",
+            "body": { "id": "1.2.3.4:8080:user", "success": true }
+        }),
+        &svc,
+    );
+    assert_eq!(ok_resp["status"], 200);
+    let list_after = handle_request(
+        json!({ "method": "GET", "path": "/custom/proxy-guard/proxies/list" }),
+        &svc,
+    );
+    let list_after_body: Value =
+        serde_json::from_str(list_after["body"].as_str().unwrap()).unwrap();
+    assert!(list_after_body["proxies"][0].get("last_error").is_none());
+
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

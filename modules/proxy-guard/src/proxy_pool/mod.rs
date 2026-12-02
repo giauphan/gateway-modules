@@ -185,6 +185,7 @@ impl ProxyPool {
         success: bool,
         failure_weight: u32,
         quarantine_ttl_secs: Option<u64>,
+        error_reason: Option<&str>,
     ) {
         let mut flush_now = !success
             || quarantine_ttl_secs.is_some()
@@ -205,7 +206,10 @@ impl ProxyPool {
             if let Some(pos) = target_pos {
                 let p = &mut list[pos];
                 if success {
-                    if p.failure_count > 0 || p.quarantined_until_epoch_secs.is_some() {
+                    if p.failure_count > 0
+                        || p.quarantined_until_epoch_secs.is_some()
+                        || p.last_error.is_some()
+                    {
                         flush_now = true;
                     }
                     p.success_count = p.success_count.saturating_add(1);
@@ -213,10 +217,19 @@ impl ProxyPool {
                         p.failure_count = p.failure_count.saturating_sub(1);
                     }
                     p.quarantined_until_epoch_secs = None;
+                    if p.failure_count == 0 {
+                        p.last_error = None;
+                        p.last_error_at = None;
+                    }
                 } else {
                     p.failure_count = p.failure_count.saturating_add(failure_weight);
                     if let Some(ttl) = quarantine_ttl_secs {
                         p.quarantined_until_epoch_secs = Some(now_epoch_secs().saturating_add(ttl));
+                    }
+                    if let Some(reason) = error_reason.map(str::trim).filter(|s| !s.is_empty()) {
+                        let truncated: String = reason.chars().take(240).collect();
+                        p.last_error = Some(truncated);
+                        p.last_error_at = Some(crate::service::current_utc_time_str());
                     }
                 }
                 if !flush_now {
@@ -427,7 +440,11 @@ impl ProxyPoolManagementPort for ProxyPool {
     }
 
     fn record_proxy_result(&self, id: &str, success: bool) {
-        self.apply_health_update(id, success, 1, None);
+        self.apply_health_update(id, success, 1, None, None);
+    }
+
+    fn record_proxy_failure_with_reason(&self, id: &str, reason: Option<&str>) {
+        self.apply_health_update(id, false, 1, None, reason);
     }
 
     fn record_proxy_auth_failure(&self, id: &str) {
@@ -436,6 +453,17 @@ impl ProxyPoolManagementPort for ProxyPool {
             false,
             UNHEALTHY_FAILURE_THRESHOLD,
             Some(AUTH_407_QUARANTINE_TTL_SECS),
+            Some("HTTP 407 Proxy Authentication Required"),
+        );
+    }
+
+    fn record_proxy_auth_failure_with_reason(&self, id: &str, reason: Option<&str>) {
+        self.apply_health_update(
+            id,
+            false,
+            UNHEALTHY_FAILURE_THRESHOLD,
+            Some(AUTH_407_QUARANTINE_TTL_SECS),
+            reason.or(Some("HTTP 407 Proxy Authentication Required")),
         );
     }
 

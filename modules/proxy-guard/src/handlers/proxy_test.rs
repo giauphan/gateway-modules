@@ -103,9 +103,9 @@ pub fn execute_proxy_test(
         if result.ok {
             service.record_proxy_result(&proxy.id, true);
         } else if result.auth_error {
-            service.record_proxy_auth_failure(&proxy.id);
+            service.record_proxy_auth_failure_with_reason(&proxy.id, result.error.as_deref());
         } else {
-            service.record_proxy_result(&proxy.id, false);
+            service.record_proxy_failure_with_reason(&proxy.id, result.error.as_deref());
         }
 
         let action = if result.ok {
