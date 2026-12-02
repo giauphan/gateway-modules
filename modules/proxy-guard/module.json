@@ -2,7 +2,7 @@
   "id": "proxy-guard",
   "name": "Proxy Guard",
   "short_name": "Proxy Guard",
-  "version": "1.25.1",
+  "version": "1.26.0",
   "namespace": "/custom/proxy-guard",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -418,6 +418,7 @@
           { "name": "category", "type": "TEXT", "not_null": true },
           { "name": "reason", "type": "TEXT", "not_null": true },
           { "name": "bytes_saved", "type": "INTEGER", "not_null": true },
+          { "name": "client_ip", "type": "TEXT" },
           { "name": "upstream_proxy", "type": "TEXT" }
         ]
       },

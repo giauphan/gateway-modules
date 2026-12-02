@@ -15,8 +15,13 @@ pub fn handle_evaluate_url(body: &Value, service: &ProxyGuardService) -> Value {
     };
     let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
     let resource_type = body.get("resource_type").and_then(|v| v.as_str());
+    let client_ip = body
+        .get("client_ip")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    let decision = service.evaluate_url(url, method, resource_type);
+    let decision = service.evaluate_url_with_client(url, method, resource_type, client_ip);
     make_json_resp(200, json!(decision))
 }
 

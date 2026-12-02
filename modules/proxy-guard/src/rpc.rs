@@ -64,3 +64,74 @@ pub fn parse_query_params(query_str: &str) -> serde_json::Map<String, Value> {
     }
     map
 }
+
+fn sanitize_client_ip(raw: &str) -> Option<String> {
+    let first = raw.split(',').next().unwrap_or(raw).trim();
+    let trimmed = first.trim_matches(['"', '\'']).trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    // Strip optional `:port` from `ip:port` or `[ipv6]:port`
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(close_idx) = rest.find(']') {
+            let inner = rest[..close_idx].trim();
+            return (!inner.is_empty()).then(|| inner.to_string());
+        }
+    }
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return Some(sock.ip().to_string());
+    }
+    Some(trimmed.to_string())
+}
+
+fn extract_header_value<'a>(req: &'a Value, target_lower: &str) -> Option<&'a str> {
+    let headers = req.get("headers")?;
+    if let Some(map) = headers.as_object() {
+        for (k, v) in map {
+            if k.eq_ignore_ascii_case(target_lower) {
+                if let Some(s) = v.as_str() {
+                    return Some(s);
+                }
+            }
+        }
+    } else if let Some(arr) = headers.as_array() {
+        for entry in arr {
+            if let Some(pair) = entry.as_array() {
+                if pair.len() == 2 {
+                    if let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str()) {
+                        if k.eq_ignore_ascii_case(target_lower) {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts the originating client IP from an incoming JSON-RPC / HTTP request envelope.
+/// Checks `cf-connecting-ip`, `x-real-ip`, `x-forwarded-for`, `x-client-ip`, and top-level
+/// `client_ip` / `remote_addr` fields.
+pub fn extract_client_ip(req: &Value) -> Option<String> {
+    for hdr in [
+        "cf-connecting-ip",
+        "x-real-ip",
+        "x-forwarded-for",
+        "x-client-ip",
+    ] {
+        if let Some(raw) = extract_header_value(req, hdr) {
+            if let Some(ip) = sanitize_client_ip(raw) {
+                return Some(ip);
+            }
+        }
+    }
+    for key in ["client_ip", "remote_addr", "peer_ip"] {
+        if let Some(raw) = req.get(key).and_then(|v| v.as_str()) {
+            if let Some(ip) = sanitize_client_ip(raw) {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}

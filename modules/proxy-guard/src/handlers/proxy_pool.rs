@@ -228,6 +228,12 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             } else {
                 "direct-proxy"
             };
+            let client_ip = query_val
+                .get("client_ip")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             service.log_request(RequestLogEntry {
                 id: format!("lease_{}", proxy.host),
                 timestamp: current_utc_time_str(),
@@ -243,6 +249,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 category: "ProxyPool".to_string(),
                 reason: format!("pool={pool_label} country={cc_label} mode={mode_label}"),
                 bytes_saved: 0,
+                client_ip,
                 upstream_proxy: Some(proxy.id.clone()),
             });
 
@@ -384,6 +391,12 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             .unwrap_or(0),
     };
     service.record_proxy_report_metrics(&report_metrics);
+    let client_ip = body
+        .get("client_ip")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     service.log_request(RequestLogEntry {
         id: format!("report_{id}"),
         timestamp: current_utc_time_str(),
@@ -394,6 +407,7 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         category: "ProxyHealth".to_string(),
         reason: report_reason,
         bytes_saved: report_metrics.bytes_saved,
+        client_ip,
         upstream_proxy: Some(id.to_string()),
     });
     make_json_resp(

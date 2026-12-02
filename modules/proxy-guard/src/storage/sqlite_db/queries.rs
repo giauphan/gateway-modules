@@ -52,6 +52,25 @@ pub(super) fn configure_connection_pragmas(conn: &Connection) -> Result<(), Stri
     .map_err(|e| format!("Failed to configure SQLite PRAGMAs: {e}"))
 }
 
+fn ensure_logs_client_ip_column(conn: &Connection) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info(\"{TBL_LOGS}\")"))
+        .map_err(|e| format!("Failed to inspect {TBL_LOGS} schema: {e}"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| format!("Failed to read {TBL_LOGS} columns: {e}"))?;
+    let has_client_ip = cols.flatten().any(|name| name == "client_ip");
+    if !has_client_ip {
+        conn.execute(
+            &format!("ALTER TABLE \"{TBL_LOGS}\" ADD COLUMN client_ip TEXT"),
+            [],
+        )
+        .map_err(|e| format!("Failed to add client_ip column to {TBL_LOGS}: {e}"))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub(super) fn init_gateway_tables(conn: &Connection) -> Result<(), String> {
     let tables_exist = [TBL_METRICS, TBL_LOGS, TBL_PROXIES, TBL_RULES, TBL_SETTINGS]
         .iter()
@@ -65,6 +84,7 @@ pub(super) fn init_gateway_tables(conn: &Connection) -> Result<(), String> {
                 == 1
         });
     if tables_exist {
+        let migrated = ensure_logs_client_ip_column(conn)?;
         let reg_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM module_tables WHERE module_id = ?1",
@@ -72,8 +92,11 @@ pub(super) fn init_gateway_tables(conn: &Connection) -> Result<(), String> {
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        if reg_count == 5 {
+        if reg_count == 5 && !migrated {
             return Ok(());
+        }
+        if migrated {
+            return register_schema_metadata(conn);
         }
     }
 
@@ -106,6 +129,7 @@ pub(super) fn init_gateway_tables(conn: &Connection) -> Result<(), String> {
             category TEXT NOT NULL,
             reason TEXT NOT NULL,
             bytes_saved INTEGER NOT NULL,
+            client_ip TEXT,
             upstream_proxy TEXT
         );
         CREATE TABLE IF NOT EXISTS \"{TBL_PROXIES}\" (
@@ -169,6 +193,7 @@ fn register_schema_metadata(conn: &Connection) -> Result<(), String> {
                 {"name": "category", "type": "TEXT", "primary_key": false, "not_null": true},
                 {"name": "reason", "type": "TEXT", "primary_key": false, "not_null": true},
                 {"name": "bytes_saved", "type": "INTEGER", "primary_key": false, "not_null": true},
+                {"name": "client_ip", "type": "TEXT", "primary_key": false, "not_null": false},
                 {"name": "upstream_proxy", "type": "TEXT", "primary_key": false, "not_null": false}
             ]),
         ),
@@ -283,8 +308,8 @@ pub(super) fn save_logs_conn(
         let mut stmt = tx
             .prepare(&format!(
                 "INSERT INTO \"{TBL_LOGS}\"
-                 (id, timestamp, method, url, host, action, category, reason, bytes_saved, upstream_proxy)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 (id, timestamp, method, url, host, action, category, reason, bytes_saved, client_ip, upstream_proxy)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(id) DO UPDATE SET
                     timestamp = excluded.timestamp,
                     method = excluded.method,
@@ -294,6 +319,7 @@ pub(super) fn save_logs_conn(
                     category = excluded.category,
                     reason = excluded.reason,
                     bytes_saved = excluded.bytes_saved,
+                    client_ip = excluded.client_ip,
                     upstream_proxy = excluded.upstream_proxy"
             ))
             .map_err(|e| e.to_string())?;
@@ -311,6 +337,7 @@ pub(super) fn save_logs_conn(
                 entry.category,
                 entry.reason,
                 saved,
+                entry.client_ip,
                 entry.upstream_proxy,
             ])
             .map_err(|e| e.to_string())?;
@@ -322,7 +349,7 @@ pub(super) fn save_logs_conn(
 pub(super) fn load_logs_conn(conn: &Connection) -> Option<Vec<RequestLogEntry>> {
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT id, timestamp, method, url, host, action, category, reason, bytes_saved, upstream_proxy
+            "SELECT id, timestamp, method, url, host, action, category, reason, bytes_saved, client_ip, upstream_proxy
              FROM \"{TBL_LOGS}\" ORDER BY rowid ASC"
         ))
         .ok()?;
@@ -341,7 +368,8 @@ pub(super) fn load_logs_conn(conn: &Connection) -> Option<Vec<RequestLogEntry>> 
                 category: r.get(6)?,
                 reason: r.get(7)?,
                 bytes_saved: u64::try_from(saved_raw).unwrap_or(0),
-                upstream_proxy: r.get(9)?,
+                client_ip: r.get(9)?,
+                upstream_proxy: r.get(10)?,
             })
         })
         .ok()?;

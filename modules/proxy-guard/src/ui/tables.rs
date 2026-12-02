@@ -96,7 +96,7 @@ pub(super) fn render_log_rows(service: &ProxyGuardService) -> (usize, String) {
     if recent_logs.is_empty() {
         return (
             0,
-            "<tr><td colspan='6' style='text-align:center;color:#888;padding:24px;'>No requests intercepted yet. Active traffic will stream here in real time.</td></tr>".to_string(),
+            "<tr><td colspan='7' style='text-align:center;color:#888;padding:24px;'>No requests intercepted yet. Active traffic will stream here in real time.</td></tr>".to_string(),
         );
     }
 
@@ -132,9 +132,17 @@ pub(super) fn render_log_rows(service: &ProxyGuardService) -> (usize, String) {
             "-".to_string()
         };
 
+        let client_ip_display = log
+            .client_ip
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(html_escape)
+            .unwrap_or_else(|| "-".to_string());
+
         log_rows.push_str(&format!(
             r#"<tr data-log-row="1">
                 <td style='white-space:nowrap;font-family:monospace;font-size:12px;color:#8b949e;'>{}</td>
+                <td style='white-space:nowrap;font-family:monospace;font-size:12px;color:#79c0ff;'>{}</td>
                 <td><span class='proto'>{}</span></td>
                 <td style='max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' title='{}'><strong>{}</strong><br><span style='font-size:11px;color:#8b949e;'>{}</span></td>
                 <td><span class='tag'>{}</span></td>
@@ -142,6 +150,7 @@ pub(super) fn render_log_rows(service: &ProxyGuardService) -> (usize, String) {
                 <td><strong style='color:var(--green);'>{}</strong></td>
             </tr>"#,
             html_escape(&log.timestamp),
+            client_ip_display,
             html_escape(&log.method),
             html_escape(&log.url),
             html_escape(&log.host),

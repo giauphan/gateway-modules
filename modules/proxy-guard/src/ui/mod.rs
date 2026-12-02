@@ -290,7 +290,7 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
         <div class="card-sub">Audit trail of intercepted requests showing real-time bandwidth reduction (last {logs_count})</div>
       </div>
       <div class="row-flex">
-        <input type="text" id="logSearch" oninput="filterLogs()" placeholder="Filter host / action..." style="width:200px;padding:5px 8px;font-size:12px;">
+        <input type="text" id="logSearch" oninput="filterLogs()" placeholder="Filter host / IP / action..." style="width:200px;padding:5px 8px;font-size:12px;">
         <button class="btn btn-sm btn-del" onclick="clearLogs()">Clear Logs</button>
       </div>
     </div>
@@ -298,6 +298,7 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
       <thead>
         <tr>
           <th>Time</th>
+          <th>Client IP</th>
           <th>Method</th>
           <th>Host &amp; URL</th>
           <th>Category</th>

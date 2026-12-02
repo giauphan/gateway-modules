@@ -7,7 +7,7 @@ use super::utils::{
     try_connect_target_socket,
 };
 use crate::domain::{ProxyProtocol, ProxySelectionQuery, RuleAction, UpstreamProxy};
-use crate::ports::{FlowOptimizerPort, MetricsPort, ProxyPoolManagementPort};
+use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::service::ProxyGuardService;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -23,7 +23,9 @@ pub fn handle_https_connect(
     fallback_upstream: Option<String>,
 ) {
     let fake_url = format!("https://{host_port}/");
-    let decision = service.evaluate_url(&fake_url, "CONNECT", None);
+    let client_ip = client.peer_addr().ok().map(|a| a.ip().to_string());
+    let decision =
+        service.evaluate_url_with_client(&fake_url, "CONNECT", None, client_ip.as_deref());
 
     if decision.is_blocked() {
         // Drop connection immediately! Zero bytes to upstream paid proxy.

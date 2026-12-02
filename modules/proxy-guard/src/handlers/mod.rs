@@ -21,9 +21,18 @@ pub use stats::*;
 use tools_schema::get_mcp_tools_list;
 
 use crate::mcp::handle_mcp_tool_request;
-use crate::rpc::{extract_request_body, make_error_resp, make_json_resp};
+use crate::rpc::{extract_client_ip, extract_request_body, make_error_resp, make_json_resp};
 use crate::service::ProxyGuardService;
 use serde_json::{json, Value};
+
+fn attach_client_ip(body: &mut Value, req: &Value) {
+    if let Some(ip) = extract_client_ip(req) {
+        if let Some(obj) = body.as_object_mut() {
+            obj.entry("client_ip".to_string())
+                .or_insert_with(|| Value::String(ip));
+        }
+    }
+}
 
 pub fn handle_request(req: Value, service: &ProxyGuardService) -> Value {
     let method = req
@@ -142,10 +151,11 @@ fn handle_custom_route(
     service: &ProxyGuardService,
 ) -> Option<Value> {
     if clean_path.ends_with("/evaluate") {
-        let body = match extract_request_body(req) {
+        let mut body = match extract_request_body(req) {
             Ok(b) => b,
             Err(e) => return Some(make_error_resp(400, &e)),
         };
+        attach_client_ip(&mut body, req);
         return Some(handle_evaluate_url(&body, service));
     }
 
@@ -245,6 +255,7 @@ fn handle_proxy_subroutes(
                 body = Value::Object(q_obj.clone());
             }
         }
+        attach_client_ip(&mut body, req);
         return Some(handle_get_next_proxy(&body, service));
     }
 
@@ -257,10 +268,11 @@ fn handle_proxy_subroutes(
     }
 
     if clean_path.ends_with("/proxies/report") {
-        let body = match extract_request_body(req) {
+        let mut body = match extract_request_body(req) {
             Ok(b) => b,
             Err(e) => return Some(make_error_resp(400, &e)),
         };
+        attach_client_ip(&mut body, req);
         return Some(handle_report_proxy(&body, service));
     }
 
@@ -276,6 +288,7 @@ fn handle_proxy_subroutes(
                 body = Value::Object(q_map);
             }
         }
+        attach_client_ip(&mut body, req);
         return Some(handle_test_proxy(&body, service));
     }
 

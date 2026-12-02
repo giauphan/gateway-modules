@@ -199,6 +199,8 @@ pub struct RequestLogEntry {
     pub category: String,
     pub reason: String,
     pub bytes_saved: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream_proxy: Option<String>,
 }
