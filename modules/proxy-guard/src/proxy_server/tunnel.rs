@@ -7,9 +7,11 @@ use super::utils::{
     base64_encode, find_header_end, perform_socks5_connect, split_host_port, try_connect_socket,
     try_connect_target_socket,
 };
-use crate::domain::{ProxyProtocol, ProxySelectionQuery, RuleAction, UpstreamProxy};
+use crate::domain::{
+    ProxyProtocol, ProxySelectionQuery, RequestLogEntry, RuleAction, UpstreamProxy,
+};
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
-use crate::service::ProxyGuardService;
+use crate::service::{current_utc_time_str, ProxyGuardService};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::thread;
@@ -39,6 +41,19 @@ pub fn handle_https_connect(
             RuleAction::BypassDirect => match try_connect_target_socket(host_port) {
                 Some(s) => (UpstreamStream::Plain(s), Vec::new(), "direct".to_string()),
                 None => {
+                    service.log_request(RequestLogEntry {
+                        id: format!("err_connect_{host_port}"),
+                        timestamp: current_utc_time_str(),
+                        method: "CONNECT".to_string(),
+                        url: fake_url,
+                        host: host_port.to_string(),
+                        action: "Upstream Failed (502)".to_string(),
+                        category: "ProxyError".to_string(),
+                        reason: format!("Direct CONNECT failed to {host_port}"),
+                        bytes_saved: 0,
+                        client_ip,
+                        upstream_proxy: None,
+                    });
                     let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
                     return;
                 }
@@ -49,6 +64,21 @@ pub fn handle_https_connect(
                 match dial_named_pool_connect_tunnel(service, &pool_query, host_port) {
                     Some((s, l)) => (s, l, pool_name.clone()),
                     None => {
+                        service.log_request(RequestLogEntry {
+                            id: format!("err_connect_{pool_name}"),
+                            timestamp: current_utc_time_str(),
+                            method: "CONNECT".to_string(),
+                            url: fake_url,
+                            host: host_port.to_string(),
+                            action: "Upstream Failed (502)".to_string(),
+                            category: "ProxyError".to_string(),
+                            reason: format!(
+                                "All CONNECT upstream proxies in pool '{pool_name}' failed or quarantined"
+                            ),
+                            bytes_saved: 0,
+                            client_ip,
+                            upstream_proxy: None,
+                        });
                         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
                         return;
                     }
@@ -59,6 +89,21 @@ pub fn handle_https_connect(
                 match dial_connect_tunnel(service, query, fallback_upstream.as_deref(), host_port) {
                     Some((s, l)) => (s, l, label),
                     None => {
+                        service.log_request(RequestLogEntry {
+                            id: format!("err_connect_{host_port}"),
+                            timestamp: current_utc_time_str(),
+                            method: "CONNECT".to_string(),
+                            url: fake_url,
+                            host: host_port.to_string(),
+                            action: "Upstream Failed (502)".to_string(),
+                            category: "ProxyError".to_string(),
+                            reason: format!(
+                                "Upstream CONNECT tunnel failed for {host_port} (pool={label})"
+                            ),
+                            bytes_saved: 0,
+                            client_ip,
+                            upstream_proxy: None,
+                        });
                         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
                         return;
                     }

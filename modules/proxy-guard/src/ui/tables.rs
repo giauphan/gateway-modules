@@ -121,6 +121,11 @@ pub(super) fn render_log_rows(service: &ProxyGuardService) -> (usize, String) {
         let action_badge = if log.action.starts_with("Blocked")
             || log.action.starts_with("Report Fail")
             || log.action.starts_with("Quarantined")
+            || log.action.starts_with("Test Failed")
+            || log.action.starts_with("Test 407")
+            || log.action.starts_with("Lease Failed")
+            || log.action.starts_with("Upstream Failed")
+            || log.action.contains("Failed")
         {
             format!(
                 "<span class='badge err'>{}</span>",

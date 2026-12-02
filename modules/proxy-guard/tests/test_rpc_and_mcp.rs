@@ -948,5 +948,61 @@ fn test_v1_26_0_request_logs_capture_and_render_client_ip() {
     assert_eq!(list_after_body["proxies"][0]["failure_count"], 0);
     assert!(list_after_body["proxies"][0].get("last_error").is_none());
 
+    // 6. Client 404 lease failure and report failure without error field both log clear error messages
+    let lease_404 = handle_request(
+        json!({
+            "method": "GET",
+            "path": "/custom/proxy-guard/proxies/next?country=ZZ",
+            "headers": { "X-Forwarded-For": "198.51.100.88" }
+        }),
+        &svc,
+    );
+    assert_eq!(lease_404["status"], 404);
+
+    let report_no_err = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/report",
+            "headers": { "X-Real-IP": "198.51.100.88" },
+            "body": { "id": "1.2.3.4:8080:user", "success": false }
+        }),
+        &svc,
+    );
+    assert_eq!(report_no_err["status"], 200);
+
+    let logs_err_resp = handle_request(
+        json!({ "method": "GET", "path": "/custom/proxy-guard/logs" }),
+        &svc,
+    );
+    let logs_err_body: Value =
+        serde_json::from_str(logs_err_resp["body"].as_str().unwrap()).unwrap();
+    let logs_arr = logs_err_body["logs"].as_array().expect("logs");
+    assert!(logs_arr.iter().any(|l| l["action"] == "Lease Failed (404)"
+        && l["client_ip"] == "198.51.100.88"
+        && l["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("No healthy upstream proxy")));
+
+    let list_with_fallback = handle_request(
+        json!({ "method": "GET", "path": "/custom/proxy-guard/proxies/list" }),
+        &svc,
+    );
+    let list_fb_body: Value =
+        serde_json::from_str(list_with_fallback["body"].as_str().unwrap()).unwrap();
+    assert!(list_fb_body["proxies"][0]["last_error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("198.51.100.88"));
+
+    let ui_fail_html = handle_request(
+        json!({ "method": "GET", "path": "/custom/proxy-guard/ui" }),
+        &svc,
+    );
+    assert!(ui_fail_html["body"]
+        .as_str()
+        .unwrap()
+        .contains("<span class='badge err'>Lease Failed (404)</span>"));
+
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

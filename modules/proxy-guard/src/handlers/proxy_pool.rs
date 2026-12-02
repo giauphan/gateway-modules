@@ -285,10 +285,37 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             )
         }
         None => {
-            let msg = match &query.country {
-                Some(c) => format!("No healthy upstream proxy available for country '{c}' in pool"),
-                None => "No healthy upstream proxy available in pool".to_string(),
+            let msg = match (&query.pool, &query.country) {
+                (Some(p), Some(c)) => {
+                    format!("No healthy upstream proxy available for pool '{p}' country '{c}'")
+                }
+                (None, Some(c)) => {
+                    format!("No healthy upstream proxy available for country '{c}' in pool")
+                }
+                (Some(p), None) => format!("No healthy upstream proxy available in pool '{p}'"),
+                (None, None) => "No healthy upstream proxy available in pool".to_string(),
             };
+            let client_ip = query_val
+                .get("client_ip")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let pool_label = query.pool.as_deref().unwrap_or("default");
+            let cc_label = query.country.as_deref().unwrap_or("*");
+            service.log_request(RequestLogEntry {
+                id: format!("lease_err_{pool_label}_{cc_label}"),
+                timestamp: current_utc_time_str(),
+                method: "LEASE".to_string(),
+                url: format!("pool://{pool_label}?country={cc_label}"),
+                host: format!("pool:{pool_label} ({cc_label})"),
+                action: "Lease Failed (404)".to_string(),
+                category: "ProxyPool".to_string(),
+                reason: msg.clone(),
+                bytes_saved: 0,
+                client_ip,
+                upstream_proxy: None,
+            });
             make_error_resp(404, &msg)
         }
     }
@@ -345,8 +372,11 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         || status_code == Some(407);
     let explicit_error = body
         .get("error")
+        .or_else(|| body.get("error_message"))
         .or_else(|| body.get("reason"))
         .or_else(|| body.get("message"))
+        .or_else(|| body.get("detail"))
+        .or_else(|| body.get("err"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -389,6 +419,9 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         (Some(err), Some(code)) => format!("HTTP {code}: {err}"),
         (Some(err), None) => err,
         (None, Some(code)) => format!("Client health report (HTTP {code})"),
+        (None, None) if !success => failure_reason
+            .clone()
+            .unwrap_or_else(|| "Client health report failure".to_string()),
         (None, None) => "Client health report".to_string(),
     };
     let explicit_pool = body
