@@ -665,3 +665,191 @@ fn test_v1_15_6_407_quarantine_cache_avoids_subsequent_dials() {
     stop_flag.store(true, Ordering::Relaxed);
     let _ = bad_thread.join();
 }
+
+#[test]
+fn test_v1_25_0_live_proxy_test_endpoint_ssrf_407_and_mcp() {
+    let workspace = TestWorkspace::new("pg_live_proxy_test");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    // Mock HTTP proxy #1: returns 200 OK with exit IP JSON
+    let ok_listener = TcpListener::bind("127.0.0.1:0").expect("bind ok mock");
+    let ok_port = ok_listener.local_addr().expect("ok addr").port();
+    let _ = ok_listener.set_nonblocking(true);
+
+    // Mock HTTP proxy #2: returns 407 Proxy Authentication Required
+    let auth_listener = TcpListener::bind("127.0.0.1:0").expect("bind 407 mock");
+    let auth_port = auth_listener.local_addr().expect("407 addr").port();
+    let _ = auth_listener.set_nonblocking(true);
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_ok = Arc::clone(&stop_flag);
+    let ok_thread = thread::spawn(move || {
+        while !stop_ok.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = ok_listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let body = r#"{"ip":"198.51.100.77"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let stop_auth = Arc::clone(&stop_flag);
+    let auth_thread = thread::spawn(move || {
+        while !stop_auth.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = auth_listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = s.flush();
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let ok_id = service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://user1:secret1@127.0.0.1:{ok_port}"),
+                Some("ok-proxy"),
+                Some("US"),
+                None,
+            )
+            .expect("parse ok"),
+        )
+        .expect("add ok");
+    let auth_id = service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://baduser:badpass@127.0.0.1:{auth_port}"),
+                Some("auth-407-proxy"),
+                Some("US"),
+                None,
+            )
+            .expect("parse 407"),
+        )
+        .expect("add 407");
+
+    // 1. POST /proxies/test by ID -> 200 OK, exit_ip parsed, credentials masked, health recorded
+    let test_ok_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/test",
+            "body": {
+                "id": ok_id,
+                "target_url": "http://93.184.216.34/ip",
+                "timeout_secs": 3
+            }
+        }),
+        &service,
+    );
+    assert_eq!(test_ok_resp["status"], 200);
+    let ok_body_str = test_ok_resp["body"].as_str().unwrap_or("{}");
+    assert!(
+        !ok_body_str.contains("secret1"),
+        "Password must never leak in /proxies/test response"
+    );
+    let ok_json: serde_json::Value = serde_json::from_str(ok_body_str).expect("json");
+    assert_eq!(ok_json["status"], "ok");
+    assert_eq!(ok_json["result"]["ok"], true);
+    assert_eq!(ok_json["result"]["http_status"], 200);
+    assert_eq!(ok_json["result"]["exit_ip"], "198.51.100.77");
+    let ok_proxy = service
+        .list_proxies()
+        .into_iter()
+        .find(|p| p.id == ok_id)
+        .expect("ok proxy");
+    assert_eq!(ok_proxy.success_count, 1);
+
+    // 2. POST /proxies/test on 407 proxy -> reports auth_error=true and quarantines proxy
+    let test_407_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/test",
+            "body": {
+                "id": auth_id,
+                "target_url": "http://93.184.216.34/ip",
+                "timeout_secs": 3
+            }
+        }),
+        &service,
+    );
+    assert_eq!(test_407_resp["status"], 200);
+    let auth_json: serde_json::Value =
+        serde_json::from_str(test_407_resp["body"].as_str().unwrap_or("{}")).expect("json");
+    assert_eq!(auth_json["status"], "error");
+    assert_eq!(auth_json["result"]["ok"], false);
+    assert_eq!(auth_json["result"]["http_status"], 407);
+    assert_eq!(auth_json["result"]["auth_error"], true);
+    let auth_proxy = service
+        .list_proxies()
+        .into_iter()
+        .find(|p| p.id == auth_id)
+        .expect("407 proxy");
+    assert!(auth_proxy.quarantined_until_epoch_secs.is_some());
+
+    // 3. SSRF protection rejects private/loopback/metadata target_url with 400
+    for blocked in [
+        "http://127.0.0.1:8080/admin",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://localhost/secret",
+    ] {
+        let ssrf_resp = proxy_guard::handlers::handle_request(
+            serde_json::json!({
+                "method": "POST",
+                "path": "/proxies/test",
+                "body": { "id": ok_id, "target_url": blocked }
+            }),
+            &service,
+        );
+        assert_eq!(
+            ssrf_resp["status"], 400,
+            "SSRF target '{blocked}' must be rejected with 400"
+        );
+    }
+
+    // 4. MCP tool proxy-guard__test_proxy works with ad-hoc curl -x URL
+    let mcp_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/tools/call",
+            "body": {
+                "name": "proxy-guard__test_proxy",
+                "arguments": {
+                    "url": format!("curl -x http://user1:secret1@127.0.0.1:{ok_port}"),
+                    "target_url": "http://93.184.216.34/ip",
+                    "timeout_secs": 3
+                }
+            }
+        }),
+        &service,
+    );
+    assert_eq!(mcp_resp["status"], 200);
+    let mcp_text = mcp_resp["body"].as_str().unwrap_or("");
+    assert!(mcp_text.contains("198.51.100.77"));
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = ok_thread.join();
+    let _ = auth_thread.join();
+}

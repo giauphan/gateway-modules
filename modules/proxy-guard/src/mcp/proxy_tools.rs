@@ -220,6 +220,16 @@ pub(super) fn tool_set_rotation_strategy(arguments: &Value, service: &ProxyGuard
     }
 }
 
+pub(super) fn tool_test_proxy(arguments: &Value, service: &ProxyGuardService) -> Value {
+    match crate::handlers::execute_proxy_test(arguments, service) {
+        Ok(result) => make_mcp_success(&json!({
+            "status": if result.ok { "success" } else { "error" },
+            "result": result
+        })),
+        Err((_code, msg)) => make_mcp_error(&msg),
+    }
+}
+
 pub(super) fn tool_chat(arguments: &Value, service: &ProxyGuardService) -> Value {
     let resp = crate::handlers::chat::handle_chat_completions(arguments, service);
     if let Some(content) = resp

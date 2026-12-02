@@ -6,6 +6,7 @@ pub mod chat;
 pub mod config;
 pub mod evaluate;
 pub mod proxy_pool;
+pub mod proxy_test;
 pub mod rules;
 pub mod stats;
 mod tools_schema;
@@ -14,6 +15,7 @@ pub use chat::*;
 pub use config::*;
 pub use evaluate::*;
 pub use proxy_pool::*;
+pub use proxy_test::*;
 pub use rules::*;
 pub use stats::*;
 use tools_schema::get_mcp_tools_list;
@@ -260,6 +262,21 @@ fn handle_proxy_subroutes(
             Err(e) => return Some(make_error_resp(400, &e)),
         };
         return Some(handle_report_proxy(&body, service));
+    }
+
+    if clean_path.ends_with("/proxies/test") {
+        let mut body = extract_request_body(req).unwrap_or_else(|_| json!({}));
+        if !query_str.is_empty() {
+            let q_map = crate::rpc::parse_query_params(query_str);
+            if let Some(obj) = body.as_object_mut() {
+                for (k, v) in q_map {
+                    obj.entry(k).or_insert(v);
+                }
+            } else {
+                body = Value::Object(q_map);
+            }
+        }
+        return Some(handle_test_proxy(&body, service));
     }
 
     if let Some(target) = clean_path.strip_prefix("/custom/proxy-guard/scripts/") {
