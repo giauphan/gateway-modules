@@ -168,13 +168,64 @@ impl UpstreamProxy {
             quarantined_until_epoch_secs: None,
         };
 
-        if force_cc_username {
+        if force_cc_username && proxy.supports_cc_username_suffix() {
             if let Some(ref cc) = detected_country {
                 return Ok(proxy.with_cc_username(cc));
             }
         }
 
         Ok(proxy)
+    }
+
+    /// Returns true if this proxy belongs to a geo-targeted provider whose username
+    /// accepts `-cc-<country>` / `-country-<COUNTRY>` suffixes (e.g. Oxylabs residential/DC).
+    /// Returns false for fixed-credential VPN or static proxies (e.g. Surfshark) so their
+    /// authentication credentials are never corrupted with `-cc-<country>`.
+    pub fn supports_cc_username_suffix(&self) -> bool {
+        let host_lower = self.host.to_ascii_lowercase();
+        let user_lower = self
+            .auth
+            .as_ref()
+            .map(|a| a.username.to_ascii_lowercase())
+            .unwrap_or_default();
+        host_lower.starts_with("pr.")
+            || host_lower.starts_with("dc.")
+            || user_lower.starts_with("customer-")
+            || user_lower.starts_with("user-dc")
+            || user_lower.contains("resi")
+            || user_lower.contains("-dc_")
+            || user_lower.contains("_dc_")
+            || user_lower.contains("-cc-")
+            || user_lower.contains("_cc_")
+            || user_lower.contains("-country-")
+            || user_lower.contains("_country-")
+            || user_lower.contains("-zone-")
+    }
+
+    /// Returns true if the username ends with `-cc-<xx>` / `_cc_<xx>` on a proxy host/username
+    /// that does not look like a residential/datacenter geo-targeting provider (e.g. Surfshark).
+    pub fn has_likely_unintended_cc_suffix(&self) -> bool {
+        let Some(ref auth) = self.auth else {
+            return false;
+        };
+        let host_lower = self.host.to_ascii_lowercase();
+        let user_lower = auth.username.to_ascii_lowercase();
+        let is_known_cc_provider = host_lower.starts_with("pr.")
+            || host_lower.starts_with("dc.")
+            || user_lower.starts_with("customer-")
+            || user_lower.starts_with("user-dc")
+            || user_lower.contains("resi")
+            || user_lower.contains("-dc_")
+            || user_lower.contains("_dc_");
+        if is_known_cc_provider {
+            return false;
+        }
+        let bytes = user_lower.as_bytes();
+        bytes.len() >= 6
+            && (&bytes[bytes.len() - 6..bytes.len() - 2] == b"-cc-"
+                || &bytes[bytes.len() - 6..bytes.len() - 2] == b"_cc_")
+            && bytes[bytes.len() - 2].is_ascii_alphabetic()
+            && bytes[bytes.len() - 1].is_ascii_alphabetic()
     }
 
     /// Returns the canonical proxy URL with passwords masked (safe for logging & MCP outputs).

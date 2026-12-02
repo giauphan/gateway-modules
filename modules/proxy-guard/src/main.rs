@@ -173,7 +173,8 @@ fn init_proxies(
                                     if let Ok(mut parsed) =
                                         UpstreamProxy::parse(trimmed, None, None, None)
                                     {
-                                        if force_cc_username {
+                                        if force_cc_username && parsed.supports_cc_username_suffix()
+                                        {
                                             if let Some(cc) = default_country
                                                 .as_deref()
                                                 .or(parsed.country.as_deref())

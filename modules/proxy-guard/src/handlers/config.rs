@@ -44,13 +44,12 @@ pub fn get_config_json(service: &ProxyGuardService) -> Value {
         .iter()
         .find_map(|p| p.country.as_deref())
         .unwrap_or("VN");
-    let append_cc_to_username = proxies.is_empty()
-        || proxies.iter().any(|p| {
-            p.auth
-                .as_ref()
-                .map(|a| a.username.to_ascii_lowercase().contains("-cc-"))
-                .unwrap_or(false)
-        });
+    let append_cc_to_username = proxies.iter().any(|p| {
+        p.auth
+            .as_ref()
+            .map(|a| a.username.to_ascii_lowercase().contains("-cc-"))
+            .unwrap_or(false)
+    });
     let strategy = match service.get_strategy() {
         ProxyRotationStrategy::RoundRobin => "round_robin",
         ProxyRotationStrategy::Random => "random",
@@ -85,7 +84,7 @@ fn apply_default_country(
     default_cc: Option<&str>,
     force_cc_username: bool,
 ) -> UpstreamProxy {
-    if force_cc_username {
+    if force_cc_username && proxy.supports_cc_username_suffix() {
         if let Some(cc) = default_cc.or(proxy.country.as_deref()) {
             return proxy.with_cc_username(cc);
         }
