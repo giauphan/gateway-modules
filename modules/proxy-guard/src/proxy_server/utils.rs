@@ -21,7 +21,7 @@ fn dns_cache() -> &'static RwLock<DnsCacheMap> {
 
 /// Resolves `host_port` using a fast O(1) numeric IP fast-path and a 60s bounded TTL DNS cache
 /// to avoid blocking `getaddrinfo()` calls on every CONNECT / HTTP request.
-pub(super) fn resolve_cached_addrs(host_port: &str) -> Option<Vec<SocketAddr>> {
+pub fn resolve_cached_addrs(host_port: &str) -> Option<Vec<SocketAddr>> {
     if let Ok(addr) = host_port.parse::<SocketAddr>() {
         return Some(vec![addr]);
     }

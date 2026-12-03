@@ -6,6 +6,7 @@
 mod metrics;
 pub mod proxy;
 mod proxy_parser;
+mod proxy_range;
 mod proxy_types;
 mod proxy_update;
 pub mod rules;
@@ -16,6 +17,10 @@ pub use metrics::{
 pub use proxy::{
     parse_country_input, PlaywrightProxyConfig, ProxyAuth, ProxyProtocol, ProxyRotationStrategy,
     ProxySelectionQuery, StickySessionConfig, UpstreamProxy,
+};
+pub use proxy_range::{
+    expand_host_range, expand_proxy_input_for_check, expand_proxy_input_items, expand_proxy_line,
+    MAX_PROXY_RANGE_EXPANSION,
 };
 pub use proxy_update::UpstreamProxyUpdate;
 pub use rules::{

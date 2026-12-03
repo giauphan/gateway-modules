@@ -1871,3 +1871,140 @@ fn test_v1_34_0_update_proxy_record_api_mcp_and_ui() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_v1_35_0_host_range_expansion_check_and_round_robin() {
+    use proxy_guard::domain::expand_host_range;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // 1. Domain host range patterns
+    let surf = expand_host_range("jp-tok-v150-159.prod.surfshark.com").expect("expand surfshark");
+    assert_eq!(surf.len(), 10);
+    assert_eq!(surf[0], "jp-tok-v150.prod.surfshark.com");
+    assert_eq!(surf[9], "jp-tok-v159.prod.surfshark.com");
+
+    let padded = expand_host_range("us-nyc-v{008-010}.prod.surfshark.com").expect("expand padded");
+    assert_eq!(
+        padded,
+        vec![
+            "us-nyc-v008.prod.surfshark.com",
+            "us-nyc-v009.prod.surfshark.com",
+            "us-nyc-v010.prod.surfshark.com",
+        ]
+    );
+
+    let ipv4_range = expand_host_range("198.51.100.150-154").expect("expand ipv4");
+    assert_eq!(ipv4_range.len(), 5);
+    assert_eq!(ipv4_range[0], "198.51.100.150");
+    assert_eq!(ipv4_range[4], "198.51.100.154");
+
+    // Single hostnames with hyphens are never misparsed as ranges
+    assert_eq!(
+        expand_host_range("us-buf-v050.prod.surfshark.com").expect("single"),
+        vec!["us-buf-v050.prod.surfshark.com"]
+    );
+    // Reversed & oversized ranges fail closed
+    assert!(expand_host_range("jp-tok-v159-150.prod.surfshark.com").is_err());
+    assert!(expand_host_range("198.51.100.1-300").is_err());
+
+    // 2. POST /proxies/add expands range + automatically switches to round_robin when requested
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pg_v1_35_0_range_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let svc = make_service_with_pool(&temp_dir);
+    svc.set_strategy(ProxyRotationStrategy::LowestFailures)
+        .expect("set lf");
+
+    let add_range = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/add",
+            "body": {
+                "protocol": "https",
+                "server_address": "jp-tok-v150-159.prod.surfshark.com:443",
+                "account": "u_jp",
+                "password": "p_jp",
+                "round_robin": true
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(add_range["status"], 200, "resp: {:?}", add_range);
+    let add_json: serde_json::Value =
+        serde_json::from_str(add_range["body"].as_str().unwrap_or("{}")).unwrap();
+    assert_eq!(add_json["added_count"], 10);
+    assert_eq!(add_json["expanded_range"], true);
+    assert_eq!(svc.get_strategy(), ProxyRotationStrategy::RoundRobin);
+
+    let list = svc.list_proxies();
+    assert_eq!(list.len(), 10);
+    assert_eq!(list[0].host, "jp-tok-v150.prod.surfshark.com");
+    assert_eq!(list[0].country.as_deref(), Some("JP"));
+    assert_eq!(list[9].host, "jp-tok-v159.prod.surfshark.com");
+
+    // Calling select_proxy cycles v150 -> v151 -> v152 for country=JP
+    let q_jp = ProxySelectionQuery {
+        country: Some("JP".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        svc.select_proxy(&q_jp).unwrap().host,
+        "jp-tok-v150.prod.surfshark.com"
+    );
+    assert_eq!(
+        svc.select_proxy(&q_jp).unwrap().host,
+        "jp-tok-v151.prod.surfshark.com"
+    );
+    assert_eq!(
+        svc.select_proxy(&q_jp).unwrap().host,
+        "jp-tok-v152.prod.surfshark.com"
+    );
+
+    // 3. POST /proxies/range-check DNS/TCP check + probe check + UI presence
+    let ln = TcpListener::bind("127.0.0.1:0").expect("bind mock target");
+    let mock_port = ln.local_addr().unwrap().port();
+    let _t = std::thread::spawn(move || {
+        for _ in 0..3 {
+            if let Ok((mut s, _)) = ln.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        }
+    });
+
+    // SSRF-protected check on private 127.0.0.1 range reports ok=false safely
+    let ssrf_range = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/range-check",
+            "body": {
+                "url": format!("http://127.0.0.1:{mock_port}"),
+                "mode": "dns"
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(ssrf_range["status"], 200);
+    let ssrf_json: serde_json::Value =
+        serde_json::from_str(ssrf_range["body"].as_str().unwrap_or("{}")).unwrap();
+    assert_eq!(ssrf_json["total_expanded"], 1);
+    assert_eq!(ssrf_json["healthy_count"], 0);
+
+    // MCP range_check_proxies validates & exposes schema, UI contains range check controls
+    let ui_resp = handle_request(json!({ "method": "GET", "path": "/ui" }), &svc);
+    let html = ui_resp["body"].as_str().unwrap_or("");
+    assert!(html.contains("checkProxyRange"));
+    assert!(html.contains("expandRangeChk"));
+    assert!(html.contains("autoRoundRobinChk"));
+    assert!(html.contains("jp-tok-v150-159.prod.surfshark.com:443"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

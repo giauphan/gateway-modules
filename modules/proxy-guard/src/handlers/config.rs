@@ -3,7 +3,8 @@
 //! Clean Architecture: Interface Adapters Layer.
 
 use crate::domain::{
-    parse_country_input, DefaultRoute, ProxyRotationStrategy, RuleCategory, UpstreamProxy,
+    expand_proxy_input_items, expand_proxy_line, parse_country_input, DefaultRoute,
+    ProxyRotationStrategy, RuleCategory, UpstreamProxy,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use crate::rpc::{extract_request_body, make_error_resp, make_json_resp, make_text_resp};
@@ -121,12 +122,14 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
         for line in pool_raw.split(['\n', ',', ';']) {
             let trimmed = line.trim();
             if !trimmed.is_empty() {
-                if let Ok(proxy) = UpstreamProxy::parse(trimmed, None, None, None) {
-                    new_proxies.push(apply_default_country(
-                        proxy,
-                        default_country.as_deref(),
-                        force_cc_username,
-                    ));
+                if let Ok(expanded) = expand_proxy_line(trimmed, None, None, None) {
+                    for proxy in expanded {
+                        new_proxies.push(apply_default_country(
+                            proxy,
+                            default_country.as_deref(),
+                            force_cc_username,
+                        ));
+                    }
                 }
             }
         }
@@ -157,23 +160,25 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
         });
 
         if let Some(trimmed) = single_url {
-            if let Ok(proxy) = UpstreamProxy::parse(trimmed, None, None, None) {
-                let _ = service.add_proxy(apply_default_country(
-                    proxy,
-                    default_country.as_deref(),
-                    force_cc_username,
-                ));
+            if let Ok(expanded) = expand_proxy_line(trimmed, None, None, None) {
+                let adapted: Vec<_> = expanded
+                    .into_iter()
+                    .map(|p| {
+                        apply_default_country(p, default_country.as_deref(), force_cc_username)
+                    })
+                    .collect();
+                let _ = service.add_proxies_batch(adapted);
             }
         } else if has_structured_input {
-            let proxy = match UpstreamProxy::parse_from_json(body) {
-                Ok(p) => p,
+            let expanded = match expand_proxy_input_items(body) {
+                Ok(items) => items,
                 Err(e) => return make_error_resp(400, &e),
             };
-            if let Err(e) = service.add_proxy(apply_default_country(
-                proxy,
-                default_country.as_deref(),
-                force_cc_username,
-            )) {
+            let adapted: Vec<_> = expanded
+                .into_iter()
+                .map(|p| apply_default_country(p, default_country.as_deref(), force_cc_username))
+                .collect();
+            if let Err(e) = service.add_proxies_batch(adapted) {
                 return make_error_resp(500, &e);
             }
         }

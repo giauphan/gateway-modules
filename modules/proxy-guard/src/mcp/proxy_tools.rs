@@ -4,22 +4,38 @@
 
 use super::{make_mcp_error, make_mcp_success};
 use crate::domain::{
-    ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy, UpstreamProxyUpdate,
+    expand_proxy_input_items, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxyUpdate,
 };
 use crate::ports::ProxyPoolManagementPort;
 use crate::service::ProxyGuardService;
 use serde_json::{json, Value};
 
 pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardService) -> Value {
+    let switch_rr = arguments
+        .get("round_robin")
+        .or_else(|| arguments.get("switch_to_round_robin"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
     if let Some(arr) = arguments.get("proxies").and_then(|v| v.as_array()) {
-        let mut added_ids = Vec::with_capacity(arr.len());
+        let mut parsed_items = Vec::with_capacity(arr.len());
         let mut errors = Vec::new();
 
         for (idx, item) in arr.iter().enumerate() {
-            match UpstreamProxy::parse_from_json(item).and_then(|p| service.add_proxy(p)) {
-                Ok(id) => added_ids.push(id),
+            match expand_proxy_input_items(item) {
+                Ok(items) => parsed_items.extend(items),
                 Err(e) => errors.push(format!("Index {idx}: {e}")),
             }
+        }
+        let added_ids = match service.add_proxies_batch(parsed_items) {
+            Ok(ids) => ids,
+            Err(e) => {
+                errors.push(e);
+                Vec::new()
+            }
+        };
+        if switch_rr && !added_ids.is_empty() {
+            let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
         }
 
         make_mcp_success(&json!({
@@ -29,14 +45,48 @@ pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardSer
             "errors": errors
         }))
     } else {
-        match UpstreamProxy::parse_from_json(arguments).and_then(|p| service.add_proxy(p)) {
-            Ok(id) => make_mcp_success(&json!({
-                "status": "success",
-                "message": "Proxy registered in pool",
-                "id": id
-            })),
+        match expand_proxy_input_items(arguments) {
+            Ok(items) if items.len() > 1 => match service.add_proxies_batch(items) {
+                Ok(added_ids) => {
+                    if switch_rr && !added_ids.is_empty() {
+                        let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
+                    }
+                    make_mcp_success(&json!({
+                        "status": "success",
+                        "message": format!("Expanded range and registered {} proxies", added_ids.len()),
+                        "id": added_ids.first().cloned().unwrap_or_default(),
+                        "added_count": added_ids.len(),
+                        "added_ids": added_ids,
+                        "expanded_range": true
+                    }))
+                }
+                Err(e) => make_mcp_error(&e),
+            },
+            Ok(mut items) => match items.pop() {
+                Some(p) => match service.add_proxy(p) {
+                    Ok(id) => {
+                        if switch_rr {
+                            let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
+                        }
+                        make_mcp_success(&json!({
+                            "status": "success",
+                            "message": "Proxy registered in pool",
+                            "id": id
+                        }))
+                    }
+                    Err(e) => make_mcp_error(&e),
+                },
+                None => make_mcp_error("No valid proxy resolved from payload"),
+            },
             Err(e) => make_mcp_error(&format!("Invalid proxy definition: {e}")),
         }
+    }
+}
+
+pub(super) fn tool_range_check_proxies(arguments: &Value, service: &ProxyGuardService) -> Value {
+    match crate::handlers::execute_range_check(arguments, service) {
+        Ok(payload) => make_mcp_success(&payload),
+        Err((_code, msg)) => make_mcp_error(&msg),
     }
 }
 
