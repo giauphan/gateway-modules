@@ -150,6 +150,29 @@ pub(super) fn get_mcp_tools_list() -> Value {
             }
         },
         {
+            "name": "proxy-guard__update_upstream_proxy",
+            "description": "Edits an existing registered upstream proxy record (name, pool, protocol, host/server_address, port, account, password, country, tags, enabled, reset_health) while preserving health counters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Existing registered proxy ID to edit" },
+                    "name": { "type": "string", "description": "Updated display name" },
+                    "url": { "type": "string", "description": "Optional replacement proxy URL" },
+                    "protocol": { "type": "string", "description": "Updated protocol (http, https, socks5)" },
+                    "server_address": { "type": "string", "description": "Updated server hostname or IP" },
+                    "port": { "type": "integer", "description": "Updated port (1-65535)" },
+                    "account": { "type": "string", "description": "Updated proxy account/username" },
+                    "password": { "type": "string", "description": "Updated password (omit to keep current password)" },
+                    "country": { "type": "string", "description": "Updated 2-letter ISO country code (empty clears)" },
+                    "pool_name": { "type": "string", "description": "Updated pool name (empty or 'default' clears)" },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Updated tags list" },
+                    "enabled": { "type": "boolean", "description": "Enable or disable proxy without removing it" },
+                    "reset_health": { "type": "boolean", "description": "Reset failure_count and clear 407 quarantine" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
             "name": "proxy-guard__set_rotation_strategy",
             "description": "Configures proxy rotation strategy (round_robin, random, sticky_session [10m auto-rotate], lowest_failures).",
             "inputSchema": {

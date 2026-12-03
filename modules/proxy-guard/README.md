@@ -24,13 +24,13 @@ When running automated browser workflows (Playwright, Puppeteer, Selenium), scra
 
 ---
 
-## 2. Architecture & Clean Architecture Layers (v1.33.1)
+## 2. Architecture & Clean Architecture Layers (v1.34.0)
 
 `proxy-guard` is authored in **100% Native Rust** following Clean Architecture and Domain-Driven Design (DDD) principles:
 
 ```text
 modules/proxy-guard/
-├── Cargo.toml          # Single source of truth (v1.33.1)
+├── Cargo.toml          # Single source of truth (v1.34.0)
 ├── module.json         # Declarative gateway manifest & MCP schemas
 ├── run.sh              # Sub-millisecond precompiled binary launcher
 ├── proxy-guard         # Native prebuilt release binary
@@ -42,6 +42,7 @@ modules/proxy-guard/
 │   │   ├── proxy.rs    # Upstream proxy entities, pool tagging, 407 quarantine TTL, and sticky session templates
 │   │   ├── proxy_parser.rs # Canonical proxy URI/host:port parser & validation
 │   │   ├── proxy_types.rs  # Newtype proxy identifiers & typed strategies
+│   │   ├── proxy_update.rs # Domain patch entity & validation for editing proxy records
 │   │   └── mod.rs      # Domain re-exports
 │   ├── ports.rs        # Inbound and Outbound port traits
 │   ├── service/        # Application orchestrator service & management submodules
@@ -72,7 +73,7 @@ modules/proxy-guard/
 │   ├── handlers/       # Interface adapters (HTTP routes, MCP schema generation & dispatcher)
 │   ├── rpc.rs          # stdio-stream framing helpers
 │   └── mcp/            # Model Context Protocol tools adapter
-└── tests/              # Automated integration & unit test suite (145 tests)
+└── tests/              # Automated integration & unit test suite (146 tests)
 ```
 
 > [!NOTE]
@@ -134,6 +135,7 @@ Integrated out of the box with Toolcase Gateway via `stdio-stream`:
   - `proxy-guard__list_upstream_proxies`: List registered proxies with credentials securely masked.
   - `proxy-guard__get_next_proxy`: Selects the next upstream proxy from the pool according to rotation strategy (round-robin, sticky, lowest-failures, country) and returns ready-to-use Playwright/Puppeteer configurations.
   - `proxy-guard__remove_upstream_proxy`: Remove an upstream proxy by ID.
+  - `proxy-guard__update_upstream_proxy`: Edit an existing upstream proxy record (`name`, `pool_name`, `protocol`, `server_address`, `port`, `account`, `password`, `country`, `tags`, `enabled`, `reset_health`).
   - `proxy-guard__set_rotation_strategy`: Set rotation strategy (`round_robin`, `sticky_session`, `lowest_failures`, `random`).
   - `proxy-guard__generate_script`: Output ready-to-run automation interceptors.
   - `proxy-guard__get_metrics`: View real-time bandwidth and dollar savings.
@@ -143,7 +145,7 @@ Integrated out of the box with Toolcase Gateway via `stdio-stream`:
 ### Interactive Dashboard UI (`/custom/proxy-guard/ui`)
 `proxy-guard` serves a self-contained, zero-CDN HTML dashboard at `/custom/proxy-guard` and `/custom/proxy-guard/ui` (and `/ui` or `/`):
 - **`🔌 Module Proxy Connection & Tool Setup` Card**: Copyable 4-field credentials (`Server address`, `Port`, `Account`, `Password`), public password controls (`🔒 Set Password` / `Clear`, displaying `<PROXY_PASSWORD>` without leaking secrets), Target switcher (`🎯 Direct Origin`, `🏠 127.0.0.1`, `🔐 Copy SSH Tunnel`, with Cloudflare CDN warning when proxied), `🧪 Test Module Proxy` HTTP/HTTPS live probe, and 1-click setup tabs (`4-Field Apps`, `Playwright TS`, `Playwright Py`, `Puppeteer`, `Camoufox`, `requests / httpx`, `cURL & Env`).
-- **4-Field Upstream Registration & Per-Row `Use Module`**: Quick-Add accepts full proxy URLs or separate `Server address`, `Port`, `Account`, and `Password` fields; every registered upstream row includes a 1-click **Use Module** button to pin `#module-proxy` to `id-<proxy_id>`.
+- **4-Field Upstream Registration, Per-Row `Edit` & `Use Module`**: Quick-Add accepts full proxy URLs or separate `Server address`, `Port`, `Account`, and `Password` fields; every registered upstream row includes **Edit** (opens `#editProxyModal` to update name/pool/protocol/host/port/account/optional password/country/tags/enabled/reset-health via `POST /proxies/update`) and 1-click **Use Module** to pin `#module-proxy` to `id-<proxy_id>`.
 - **Sticky Navigation & `⚡ Actions ▾` Menu**: Switch rotation strategy (`round_robin`, `lowest_failures`, `sticky_session`, `random`), switch default split route (`forward_upstream` / `direct`), toggle 10s auto-refresh, export `/metrics` JSON, reset cumulative metrics, or clear request logs.
 - **4 Inline SVG Charts**: Request Disposition Donut (Blocked / Direct / Upstream / Cached), Bandwidth Saved vs. Upstream TX/RX, Per-Pool Traffic Breakdown, and Proxy Pool Health & HTTP 407 Quarantine summary.
 - **407 Quarantine Controls, Client IP Audit & Split-Routing Panel**: Shows remaining quarantine TTL per proxy with one-click **Restore** (`POST /proxies/report`), live **Client IP** tracking per request in the Live Intercepted Request Logs table (searchable by host, IP, or action), live category toggles, and quick domain rule creation (`Route to Pool`, `Direct Bypass`, `Block`, `Whitelist`).
@@ -163,4 +165,4 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
 ```
 
-All 145 automated tests pass with zero warnings, zero `unsafe`, and zero host dependencies.
+All 146 automated tests pass with zero warnings, zero `unsafe`, and zero host dependencies.

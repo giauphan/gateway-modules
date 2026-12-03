@@ -10,6 +10,7 @@ mod sticky;
 
 use crate::domain::{
     PlaywrightProxyConfig, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
+    UpstreamProxyUpdate,
 };
 use crate::ports::{ProxyPoolManagementPort, ProxyPoolStoragePort};
 use identity::{
@@ -478,6 +479,41 @@ impl ProxyPoolManagementPort for ProxyPool {
         }
 
         Ok(())
+    }
+
+    fn update_proxy(&self, patch: UpstreamProxyUpdate) -> Result<UpstreamProxy, String> {
+        let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
+        let mut list = self.storage.load_proxies();
+        let pos = list
+            .iter()
+            .position(|p| p.id == patch.id)
+            .ok_or_else(|| format!("Proxy with ID '{}' not found in pool", patch.id))?;
+        let updated = patch.apply_to(&list[pos])?;
+        if updated.id != patch.id
+            && list
+                .iter()
+                .enumerate()
+                .any(|(idx, p)| idx != pos && p.id == updated.id)
+        {
+            return Err(format!(
+                "Another proxy with ID '{}' already exists in pool",
+                updated.id
+            ));
+        }
+
+        list[pos] = updated.clone();
+        self.storage.save_proxies(&list)?;
+        if let Ok(mut write_lock) = self.proxies.write() {
+            *write_lock = list;
+        }
+        if updated.id != patch.id {
+            if let Ok(mut sessions) = self.sticky_sessions.write() {
+                sessions.retain(|_, v| v.proxy_id != patch.id);
+            }
+        }
+        self.last_pool_sync_secs
+            .store(now_epoch_secs(), Ordering::Relaxed);
+        Ok(updated)
     }
 
     fn list_proxies(&self) -> Vec<UpstreamProxy> {

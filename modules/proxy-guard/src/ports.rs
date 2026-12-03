@@ -6,7 +6,7 @@
 use crate::domain::{
     DefaultRoute, FilterDecision, FlowMetrics, FlowOptimizationResult, FlowRequestDto,
     ProxyReportMetrics, ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, Rule,
-    RuleCategory, UpstreamProxy,
+    RuleCategory, UpstreamProxy, UpstreamProxyUpdate,
 };
 use crate::http_cache::{CacheLookup, CachedHttpResponse, HttpCacheConfig};
 
@@ -185,6 +185,12 @@ pub trait ProxyPoolManagementPort: Send + Sync {
 
     /// Removes an upstream proxy from the pool by ID.
     fn remove_proxy(&self, id: &str) -> Result<(), String>;
+
+    /// Updates editable fields on an existing registered upstream proxy record.
+    fn update_proxy(&self, patch: UpstreamProxyUpdate) -> Result<UpstreamProxy, String> {
+        let _ = patch;
+        Err("Proxy editing is not implemented for this pool adapter".to_string())
+    }
 
     /// Lists all registered upstream proxies with their health status.
     fn list_proxies(&self) -> Vec<UpstreamProxy>;

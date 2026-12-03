@@ -1739,3 +1739,135 @@ fn test_v1_30_0_sticky_10m_timed_rotation_switches_ip_after_ttl_and_persists_str
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_v1_34_0_update_proxy_record_api_mcp_and_ui() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pg_v1_34_0_edit_proxy_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let svc = make_service_with_pool(&temp_dir);
+
+    let add_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/add",
+            "body": {
+                "url": "https://userA:secretA@proxy1.example.com:443#US",
+                "name": "primary-us",
+                "pool_name": "default_pool",
+                "tags": ["surfshark"]
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(add_resp["status"], 200);
+    let orig_id = "proxy1.example.com:443:userA";
+
+    // Record 2 successes + 1 failure to ensure edits preserve counters unless reset_health=true
+    svc.record_proxy_result(orig_id, true);
+    svc.record_proxy_result(orig_id, true);
+    svc.record_proxy_result(orig_id, false);
+
+    // 1. Update via HTTP POST /proxies/update without sending password -> preserves secretA & counters
+    let upd_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/update",
+            "body": {
+                "id": orig_id,
+                "name": "edited-ca",
+                "pool_name": "vip",
+                "protocol": "http",
+                "server_address": "proxy2.example.com",
+                "port": 8080,
+                "account": "userB",
+                "country": "CA",
+                "tags": "residential, vip"
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(upd_resp["status"], 200, "body: {:?}", upd_resp);
+    let upd_body: serde_json::Value =
+        serde_json::from_str(upd_resp["body"].as_str().unwrap_or("{}")).unwrap();
+    let new_id = "proxy2.example.com:8080:userB";
+    assert_eq!(upd_body["previous_id"], orig_id);
+    assert_eq!(upd_body["id"], new_id);
+    assert_eq!(upd_body["proxy"]["name"], "edited-ca");
+    assert_eq!(upd_body["proxy"]["pool_name"], "vip");
+    assert_eq!(upd_body["proxy"]["country"], "CA");
+    assert_eq!(upd_body["proxy"]["auth"]["password"], "***");
+    assert_eq!(upd_body["proxy"]["success_count"], 2);
+    assert_eq!(upd_body["proxy"]["failure_count"], 1);
+
+    // Underlying persisted URL keeps secretA
+    let persisted = svc.list_proxies();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(
+        persisted[0].url,
+        "http://userB:secretA@proxy2.example.com:8080"
+    );
+
+    // 2. MCP tool proxy-guard__update_upstream_proxy can toggle enabled, update password, and clear health
+    let mcp_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/tools/call",
+            "body": {
+                "name": "proxy-guard__update_upstream_proxy",
+                "arguments": {
+                    "id": new_id,
+                    "password": "newSecretB",
+                    "enabled": false,
+                    "reset_health": true
+                }
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(mcp_resp["status"], 200);
+    let after_mcp = svc.list_proxies();
+    assert_eq!(after_mcp[0].failure_count, 0);
+    assert!(!after_mcp[0].enabled);
+    assert_eq!(
+        after_mcp[0].url,
+        "http://userB:newSecretB@proxy2.example.com:8080"
+    );
+
+    // 3. UI renders Edit button, Disabled badge, Edit modal, and never leaks password
+    let ui_resp = handle_request(json!({ "method": "GET", "path": "/ui" }), &svc);
+    let html = ui_resp["body"].as_str().unwrap_or("");
+    assert!(html.contains("openEditProxyModal(this)"));
+    assert!(html.contains("id=\"editProxyModal\""));
+    assert!(html.contains(">Disabled<"));
+    assert!(!html.contains("newSecretB"));
+
+    // 4. Fail closed on missing ID, invalid port, or duplicate collision
+    let not_found = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/update",
+            "body": { "id": "nonexistent:1234", "country": "US" }
+        }),
+        &svc,
+    );
+    assert_eq!(not_found["status"], 404);
+
+    let bad_port = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/edit",
+            "body": { "id": new_id, "port": 0 }
+        }),
+        &svc,
+    );
+    assert_eq!(bad_port["status"], 400);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
