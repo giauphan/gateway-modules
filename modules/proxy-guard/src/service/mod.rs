@@ -592,4 +592,16 @@ impl ProxyPoolManagementPort for ProxyGuardService {
     fn set_detected_public_ip(&self, ip: String) {
         self.proxy_pool.set_detected_public_ip(ip);
     }
+
+    fn get_proxy_auth_password(&self) -> Option<String> {
+        self.proxy_pool.get_proxy_auth_password()
+    }
+
+    fn set_proxy_auth_password(&self, password: Option<String>) -> Result<(), String> {
+        self.proxy_pool.set_proxy_auth_password(password)
+    }
+
+    fn set_runtime_proxy_auth_password(&self, password: Option<String>) {
+        self.proxy_pool.set_runtime_proxy_auth_password(password);
+    }
 }

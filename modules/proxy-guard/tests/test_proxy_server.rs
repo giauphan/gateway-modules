@@ -1377,3 +1377,156 @@ fn test_structured_4_field_proxy_add_config_and_module_proxy_endpoint() {
     assert!(cf_html.contains("Cloudflare CDN blocks raw TCP proxy port"));
     assert!(cf_html.contains("setModuleHostMode"));
 }
+
+#[test]
+fn test_public_proxy_password_enforces_407_and_allows_valid_auth() {
+    use proxy_guard::proxy_server::utils::base64_encode;
+
+    let workspace = TestWorkspace::new("pg_public_pw");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
+    let upstream_port = upstream_listener.local_addr().expect("addr").port();
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let upstream_hits_c = Arc::clone(&upstream_hits);
+    let upstream_thread = thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut s, _)) = upstream_listener.accept() {
+                upstream_hits_c.fetch_add(1, Ordering::Relaxed);
+                let mut req_buf = [0u8; 2048];
+                let _ = s.read(&mut req_buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        }
+    });
+
+    service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://127.0.0.1:{upstream_port}"),
+                Some("up1"),
+                None,
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Configure public proxy password via POST /config
+    let cfg_set = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/config",
+            "body": { "proxy_password": "TopSecretPass99" }
+        }),
+        &service,
+    );
+    assert_eq!(cfg_set["status"], 200);
+    let cfg_body: serde_json::Value =
+        serde_json::from_str(cfg_set["body"].as_str().unwrap_or("{}")).unwrap();
+    assert_eq!(cfg_body["config"]["proxy_password_configured"], true);
+    assert!(!cfg_set["body"]
+        .as_str()
+        .unwrap_or("")
+        .contains("TopSecretPass99"));
+
+    // Verify /module-proxy never leaks secret plaintext while signaling password_required
+    let mp_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({ "method": "GET", "path": "/module-proxy" }),
+        &service,
+    );
+    let mp_json: serde_json::Value =
+        serde_json::from_str(mp_resp["body"].as_str().unwrap_or("{}")).unwrap();
+    assert_eq!(mp_json["module_proxy"]["password_required"], true);
+    assert_eq!(
+        mp_json["module_proxy"]["password"].as_str(),
+        Some("<PROXY_PASSWORD>")
+    );
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (handle, port) = server.start_background().expect("start proxy server");
+    thread::sleep(Duration::from_millis(50));
+
+    // 1. Unauthenticated request must fail closed with HTTP 407 before touching upstream
+    let mut c1 = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect c1");
+    c1.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    c1.write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .unwrap();
+    let r1 = read_full_response(&mut c1);
+    assert!(
+        r1.contains("407 Proxy Authentication Required"),
+        "Got: {r1}"
+    );
+    assert!(r1.contains("Proxy-Authenticate: Basic"), "Got: {r1}");
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), 0);
+
+    // 2. Wrong password must fail closed with HTTP 407
+    let wrong_b64 = base64_encode(b"auto:WrongPassword");
+    let mut c2 = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect c2");
+    c2.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    c2.write_all(
+        format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic {wrong_b64}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let r2 = read_full_response(&mut c2);
+    assert!(
+        r2.contains("407 Proxy Authentication Required"),
+        "Got: {r2}"
+    );
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), 0);
+
+    // 3. Valid password succeeds and reaches upstream
+    let ok_b64 = base64_encode(b"auto:TopSecretPass99");
+    let mut c3 = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect c3");
+    c3.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    c3.write_all(
+        format!(
+            "GET http://example.com/ok HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic {ok_b64}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let r3 = read_full_response(&mut c3);
+    assert!(r3.contains("200 OK"), "Got: {r3}");
+    assert!(r3.ends_with("ok"), "Got: {r3}");
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), 1);
+
+    // 4. Clearing password disables 407 challenge
+    let cfg_clear = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/config",
+            "body": { "proxy_password": "" }
+        }),
+        &service,
+    );
+    assert_eq!(cfg_clear["status"], 200);
+    let mut c4 = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect c4");
+    c4.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    c4.write_all(
+        b"GET http://example.com/open HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .unwrap();
+    let r4 = read_full_response(&mut c4);
+    assert!(r4.contains("200 OK"), "Got: {r4}");
+
+    let _ = upstream_thread.join();
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

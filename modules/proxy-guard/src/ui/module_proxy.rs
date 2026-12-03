@@ -12,6 +12,7 @@ pub(super) fn render_module_proxy_section(
     mp_server: &str,
     mp_status_badge: &str,
     behind_cloudflare: bool,
+    password_required: bool,
 ) -> String {
     let cf_notice = if behind_cloudflare {
         format!(
@@ -19,6 +20,14 @@ pub(super) fn render_module_proxy_section(
         )
     } else {
         String::new()
+    };
+    let (auth_badge, pw_preview) = if password_required {
+        (
+            "<span class='badge ok'>🔒 Password Protected</span>",
+            "<PROXY_PASSWORD>",
+        )
+    } else {
+        ("<span class='badge warn'>⚠️ Open (No Password)</span>", "x")
     };
     format!(
         r##"  <section id="module-proxy" class="form-box">
@@ -33,6 +42,7 @@ pub(super) fn render_module_proxy_section(
           <option value="http">HTTP Test</option>
         </select>
         <button class="btn btn-sm" type="button" onclick="testModuleProxyConnection(this)">🧪 Test Module Proxy</button>
+        {auth_badge}
         {mp_status_badge}
       </div>
     </div>
@@ -67,21 +77,24 @@ pub(super) fn render_module_proxy_section(
           <button class="btn btn-secondary btn-sm" type="button" onclick="resetModuleProxyAccount()" title="Reset to auto pool rotation">Auto</button>
         </div>
       </div>
-      <div style="flex:1;min-width:130px;">
+      <div style="flex:1;min-width:160px;">
         <label class="muted" style="font-size:12px;display:block;margin-bottom:4px;">Password</label>
         <div class="row-flex" style="gap:6px;">
-          <input type="text" id="mpPassword" value="x" readonly style="font-family:monospace;">
+          <input type="text" id="mpPassword" value="{pw_preview}" oninput="updateModuleProxyPreview()" style="font-family:monospace;">
           <button class="btn btn-secondary btn-sm" type="button" onclick="copyField('mpPassword', 'Password')">Copy</button>
         </div>
       </div>
     </div>
     <div class="row-flex" style="align-items:center;margin-bottom:10px;">
-      <input type="text" id="mpFilterPool" placeholder="Optional pool (e.g. surfshark)" oninput="onModuleFilterInput()" style="flex:1;min-width:150px;">
-      <input type="text" id="mpFilterCountry" placeholder="Country (e.g. US)" oninput="onModuleFilterInput()" style="max-width:130px;">
-      <input type="text" id="mpFilterSession" placeholder="Session ID (e.g. worker1)" oninput="onModuleFilterInput()" style="flex:1;min-width:160px;">
+      <input type="text" id="mpFilterPool" placeholder="Optional pool (e.g. surfshark)" oninput="onModuleFilterInput()" style="flex:1;min-width:140px;">
+      <input type="text" id="mpFilterCountry" placeholder="Country (e.g. US)" oninput="onModuleFilterInput()" style="max-width:120px;">
+      <input type="text" id="mpFilterSession" placeholder="Session ID (e.g. worker1)" oninput="onModuleFilterInput()" style="flex:1;min-width:140px;">
+      <input type="password" id="mpNewPassword" placeholder="Set public proxy password" style="flex:1;min-width:170px;">
+      <button class="btn btn-sm" type="button" onclick="saveModuleProxyPassword(false)">🔒 Set Password</button>
+      <button class="btn btn-secondary btn-sm" type="button" onclick="saveModuleProxyPassword(true)">Clear</button>
     </div>
     <div class="row-flex" style="align-items:center;margin-bottom:12px;">
-      <input type="text" id="mpFullUrl" value="http://auto:x@{mp_host}:{mp_port}" readonly style="flex:1;min-width:260px;font-family:monospace;font-size:12px;">
+      <input type="text" id="mpFullUrl" value="http://auto:{pw_preview}@{mp_host}:{mp_port}" readonly style="flex:1;min-width:260px;font-family:monospace;font-size:12px;">
       <button class="btn btn-secondary btn-sm" type="button" onclick="copyField('mpFullUrl', 'Module Proxy URL')">Copy URL</button>
       <span class="muted" style="font-size:11px;">Server: <code>{mp_server}</code></span>
     </div>

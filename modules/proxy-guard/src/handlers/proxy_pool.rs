@@ -163,7 +163,13 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             let detected_ip = service.get_detected_public_ip();
             let interceptor_server =
                 resolve_interceptor_server(query_val, listener_port, detected_ip.as_deref());
-            let (module_username, module_password) = build_module_proxy_credentials(&proxy, &query);
+            let (module_username, _) = build_module_proxy_credentials(&proxy, &query);
+            let password_required = service.get_proxy_auth_password().is_some();
+            let module_password = if password_required {
+                "<PROXY_PASSWORD>"
+            } else {
+                "x"
+            };
 
             if use_interceptor {
                 playwright_cfg.server.clone_from(&interceptor_server);
@@ -224,6 +230,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                         listener_port,
                         &module_username,
                         module_password,
+                        password_required,
                     ),
                     "recommended_launch_args": [
                         "--disable-background-networking",
@@ -598,6 +605,7 @@ pub fn build_module_proxy_json(
     listener_port: u16,
     account: &str,
     password: &str,
+    password_required: bool,
 ) -> Value {
     let fallback_port = if listener_port > 0 {
         listener_port
@@ -618,6 +626,7 @@ pub fn build_module_proxy_json(
         "account": account,
         "username": account,
         "password": password,
+        "password_required": password_required,
         "server": server,
         "http_proxy": authed_url,
         "https_proxy": authed_url,
@@ -685,11 +694,23 @@ pub fn handle_get_module_proxy(query_val: &Value, service: &ProxyGuardService) -
         "auto".to_string()
     };
 
+    let password_required = service.get_proxy_auth_password().is_some();
+    let module_pw = if password_required {
+        "<PROXY_PASSWORD>"
+    } else {
+        "x"
+    };
     let mut payload = json!({
         "status": "ok",
         "interceptor_server": server,
         "behind_cloudflare": behind_cf,
-        "module_proxy": build_module_proxy_json(&server, listener_port, &account, "x")
+        "module_proxy": build_module_proxy_json(
+            &server,
+            listener_port,
+            &account,
+            module_pw,
+            password_required,
+        )
     });
     if behind_cf {
         if let Some(obj) = payload.as_object_mut() {

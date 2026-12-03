@@ -306,4 +306,61 @@ fn test_proxy_authorization_tilde_country_and_id_routing() {
     assert_eq!(q5.session_id, None);
     assert_eq!(q5.pool, None);
     assert_eq!(q5.preferred_id, None);
+
+    // 5. Bare 2-letter ISO country account (`http://us:x@host:3128`) routes by country
+    let b64_us = base64_encode(b"us:x");
+    let q6 = extract_proxy_query_from_headers(&format!(
+        "CONNECT api.ipify.org:443 HTTP/1.1\r\nProxy-Authorization: Basic {b64_us}\r\n\r\n"
+    ));
+    assert_eq!(q6.country.as_deref(), Some("US"));
+    assert_eq!(q6.session_id, None);
+}
+
+#[test]
+fn test_verify_proxy_auth_header_handles_colons_and_rejects_invalid() {
+    use proxy_guard::proxy_server::utils::{base64_encode, verify_proxy_auth_header};
+
+    let b64_ok = base64_encode(b"auto:MySecret!123");
+    assert!(verify_proxy_auth_header(
+        &format!("CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {b64_ok}\r\n\r\n"),
+        "MySecret!123"
+    ));
+
+    // Supports colon-containing `id-<proxy_id>` accounts
+    let b64_id = base64_encode(b"id-us-nyc.prod.surfshark.com:443:u1:MySecret!123");
+    assert!(verify_proxy_auth_header(
+        &format!("GET http://example.com/ HTTP/1.1\r\nproxy-authorization: basic {b64_id}\r\n\r\n"),
+        "MySecret!123"
+    ));
+
+    // Supports passwords containing colons
+    let b64_colon_pw = base64_encode(b"surfshark~US~s1:pass:with:colon");
+    assert!(verify_proxy_auth_header(
+        &format!(
+            "GET http://example.com/ HTTP/1.1\r\nProxy-Authorization: Basic {b64_colon_pw}\r\n\r\n"
+        ),
+        "pass:with:colon"
+    ));
+
+    // Rejects wrong password, empty username, non-Basic auth, and missing header
+    let b64_wrong = base64_encode(b"auto:WrongPass");
+    assert!(!verify_proxy_auth_header(
+        &format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {b64_wrong}\r\n\r\n"
+        ),
+        "MySecret!123"
+    ));
+    let b64_empty_user = base64_encode(b":MySecret!123");
+    assert!(!verify_proxy_auth_header(
+        &format!("CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {b64_empty_user}\r\n\r\n"),
+        "MySecret!123"
+    ));
+    assert!(!verify_proxy_auth_header(
+        "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Bearer abc\r\n\r\n",
+        "MySecret!123"
+    ));
+    assert!(!verify_proxy_auth_header(
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+        "MySecret!123"
+    ));
 }

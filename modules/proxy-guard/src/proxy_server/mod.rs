@@ -13,8 +13,12 @@ pub mod utils;
 
 use http::handle_http_request;
 use tunnel::handle_https_connect;
-use utils::{extract_host_from_headers, extract_proxy_query_from_headers, find_header_end};
+use utils::{
+    extract_host_from_headers, extract_proxy_query_from_headers, find_header_end,
+    verify_proxy_auth_header,
+};
 
+use crate::ports::ProxyPoolManagementPort;
 use crate::service::ProxyGuardService;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -182,6 +186,16 @@ fn handle_client_connection(
 
     let method = parts[0];
     let raw_target = parts[1];
+
+    if let Some(expected_pw) = service.get_proxy_auth_password() {
+        if !verify_proxy_auth_header(header_str, &expected_pw) {
+            let resp = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Proxy Guard\"\r\nContent-Type: text/plain\r\nContent-Length: 29\r\nConnection: close\r\n\r\nProxy Authentication Required";
+            let _ = client.write_all(resp);
+            let _ = client.flush();
+            return;
+        }
+    }
+
     let proxy_query = extract_proxy_query_from_headers(header_str);
 
     // If origin-form request target (e.g. GET /index.html), reconstruct absolute target from Host header

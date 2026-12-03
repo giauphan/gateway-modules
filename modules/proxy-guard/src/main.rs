@@ -321,6 +321,13 @@ fn init_proxies(
         }
     }
 
+    if let Ok(env_pw) = std::env::var("PROXY_GUARD_PROXY_PASSWORD") {
+        let trimmed = env_pw.trim();
+        if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+            service.set_runtime_proxy_auth_password(Some(trimmed.to_string()));
+        }
+    }
+
     if let Some(port) = effective_port {
         service.set_runtime_proxy_listener_port(port);
     }

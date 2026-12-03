@@ -80,6 +80,7 @@ pub fn render_dashboard_html_with_context(
     );
     let mp_host = html_escape(&mp_host_raw);
     let mp_server = html_escape(&mp_server_raw);
+    let password_required = service.get_proxy_auth_password().is_some();
     let mp_status_badge = if listener_port > 0 {
         "<span class='badge ok'>Active</span>"
     } else {
@@ -137,6 +138,7 @@ pub fn render_dashboard_html_with_context(
         &mp_server,
         mp_status_badge,
         behind_cloudflare,
+        password_required,
     );
     let proxy_rows = render_proxy_rows(&proxies, now_secs);
     let (logs_count, log_rows) = render_log_rows(service);
