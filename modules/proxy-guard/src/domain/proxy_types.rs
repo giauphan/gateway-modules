@@ -74,7 +74,7 @@ impl ProxyRotationStrategy {
         match s.trim().to_ascii_lowercase().as_str() {
             "round_robin" | "roundrobin" => Some(Self::RoundRobin),
             "random" => Some(Self::Random),
-            "sticky_session" | "sticky" => Some(Self::StickySession),
+            "sticky_session" | "sticky" | "sticky_10m" | "timed_10m" => Some(Self::StickySession),
             "lowest_failures" | "health" | "healthy" => Some(Self::LowestFailures),
             _ => None,
         }

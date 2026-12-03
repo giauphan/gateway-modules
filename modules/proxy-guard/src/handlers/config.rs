@@ -147,13 +147,8 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
 
     // 3. Rotation strategy
     if let Some(strat_str) = body.get("rotation_strategy").and_then(|v| v.as_str()) {
-        let strat = match strat_str.to_ascii_lowercase().as_str() {
-            "round_robin" => ProxyRotationStrategy::RoundRobin,
-            "random" => ProxyRotationStrategy::Random,
-            "sticky_session" | "sticky" => ProxyRotationStrategy::StickySession,
-            "lowest_failures" | "health" => ProxyRotationStrategy::LowestFailures,
-            _ => ProxyRotationStrategy::RoundRobin,
-        };
+        let strat =
+            ProxyRotationStrategy::parse(strat_str).unwrap_or(ProxyRotationStrategy::RoundRobin);
         let _ = service.set_strategy(strat);
     }
 

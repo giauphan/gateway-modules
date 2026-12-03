@@ -57,7 +57,7 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
 
     let strat_str = match strategy {
         ProxyRotationStrategy::RoundRobin => "Round-Robin",
-        ProxyRotationStrategy::StickySession => "Sticky Session",
+        ProxyRotationStrategy::StickySession => "Sticky 10m (Auto-Rotate)",
         ProxyRotationStrategy::LowestFailures => "Lowest Failures",
         ProxyRotationStrategy::Random => "Random",
     };
@@ -156,7 +156,7 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
           <div class="menu-section">Rotation Strategy</div>
           <button class="menu-item" onclick="setStrategy('round_robin')"><span>Round-Robin</span>{rr_chk}</button>
           <button class="menu-item" onclick="setStrategy('lowest_failures')"><span>Lowest Failures</span>{lf_chk}</button>
-          <button class="menu-item" onclick="setStrategy('sticky_session')"><span>Sticky Session</span>{ss_chk}</button>
+          <button class="menu-item" onclick="setStrategy('sticky_session')"><span>Sticky 10m (Auto-Rotate)</span>{ss_chk}</button>
           <button class="menu-item" onclick="setStrategy('random')"><span>Random</span>{rn_chk}</button>
           <div class="menu-divider"></div>
           <div class="menu-section">Default Split Route</div>
@@ -232,7 +232,7 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
         <select aria-label="Rotation strategy" onchange="setStrategy(this.value)" style="width:auto;padding:4px 8px;font-size:12px;">
           <option value="round_robin" {rr_sel}>Round-Robin</option>
           <option value="lowest_failures" {lf_sel}>Lowest Failures</option>
-          <option value="sticky_session" {ss_sel}>Sticky Session</option>
+          <option value="sticky_session" {ss_sel}>Sticky 10m (Auto-Rotate)</option>
           <option value="random" {rn_sel}>Random</option>
         </select>
       </div>

@@ -8,7 +8,9 @@
 mod queries;
 
 use super::config_sync::{apply_config_json, resolve_config_file};
-use crate::domain::{DefaultRoute, FlowMetrics, RequestLogEntry, Rule, UpstreamProxy};
+use crate::domain::{
+    DefaultRoute, FlowMetrics, ProxyRotationStrategy, RequestLogEntry, Rule, UpstreamProxy,
+};
 use crate::http_cache::HttpCacheConfig;
 use crate::ports::{MetricsStoragePort, ProxyPoolStoragePort, RuleRepositoryPort};
 use crate::rules_engine::RulesEngine;
@@ -384,5 +386,15 @@ impl ProxyPoolStoragePort for GatewaySqliteStorage {
     fn save_rr_counter(&self, counter: usize) -> Result<(), String> {
         let conn = self.lock_conn()?;
         save_setting_conn(&conn, "rr_counter", &counter)
+    }
+
+    fn load_strategy(&self) -> Option<ProxyRotationStrategy> {
+        let conn = self.lock_conn().ok()?;
+        load_setting_conn(&conn, "rotation_strategy")
+    }
+
+    fn save_strategy(&self, strategy: ProxyRotationStrategy) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        save_setting_conn(&conn, "rotation_strategy", &strategy)
     }
 }

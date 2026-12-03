@@ -269,6 +269,16 @@ pub trait ProxyPoolStoragePort: Send + Sync {
     fn save_rr_counter(&self, _counter: usize) -> Result<(), String> {
         Ok(())
     }
+
+    /// Loads persisted rotation strategy, if explicitly configured.
+    fn load_strategy(&self) -> Option<ProxyRotationStrategy> {
+        None
+    }
+
+    /// Persists the active rotation strategy across restarts and sibling processes.
+    fn save_strategy(&self, _strategy: ProxyRotationStrategy) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Outward Port: Bounded HTTP response cache abstraction (DIP boundary).

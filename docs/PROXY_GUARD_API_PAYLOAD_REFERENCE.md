@@ -1,6 +1,6 @@
 # Proxy Guard & Multi-Proxy API Payload Reference
 
-> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.29.1).**  
+> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.30.0).**  
 > Covers REST endpoints, query parameters, JSON payloads, Toolcase Gateway `gateway.db` persistence (`mod_proxy_guard__*` tables), auto-detection rules, dashboard UI, and MCP tool arguments.
 
 ---
@@ -81,8 +81,8 @@ This is the primary endpoint used by automation runners, web crawlers, and headl
 | Field | Type | Required? | Default | Description & Allowed Values |
 | :--- | :--- | :---: | :---: | :--- |
 | `country` | `string` | Optional | `null` | Two-letter ISO 3166-1 alpha-2 country code (e.g. `"VN"`, `"US"`, `"DE"`, `"SG"`). **Case-insensitive**. Automatically filters proxies tagged or detected with this country. |
-| `strategy` | `string` | Optional | Global pool strategy | Per-request balancing algorithm: <br>• `"round_robin"`: Equal distribution across candidates.<br>• `"sticky_session"`: Pin to single proxy per `session_id`.<br>• `"lowest_failures"`: Pick proxy with least recorded errors.<br>• `"random"`: Uniform random pick. |
-| `session_id` | `string` | Optional | `null` | Persistent session key (e.g. user ID, profile name, or UUID). When using `"sticky_session"`, requests with the same `session_id` consistently receive the same upstream proxy until failure. |
+| `strategy` | `string` | Optional | Global pool strategy | Per-request balancing algorithm: <br>• `"round_robin"`: Equal distribution across candidates.<br>• `"sticky_session"` (`"sticky_10m"`, `"timed_10m"`): Holds 1 proxy IP for a 10-minute (600s) window then switches to a different IP (works with or without `session_id`).<br>• `"lowest_failures"`: Pick proxy with least recorded errors.<br>• `"random"`: Uniform random pick. |
+| `session_id` | `string` | Optional | `null` | Persistent session key (e.g. user ID, profile name, or UUID). When using `"sticky_session"`, requests with the same `session_id` (or the same pool/country slot when omitted) keep one upstream proxy for the 10-minute window until expiry or failure. |
 | `tag` | `string` | Optional | `null` | Filter candidates by tag (e.g. `"residential"`, `"mobile"`, `"datacenter"`). |
 | `preferred_id` | `string` | Optional | `null` | Specific proxy ID (usually `host:port`) to prefer if healthy. |
 
@@ -92,7 +92,7 @@ This is the primary endpoint used by automation runners, web crawlers, and headl
 
 #### `strategy` Options:
 1. **`round_robin`**: Sequences requests across all eligible upstream proxies sequentially. Also supports **1-IP pools**: if only 1 healthy enabled proxy matches the query, `exclude_ids` will reuse it instead of returning `404` (while still failing closed on HTTP 407 quarantine or `>= 3` failures), and gateways with `sticky_session.enabled = true` automatically rotate a fresh `auto-rr-<epoch>` session token on every call when `session_id` is omitted.
-2. **`sticky_session`**: Hashes `session_id` and binds it to a dedicated proxy. If that proxy fails 3 consecutive times, it automatically migrates the session to the next healthy proxy.
+2. **`sticky_session`** (aliases: `"sticky"`, `"sticky_10m"`, `"timed_10m"`): Holds 1 proxy IP for a **10-minute (600s)** TTL window (keyed by `session_id`, or automatically keyed by `(pool, country, tag)` when `session_id` is omitted). When the 10-minute window expires, Proxy Guard automatically switches to a **different** healthy proxy IP in the pool; if the pinned proxy fails 3 consecutive times or returns HTTP 407 before expiry, it fails over immediately.
 3. **`lowest_failures`**: Selects candidate proxy with `min(failure_count)` and ties broken by `max(success_count)`. Ideal for high-stakes flows like account verification.
 4. **`random`**: Cryptographically pseudo-random uniform selection across eligible candidates.
 

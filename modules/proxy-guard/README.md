@@ -24,13 +24,13 @@ When running automated browser workflows (Playwright, Puppeteer, Selenium), scra
 
 ---
 
-## 2. Architecture & Clean Architecture Layers (v1.29.1)
+## 2. Architecture & Clean Architecture Layers (v1.30.0)
 
 `proxy-guard` is authored in **100% Native Rust** following Clean Architecture and Domain-Driven Design (DDD) principles:
 
 ```text
 modules/proxy-guard/
-├── Cargo.toml          # Single source of truth (v1.29.1)
+├── Cargo.toml          # Single source of truth (v1.30.0)
 ├── module.json         # Declarative gateway manifest & MCP schemas
 ├── run.sh              # Sub-millisecond precompiled binary launcher
 ├── proxy-guard         # Native prebuilt release binary
@@ -96,7 +96,7 @@ curl -x http://127.0.0.1:3128 https://example.com
 ### Mode B: Upstream Multi-Proxy Pool with Dynamic Rotation
 Proxy Guard manages a pool of paid upstream proxies with automatic rotation:
 - **Round-Robin**: Distributes load equally across proxies.
-- **Sticky Session**: Ties `X-Proxy-Session-Id` header to a dedicated proxy until failure.
+- **Sticky 10m (Auto-Rotate)** (`sticky_session` / `sticky_10m` / `timed_10m`): Pins traffic (per `session_id` or per pool/country slot when `session_id` is omitted) to 1 proxy IP for a **10-minute (600s) window**, then automatically switches to a different proxy IP when the 10-minute TTL expires (or immediately on failure/407).
 - **Lowest Failures**: Dynamically routes through the healthiest proxy in the pool.
 - **Random**: Randomly selects a proxy from the pool.
 - **Sticky Residential Sessions (`-sessid-<hex>-sesstime-10`)**: Passing `session_id` to `POST /proxies/next` automatically injects a provider-safe alphanumeric sticky session token into residential proxy usernames so all requests in a session keep one clean exit IP.

@@ -2,7 +2,7 @@
   "id": "proxy-guard",
   "name": "Proxy Guard",
   "short_name": "Proxy Guard",
-  "version": "1.29.1",
+  "version": "1.30.0",
   "namespace": "/custom/proxy-guard",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -50,8 +50,8 @@
         "label": "Proxy Rotation Strategy",
         "type": "text",
         "default": "round_robin",
-        "placeholder": "round_robin, sticky_session, lowest_failures, random",
-        "description": "Load balancing algorithm: round_robin, sticky_session, lowest_failures, or random"
+        "placeholder": "round_robin, sticky_session (10m auto-rotate), lowest_failures, random",
+        "description": "Load balancing algorithm: round_robin, sticky_session / sticky_10m (holds 1 IP per 10m window then switches IP), lowest_failures, or random"
       },
       {
         "key": "upstream_proxy_url",
@@ -308,7 +308,7 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "strategy": { "type": "string", "description": "Optional rotation strategy override: round_robin, sticky_session, lowest_failures, or random" },
+          "strategy": { "type": "string", "description": "Optional rotation strategy override: round_robin, sticky_session (10m auto-rotate), sticky_10m, lowest_failures, or random" },
           "session_id": { "type": "string", "description": "Optional session key for sticky routing" },
           "country": { "type": "string", "description": "Optional country filter (e.g. US)" },
           "pool": { "type": "string", "description": "Optional named pool filter (e.g. residential, static_isp_us)" },
@@ -336,14 +336,14 @@
     },
     {
       "name": "set_rotation_strategy",
-      "description": "Configures proxy rotation strategy (round_robin, random, sticky_session, lowest_failures).",
+      "description": "Configures proxy rotation strategy (round_robin, random, sticky_session [10m auto-rotate], lowest_failures).",
       "inputSchema": {
         "type": "object",
         "properties": {
           "strategy": {
             "type": "string",
-            "enum": ["round_robin", "random", "sticky_session", "lowest_failures"],
-            "description": "Rotation strategy"
+            "enum": ["round_robin", "random", "sticky_session", "sticky_10m", "lowest_failures"],
+            "description": "Rotation strategy (sticky_session / sticky_10m holds 1 IP per 10m window then switches IP)"
           }
         },
         "required": ["strategy"]

@@ -79,8 +79,7 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         }
 
         let batch_indices: Vec<usize> = parsed_proxies.iter().map(|(idx, _)| *idx).collect();
-        let batch_items: Vec<UpstreamProxy> =
-            parsed_proxies.into_iter().map(|(_, p)| p).collect();
+        let batch_items: Vec<UpstreamProxy> = parsed_proxies.into_iter().map(|(_, p)| p).collect();
         let added_ids = match service.add_proxies_batch(batch_items) {
             Ok(ids) => ids,
             Err(e) => {
@@ -126,12 +125,14 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
 
     let explicit_auth = UpstreamProxy::extract_auth_from_json(body);
     match UpstreamProxy::parse(url, name, country, tags)
-        .map(|p| p.with_auth(explicit_auth).with_pool_and_sticky(pool_name, sticky))
+        .map(|p| {
+            p.with_auth(explicit_auth)
+                .with_pool_and_sticky(pool_name, sticky)
+        })
         .and_then(|p| {
             p.validate_for_persistence()?;
             Ok(p)
-        })
-    {
+        }) {
         Ok(proxy) => match service.add_proxy(proxy) {
             Ok(id) => make_json_resp(
                 200,
@@ -332,12 +333,9 @@ pub fn handle_set_strategy(body: &Value, service: &ProxyGuardService) -> Value {
             ),
         };
 
-    let strat = match strat_str.to_ascii_lowercase().as_str() {
-        "round_robin" => ProxyRotationStrategy::RoundRobin,
-        "random" => ProxyRotationStrategy::Random,
-        "sticky_session" | "sticky" => ProxyRotationStrategy::StickySession,
-        "lowest_failures" | "health" => ProxyRotationStrategy::LowestFailures,
-        _ => return make_error_resp(400, "Unknown rotation strategy"),
+    let strat = match ProxyRotationStrategy::parse(strat_str) {
+        Some(s) => s,
+        None => return make_error_resp(400, "Unknown rotation strategy"),
     };
 
     match service.set_strategy(strat) {
