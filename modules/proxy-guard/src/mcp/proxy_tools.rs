@@ -281,11 +281,8 @@ pub(super) fn tool_set_rotation_strategy(arguments: &Value, service: &ProxyGuard
 }
 
 pub(super) fn tool_test_proxy(arguments: &Value, service: &ProxyGuardService) -> Value {
-    match crate::handlers::execute_proxy_test(arguments, service) {
-        Ok(result) => make_mcp_success(&json!({
-            "status": if result.ok { "success" } else { "error" },
-            "result": result
-        })),
+    match crate::handlers::execute_proxy_test_report(arguments, service) {
+        Ok(report) => make_mcp_success(&report.to_json_payload("success")),
         Err((_code, msg)) => make_mcp_error(&msg),
     }
 }

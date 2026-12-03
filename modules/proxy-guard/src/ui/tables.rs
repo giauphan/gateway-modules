@@ -84,8 +84,14 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
             p.protocol.scheme(),
             p.port,
         );
+        let group_size = p.group_size();
+        let test_title = if group_size > 1 {
+            format!("Live-test all {group_size} concrete hosts in this group")
+        } else {
+            "Send a live test request through this proxy".to_string()
+        };
         let test_btn = format!(
-            "<button class='btn-sm' data-proxy-id='{escaped_id}' onclick='testProxy(this.dataset.proxyId, this)' title='Send a live test request through this proxy'>Test</button> "
+            "<button class='btn-sm' data-proxy-id='{escaped_id}' onclick='testProxy(this.dataset.proxyId, this)' title='{test_title}'>Test</button> "
         );
         let restore_btn = if is_quarantined || p.failure_count > 0 {
             format!(
@@ -94,8 +100,6 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
         } else {
             String::new()
         };
-
-        let group_size = p.group_size();
         let host_cell = if group_size > 1 {
             format!(
                 "{}<div style='margin-top:3px;'><span class='badge info'>Group &middot; {group_size} IPs</span></div>",

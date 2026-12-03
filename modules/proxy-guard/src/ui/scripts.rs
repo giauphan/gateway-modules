@@ -167,12 +167,21 @@ async function testProxy(id, btn) {
     if (r) {
       const ipPart = r.exit_ip ? (' | Exit IP: ' + r.exit_ip) : '';
       const statusPart = r.http_status ? ('HTTP ' + r.http_status) : 'No HTTP status';
-      const summary = (r.ok ? '✅ OK' : '❌ Failed') + ' [' + r.proxy_id + '] ' + statusPart + ' (' + r.latency_ms + 'ms)' + ipPart + (r.error ? (' — ' + r.error) : '');
+      const isGroup = !!(data.group_test && Array.isArray(data.group_results));
+      const summary = isGroup
+        ? ((r.ok ? (data.healthy_count === data.group_size ? '✅ Group Test' : '⚠️ Partial Group Test') : '❌ Group Test Failed')
+            + ' [' + r.proxy_id + '] ' + data.healthy_count + '/' + data.group_size + ' healthy (avg ' + r.latency_ms + 'ms)'
+            + ipPart + (r.error ? (' — ' + r.error) : ''))
+        : ((r.ok ? '✅ OK' : '❌ Failed') + ' [' + r.proxy_id + '] ' + statusPart + ' (' + r.latency_ms + 'ms)' + ipPart + (r.error ? (' — ' + r.error) : ''));
       if (banner) {
-        banner.style.display = 'block';
-        banner.style.background = r.ok ? 'rgba(63,185,80,0.12)' : 'rgba(248,81,73,0.12)';
-        banner.style.color = r.ok ? '#3fb950' : '#f85149';
-        banner.textContent = summary;
+        if (isGroup && typeof renderGroupTestBanner === 'function') {
+          renderGroupTestBanner(banner, data, summary);
+        } else {
+          banner.style.display = 'block';
+          banner.style.background = r.ok ? 'rgba(63,185,80,0.12)' : 'rgba(248,81,73,0.12)';
+          banner.style.color = r.ok ? '#3fb950' : '#f85149';
+          banner.textContent = summary;
+        }
       }
       const tr = btn ? btn.closest('tr') : null;
       if (tr) {
@@ -182,7 +191,20 @@ async function testProxy(id, btn) {
         if (r.ok) {
           if (okEl) okEl.textContent = String((parseInt(okEl.textContent || '0', 10) || 0) + 1);
           if (failEl) failEl.textContent = '0';
-          if (statusTd) statusTd.innerHTML = "<span class='badge ok'>Healthy</span>";
+          if (statusTd) {
+            statusTd.textContent = '';
+            const badge = document.createElement('span');
+            const isPartial = isGroup && data.healthy_count < data.group_size;
+            badge.className = 'badge ' + (isPartial ? 'warn' : 'ok');
+            badge.textContent = isPartial ? ('Partial ' + data.healthy_count + '/' + data.group_size) : 'Healthy';
+            statusTd.appendChild(badge);
+            if (isPartial && r.error) {
+              const errDiv = document.createElement('div');
+              errDiv.style.cssText = 'margin-top:4px;max-width:260px;font-size:11px;color:#d29922;white-space:normal;word-break:break-word;line-height:1.3;';
+              errDiv.textContent = r.error;
+              statusTd.appendChild(errDiv);
+            }
+          }
         } else {
           const prevFails = parseInt((failEl && failEl.textContent) || '0', 10) || 0;
           const nextFails = prevFails + (r.auth_error ? 3 : 1);

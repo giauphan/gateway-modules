@@ -1,6 +1,54 @@
 //! Bulk proxy management, editing, range-check, and multi-select delete client scripts.
 
 pub const BULK_ACTIONS_JS: &str = r#"
+function renderGroupTestBanner(banner, data, summary) {
+  if (!banner) return;
+  const r = data.result;
+  const partial = data.healthy_count > 0 && data.healthy_count < data.group_size;
+  banner.style.display = 'block';
+  banner.style.background = !r.ok
+    ? 'rgba(248,81,73,0.12)'
+    : (partial ? 'rgba(210,153,34,0.12)' : 'rgba(63,185,80,0.12)');
+  banner.style.color = !r.ok ? '#f85149' : (partial ? '#d29922' : '#3fb950');
+  banner.textContent = '';
+
+  const head = document.createElement('div');
+  head.style.cssText = 'font-weight:600;margin-bottom:8px;';
+  head.textContent = summary;
+  banner.appendChild(head);
+
+  const tbl = document.createElement('table');
+  tbl.style.cssText = 'width:100%;font-size:12px;border-collapse:collapse;color:#c9d1d9;';
+  const thead = document.createElement('thead');
+  thead.innerHTML = '<tr><th style="text-align:left;padding:3px 8px;">Host:Port</th><th style="text-align:left;padding:3px 8px;">Status</th><th style="text-align:left;padding:3px 8px;">Exit IP</th><th style="text-align:left;padding:3px 8px;">Latency</th><th style="text-align:left;padding:3px 8px;">Detail</th></tr>';
+  tbl.appendChild(thead);
+  const tbody = document.createElement('tbody');
+  (data.group_results || []).forEach((item) => {
+    const row = document.createElement('tr');
+    const cHost = document.createElement('td');
+    cHost.style.cssText = 'padding:3px 8px;font-family:monospace;';
+    cHost.textContent = item.host + ':' + item.port;
+    const cStat = document.createElement('td');
+    cStat.style.cssText = 'padding:3px 8px;color:' + (item.ok ? '#3fb950' : '#f85149') + ';';
+    cStat.textContent = item.ok
+      ? ('✅ ' + (item.http_status ? ('HTTP ' + item.http_status) : 'OK'))
+      : ('❌ ' + (item.http_status ? ('HTTP ' + item.http_status) : 'Failed'));
+    const cIp = document.createElement('td');
+    cIp.style.cssText = 'padding:3px 8px;font-family:monospace;';
+    cIp.textContent = item.exit_ip || '-';
+    const cLat = document.createElement('td');
+    cLat.style.padding = '3px 8px';
+    cLat.textContent = String(item.latency_ms || 0) + ' ms';
+    const cErr = document.createElement('td');
+    cErr.style.cssText = 'padding:3px 8px;color:#8b949e;word-break:break-word;';
+    cErr.textContent = item.error || '';
+    row.appendChild(cHost); row.appendChild(cStat); row.appendChild(cIp); row.appendChild(cLat); row.appendChild(cErr);
+    tbody.appendChild(row);
+  });
+  tbl.appendChild(tbody);
+  banner.appendChild(tbl);
+}
+
 function getSelectedProxyIds() {
   return Array.from(document.querySelectorAll('.proxy-select-chk:checked'))
     .map((el) => (el.value || '').trim())
