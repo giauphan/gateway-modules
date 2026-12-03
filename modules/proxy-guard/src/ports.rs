@@ -240,6 +240,9 @@ pub trait ProxyPoolManagementPort: Send + Sync {
     /// Reloads persisted proxies and counters from backing storage when idle.
     fn reload_from_storage(&self) {}
 
+    /// Periodically synchronizes strategy, pool membership, and config from storage if stale.
+    fn sync_from_storage_if_due(&self) {}
+
     /// Returns the current rotation strategy.
     fn get_strategy(&self) -> ProxyRotationStrategy;
 

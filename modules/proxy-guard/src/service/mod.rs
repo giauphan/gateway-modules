@@ -19,13 +19,20 @@ use crate::script_generator::ScriptGenerator;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const DEFAULT_METRICS_FLUSH_BATCH_THRESHOLD: u64 = 1;
 const DEFAULT_METRICS_FLUSH_INTERVAL_MS: u64 = 1_000;
 const DAEMON_METRICS_FLUSH_BATCH_THRESHOLD: u64 = 16;
 const DAEMON_METRICS_FLUSH_INTERVAL_MS: u64 = 500;
 const DAEMON_LOGS_FLUSH_BATCH_THRESHOLD: u64 = 8;
+
+fn current_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 pub struct ProxyGuardService {
     pub(super) rule_repo: Arc<dyn RuleRepositoryPort>,
@@ -49,6 +56,7 @@ pub struct ProxyGuardService {
     pub(super) logs_persist_lock: Mutex<()>,
     last_rules_epoch: AtomicU64,
     last_cache_epoch: AtomicU64,
+    last_daemon_rules_sync_secs: AtomicU64,
     next_req_seq: AtomicU64,
 }
 
@@ -124,6 +132,7 @@ impl ProxyGuardService {
             logs_persist_lock: Mutex::new(()),
             last_rules_epoch: AtomicU64::new(init_rules_epoch),
             last_cache_epoch: AtomicU64::new(init_cache_epoch),
+            last_daemon_rules_sync_secs: AtomicU64::new(current_epoch_secs()),
             next_req_seq: AtomicU64::new(initial_req_seq),
         }
     }
@@ -160,28 +169,7 @@ impl ProxyGuardService {
         }
     }
 
-    /// Reloads persisted metrics, logs, proxies, rules, and cache settings from storage
-    /// so `/custom/proxy-guard/*` reflects live updates from sibling processes.
-    pub fn reload_live_state(&self) {
-        if self.dirty_metrics_count.load(Ordering::Relaxed) == 0 {
-            if let Some(fresh_metrics) = self.metrics_repo.reload_metrics_from_disk() {
-                if let Ok(mut lock) = self.cached_metrics.write() {
-                    *lock = fresh_metrics;
-                }
-            }
-        }
-        if self.dirty_logs_count.load(Ordering::Relaxed) == 0 {
-            if let Some(fresh_logs) = self.metrics_repo.reload_request_logs_from_disk() {
-                if let Ok(mut lock) = self.request_logs.write() {
-                    lock.clear();
-                    let skip = fresh_logs.len().saturating_sub(100);
-                    for entry in fresh_logs.into_iter().skip(skip) {
-                        lock.push_back(entry);
-                    }
-                }
-            }
-        }
-        self.proxy_pool.reload_from_storage();
+    fn sync_rules_and_cache_from_storage(&self) {
         if let Some((rules_epoch, cache_epoch)) = self.rule_repo.state_epochs() {
             if cache_epoch != self.last_cache_epoch.load(Ordering::Acquire) {
                 self.http_cache
@@ -209,6 +197,49 @@ impl ProxyGuardService {
                 self.rebuild_engine_locked();
             }
         }
+    }
+
+    /// Synchronizes pool strategy, upstream proxies, auth password, rules, and cache
+    /// settings from backing storage at most once every 2 seconds for `:3128` daemon traffic.
+    pub fn sync_proxy_daemon_state_if_due(&self) {
+        self.proxy_pool.sync_from_storage_if_due();
+        let now = current_epoch_secs();
+        let last = self.last_daemon_rules_sync_secs.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 2
+            && self
+                .last_daemon_rules_sync_secs
+                .compare_exchange(last, now, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.sync_rules_and_cache_from_storage();
+        }
+    }
+
+    /// Reloads persisted metrics, logs, proxies, rules, and cache settings from storage
+    /// so `/custom/proxy-guard/*` reflects live updates from sibling processes.
+    pub fn reload_live_state(&self) {
+        if self.dirty_metrics_count.load(Ordering::Relaxed) == 0 {
+            if let Some(fresh_metrics) = self.metrics_repo.reload_metrics_from_disk() {
+                if let Ok(mut lock) = self.cached_metrics.write() {
+                    *lock = fresh_metrics;
+                }
+            }
+        }
+        if self.dirty_logs_count.load(Ordering::Relaxed) == 0 {
+            if let Some(fresh_logs) = self.metrics_repo.reload_request_logs_from_disk() {
+                if let Ok(mut lock) = self.request_logs.write() {
+                    lock.clear();
+                    let skip = fresh_logs.len().saturating_sub(100);
+                    for entry in fresh_logs.into_iter().skip(skip) {
+                        lock.push_back(entry);
+                    }
+                }
+            }
+        }
+        self.proxy_pool.reload_from_storage();
+        self.sync_rules_and_cache_from_storage();
+        self.last_daemon_rules_sync_secs
+            .store(current_epoch_secs(), Ordering::Relaxed);
     }
 
     /// Flushes pending in-memory metrics or logs only when mutations actually occurred,
@@ -571,6 +602,10 @@ impl ProxyPoolManagementPort for ProxyGuardService {
 
     fn reload_from_storage(&self) {
         self.proxy_pool.reload_from_storage();
+    }
+
+    fn sync_from_storage_if_due(&self) {
+        self.proxy_pool.sync_from_storage_if_due();
     }
 
     fn get_proxy_listener_port(&self) -> u16 {
