@@ -20,6 +20,7 @@ pub use proxy::{
 };
 pub use proxy_range::{
     expand_host_range, expand_proxy_input_for_check, expand_proxy_input_items, expand_proxy_line,
+    parse_proxy_input_with_mode, parse_proxy_line_with_mode, prefers_group_proxy,
     MAX_PROXY_RANGE_EXPANSION,
 };
 pub use proxy_update::UpstreamProxyUpdate;

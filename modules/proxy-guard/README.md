@@ -24,13 +24,13 @@ When running automated browser workflows (Playwright, Puppeteer, Selenium), scra
 
 ---
 
-## 2. Architecture & Clean Architecture Layers (v1.35.0)
+## 2. Architecture & Clean Architecture Layers (v1.36.0)
 
 `proxy-guard` is authored in **100% Native Rust** following Clean Architecture and Domain-Driven Design (DDD) principles:
 
 ```text
 modules/proxy-guard/
-├── Cargo.toml          # Single source of truth (v1.35.0)
+├── Cargo.toml          # Single source of truth (v1.36.0)
 ├── module.json         # Declarative gateway manifest & MCP schemas
 ├── run.sh              # Sub-millisecond precompiled binary launcher
 ├── proxy-guard         # Native prebuilt release binary
@@ -54,7 +54,8 @@ modules/proxy-guard/
 │   ├── request_optimizer/ # Hop-by-hop & tracking query rewriter
 │   │   ├── constants.rs# Static query and header stripped lists
 │   │   └── mod.rs      # Header rewriting & RFC 9110 compression negotiator
-│   ├── proxy_pool/     # Named multi-proxy pool manager (TTL sticky sessions, 407 quarantine & failover)
+│   ├── proxy_pool/     # Named multi-proxy pool manager (TTL sticky sessions, Group Proxy materialization, 407 quarantine & failover)
+│   │   └── group.rs    # Group/Range Proxy per-group round-robin & sticky host materializer
 │   ├── proxy_server/   # Multithreaded HTTP/CONNECT interceptor with zero-MITM tunneling & SSRF protection
 │   │   ├── http.rs     # Plain HTTP request interception, safe cache & byte metering
 │   │   ├── http_stream.rs # HTTP response streaming, hop-by-hop framing & upstream pool retry
@@ -70,11 +71,12 @@ modules/proxy-guard/
 │   │   ├── charts.rs   # Inline SVG charts (disposition donut, bandwidth bars, per-pool & 407 health)
 │   │   ├── tables.rs   # Dashboard table renderers (proxies + Use Module pin, rules, logs, pools)
 │   │   ├── styles.rs   # Embedded dark-theme CSS
-│   │   └── scripts.rs  # Client-side action menu, tool-tab copy, rule editor, auto-refresh & toasts
+│   │   ├── scripts.rs  # Client-side action menu, tool-tab copy, rule editor, auto-refresh & toasts
+│   │   └── scripts_bulk.rs # Multi-select delete, edit modal, range-check & bulk import scripts
 │   ├── handlers/       # Interface adapters (HTTP routes, MCP schema generation & dispatcher)
 │   ├── rpc.rs          # stdio-stream framing helpers
 │   └── mcp/            # Model Context Protocol tools adapter
-└── tests/              # Automated integration & unit test suite (147 tests)
+└── tests/              # Automated integration & unit test suite (149 tests)
 ```
 
 > [!NOTE]
@@ -135,7 +137,7 @@ Integrated out of the box with Toolcase Gateway via `stdio-stream`:
   - `proxy-guard__add_upstream_proxy`: Dynamically add upstream proxies to the pool.
   - `proxy-guard__list_upstream_proxies`: List registered proxies with credentials securely masked.
   - `proxy-guard__get_next_proxy`: Selects the next upstream proxy from the pool according to rotation strategy (round-robin, sticky, lowest-failures, country) and returns ready-to-use Playwright/Puppeteer configurations.
-  - `proxy-guard__remove_upstream_proxy`: Remove an upstream proxy by ID.
+  - `proxy-guard__remove_upstream_proxy`: Remove one upstream proxy by `id` or multiple records in batch via `ids`.
   - `proxy-guard__update_upstream_proxy`: Edit an existing upstream proxy record (`name`, `pool_name`, `protocol`, `server_address`, `port`, `account`, `password`, `country`, `tags`, `enabled`, `reset_health`).
   - `proxy-guard__set_rotation_strategy`: Set rotation strategy (`round_robin`, `sticky_session`, `lowest_failures`, `random`).
   - `proxy-guard__generate_script`: Output ready-to-run automation interceptors.
@@ -146,7 +148,7 @@ Integrated out of the box with Toolcase Gateway via `stdio-stream`:
 ### Interactive Dashboard UI (`/custom/proxy-guard/ui`)
 `proxy-guard` serves a self-contained, zero-CDN HTML dashboard at `/custom/proxy-guard` and `/custom/proxy-guard/ui` (and `/ui` or `/`):
 - **`🔌 Module Proxy Connection & Tool Setup` Card**: Copyable 4-field credentials (`Server address`, `Port`, `Account`, `Password`), public password controls (`🔒 Set Password` / `Clear`, displaying `<PROXY_PASSWORD>` without leaking secrets), Target switcher (`🎯 Direct Origin`, `🏠 127.0.0.1`, `🔐 Copy SSH Tunnel`, with Cloudflare CDN warning when proxied), `🧪 Test Module Proxy` HTTP/HTTPS live probe, and 1-click setup tabs (`4-Field Apps`, `Playwright TS`, `Playwright Py`, `Puppeteer`, `Camoufox`, `requests / httpx`, `cURL & Env`).
-- **4-Field Upstream Registration, Host Range Check & Per-Row `Edit` / `Use Module`**: Quick-Add accepts single proxies or host/IP ranges (`jp-tok-v150-159.prod.surfshark.com:443`, `192.0.2.150-159`, `v{050-059}`) with `🔍 Check Range`, `⚡ Check & Add Healthy`, and **Auto Round-Robin** (`POST /proxies/range-check`); every registered upstream row includes **Edit** (`POST /proxies/update`) and 1-click **Use Module** (`id-<proxy_id>`).
+- **4-Field Upstream Registration, Group Proxy Range & Multi-Select Row Actions**: Quick-Add accepts single proxies or host/IP ranges (`jp-tok-v150-159.prod.surfshark.com:443`, `us-nyc-v{050-059}.prod.surfshark.com`, `node[1-10].example.com`, `150..159`) stored by default as **1 compact Group Proxy record** (`Group · N IPs` badge) that automatically round-robins across every concrete host at request time (with `🔍 Check Range`, `⚡ Check & Add Group`, and optional list expansion via `"expand_mode": "list"`); every registered row includes multi-select checkboxes (`Select All` + `🗑️ Delete Selected (N)` calling `POST /proxies/remove` with `{"ids": [...]}`), **Edit** (`POST /proxies/update`), and 1-click **Use Module** (`id-<proxy_id>`).
 - **Sticky Navigation & `⚡ Actions ▾` Menu**: Switch rotation strategy (`round_robin`, `lowest_failures`, `sticky_session`, `random`), switch default split route (`forward_upstream` / `direct`), toggle 10s auto-refresh, export `/metrics` JSON, reset cumulative metrics, or clear request logs.
 - **4 Inline SVG Charts**: Request Disposition Donut (Blocked / Direct / Upstream / Cached), Bandwidth Saved vs. Upstream TX/RX, Per-Pool Traffic Breakdown, and Proxy Pool Health & HTTP 407 Quarantine summary.
 - **407 Quarantine Controls, Client IP Audit & Split-Routing Panel**: Shows remaining quarantine TTL per proxy with one-click **Restore** (`POST /proxies/report`), live **Client IP** tracking per request in the Live Intercepted Request Logs table (searchable by host, IP, or action), live category toggles, and quick domain rule creation (`Route to Pool`, `Direct Bypass`, `Block`, `Whitelist`).
@@ -166,4 +168,4 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
 ```
 
-All 147 automated tests pass with zero warnings, zero `unsafe`, and zero host dependencies.
+All 149 automated tests pass with zero warnings, zero `unsafe`, and zero host dependencies.

@@ -4,6 +4,7 @@
 //! Manages multiple upstream proxies (residential, datacenter, mobile), health status,
 //! rotation strategies (Round-Robin, Sticky Session, Lowest Failures), and automatic failover.
 
+mod group;
 mod identity;
 mod selection;
 mod sticky;
@@ -22,7 +23,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use sticky::{StickyAssignment, DEFAULT_STICKY_TTL_SECS};
+use sticky::{sticky_session_key, StickyAssignment, DEFAULT_STICKY_TTL_SECS};
 
 fn proxies_config_changed(current: &[UpstreamProxy], disk: &[UpstreamProxy]) -> bool {
     if current.len() != disk.len() {
@@ -46,6 +47,7 @@ pub struct ProxyPool {
     proxies: RwLock<Vec<UpstreamProxy>>,
     strategy: RwLock<ProxyRotationStrategy>,
     rr_counter: AtomicUsize,
+    group_rr_counters: Mutex<HashMap<String, usize>>,
     session_epoch: AtomicU64,
     sticky_sessions: RwLock<HashMap<String, StickyAssignment>>,
     mutation_lock: Mutex<()>,
@@ -75,6 +77,7 @@ impl ProxyPool {
             proxies: RwLock::new(loaded),
             strategy: RwLock::new(effective_strategy),
             rr_counter: AtomicUsize::new(initial_rr),
+            group_rr_counters: Mutex::new(HashMap::new()),
             session_epoch: AtomicU64::new(1),
             sticky_sessions: RwLock::new(HashMap::new()),
             mutation_lock: Mutex::new(()),
@@ -97,11 +100,13 @@ impl ProxyPool {
         let loaded = self.storage.load_proxies();
         let dirty_health = self.dirty_health_count.load(Ordering::Relaxed);
         if dirty_health == 0 {
+            self.reconcile_group_rr_counters(&loaded);
             if let Ok(mut lock) = self.proxies.write() {
                 *lock = loaded;
             }
         } else if let Ok(mut lock) = self.proxies.write() {
             if proxies_config_changed(&lock, &loaded) {
+                self.reconcile_group_rr_counters(&loaded);
                 *lock = loaded;
                 self.dirty_health_count.store(0, Ordering::Relaxed);
             }
@@ -184,20 +189,7 @@ impl ProxyPool {
 
         match strategy {
             ProxyRotationStrategy::StickySession => {
-                let sticky_key = query
-                    .session_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        format!(
-                            "__timed10m__:pool={}:cc={}:tag={}",
-                            query.pool.as_deref().unwrap_or("*").to_ascii_lowercase(),
-                            query.country.as_deref().unwrap_or("*").to_ascii_uppercase(),
-                            query.tag.as_deref().unwrap_or("*").to_ascii_lowercase()
-                        )
-                    });
+                let sticky_key = sticky_session_key(query);
                 let now = Instant::now();
                 let mut expired_proxy_id: Option<String> = None;
                 if let Ok(sessions) = self.sticky_sessions.read() {
@@ -451,6 +443,7 @@ impl ProxyPoolManagementPort for ProxyPool {
             }
         }
         self.storage.save_proxies(&unique_proxies)?;
+        self.reconcile_group_rr_counters(&unique_proxies);
         if let Ok(mut write_lock) = self.proxies.write() {
             *write_lock = unique_proxies;
         }
@@ -458,27 +451,58 @@ impl ProxyPoolManagementPort for ProxyPool {
     }
 
     fn remove_proxy(&self, id: &str) -> Result<(), String> {
+        let removed = self.remove_proxies_batch(&[id.to_string()])?;
+        if removed.is_empty() {
+            Err(format!("Proxy with ID '{id}' not found in pool"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn remove_proxies_batch(&self, ids: &[String]) -> Result<Vec<String>, String> {
+        let targets: std::collections::HashSet<&str> = ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return Err("Missing required 'ids' list".to_string());
+        }
         let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
         let mut list = self.storage.load_proxies();
+        let mut removed = Vec::with_capacity(targets.len());
 
-        let initial_len = list.len();
-        list.retain(|p| p.id != id);
+        list.retain(|p| {
+            if targets.contains(p.id.as_str()) {
+                removed.push(p.id.clone());
+                false
+            } else {
+                true
+            }
+        });
 
-        if list.len() == initial_len {
-            return Err(format!("Proxy with ID '{id}' not found in pool"));
+        if removed.is_empty() {
+            if ids.len() == 1 {
+                return Err(format!("Proxy with ID '{}' not found in pool", ids[0]));
+            }
+            return Err("No matching proxy IDs found in pool".to_string());
         }
 
         self.storage.save_proxies(&list)?;
-
         if let Ok(mut write_lock) = self.proxies.write() {
             *write_lock = list;
         }
-
         if let Ok(mut sessions) = self.sticky_sessions.write() {
-            sessions.retain(|_, v| v.proxy_id != id);
+            sessions.retain(|_, v| !removed.contains(&v.proxy_id));
         }
-
-        Ok(())
+        if let Ok(mut counters) = self.group_rr_counters.lock() {
+            for r in &removed {
+                counters.remove(r);
+            }
+        }
+        self.last_pool_sync_secs
+            .store(now_epoch_secs(), Ordering::Relaxed);
+        Ok(removed)
     }
 
     fn update_proxy(&self, patch: UpstreamProxyUpdate) -> Result<UpstreamProxy, String> {
@@ -556,25 +580,35 @@ impl ProxyPoolManagementPort for ProxyPool {
                         .iter()
                         .any(|ex| same_proxy_identity(p, ex))
             }) {
-                found.clone()
+                let preferred = found.clone();
+                drop(guard);
+                if strategy == ProxyRotationStrategy::StickySession {
+                    self.ensure_sticky_preferred_assignment(&preferred, query);
+                }
+                preferred
             } else {
                 let candidates = filter_candidates(&guard, query, strategy);
-                self.apply_strategy(strategy, &candidates, query)?
+                let sel = self.apply_strategy(strategy, &candidates, query)?;
+                drop(guard);
+                sel
             }
         } else {
             let candidates = filter_candidates(&guard, query, strategy);
             if candidates.is_empty() {
                 return None;
             }
-            self.apply_strategy(strategy, &candidates, query)?
+            let sel = self.apply_strategy(strategy, &candidates, query)?;
+            drop(guard);
+            sel
         };
-        drop(guard);
 
-        let effective_session = self.resolve_effective_session_token(&selected, query, strategy);
+        let materialized = self.materialize_selected_proxy(selected, query, strategy);
+        let effective_session =
+            self.resolve_effective_session_token(&materialized, query, strategy);
         if let Some(token) = effective_session {
-            Some(selected.with_sticky_session_for(&token, query.country.as_deref()))
+            Some(materialized.with_sticky_session_for(&token, query.country.as_deref()))
         } else {
-            Some(selected)
+            Some(materialized)
         }
     }
 
@@ -584,7 +618,29 @@ impl ProxyPoolManagementPort for ProxyPool {
         query: &ProxySelectionQuery,
     ) -> Option<UpstreamProxy> {
         let guard = self.proxies.read().ok()?;
-        select_fallback_candidate(&guard, failed_id, query)
+        let strategy = query.strategy.unwrap_or_else(|| {
+            self.strategy
+                .read()
+                .map(|s| *s)
+                .unwrap_or(ProxyRotationStrategy::RoundRobin)
+        });
+        if let Some(fallback) = select_fallback_candidate(&guard, failed_id, query) {
+            drop(guard);
+            return Some(self.materialize_selected_proxy(fallback, query, strategy));
+        }
+        // If no distinct proxy is available, rotate to another concrete host inside the same Group Proxy.
+        let now_secs = now_epoch_secs();
+        let group_match = guard
+            .iter()
+            .find(|p| {
+                same_proxy_identity(p, failed_id)
+                    && p.enabled
+                    && !p.is_auth_quarantined(now_secs)
+                    && p.group_size() > 1
+            })
+            .cloned()?;
+        drop(guard);
+        Some(self.materialize_selected_proxy(group_match, query, ProxyRotationStrategy::RoundRobin))
     }
 
     fn record_proxy_result(&self, id: &str, success: bool) {

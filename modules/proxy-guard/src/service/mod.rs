@@ -548,6 +548,10 @@ impl ProxyPoolManagementPort for ProxyGuardService {
         self.proxy_pool.remove_proxy(id)
     }
 
+    fn remove_proxies_batch(&self, ids: &[String]) -> Result<Vec<String>, String> {
+        self.proxy_pool.remove_proxies_batch(ids)
+    }
+
     fn update_proxy(&self, patch: UpstreamProxyUpdate) -> Result<UpstreamProxy, String> {
         self.proxy_pool.update_proxy(patch)
     }

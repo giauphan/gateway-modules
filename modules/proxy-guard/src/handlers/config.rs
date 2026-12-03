@@ -3,8 +3,8 @@
 //! Clean Architecture: Interface Adapters Layer.
 
 use crate::domain::{
-    expand_proxy_input_items, expand_proxy_line, parse_country_input, DefaultRoute,
-    ProxyRotationStrategy, RuleCategory, UpstreamProxy,
+    parse_country_input, parse_proxy_input_with_mode, parse_proxy_line_with_mode,
+    prefers_group_proxy, DefaultRoute, ProxyRotationStrategy, RuleCategory, UpstreamProxy,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use crate::rpc::{extract_request_body, make_error_resp, make_json_resp, make_text_resp};
@@ -116,13 +116,16 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
     };
 
     // 1. Multi-proxy pool (authoritative when non-empty)
+    let group_mode = prefers_group_proxy(body);
     let mut pool_populated = false;
     if let Some(pool_raw) = body.get("upstream_proxy_pool").and_then(|v| v.as_str()) {
         let mut new_proxies = Vec::new();
         for line in pool_raw.split(['\n', ',', ';']) {
             let trimmed = line.trim();
             if !trimmed.is_empty() {
-                if let Ok(expanded) = expand_proxy_line(trimmed, None, None, None) {
+                if let Ok(expanded) =
+                    parse_proxy_line_with_mode(trimmed, None, None, None, group_mode)
+                {
                     for proxy in expanded {
                         new_proxies.push(apply_default_country(
                             proxy,
@@ -160,7 +163,8 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
         });
 
         if let Some(trimmed) = single_url {
-            if let Ok(expanded) = expand_proxy_line(trimmed, None, None, None) {
+            if let Ok(expanded) = parse_proxy_line_with_mode(trimmed, None, None, None, group_mode)
+            {
                 let adapted: Vec<_> = expanded
                     .into_iter()
                     .map(|p| {
@@ -170,7 +174,7 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
                 let _ = service.add_proxies_batch(adapted);
             }
         } else if has_structured_input {
-            let expanded = match expand_proxy_input_items(body) {
+            let expanded = match parse_proxy_input_with_mode(body, group_mode) {
                 Ok(items) => items,
                 Err(e) => return make_error_resp(400, &e),
             };

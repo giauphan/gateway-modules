@@ -5,6 +5,7 @@
 mod charts;
 mod module_proxy;
 mod scripts;
+mod scripts_bulk;
 mod styles;
 mod tables;
 
@@ -163,7 +164,11 @@ pub fn render_dashboard_html_with_context(
     let version = env!("CARGO_PKG_VERSION");
     let storage_label = html_escape(service.storage_backend_label());
     let css = styles::DASHBOARD_CSS;
-    let js = scripts::DASHBOARD_JS;
+    let js = format!(
+        "{}\n{}",
+        scripts_bulk::BULK_ACTIONS_JS,
+        scripts::DASHBOARD_JS
+    );
 
     format!(
         r##"<!DOCTYPE html>
@@ -272,6 +277,7 @@ pub fn render_dashboard_html_with_context(
       <div class="row-flex">
         <input type="text" id="testTargetUrl" value="http://api.ipify.org?format=json" placeholder="Test URL (http://...)" style="width:230px;padding:4px 8px;font-size:12px;">
         <button class="btn btn-sm" onclick="testProxy(null, this)" title="Test next proxy via active rotation strategy">🧪 Test Next</button>
+        <button id="deleteSelectedProxiesBtn" class="btn btn-sm btn-del" onclick="removeSelectedProxies()" disabled style="display:none;" title="Delete checked proxy records">🗑️ Delete Selected (<span id="selectedProxyCount">0</span>)</button>
         <span class="muted" style="font-size:13px;">Strategy: <strong>{strat_str}</strong></span>
         <select aria-label="Rotation strategy" onchange="setStrategy(this.value)" style="width:auto;padding:4px 8px;font-size:12px;">
           <option value="round_robin" {rr_sel}>Round-Robin</option>
@@ -285,6 +291,7 @@ pub fn render_dashboard_html_with_context(
     <table>
       <thead>
         <tr>
+          <th style="width:32px;text-align:center;"><input type="checkbox" id="selectAllProxies" aria-label="Select all proxies" onchange="toggleAllProxies(this.checked)" style="width:auto;margin:0;"></th>
           <th>Name</th>
           <th>Pool</th>
           <th>Protocol</th>
@@ -410,7 +417,7 @@ pub fn render_dashboard_html_with_context(
       <div class="row-flex" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
         <div class="row-flex" style="gap:14px;">
           <label class="muted" style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">
-            <input type="checkbox" id="expandRangeChk" checked style="width:auto;margin:0;"> Expand Range (<code>150-159</code>)
+            <input type="checkbox" id="groupProxyChk" checked style="width:auto;margin:0;"> Group Proxy (1 row for <code>150-159</code>, <code>{{050-059}}</code>, <code>[1-10]</code>)
           </label>
           <label class="muted" style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">
             <input type="checkbox" id="autoRoundRobinChk" checked style="width:auto;margin:0;"> Auto Round-Robin
@@ -418,7 +425,7 @@ pub fn render_dashboard_html_with_context(
         </div>
         <div class="row-flex" style="gap:8px;">
           <button class="btn btn-secondary btn-sm" type="button" onclick="checkProxyRange(this, false)">🔍 Check Range</button>
-          <button class="btn btn-secondary btn-sm" type="button" onclick="checkProxyRange(this, true)">⚡ Check &amp; Add Healthy</button>
+          <button class="btn btn-secondary btn-sm" type="button" onclick="checkProxyRange(this, true)">⚡ Check &amp; Add Group</button>
           <button class="btn btn-sm" type="button" onclick="submitStructuredProxy()">Add Proxy</button>
         </div>
       </div>

@@ -178,7 +178,7 @@ async function testProxy(id, btn) {
       if (tr) {
         const okEl = tr.querySelector('.success-count');
         const failEl = tr.querySelector('.fail-count');
-        const statusTd = tr.cells && tr.cells[8];
+        const statusTd = tr.querySelector('.status-cell') || (tr.cells && tr.cells[9]);
         if (r.ok) {
           if (okEl) okEl.textContent = String((parseInt(okEl.textContent || '0', 10) || 0) + 1);
           if (failEl) failEl.textContent = '0';
@@ -249,71 +249,6 @@ async function removeProxy(id) {
   }
 }
 
-function openEditProxyModal(btn) {
-  const modal = document.getElementById('editProxyModal');
-  if (!modal || !btn) return;
-  const ds = btn.dataset || {};
-  document.getElementById('editProxyId').value = ds.proxyId || '';
-  document.getElementById('editProxyTargetLabel').textContent = ds.proxyId || '';
-  document.getElementById('editProxyName').value = ds.name || '';
-  document.getElementById('editProxyPool').value = ds.pool || '';
-  document.getElementById('editProxyProtocol').value = ds.protocol || 'http';
-  document.getElementById('editProxyHost').value = ds.host || '';
-  document.getElementById('editProxyPort').value = ds.port || '';
-  document.getElementById('editProxyAccount').value = ds.account || '';
-  document.getElementById('editProxyPassword').value = '';
-  document.getElementById('editProxyCountry').value = ds.country || '';
-  document.getElementById('editProxyTags').value = ds.tags || '';
-  document.getElementById('editProxyEnabled').checked = ds.enabled !== 'false';
-  document.getElementById('editProxyResetHealth').checked = false;
-  modal.style.display = 'block';
-  modal.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-}
-
-function closeEditProxyModal() {
-  const modal = document.getElementById('editProxyModal');
-  if (modal) modal.style.display = 'none';
-}
-
-async function submitEditProxy() {
-  const id = (document.getElementById('editProxyId')?.value || '').trim();
-  const host = (document.getElementById('editProxyHost')?.value || '').trim();
-  const portRaw = (document.getElementById('editProxyPort')?.value || '').trim();
-  const port = Number(portRaw);
-  if (!id) { showToast('Missing proxy ID', true); return; }
-  if (!host) { showToast('Server address cannot be empty', true); return; }
-  if (!portRaw || !Number.isInteger(port) || port < 1 || port > 65535) {
-    showToast('Please enter a valid port (1-65535)', true);
-    return;
-  }
-  const payload = {
-    id,
-    name: (document.getElementById('editProxyName')?.value || '').trim() || undefined,
-    pool_name: (document.getElementById('editProxyPool')?.value || '').trim(),
-    protocol: (document.getElementById('editProxyProtocol')?.value || 'http').trim(),
-    server_address: host,
-    port,
-    account: (document.getElementById('editProxyAccount')?.value || '').trim(),
-    country: (document.getElementById('editProxyCountry')?.value || '').trim(),
-    tags: (document.getElementById('editProxyTags')?.value || '').trim(),
-    enabled: !!document.getElementById('editProxyEnabled')?.checked,
-    reset_health: !!document.getElementById('editProxyResetHealth')?.checked
-  };
-  const newPassword = document.getElementById('editProxyPassword')?.value || '';
-  if (newPassword) payload.password = newPassword;
-  try {
-    const data = await postJson('/proxies/update', payload);
-    if (data.status === 'ok') {
-      showToast('Proxy updated: ' + (data.id || id), false);
-      setTimeout(() => location.reload(), 400);
-    } else {
-      showToast('Update failed: ' + (data.error || JSON.stringify(data)), true);
-    }
-  } catch (err) {
-    showToast('Request failed: ' + err, true);
-  }
-}
-
 async function clearLogs() {
   if (!confirm('Clear recent intercepted request logs?')) return;
   try {
@@ -340,133 +275,6 @@ async function exportMetricsJson() {
     showToast('Exported proxy-guard-metrics.json', false);
   } catch (err) {
     showToast('Export failed: ' + err, true);
-  }
-}
-
-function buildStructuredProxyPayload(forceExpandRange) {
-  const protocol = (document.getElementById('singleProtocol')?.value || 'http').trim();
-  const server_address = (document.getElementById('singleServer')?.value || '').trim();
-  const portRaw = (document.getElementById('singlePort')?.value || '').trim();
-  const account = (document.getElementById('singleAccount')?.value || '').trim();
-  const password = document.getElementById('singlePassword')?.value || '';
-
-  if (!server_address) { showToast('Please enter the Server address or range', true); return null; }
-  const hasEmbeddedPort = /:\d{1,5}(?:[/?#]|$)/.test(server_address);
-  let port;
-  if (portRaw) {
-    port = Number(portRaw);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      showToast('Please enter a valid port value (1-65535)', true);
-      return null;
-    }
-  } else if (!hasEmbeddedPort) {
-    showToast('Please enter a valid port value (1-65535) or include :port in Server address', true);
-    return null;
-  }
-  if (password && !account) { showToast('Please enter your account', true); return null; }
-
-  let country = document.getElementById('countryCode')?.value.trim() || undefined;
-  const appendCc = document.getElementById('appendCc')?.checked;
-  if (country && appendCc && !country.toLowerCase().startsWith('-cc-') && !country.toLowerCase().startsWith('_cc_')) {
-    country = '-cc-' + country.toLowerCase();
-  }
-  const tag = document.getElementById('proxyTag')?.value.trim() || undefined;
-  const pool_name = document.getElementById('proxyPoolName')?.value.trim() || undefined;
-  const tags = tag ? [tag] : undefined;
-  const expand_range = forceExpandRange !== undefined
-    ? !!forceExpandRange
-    : !!document.getElementById('expandRangeChk')?.checked;
-  const round_robin = !!document.getElementById('autoRoundRobinChk')?.checked;
-
-  const payload = { protocol, server_address, country, pool_name, tags, expand_range, round_robin };
-  if (port !== undefined) payload.port = port;
-  if (account) payload.account = account;
-  if (password) payload.password = password;
-  return payload;
-}
-
-function renderRangeCheckResults(container, data) {
-  container.style.display = 'block';
-  container.textContent = '';
-  const summary = document.createElement('div');
-  summary.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px;';
-  const titleSpan = document.createElement('strong');
-  titleSpan.textContent = 'Range Check: ' + data.healthy_count + ' / ' + data.total_expanded + ' healthy' + (data.added_count > 0 ? (' · Added ' + data.added_count + ' (' + (data.strategy || 'round_robin') + ')') : '');
-  titleSpan.style.color = data.healthy_count > 0 ? '#3fb950' : '#f85149';
-  summary.appendChild(titleSpan);
-  container.appendChild(summary);
-
-  const tbl = document.createElement('table');
-  tbl.style.cssText = 'width:100%;font-size:12px;border-collapse:collapse;';
-  const thead = document.createElement('thead');
-  thead.innerHTML = '<tr><th style="text-align:left;padding:4px 8px;">Host:Port</th><th style="text-align:left;padding:4px 8px;">Mode</th><th style="text-align:left;padding:4px 8px;">Status</th><th style="text-align:left;padding:4px 8px;">Exit / Resolved IP</th><th style="text-align:left;padding:4px 8px;">Latency</th></tr>';
-  tbl.appendChild(thead);
-  const tbody = document.createElement('tbody');
-  (data.results || []).forEach((r) => {
-    const tr = document.createElement('tr');
-    const cHost = document.createElement('td');
-    cHost.style.cssText = 'padding:4px 8px;font-family:monospace;';
-    cHost.textContent = r.host + ':' + r.port + (r.country ? (' (' + r.country + ')') : '');
-    const cMode = document.createElement('td');
-    cMode.style.padding = '4px 8px';
-    cMode.textContent = r.check_mode || '';
-    const cStatus = document.createElement('td');
-    cStatus.style.padding = '4px 8px';
-    cStatus.style.color = r.ok ? '#3fb950' : '#f85149';
-    cStatus.textContent = r.ok ? ('✅ OK' + (r.http_status ? (' (' + r.http_status + ')') : '')) : ('❌ ' + (r.error || 'Failed'));
-    const cIp = document.createElement('td');
-    cIp.style.cssText = 'padding:4px 8px;font-family:monospace;';
-    cIp.textContent = r.exit_ip || r.resolved_ip || '-';
-    const cLat = document.createElement('td');
-    cLat.style.padding = '4px 8px';
-    cLat.textContent = String(r.latency_ms || 0) + ' ms';
-    tr.appendChild(cHost); tr.appendChild(cMode); tr.appendChild(cStatus); tr.appendChild(cIp); tr.appendChild(cLat);
-    tbody.appendChild(tr);
-  });
-  tbl.appendChild(tbody);
-  container.appendChild(tbl);
-}
-
-async function checkProxyRange(btn, addHealthy) {
-  const payload = buildStructuredProxyPayload(true);
-  if (!payload) return;
-  if (addHealthy) payload.add_healthy = true;
-  const box = document.getElementById('rangeCheckResults');
-  const prevText = btn ? btn.textContent : '';
-  if (btn) { btn.disabled = true; btn.textContent = addHealthy ? 'Checking & Adding...' : 'Checking...'; }
-  try {
-    const data = await postJson('/proxies/range-check', payload);
-    if (data.status === 'ok') {
-      if (box) renderRangeCheckResults(box, data);
-      const msg = 'Range check: ' + data.healthy_count + '/' + data.total_expanded + ' healthy' + (data.added_count > 0 ? (', added ' + data.added_count + ' (round_robin)') : '');
-      showToast(msg, data.healthy_count === 0);
-      if (data.added_count > 0) setTimeout(() => location.reload(), 900);
-    } else {
-      showToast('Range check failed: ' + (data.error || JSON.stringify(data)), true);
-    }
-  } catch (err) {
-    showToast('Range check error: ' + err, true);
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = prevText; }
-  }
-}
-
-async function submitStructuredProxy() {
-  const payload = buildStructuredProxyPayload();
-  if (!payload) return;
-  try {
-    const data = await postJson('/proxies/add', payload);
-    if (data.status === 'ok') {
-      const msg = data.expanded_range
-        ? ('Expanded & added ' + data.added_count + ' proxies' + (payload.round_robin ? ' (round_robin)' : ''))
-        : ('Proxy registered: ' + (data.id || payload.server_address));
-      showToast(msg, false);
-      setTimeout(() => location.reload(), 450);
-    } else {
-      showToast('Error adding proxy: ' + (data.error || JSON.stringify(data)), true);
-    }
-  } catch (err) {
-    showToast('Request failed: ' + err, true);
   }
 }
 
@@ -699,37 +507,6 @@ function copyField(inputId, label) {
     el.select();
     document.execCommand('copy');
     showToast('Copied ' + label, false);
-  }
-}
-
-async function submitMultiProxy() {
-  const raw = document.getElementById('proxyLines').value.trim();
-  if (!raw) { showToast('Please enter at least one proxy URL', true); return; }
-  const lines = raw.split('\n').map(l => l.trim()).filter(l => l.length > 0);
-  let country = document.getElementById('countryCode').value.trim() || undefined;
-  const appendCc = document.getElementById('appendCc').checked;
-  if (country && appendCc && !country.toLowerCase().startsWith('-cc-') && !country.toLowerCase().startsWith('_cc_')) {
-    country = '-cc-' + country.toLowerCase();
-  }
-  const tag = document.getElementById('proxyTag').value.trim() || undefined;
-  const pool_name = document.getElementById('proxyPoolName').value.trim() || undefined;
-  const tags = tag ? [tag] : undefined;
-
-  const proxies = lines.map(url => ({ url, country, tags, pool_name }));
-  try {
-    const data = await postJson('/proxies/add', { proxies });
-    if (data.status === 'ok' && data.added_count > 0) {
-      const warn = (data.errors && data.errors.length) ? (' (' + data.errors.length + ' failed: ' + data.errors[0] + ')') : '';
-      showToast('Added ' + data.added_count + ' proxies to pool!' + warn, false);
-      setTimeout(() => location.reload(), 500);
-    } else if (data.status === 'ok') {
-      const errMsg = (data.errors && data.errors.length) ? data.errors.join('; ') : 'No valid proxies could be added';
-      showToast('Error adding proxies: ' + errMsg, true);
-    } else {
-      showToast('Error adding proxies: ' + (data.error || JSON.stringify(data)), true);
-    }
-  } catch (err) {
-    showToast('Request failed: ' + err, true);
   }
 }
 

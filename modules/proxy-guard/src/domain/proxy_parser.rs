@@ -371,8 +371,18 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
     }
 }
 
+fn is_bracketed_ipv6_prefix(s: &str) -> bool {
+    if !s.starts_with('[') {
+        return false;
+    }
+    match s.find(']') {
+        Some(close_idx) => s[1..close_idx].contains(':'),
+        None => true,
+    }
+}
+
 fn parse_host_port(hp: &str) -> Result<(String, u16), String> {
-    if hp.starts_with('[') {
+    if is_bracketed_ipv6_prefix(hp) {
         if let Some(close_idx) = hp.find(']') {
             let host = hp[..=close_idx].to_string();
             let remainder = &hp[close_idx + 1..];
@@ -568,7 +578,7 @@ pub(crate) fn build_url_from_structured_fields(
         return Err("Please enter the Server address".to_string());
     }
 
-    let (host_only, embedded_port) = if authority_host_port.starts_with('[') {
+    let (host_only, embedded_port) = if is_bracketed_ipv6_prefix(authority_host_port) {
         match authority_host_port.split_once(']') {
             Some((h, after)) => {
                 let bracketed = format!("{h}]");

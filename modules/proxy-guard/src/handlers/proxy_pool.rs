@@ -4,8 +4,8 @@
 //! Provides endpoints to register, list, query, and balance multiple upstream proxies.
 
 use crate::domain::{
-    expand_proxy_input_items, ProxyReportMetrics, ProxyRotationStrategy, ProxySelectionQuery,
-    RequestLogEntry, UpstreamProxy,
+    parse_proxy_input_with_mode, prefers_group_proxy, ProxyReportMetrics, ProxyRotationStrategy,
+    ProxySelectionQuery, RequestLogEntry, UpstreamProxy,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::rpc::{make_error_resp, make_json_resp};
@@ -33,7 +33,8 @@ pub fn handle_list_proxies(service: &ProxyGuardService) -> Value {
 }
 
 /// POST /proxies/add
-/// Supports adding a single proxy, a host/IP range (e.g. `jp-tok-v150-159.prod.surfshark.com:443`),
+/// Supports adding a single proxy, a Group Proxy range record (default: 1 row covering e.g.
+/// `jp-tok-v150-159.prod.surfshark.com:443`), an expanded range list (`"expand_mode": "list"`),
 /// or a batch of multiple proxies (`url` or structured `server_address` + `port` + `account` + `password`).
 pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
     let switch_to_round_robin = body
@@ -42,6 +43,7 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         .or_else(|| body.get("auto_round_robin"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let default_group_mode = prefers_group_proxy(body);
 
     // Check if batch array provided: { "proxies": [ "...", { "url": "..." } ] }
     if let Some(arr) = body.get("proxies").and_then(|v| v.as_array()) {
@@ -49,7 +51,16 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         let mut errors = Vec::new();
 
         for (idx, item) in arr.iter().enumerate() {
-            match expand_proxy_input_items(item) {
+            let item_group_mode = if item.is_object()
+                && (item.get("group_proxy").is_some()
+                    || item.get("expand_mode").is_some()
+                    || item.get("expand_list").is_some())
+            {
+                prefers_group_proxy(item)
+            } else {
+                default_group_mode
+            };
+            match parse_proxy_input_with_mode(item, item_group_mode) {
                 Ok(items) => {
                     for proxy in items {
                         parsed_proxies.push((idx, proxy));
@@ -86,8 +97,8 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         );
     }
 
-    // Single proxy or host-range addition (`url` or `server_address` + `port` + `account` + `password`)
-    match expand_proxy_input_items(body) {
+    // Single proxy, Group Proxy range, or expanded list (`"expand_mode": "list"`)
+    match parse_proxy_input_with_mode(body, default_group_mode) {
         Ok(items) if items.len() > 1 => match service.add_proxies_batch(items) {
             Ok(added_ids) => {
                 if switch_to_round_robin && !added_ids.is_empty() {
@@ -103,6 +114,7 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
                         "added_count": added_ids.len(),
                         "added_ids": added_ids,
                         "expanded_range": true,
+                        "group_proxy": false,
                         "strategy": service.get_strategy()
                     }),
                 )
@@ -110,44 +122,35 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             Err(e) => make_error_resp(500, &e),
         },
         Ok(mut items) => match items.pop() {
-            Some(proxy) => match service.add_proxy(proxy) {
-                Ok(id) => {
-                    if switch_to_round_robin {
-                        let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
+            Some(proxy) => {
+                let group_size = proxy.group_size();
+                match service.add_proxy(proxy) {
+                    Ok(id) => {
+                        if switch_to_round_robin {
+                            let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
+                        }
+                        make_json_resp(
+                            200,
+                            json!({
+                                "status": "ok",
+                                "message": if group_size > 1 {
+                                    format!("Group Proxy registered covering {group_size} hosts")
+                                } else {
+                                    "Proxy registered successfully".to_string()
+                                },
+                                "id": id,
+                                "group_proxy": group_size > 1,
+                                "group_size": group_size,
+                                "strategy": service.get_strategy()
+                            }),
+                        )
                     }
-                    make_json_resp(
-                        200,
-                        json!({
-                            "status": "ok",
-                            "message": "Proxy registered successfully",
-                            "id": id
-                        }),
-                    )
+                    Err(e) => make_error_resp(500, &e),
                 }
-                Err(e) => make_error_resp(500, &e),
-            },
+            }
             None => make_error_resp(400, "No valid proxy resolved from payload"),
         },
         Err(e) => make_error_resp(400, &format!("Invalid proxy definition: {e}")),
-    }
-}
-
-/// POST /proxies/remove
-pub fn handle_remove_proxy(body: &Value, service: &ProxyGuardService) -> Value {
-    let id = match body.get("id").and_then(|v| v.as_str()) {
-        Some(i) => i,
-        None => return make_error_resp(400, "Missing required 'id' field"),
-    };
-
-    match service.remove_proxy(id) {
-        Ok(_) => make_json_resp(
-            200,
-            json!({
-                "status": "ok",
-                "message": format!("Proxy '{id}' removed successfully")
-            }),
-        ),
-        Err(e) => make_error_resp(404, &e),
     }
 }
 

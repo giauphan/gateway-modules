@@ -13,8 +13,26 @@ pub(super) const DEFAULT_STICKY_TTL_SECS: u64 = 600;
 #[derive(Debug, Clone)]
 pub(super) struct StickyAssignment {
     pub(super) proxy_id: String,
+    pub(super) pinned_host: Option<String>,
     pub(super) session_token: String,
     pub(super) expires_at: Instant,
+}
+
+pub(super) fn sticky_session_key(query: &ProxySelectionQuery) -> String {
+    query
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "__timed10m__:pool={}:cc={}:tag={}",
+                query.pool.as_deref().unwrap_or("*").to_ascii_lowercase(),
+                query.country.as_deref().unwrap_or("*").to_ascii_uppercase(),
+                query.tag.as_deref().unwrap_or("*").to_ascii_lowercase()
+            )
+        })
 }
 
 impl ProxyPool {
@@ -37,6 +55,7 @@ impl ProxyPool {
                 key,
                 StickyAssignment {
                     proxy_id,
+                    pinned_host: None,
                     session_token: token,
                     expires_at: now + ttl,
                 },

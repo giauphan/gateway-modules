@@ -219,6 +219,49 @@ impl UpstreamProxy {
             .any(|suffix| h == *suffix || h.ends_with(&format!(".{suffix}")))
     }
 
+    /// Returns all concrete hostnames represented by this proxy record
+    /// (`vec![self.host]` for single proxies, or expanded hosts for range Group Proxies).
+    pub fn concrete_hosts(&self) -> Vec<String> {
+        super::proxy_range::expand_host_range(&self.host)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec![self.host.clone()])
+    }
+
+    /// Number of concrete nodes in this proxy (`> 1` indicates a Group/Range Proxy).
+    pub fn group_size(&self) -> usize {
+        self.concrete_hosts().len()
+    }
+
+    /// Materializes a concrete node [`UpstreamProxy`] from a Group/Range template while
+    /// preserving `self.id` so health reporting and counters aggregate on the Group record.
+    pub fn materialize_host(&self, concrete_host: &str) -> Self {
+        if self.host == concrete_host {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        out.host = concrete_host.to_string();
+        out.name = if self.name == self.id {
+            match &self.auth {
+                Some(a) => format!("{concrete_host}:{}:{}", self.port, a.username),
+                None => format!("{concrete_host}:{}", self.port),
+            }
+        } else {
+            format!("{} ({concrete_host})", self.name)
+        };
+        out.url = match &self.auth {
+            Some(a) => format!(
+                "{}://{}:{}@{concrete_host}:{}",
+                self.protocol.scheme(),
+                url_encode_userinfo(&a.username),
+                url_encode_userinfo(&a.password),
+                self.port
+            ),
+            None => format!("{}://{concrete_host}:{}", self.protocol.scheme(), self.port),
+        };
+        out
+    }
+
     /// Validates all domain invariants before persisting this proxy into storage/database.
     /// Fails closed on missing required fields, control characters, incomplete credentials,
     /// invalid country codes, or missing auth on known auth-required commercial/VPN hosts.
@@ -239,6 +282,7 @@ impl UpstreamProxy {
         if self.url.trim().is_empty() || has_ctrl(&self.url) {
             return Err("Proxy 'url' cannot be empty or contain control characters".to_string());
         }
+        super::proxy_range::expand_host_range(&self.host)?;
         if let Some(ref cc) = self.country {
             let trimmed = cc.trim();
             if trimmed.len() != 2 || !trimmed.chars().all(|c| c.is_ascii_alphabetic()) {

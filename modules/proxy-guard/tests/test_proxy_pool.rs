@@ -1931,6 +1931,7 @@ fn test_v1_35_0_host_range_expansion_check_and_round_robin() {
                 "server_address": "jp-tok-v150-159.prod.surfshark.com:443",
                 "account": "u_jp",
                 "password": "p_jp",
+                "expand_mode": "list",
                 "round_robin": true
             }
         }),
@@ -2002,9 +2003,248 @@ fn test_v1_35_0_host_range_expansion_check_and_round_robin() {
     let ui_resp = handle_request(json!({ "method": "GET", "path": "/ui" }), &svc);
     let html = ui_resp["body"].as_str().unwrap_or("");
     assert!(html.contains("checkProxyRange"));
-    assert!(html.contains("expandRangeChk"));
+    assert!(html.contains("groupProxyChk"));
     assert!(html.contains("autoRoundRobinChk"));
     assert!(html.contains("jp-tok-v150-159.prod.surfshark.com:443"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_v1_36_0_group_proxy_stores_one_row_and_round_robins_all_hosts() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pg_v1_36_0_group_proxy_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let svc = make_service_with_pool(&temp_dir);
+    svc.set_strategy(ProxyRotationStrategy::LowestFailures)
+        .expect("set lf");
+
+    // 1. Adding jp-tok-v150-159.prod.surfshark.com:443 by default stores 1 Group Proxy record (NOT 10 rows)
+    let add_group = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/add",
+            "body": {
+                "protocol": "https",
+                "server_address": "jp-tok-v150-159.prod.surfshark.com:443",
+                "account": "u_jp",
+                "password": "p_jp",
+                "round_robin": true
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(add_group["status"], 200, "resp: {:?}", add_group);
+    let add_json: serde_json::Value =
+        serde_json::from_str(add_group["body"].as_str().unwrap_or("{}")).unwrap();
+    assert_eq!(add_json["group_proxy"], true);
+    assert_eq!(add_json["group_size"], 10);
+    assert_eq!(svc.get_strategy(), ProxyRotationStrategy::RoundRobin);
+
+    let list = svc.list_proxies();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].host, "jp-tok-v150-159.prod.surfshark.com");
+    assert_eq!(list[0].country.as_deref(), Some("JP"));
+    assert_eq!(list[0].group_size(), 10);
+
+    // 2. Round-Robin automatically cycles across ALL 10 hosts (v150 .. v159 -> v150) while preserving group ID
+    let q_jp = ProxySelectionQuery {
+        country: Some("JP".to_string()),
+        ..Default::default()
+    };
+    for expected in 150..=159 {
+        let sel = svc.select_proxy(&q_jp).expect("select group host");
+        assert_eq!(sel.host, format!("jp-tok-v{expected}.prod.surfshark.com"));
+        assert_eq!(sel.id, "jp-tok-v150-159.prod.surfshark.com:443:u_jp");
+        assert_eq!(
+            sel.url,
+            format!("https://u_jp:p_jp@jp-tok-v{expected}.prod.surfshark.com:443")
+        );
+    }
+    assert_eq!(
+        svc.select_proxy(&q_jp).unwrap().host,
+        "jp-tok-v150.prod.surfshark.com"
+    );
+
+    // 3. Zero-padded/bracketed range formats also store cleanly as 1 Group Proxy record and cycle cleanly
+    for (url, expected_hosts) in [
+        (
+            "https://u_us:p_us@us-nyc-v{050-059}.prod.surfshark.com:443",
+            (
+                "us-nyc-v050.prod.surfshark.com",
+                "us-nyc-v051.prod.surfshark.com",
+            ),
+        ),
+        (
+            "http://u_ex:p_ex@node[1-10].example.com:8080",
+            ("node1.example.com", "node2.example.com"),
+        ),
+    ] {
+        let resp = handle_request(
+            json!({
+                "method": "POST",
+                "path": "/proxies/add",
+                "body": { "url": url }
+            }),
+            &svc,
+        );
+        assert_eq!(resp["status"], 200, "url={url} resp={resp:?}");
+        let j: serde_json::Value =
+            serde_json::from_str(resp["body"].as_str().unwrap_or("{}")).unwrap();
+        assert_eq!(j["group_proxy"], true);
+        assert_eq!(j["group_size"], 10);
+        let gid = j["id"].as_str().unwrap().to_string();
+        let q_pin = ProxySelectionQuery {
+            preferred_id: Some(gid),
+            ..Default::default()
+        };
+        assert_eq!(svc.select_proxy(&q_pin).unwrap().host, expected_hosts.0);
+        assert_eq!(svc.select_proxy(&q_pin).unwrap().host, expected_hosts.1);
+    }
+
+    // 4. StickySession keeps 1 concrete host for same session_id (including preferred_id groups);
+    //    failover returns a DIFFERENT concrete host inside the same group
+    let q_sticky = ProxySelectionQuery {
+        country: Some("JP".to_string()),
+        session_id: Some("worker-sticky-1".to_string()),
+        strategy: Some(ProxyRotationStrategy::StickySession),
+        ..Default::default()
+    };
+    let s1 = svc.select_proxy(&q_sticky).unwrap();
+    let s2 = svc.select_proxy(&q_sticky).unwrap();
+    assert_eq!(s1.host, s2.host);
+    let q_sticky_pref = ProxySelectionQuery {
+        preferred_id: Some("us-nyc-v{050-059}.prod.surfshark.com:443:u_us".to_string()),
+        session_id: Some("worker-sticky-pref-1".to_string()),
+        strategy: Some(ProxyRotationStrategy::StickySession),
+        ..Default::default()
+    };
+    let sp1 = svc.select_proxy(&q_sticky_pref).unwrap();
+    let sp2 = svc.select_proxy(&q_sticky_pref).unwrap();
+    assert_eq!(sp1.host, sp2.host);
+    assert_eq!(sp1.id, "us-nyc-v{050-059}.prod.surfshark.com:443:u_us");
+
+    // Remove sibling proxies so fallback must rotate across concrete hosts inside the same JP group
+    svc.remove_proxies_batch(&[
+        "us-nyc-v{050-059}.prod.surfshark.com:443:u_us".to_string(),
+        "node[1-10].example.com:8080:u_ex".to_string(),
+    ])
+    .expect("remove siblings");
+    let before_fb = svc.select_proxy(&q_jp).expect("select before fallback");
+    let fb = svc
+        .select_fallback("jp-tok-v150-159.prod.surfshark.com:443:u_jp", &q_jp)
+        .expect("fallback host inside same JP group");
+    assert_eq!(fb.id, "jp-tok-v150-159.prod.surfshark.com:443:u_jp");
+    assert_ne!(fb.host, "jp-tok-v150-159.prod.surfshark.com");
+    assert_ne!(fb.host, before_fb.host);
+
+    // 5. UI displays "Group · 10 IPs" badge and Group Proxy checkbox
+    let ui_resp = handle_request(json!({ "method": "GET", "path": "/ui" }), &svc);
+    let html = ui_resp["body"].as_str().unwrap_or("");
+    assert!(html.contains("Group &middot; 10 IPs"));
+    assert!(html.contains("jp-tok-v150-159.prod.surfshark.com:443"));
+    assert!(html.contains("Check &amp; Add Group"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_v1_36_0_multi_select_proxy_batch_delete_http_mcp_and_ui() {
+    let temp_dir = std::env::temp_dir().join("proxy_guard_test_v1_36_0_multi_delete");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let svc = make_service_with_pool(&temp_dir);
+
+    // Register 4 proxies across HTTP add
+    for host in ["45.55.10.1", "45.55.10.2", "45.55.10.3", "45.55.10.4"] {
+        let add_resp = handle_request(
+            json!({
+                "method": "POST",
+                "path": "/proxies/add",
+                "body": { "url": format!("http://u:p@{host}:8080") }
+            }),
+            &svc,
+        );
+        assert_eq!(add_resp["status"], 200, "add {host}: {:?}", add_resp);
+    }
+    assert_eq!(svc.list_proxies().len(), 4);
+
+    // 1. UI exposes Select All checkbox, row checkboxes, and Delete Selected button
+    let ui_resp = handle_request(json!({ "method": "GET", "path": "/ui" }), &svc);
+    assert_eq!(ui_resp["status"], 200);
+    let html = ui_resp["body"].as_str().unwrap_or("");
+    assert!(html.contains("id=\"selectAllProxies\""));
+    assert!(html.contains("class='proxy-select-chk'"));
+    assert!(html.contains("id=\"deleteSelectedProxiesBtn\""));
+    assert!(html.contains("removeSelectedProxies()"));
+
+    // 2. Empty `ids` fails closed with 400
+    let empty_batch = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/remove",
+            "body": { "ids": [] }
+        }),
+        &svc,
+    );
+    assert_eq!(empty_batch["status"], 400);
+
+    // 3. Batch remove 2 IDs via `/proxies/remove` (`ids`)
+    let del_two = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/remove",
+            "body": { "ids": ["45.55.10.1:8080:u", "45.55.10.3:8080:u", "missing:9999"] }
+        }),
+        &svc,
+    );
+    assert_eq!(del_two["status"], 200, "resp: {:?}", del_two);
+    let del_json: serde_json::Value =
+        serde_json::from_str(del_two["body"].as_str().unwrap_or("{}")).unwrap();
+    assert_eq!(del_json["removed_count"], 2);
+    assert_eq!(
+        del_json["removed_ids"],
+        json!(["45.55.10.1:8080:u", "45.55.10.3:8080:u"])
+    );
+    let remaining: Vec<String> = svc.list_proxies().into_iter().map(|p| p.id).collect();
+    assert_eq!(
+        remaining,
+        vec![
+            "45.55.10.2:8080:u".to_string(),
+            "45.55.10.4:8080:u".to_string()
+        ]
+    );
+
+    // 4. `/proxies/remove-batch` alias and MCP `remove_upstream_proxy` support batch `ids`
+    let del_alias = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/remove-batch",
+            "body": { "ids": ["45.55.10.2:8080:u"] }
+        }),
+        &svc,
+    );
+    assert_eq!(del_alias["status"], 200);
+    assert_eq!(svc.list_proxies().len(), 1);
+
+    let mcp_del = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/tools/call",
+            "body": {
+                "name": "remove_upstream_proxy",
+                "arguments": { "ids": ["45.55.10.4:8080:u"] }
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(mcp_del["status"], 200);
+    assert!(svc.list_proxies().is_empty());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
