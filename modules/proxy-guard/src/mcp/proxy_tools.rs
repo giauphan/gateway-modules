@@ -4,7 +4,8 @@
 
 use super::{make_mcp_error, make_mcp_success};
 use crate::domain::{
-    expand_proxy_input_items, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxyUpdate,
+    parse_proxy_input_with_mode, prefers_group_proxy, ProxyRotationStrategy, ProxySelectionQuery,
+    UpstreamProxyUpdate,
 };
 use crate::ports::ProxyPoolManagementPort;
 use crate::service::ProxyGuardService;
@@ -16,13 +17,23 @@ pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardSer
         .or_else(|| arguments.get("switch_to_round_robin"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let default_group = prefers_group_proxy(arguments);
 
     if let Some(arr) = arguments.get("proxies").and_then(|v| v.as_array()) {
         let mut parsed_items = Vec::with_capacity(arr.len());
         let mut errors = Vec::new();
 
         for (idx, item) in arr.iter().enumerate() {
-            match expand_proxy_input_items(item) {
+            let gp = if item.is_object()
+                && (item.get("group_proxy").is_some()
+                    || item.get("expand_mode").is_some()
+                    || item.get("expand_list").is_some())
+            {
+                prefers_group_proxy(item)
+            } else {
+                default_group
+            };
+            match parse_proxy_input_with_mode(item, gp) {
                 Ok(items) => parsed_items.extend(items),
                 Err(e) => errors.push(format!("Index {idx}: {e}")),
             }
@@ -45,7 +56,7 @@ pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardSer
             "errors": errors
         }))
     } else {
-        match expand_proxy_input_items(arguments) {
+        match parse_proxy_input_with_mode(arguments, default_group) {
             Ok(items) if items.len() > 1 => match service.add_proxies_batch(items) {
                 Ok(added_ids) => {
                     if switch_rr && !added_ids.is_empty() {
@@ -57,25 +68,35 @@ pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardSer
                         "id": added_ids.first().cloned().unwrap_or_default(),
                         "added_count": added_ids.len(),
                         "added_ids": added_ids,
-                        "expanded_range": true
+                        "expanded_range": true,
+                        "group_proxy": false
                     }))
                 }
                 Err(e) => make_mcp_error(&e),
             },
             Ok(mut items) => match items.pop() {
-                Some(p) => match service.add_proxy(p) {
-                    Ok(id) => {
-                        if switch_rr {
-                            let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
+                Some(p) => {
+                    let group_size = p.group_size();
+                    match service.add_proxy(p) {
+                        Ok(id) => {
+                            if switch_rr {
+                                let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
+                            }
+                            make_mcp_success(&json!({
+                                "status": "success",
+                                "message": if group_size > 1 {
+                                    format!("Group Proxy registered covering {group_size} hosts")
+                                } else {
+                                    "Proxy registered in pool".to_string()
+                                },
+                                "id": id,
+                                "group_proxy": group_size > 1,
+                                "group_size": group_size
+                            }))
                         }
-                        make_mcp_success(&json!({
-                            "status": "success",
-                            "message": "Proxy registered in pool",
-                            "id": id
-                        }))
+                        Err(e) => make_mcp_error(&e),
                     }
-                    Err(e) => make_mcp_error(&e),
-                },
+                }
                 None => make_mcp_error("No valid proxy resolved from payload"),
             },
             Err(e) => make_mcp_error(&format!("Invalid proxy definition: {e}")),
@@ -183,9 +204,30 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
 }
 
 pub(super) fn tool_remove_upstream_proxy(arguments: &Value, service: &ProxyGuardService) -> Value {
+    if let Some(arr) = arguments.get("ids").and_then(|v| v.as_array()) {
+        let ids: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if ids.is_empty() {
+            return make_mcp_error("Missing non-empty string entries in 'ids'");
+        }
+        return match service.remove_proxies_batch(&ids) {
+            Ok(removed) => make_mcp_success(&json!({
+                "status": "success",
+                "message": format!("Removed {} proxies from pool", removed.len()),
+                "removed_count": removed.len(),
+                "removed_ids": removed
+            })),
+            Err(e) => make_mcp_error(&e),
+        };
+    }
+
     let id = match arguments.get("id").and_then(|v| v.as_str()) {
         Some(i) => i,
-        None => return make_mcp_error("Missing required parameter 'id'"),
+        None => return make_mcp_error("Missing required parameter 'id' or 'ids'"),
     };
     match service.remove_proxy(id) {
         Ok(_) => make_mcp_success(&json!({

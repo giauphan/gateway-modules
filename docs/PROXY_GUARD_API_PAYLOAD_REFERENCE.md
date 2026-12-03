@@ -1,6 +1,6 @@
 # Proxy Guard & Multi-Proxy API Payload Reference
 
-> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.35.0).**  
+> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.36.0).**  
 > Covers REST endpoints, query parameters, JSON payloads, Toolcase Gateway `gateway.db` persistence (`mod_proxy_guard__*` tables), auto-detection rules, dashboard UI, and MCP tool arguments.
 
 ---
@@ -46,9 +46,9 @@ All endpoints are reachable under either direct paths (e.g. `http://127.0.0.1:31
 | **GET** / **POST** | `/config` | Read or update module config (`upstream_proxy_pool`, 4-field proxy, `proxy_listener_port`, `proxy_password`, `proxy_password_configured`, rules, cache) | JSON config fields (`proxy_password: null` clears auth) |
 | **POST** / **GET** | `/proxies/next` | Select next upstream proxy with strategy & country filtering | JSON or Query Params |
 | **POST** | `/proxies/add` | Register a single proxy (`url` or `server_address`+`port`+`account`+`password`) or batch | JSON (`url`, 4-field object, or `proxies`) |
-| **POST** | `/proxies/remove` | Unregister a proxy from the pool by ID | `{"id": "host:port"}` |
+| **POST** | `/proxies/remove` | Unregister one proxy (`id`) or multiple proxies (`ids` / alias `/proxies/remove-batch`) from the pool | `{"id": "host:port"}` or `{"ids": ["id1", "id2"]}` |
 | **POST** | `/proxies/update` | Edit an existing proxy record (`name`, `pool_name`, `protocol`, `server_address`, `port`, `account`, `password`, `country`, `tags`, `enabled`, `reset_health`; alias `/proxies/edit`) | `{"id": "...", "country": "US", "pool_name": "vip"}` |
-| **POST** | `/proxies/range-check` | Expand a host/IP range (`jp-tok-v150-159.prod.surfshark.com:443`), concurrently check reachability/exit IPs, and optionally register healthy entries with `round_robin` | `{"server_address": "jp-tok-v150-159.prod.surfshark.com:443", "add_healthy": true, "round_robin": true}` |
+| **POST** | `/proxies/range-check` | Expand a host/IP range (`jp-tok-v150-159.prod.surfshark.com:443`, `{050-059}`, `[1-10]`, `150..159`), concurrently check reachability/exit IPs, and register as 1 Group Proxy record by default (or `"expand_mode": "list"`) with `round_robin` | `{"server_address": "jp-tok-v150-159.prod.surfshark.com:443", "add_healthy": true, "round_robin": true}` |
 | **GET** | `/proxies/list` | List all registered proxies with credentials masked | *(none)* |
 | **POST** | `/proxies/strategy` | Update global default rotation strategy | `{"strategy": "..."}` |
 | **POST** | `/proxies/report` | Report proxy health (`success: true` restores/unquarantines; `status_code: 407` triggers 300s quarantine) | `{"id": "...", "success": true}` |
@@ -436,13 +436,23 @@ Returns all registered upstream proxies with passwords masked.
 
 ---
 
-### 4.2 `POST /proxies/remove`
-Removes an upstream proxy from the active pool.
+### 4.2 `POST /proxies/remove` (alias `POST /proxies/remove-batch`)
+Removes one upstream proxy (`id`) or multiple selected upstream proxies in batch (`ids`) from the active pool.
 
-#### Request Payload:
+#### Single Proxy Request Payload:
 ```json
 {
   "id": "pr.oxylabs.io:7777"
+}
+```
+
+#### Multi-Select Batch Delete Payload:
+```json
+{
+  "ids": [
+    "jp-tok-v150-159.prod.surfshark.com:443:u_jp",
+    "us-nyc-v{050-059}.prod.surfshark.com:443:u_us"
+  ]
 }
 ```
 
@@ -450,7 +460,12 @@ Removes an upstream proxy from the active pool.
 ```json
 {
   "status": "ok",
-  "message": "Proxy removed successfully"
+  "message": "Removed 2 proxy record(s)",
+  "removed_count": 2,
+  "removed_ids": [
+    "jp-tok-v150-159.prod.surfshark.com:443:u_jp",
+    "us-nyc-v{050-059}.prod.surfshark.com:443:u_us"
+  ]
 }
 ```
 
@@ -687,7 +702,7 @@ When using AI agents (Gemini, Antigravity, Claude, OpenAI), Proxy Guard register
 | `proxy-guard__get_next_proxy` | `{"country": "VN", "strategy": "lowest_failures", "session_id": "profile-1"}` | Leased proxy credentials and Playwright launch config. |
 | `proxy-guard__add_upstream_proxy` | `{"url": "...", "name": "...", "country": "US", "tags": ["res"]}` | Registration confirmation with proxy ID. |
 | `proxy-guard__list_upstream_proxies` | `{}` | JSON array of active proxies with masked secrets. |
-| `proxy-guard__remove_upstream_proxy` | `{"id": "pr.oxylabs.io:7777"}` | Confirmation message. |
+| `proxy-guard__remove_upstream_proxy` | `{"id": "pr.oxylabs.io:7777"}` or `{"ids": ["id1", "id2"]}` | Confirmation message with removed count & IDs. |
 | `proxy-guard__update_upstream_proxy` | `{"id": "...", "name": "...", "country": "US", "pool_name": "vip", "enabled": true}` | Updated masked proxy record (preserves password/counters unless specified). |
 | `proxy-guard__range_check_proxies` | `{"server_address": "jp-tok-v150-159.prod.surfshark.com:443", "add_healthy": true, "round_robin": true}` | Expanded range probe results (`exit_ip` / `resolved_ip`, `latency_ms`) and registered IDs. |
 | `proxy-guard__set_rotation_strategy` | `{"strategy": "round_robin"}` | Updated strategy acknowledgment. |

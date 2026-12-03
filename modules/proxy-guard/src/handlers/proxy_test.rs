@@ -61,7 +61,25 @@ pub fn execute_proxy_test(
             .into_iter()
             .find(|p| p.id == id)
             .ok_or_else(|| (404, format!("Proxy with ID '{id}' not found in pool")))?;
-        (found, true)
+        let target_proxy = if found.group_size() > 1 {
+            service
+                .select_proxy(&ProxySelectionQuery {
+                    preferred_id: Some(found.id.clone()),
+                    strategy: Some(ProxyRotationStrategy::RoundRobin),
+                    ..Default::default()
+                })
+                .filter(|p| p.id == found.id)
+                .unwrap_or_else(|| {
+                    let hosts = found.concrete_hosts();
+                    hosts
+                        .first()
+                        .map(|h| found.materialize_host(h))
+                        .unwrap_or_else(|| found.clone())
+                })
+        } else {
+            found
+        };
+        (target_proxy, true)
     } else {
         let strategy = body
             .get("strategy")

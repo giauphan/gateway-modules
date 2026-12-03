@@ -287,7 +287,7 @@ fn handle_proxy_subroutes(
         return Some(handle_add_proxy(&body, service));
     }
 
-    if clean_path.ends_with("/proxies/remove") {
+    if clean_path.ends_with("/proxies/remove") || clean_path.ends_with("/proxies/remove-batch") {
         let body = match extract_request_body(req) {
             Ok(b) => b,
             Err(e) => return Some(make_error_resp(400, &e)),

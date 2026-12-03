@@ -363,6 +363,70 @@ fn expand_proxy_input_internal(
     }
 }
 
+/// Returns whether the payload prefers storing a compact single Group Proxy record (`true`, default)
+/// versus expanding into multiple separate list records (`false`, via `expand_mode: "list"`,
+/// `expand_list: true`, or `group_proxy: false`).
+pub fn prefers_group_proxy(val: &Value) -> bool {
+    if let Some(obj) = val.as_object() {
+        if let Some(mode) = obj.get("expand_mode").and_then(|v| v.as_str()) {
+            let m = mode.trim().to_ascii_lowercase();
+            if m == "list" || m == "expand" {
+                return false;
+            }
+            if m == "group" {
+                return true;
+            }
+        }
+        if obj.get("expand_list").and_then(|v| v.as_bool()) == Some(true) {
+            return false;
+        }
+        if let Some(gp) = obj.get("group_proxy").and_then(|v| v.as_bool()) {
+            return gp;
+        }
+    }
+    true
+}
+
+/// Parses a single proxy line either as 1 Group Proxy record (`group_proxy = true`) or
+/// expanded into discrete list items (`group_proxy = false`).
+pub fn parse_proxy_line_with_mode(
+    raw_line: &str,
+    name: Option<&str>,
+    country: Option<&str>,
+    tags: Option<Vec<String>>,
+    group_proxy: bool,
+) -> Result<Vec<UpstreamProxy>, String> {
+    if !group_proxy {
+        return expand_proxy_line(raw_line, name, country, tags);
+    }
+    let parsed = UpstreamProxy::parse(raw_line.trim(), name, country, tags)?;
+    expand_host_range(&parsed.host)?;
+    parsed.validate_for_persistence()?;
+    Ok(vec![parsed])
+}
+
+/// Parses a JSON proxy item (`string` or `object`) either as 1 compact Group Proxy record
+/// (`group_proxy = true`, keeping range templates like `jp-tok-v150-159.prod.surfshark.com`)
+/// or expanded into multiple individual proxy records (`group_proxy = false`).
+pub fn parse_proxy_input_with_mode(
+    val: &Value,
+    group_proxy: bool,
+) -> Result<Vec<UpstreamProxy>, String> {
+    if !group_proxy {
+        return expand_proxy_input_internal(val, true);
+    }
+    match val {
+        Value::String(s) => parse_proxy_line_with_mode(s, None, None, None, true),
+        Value::Object(_) => {
+            let proxy = UpstreamProxy::parse_from_json(val)?;
+            expand_host_range(&proxy.host)?;
+            proxy.validate_for_persistence()?;
+            Ok(vec![proxy])
+        }
+        _ => Err("Invalid proxy item format: expected URL string or object".to_string()),
+    }
+}
+
 /// Expands a JSON proxy payload (`string` or `object` supporting `url` or structured 4-field input)
 /// into 1 or more validated [`UpstreamProxy`] items. Range expansion defaults to enabled and can
 /// be disabled via `"expand_range": false`.

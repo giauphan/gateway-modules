@@ -9,7 +9,7 @@ use crate::ui::html_escape;
 
 pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> String {
     if proxies.is_empty() {
-        return "<tr><td colspan='10' style='text-align:center;color:#888;padding:24px;'>No upstream proxies registered in pool. Add proxies using the form below.</td></tr>".to_string();
+        return "<tr><td colspan='11' style='text-align:center;color:#888;padding:24px;'>No upstream proxies registered in pool. Add proxies using the form below.</td></tr>".to_string();
     }
 
     let mut proxy_rows = String::with_capacity(proxies.len() * 420);
@@ -95,8 +95,20 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
             String::new()
         };
 
+        let group_size = p.group_size();
+        let host_cell = if group_size > 1 {
+            format!(
+                "{}<div style='margin-top:3px;'><span class='badge info'>Group &middot; {group_size} IPs</span></div>",
+                html_escape(&format!("{}:{}", p.host, p.port))
+            )
+        } else {
+            html_escape(&format!("{}:{}", p.host, p.port))
+        };
+
+        let escaped_name = html_escape(&p.name);
         proxy_rows.push_str(&format!(
             r#"<tr>
+                <td style='text-align:center;'><input type='checkbox' class='proxy-select-chk' value='{}' aria-label='Select proxy {}' onchange='updateSelectedProxiesBar()' style='width:auto;margin:0;'></td>
                 <td><strong>{}</strong></td>
                 <td><span class='badge info'>{}</span></td>
                 <td><span class='proto'>{:?}</span></td>
@@ -105,13 +117,15 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
                 <td>{}</td>
                 <td>{}</td>
                 <td><span class='success-count'>{}</span> / <span class='fail-count'>{}</span></td>
-                <td>{}</td>
+                <td class='status-cell'>{}</td>
                 <td style='white-space:nowrap;'>{}{}{}{}<button class='btn-sm btn-del' data-proxy-id='{}' onclick='removeProxy(this.dataset.proxyId)'>Remove</button></td>
             </tr>"#,
-            html_escape(&p.name),
+            escaped_id,
+            escaped_name,
+            escaped_name,
             html_escape(pool_display),
             p.protocol,
-            html_escape(&format!("{}:{}", p.host, p.port)),
+            host_cell,
             user_display,
             html_escape(country_display),
             tags_display,

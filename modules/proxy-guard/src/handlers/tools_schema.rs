@@ -140,13 +140,13 @@ pub(super) fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "proxy-guard__remove_upstream_proxy",
-            "description": "Removes an upstream proxy from the multi-proxy pool by ID.",
+            "description": "Removes one proxy by 'id' or multiple selected proxies by 'ids' array from the multi-proxy pool.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "description": "Proxy ID to remove" }
-                },
-                "required": ["id"]
+                    "id": { "type": "string", "description": "Single proxy ID to remove" },
+                    "ids": { "type": "array", "items": { "type": "string" }, "description": "Batch list of proxy IDs to remove at once" }
+                }
             }
         },
         {

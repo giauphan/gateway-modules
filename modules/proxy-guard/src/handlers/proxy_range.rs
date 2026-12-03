@@ -5,7 +5,10 @@
 //! expanded hosts concurrently (DNS/TCP or full HTTP/HTTPS proxy probe when credentials
 //! are supplied), and optionally registers healthy hosts with `round_robin` activation.
 
-use crate::domain::{expand_proxy_input_for_check, ProxyRotationStrategy, UpstreamProxy};
+use crate::domain::{
+    expand_proxy_input_for_check, parse_proxy_input_with_mode, prefers_group_proxy,
+    ProxyRotationStrategy, UpstreamProxy,
+};
 use crate::ports::ProxyPoolManagementPort;
 use crate::proxy_server::probe::{
     probe_upstream_proxy, validate_probe_target_url, DEFAULT_PROBE_TARGET_URL,
@@ -266,20 +269,38 @@ pub fn execute_range_check(
     }
 
     let healthy_count = results.iter().filter(|r| r.ok).count();
+    let all_healthy = !results.is_empty() && healthy_count == results.len();
+    let group_mode = prefers_group_proxy(body);
     let mut added_ids = Vec::new();
+    let mut group_size_added = 0usize;
     if add_healthy || add_all {
-        let to_add: Vec<UpstreamProxy> = expanded
-            .into_iter()
-            .zip(results.iter())
-            .filter_map(|(p, r)| (add_all || r.ok).then_some(p))
-            .collect();
-        if to_add.is_empty() {
+        if healthy_count == 0 && !add_all {
             return Err((400, "No healthy hosts found in range to add".to_string()));
         }
-        for p in &to_add {
-            p.validate_for_persistence().map_err(|e| (400, e))?;
+        // Keep compact Group mode when registering the entire range (`add_all` or all hosts healthy).
+        // When `add_healthy: true` produces a mixed healthy/failed result, register only the healthy concrete hosts.
+        if group_mode && (add_all || all_healthy) {
+            let group_items = parse_proxy_input_with_mode(body, true).map_err(|e| (400, e))?;
+            if let Some(first) = group_items.first() {
+                group_size_added = first.group_size();
+            }
+            added_ids = service
+                .add_proxies_batch(group_items)
+                .map_err(|e| (500, e))?;
+        } else {
+            let to_add: Vec<UpstreamProxy> = expanded
+                .into_iter()
+                .zip(results.iter())
+                .filter_map(|(p, r)| (add_all || r.ok).then_some(p))
+                .collect();
+            if to_add.is_empty() {
+                return Err((400, "No healthy hosts found in range to add".to_string()));
+            }
+            for p in &to_add {
+                p.validate_for_persistence().map_err(|e| (400, e))?;
+            }
+            added_ids = service.add_proxies_batch(to_add).map_err(|e| (500, e))?;
         }
-        added_ids = service.add_proxies_batch(to_add).map_err(|e| (500, e))?;
         if switch_rr && !added_ids.is_empty() {
             let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
         }
@@ -291,6 +312,8 @@ pub fn execute_range_check(
         "healthy_count": healthy_count,
         "added_count": added_ids.len(),
         "added_ids": added_ids,
+        "group_proxy": group_mode && added_ids.len() == 1 && group_size_added > 1,
+        "group_size": group_size_added,
         "strategy": service.get_strategy(),
         "results": results
     }))

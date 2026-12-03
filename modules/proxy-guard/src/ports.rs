@@ -186,6 +186,9 @@ pub trait ProxyPoolManagementPort: Send + Sync {
     /// Removes an upstream proxy from the pool by ID.
     fn remove_proxy(&self, id: &str) -> Result<(), String>;
 
+    /// Removes multiple upstream proxies by ID in a single atomic batch.
+    fn remove_proxies_batch(&self, ids: &[String]) -> Result<Vec<String>, String>;
+
     /// Updates editable fields on an existing registered upstream proxy record.
     fn update_proxy(&self, patch: UpstreamProxyUpdate) -> Result<UpstreamProxy, String> {
         let _ = patch;

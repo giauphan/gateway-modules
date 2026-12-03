@@ -1,4 +1,4 @@
-//! Proxy Record Edit HTTP Handler (`/proxies/update`, `/proxies/edit`).
+//! Proxy Record Edit & Multi-Remove HTTP Handlers (`/proxies/update`, `/proxies/edit`, `/proxies/remove`).
 //!
 //! Clean Architecture: Interface Adapters Layer.
 
@@ -33,5 +33,59 @@ pub fn handle_update_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             let status = if e.contains("not found") { 404 } else { 400 };
             make_error_resp(status, &e)
         }
+    }
+}
+
+/// POST /proxies/remove (and alias POST /proxies/remove-batch)
+/// Removes either a single proxy (`"id": "..."`) or multiple selected proxies (`"ids": [...]`).
+pub fn handle_remove_proxy(body: &Value, service: &ProxyGuardService) -> Value {
+    if let Some(arr) = body.get("ids").and_then(|v| v.as_array()) {
+        let mut ids = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return make_error_resp(400, "Invalid 'ids' entry: expected non-empty string");
+            };
+            ids.push(s.to_string());
+        }
+        if ids.is_empty() {
+            return make_error_resp(400, "Missing proxy IDs in 'ids' array");
+        }
+        return match service.remove_proxies_batch(&ids) {
+            Ok(removed) => make_json_resp(
+                200,
+                json!({
+                    "status": "ok",
+                    "message": format!("Removed {} proxy record(s)", removed.len()),
+                    "removed_count": removed.len(),
+                    "removed_ids": removed
+                }),
+            ),
+            Err(e) => {
+                let code = if e.contains("No matching") || e.contains("not found") {
+                    404
+                } else {
+                    400
+                };
+                make_error_resp(code, &e)
+            }
+        };
+    }
+
+    let id = match body.get("id").and_then(|v| v.as_str()) {
+        Some(i) => i,
+        None => return make_error_resp(400, "Missing required 'id' or 'ids' field"),
+    };
+
+    match service.remove_proxy(id) {
+        Ok(_) => make_json_resp(
+            200,
+            json!({
+                "status": "ok",
+                "message": format!("Proxy '{id}' removed successfully"),
+                "removed_count": 1,
+                "removed_ids": [id]
+            }),
+        ),
+        Err(e) => make_error_resp(404, &e),
     }
 }
