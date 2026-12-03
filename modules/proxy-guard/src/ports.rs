@@ -266,6 +266,19 @@ pub trait ProxyPoolManagementPort: Send + Sync {
 
     /// Stores auto-detected public IPv4 of this host cleanly in memory.
     fn set_detected_public_ip(&self, _ip: String) {}
+
+    /// Returns the configured inbound module proxy authentication password, if enabled.
+    fn get_proxy_auth_password(&self) -> Option<String> {
+        None
+    }
+
+    /// Persists the inbound module proxy authentication password (`None` or empty disables auth).
+    fn set_proxy_auth_password(&self, _password: Option<String>) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Sets an in-memory runtime password override (e.g. from `PROXY_GUARD_PROXY_PASSWORD` env).
+    fn set_runtime_proxy_auth_password(&self, _password: Option<String>) {}
 }
 
 /// Outward Port: Storage abstraction for upstream proxy pool persistence.
@@ -308,6 +321,16 @@ pub trait ProxyPoolStoragePort: Send + Sync {
 
     /// Persists the local proxy listener port across restarts.
     fn save_proxy_listener_port(&self, _port: u16) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Loads persisted inbound proxy authentication password, if set.
+    fn load_proxy_auth_password(&self) -> Option<String> {
+        None
+    }
+
+    /// Persists inbound proxy authentication password (`None` disables auth).
+    fn save_proxy_auth_password(&self, _password: Option<&str>) -> Result<(), String> {
         Ok(())
     }
 }

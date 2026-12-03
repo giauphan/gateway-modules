@@ -38,6 +38,9 @@ pub struct ProxyPool {
     dirty_rr_count: AtomicUsize,
     proxy_listener_port: AtomicU16,
     detected_public_ip: RwLock<Option<String>>,
+    proxy_auth_password: RwLock<Option<String>>,
+    auth_pw_env_override: AtomicBool,
+    last_auth_pw_sync_secs: AtomicU64,
 }
 
 impl ProxyPool {
@@ -49,6 +52,7 @@ impl ProxyPool {
         let initial_rr = storage.load_rr_counter();
         let effective_strategy = storage.load_strategy().unwrap_or(initial_strategy);
         let initial_listener_port = storage.load_proxy_listener_port().unwrap_or(3128);
+        let initial_auth_pw = storage.load_proxy_auth_password();
         Self {
             storage,
             proxies: RwLock::new(loaded),
@@ -62,6 +66,9 @@ impl ProxyPool {
             dirty_rr_count: AtomicUsize::new(0),
             proxy_listener_port: AtomicU16::new(initial_listener_port),
             detected_public_ip: RwLock::new(None),
+            proxy_auth_password: RwLock::new(initial_auth_pw),
+            auth_pw_env_override: AtomicBool::new(false),
+            last_auth_pw_sync_secs: AtomicU64::new(now_epoch_secs()),
         }
     }
 
@@ -545,6 +552,14 @@ impl ProxyPoolManagementPort for ProxyPool {
             self.proxy_listener_port
                 .store(persisted_port, Ordering::Relaxed);
         }
+        if !self.auth_pw_env_override.load(Ordering::Relaxed) {
+            let loaded_pw = self.storage.load_proxy_auth_password();
+            if let Ok(mut lock) = self.proxy_auth_password.write() {
+                *lock = loaded_pw;
+            }
+            self.last_auth_pw_sync_secs
+                .store(now_epoch_secs(), Ordering::Relaxed);
+        }
     }
 
     fn get_proxy_listener_port(&self) -> u16 {
@@ -568,6 +583,51 @@ impl ProxyPoolManagementPort for ProxyPool {
     fn set_detected_public_ip(&self, ip: String) {
         if let Ok(mut guard) = self.detected_public_ip.write() {
             *guard = Some(ip);
+        }
+    }
+
+    fn get_proxy_auth_password(&self) -> Option<String> {
+        if !self.auth_pw_env_override.load(Ordering::Relaxed) {
+            let now = now_epoch_secs();
+            let last = self.last_auth_pw_sync_secs.load(Ordering::Relaxed);
+            if now.saturating_sub(last) >= 2
+                && self
+                    .last_auth_pw_sync_secs
+                    .compare_exchange(last, now, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let loaded = self.storage.load_proxy_auth_password();
+                if let Ok(mut guard) = self.proxy_auth_password.write() {
+                    *guard = loaded;
+                }
+            }
+        }
+        self.proxy_auth_password.read().ok().and_then(|g| g.clone())
+    }
+
+    fn set_proxy_auth_password(&self, password: Option<String>) -> Result<(), String> {
+        let normalized = password
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.storage
+            .save_proxy_auth_password(normalized.as_deref())?;
+        self.auth_pw_env_override.store(false, Ordering::Relaxed);
+        self.last_auth_pw_sync_secs
+            .store(now_epoch_secs(), Ordering::Relaxed);
+        if let Ok(mut guard) = self.proxy_auth_password.write() {
+            *guard = normalized;
+        }
+        Ok(())
+    }
+
+    fn set_runtime_proxy_auth_password(&self, password: Option<String>) {
+        let normalized = password
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.auth_pw_env_override
+            .store(normalized.is_some(), Ordering::Relaxed);
+        if let Ok(mut guard) = self.proxy_auth_password.write() {
+            *guard = normalized;
         }
     }
 }

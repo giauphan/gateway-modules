@@ -146,6 +146,10 @@ impl FileStorageAdapter {
         self.base_dir.join(".state").join("proxy_listener_port.txt")
     }
 
+    fn proxy_auth_password_file(&self) -> PathBuf {
+        self.base_dir.join(".state").join("proxy_auth_password.txt")
+    }
+
     pub fn config_file(&self) -> PathBuf {
         config_sync::resolve_config_file(&self.base_dir)
     }
@@ -452,6 +456,18 @@ impl ProxyPoolStoragePort for FileStorageAdapter {
 
     fn save_proxy_listener_port(&self, port: u16) -> Result<(), String> {
         atomic_write_file_opts(&self.proxy_listener_port_file(), &port.to_string(), true)
+    }
+
+    fn load_proxy_auth_password(&self) -> Option<String> {
+        fs::read_to_string(self.proxy_auth_password_file())
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn save_proxy_auth_password(&self, password: Option<&str>) -> Result<(), String> {
+        let normalized = password.map(str::trim).unwrap_or("");
+        atomic_write_file_opts(&self.proxy_auth_password_file(), normalized, true)
     }
 }
 

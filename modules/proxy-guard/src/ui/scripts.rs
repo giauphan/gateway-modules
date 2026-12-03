@@ -496,6 +496,29 @@ function updateModuleProxyPreview() {
   if (box) box.value = renderToolSnippet(window.__mpTool || '4field');
 }
 
+async function saveModuleProxyPassword(clearPw) {
+  const raw = clearPw ? '' : (document.getElementById('mpNewPassword')?.value || '').trim();
+  if (!clearPw && !raw) {
+    showToast('Please enter a public proxy password', true);
+    return;
+  }
+  try {
+    const data = await postJson('/config', { proxy_password: raw });
+    if (data.status === 'success' || data.status === 'ok') {
+      const pwEl = document.getElementById('mpPassword');
+      if (pwEl) pwEl.value = clearPw ? 'x' : raw;
+      const inputEl = document.getElementById('mpNewPassword');
+      if (inputEl) inputEl.value = '';
+      updateModuleProxyPreview();
+      showToast(clearPw ? 'Module proxy password cleared' : 'Public proxy password updated', false);
+    } else {
+      showToast('Failed to update password: ' + (data.error || JSON.stringify(data)), true);
+    }
+  } catch (err) {
+    showToast('Request failed: ' + err, true);
+  }
+}
+
 async function saveModuleProxyPort() {
   const raw = (document.getElementById('mpPort')?.value || '').trim();
   const port = Number(raw);

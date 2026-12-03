@@ -72,6 +72,7 @@ pub fn get_config_json(service: &ProxyGuardService) -> Value {
         "rotation_strategy": strategy,
         "upstream_proxy_url": upstream_proxy_url,
         "proxy_listener_port": service.get_proxy_listener_port(),
+        "proxy_password_configured": service.get_proxy_auth_password().is_some(),
         "block_analytics": has_enabled(RuleCategory::Analytics),
         "block_ads": has_enabled(RuleCategory::Advertising),
         "block_telemetry": has_enabled(RuleCategory::Telemetry),
@@ -234,6 +235,30 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
             }
         };
         if let Err(e) = service.set_proxy_listener_port(port_num) {
+            return make_error_resp(500, &e);
+        }
+    }
+
+    // 8. Optional inbound module proxy password (empty/null disables auth)
+    if let Some(pw_val) = body
+        .get("proxy_password")
+        .or_else(|| body.get("proxy_auth_password"))
+    {
+        let next_pw = if pw_val.is_null() {
+            None
+        } else if let Some(raw_pw) = pw_val.as_str() {
+            let trimmed = raw_pw.trim();
+            if trimmed.chars().any(char::is_control) {
+                return make_error_resp(
+                    400,
+                    "Invalid proxy_password: control characters are not allowed",
+                );
+            }
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        } else {
+            return make_error_resp(400, "Invalid proxy_password: expected string or null");
+        };
+        if let Err(e) = service.set_proxy_auth_password(next_pw) {
             return make_error_resp(500, &e);
         }
     }

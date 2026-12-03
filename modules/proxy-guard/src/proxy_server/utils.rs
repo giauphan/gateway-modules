@@ -257,10 +257,84 @@ fn parse_proxy_auth_routing(header_val: &str) -> Option<ProxyAuthRouting> {
         return None;
     }
 
+    // Bare 2-letter ISO country code username (e.g. `http://us:x@host:3128` -> country = "US")
+    if username.len() == 2 && username.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Some(ProxyAuthRouting {
+            country: Some(username.to_ascii_uppercase()),
+            ..Default::default()
+        });
+    }
+
     Some(ProxyAuthRouting {
         session_id: Some(username.to_string()),
         ..Default::default()
     })
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Validates inbound client `Proxy-Authorization: Basic ...` credentials against
+/// `expected_password`. Supports routing accounts containing colons (e.g. `id-host:443:user`).
+pub fn verify_proxy_auth_header(header_str: &str, expected_password: &str) -> bool {
+    if expected_password.is_empty() {
+        return true;
+    }
+    for line in header_str.lines() {
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("proxy-authorization") {
+            continue;
+        }
+        let mut parts = val.split_whitespace();
+        let Some(scheme) = parts.next() else {
+            continue;
+        };
+        if !scheme.eq_ignore_ascii_case("basic") {
+            continue;
+        }
+        let Some(encoded) = parts.next() else {
+            continue;
+        };
+        let Some(decoded_bytes) = base64_decode(encoded) else {
+            continue;
+        };
+        let Ok(decoded) = std::str::from_utf8(&decoded_bytes) else {
+            continue;
+        };
+
+        if !expected_password.contains(':') {
+            let Some((user, pass)) = decoded.rsplit_once(':') else {
+                continue;
+            };
+            if !user.trim().is_empty()
+                && constant_time_eq(pass.as_bytes(), expected_password.as_bytes())
+            {
+                return true;
+            }
+        } else if decoded.len() > expected_password.len() + 1 {
+            let split_idx = decoded.len() - expected_password.len() - 1;
+            if decoded.is_char_boundary(split_idx) && decoded.as_bytes()[split_idx] == b':' {
+                let user = &decoded[..split_idx];
+                let pass = &decoded[split_idx + 1..];
+                if !user.trim().is_empty()
+                    && constant_time_eq(pass.as_bytes(), expected_password.as_bytes())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn extract_host_port(url_or_addr: &str, default_port: u16) -> String {

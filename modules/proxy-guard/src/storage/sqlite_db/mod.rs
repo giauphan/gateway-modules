@@ -407,4 +407,17 @@ impl ProxyPoolStoragePort for GatewaySqliteStorage {
         let conn = self.lock_conn()?;
         save_setting_conn(&conn, "proxy_listener_port", &port)
     }
+
+    fn load_proxy_auth_password(&self) -> Option<String> {
+        let conn = self.lock_conn().ok()?;
+        load_setting_conn::<String>(&conn, "proxy_auth_password")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn save_proxy_auth_password(&self, password: Option<&str>) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        let normalized = password.map(str::trim).unwrap_or("");
+        save_setting_conn(&conn, "proxy_auth_password", &normalized)
+    }
 }
