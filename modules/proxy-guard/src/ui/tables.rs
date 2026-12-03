@@ -64,6 +64,11 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
         let status_cell = format!("{status_badge}{error_detail}");
 
         let escaped_id = html_escape(&p.id);
+        let escaped_pool = html_escape(pool_display);
+        let escaped_cc = html_escape(country_display);
+        let use_module_btn = format!(
+            "<button class='btn-sm btn-secondary' data-proxy-id='{escaped_id}' data-pool='{escaped_pool}' data-country='{escaped_cc}' onclick='connectProxyToModule(this.dataset.proxyId, this.dataset.pool, this.dataset.country)' title='Pin Module Proxy to this upstream proxy &amp; copy tool setup'>Use Module</button> "
+        );
         let test_btn = format!(
             "<button class='btn-sm' data-proxy-id='{escaped_id}' onclick='testProxy(this.dataset.proxyId, this)' title='Send a live test request through this proxy'>Test</button> "
         );
@@ -86,7 +91,7 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
                 <td>{}</td>
                 <td><span class='success-count'>{}</span> / <span class='fail-count'>{}</span></td>
                 <td>{}</td>
-                <td style='white-space:nowrap;'>{}{}<button class='btn-sm btn-del' data-proxy-id='{}' onclick='removeProxy(this.dataset.proxyId)'>Remove</button></td>
+                <td style='white-space:nowrap;'>{}{}{}<button class='btn-sm btn-del' data-proxy-id='{}' onclick='removeProxy(this.dataset.proxyId)'>Remove</button></td>
             </tr>"#,
             html_escape(&p.name),
             html_escape(pool_display),
@@ -98,6 +103,7 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
             p.success_count,
             p.failure_count,
             status_cell,
+            use_module_btn,
             test_btn,
             restore_btn,
             escaped_id,

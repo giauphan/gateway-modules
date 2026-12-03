@@ -41,11 +41,22 @@ pub(crate) fn extract_request_host_header(req: &Value) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
+pub(crate) fn is_behind_cloudflare(req: &Value) -> bool {
+    ["cf-ray", "cf-connecting-ip", "cf-visitor", "cf-ipcountry"]
+        .iter()
+        .any(|h| crate::rpc::extract_header_value(req, h).is_some())
+}
+
 fn attach_request_host(body: &mut Value, req: &Value) {
-    if let Some(trimmed) = extract_request_host_header(req) {
-        if let Some(obj) = body.as_object_mut() {
+    let behind_cf = is_behind_cloudflare(req);
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(trimmed) = extract_request_host_header(req) {
             obj.entry("request_host".to_string())
                 .or_insert_with(|| Value::String(trimmed.to_string()));
+        }
+        if behind_cf {
+            obj.entry("behind_cloudflare".to_string())
+                .or_insert(Value::Bool(true));
         }
     }
 }
@@ -162,8 +173,11 @@ fn handle_core_route(
         || clean_path == "/custom/proxy-guard/ui"
         || clean_path.ends_with("/ui")
     {
-        let html =
-            crate::ui::render_dashboard_html_with_host(service, extract_request_host_header(req));
+        let html = crate::ui::render_dashboard_html_with_context(
+            service,
+            extract_request_host_header(req),
+            is_behind_cloudflare(req),
+        );
         return Some(crate::rpc::make_text_resp(
             200,
             "text/html; charset=utf-8",

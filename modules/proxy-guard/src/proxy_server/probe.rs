@@ -449,3 +449,36 @@ pub fn probe_upstream_proxy(
 
     Ok(result)
 }
+
+/// Best-effort startup lookup of this host's public IPv4 so reverse-proxied gateways
+/// behind Cloudflare can advertise their direct IP for raw TCP `:3128` proxy clients.
+pub fn detect_public_ipv4() -> Option<String> {
+    let addrs = resolve_cached_addrs("api.ipify.org:80")?;
+    let addr = addrs
+        .into_iter()
+        .find(|a| !is_private_or_restricted(&a.ip()))?;
+    let timeout = Duration::from_secs(2);
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: api.ipify.org\r\nConnection: close\r\n\r\n")
+        .ok()?;
+    let _ = stream.flush();
+
+    let mut buf = [0u8; 1024];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => total += n,
+        }
+    }
+    let hend = find_header_end(&buf[..total])?;
+    let body = std::str::from_utf8(&buf[hend..total]).ok()?.trim();
+    let ipv4: std::net::Ipv4Addr = body.parse().ok()?;
+    if is_private_or_restricted(&IpAddr::V4(ipv4)) {
+        return None;
+    }
+    Some(ipv4.to_string())
+}

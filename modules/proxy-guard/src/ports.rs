@@ -258,6 +258,14 @@ pub trait ProxyPoolManagementPort: Send + Sync {
 
     /// Updates only the in-memory runtime listener port (used by CLI/env/config.json overrides).
     fn set_runtime_proxy_listener_port(&self, _port: u16) {}
+
+    /// Returns auto-detected public IPv4 of this host when behind Cloudflare/reverse proxy.
+    fn get_detected_public_ip(&self) -> Option<String> {
+        None
+    }
+
+    /// Stores auto-detected public IPv4 of this host cleanly in memory.
+    fn set_detected_public_ip(&self, _ip: String) {}
 }
 
 /// Outward Port: Storage abstraction for upstream proxy pool persistence.
