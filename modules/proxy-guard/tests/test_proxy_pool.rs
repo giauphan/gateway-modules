@@ -1552,7 +1552,10 @@ fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
     )
     .expect("parse password with @");
     assert_eq!(at_pass.host, "us-mia.prod.surfshark.com");
-    assert_eq!(at_pass.auth.as_ref().map(|a| a.password.as_str()), Some("p@ss"));
+    assert_eq!(
+        at_pass.auth.as_ref().map(|a| a.password.as_str()),
+        Some("p@ss")
+    );
 
     // 6. MCP proxy-guard__add_upstream_proxy preserves separate username/password and curl -U before -x
     let mcp_add = handle_request(
@@ -1620,6 +1623,119 @@ fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
         scheme_colon.auth.as_ref().map(|a| a.password.as_str()),
         Some("surf_secret_password")
     );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_v1_30_0_sticky_10m_timed_rotation_switches_ip_after_ttl_and_persists_strategy() {
+    use proxy_guard::domain::StickySessionConfig;
+    use proxy_guard::storage::GatewaySqliteStorage;
+    use std::sync::Arc;
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_test_v1_30_0_sticky_10m_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("mkdir");
+    let db_path = temp_dir.join("gateway.db");
+
+    let sqlite = Arc::new(GatewaySqliteStorage::open(&db_path, &temp_dir).expect("open sqlite"));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&sqlite) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let svc = ProxyGuardService::new(
+        Arc::clone(&sqlite) as Arc<_>,
+        Arc::clone(&sqlite) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    // 1. Setting strategy via alias `sticky_10m` maps to StickySession and persists in SQLite
+    let set_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/strategy",
+            "body": { "strategy": "sticky_10m" }
+        }),
+        &svc,
+    );
+    assert_eq!(set_resp["status"], 200);
+    assert_eq!(svc.get_strategy(), ProxyRotationStrategy::StickySession);
+
+    // Sibling / restarted pool instance loads persisted StickySession strategy automatically
+    let sqlite2 = Arc::new(GatewaySqliteStorage::open(&db_path, &temp_dir).expect("reopen sqlite"));
+    let pool2 = ProxyPool::new(
+        Arc::clone(&sqlite2) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    );
+    assert_eq!(pool2.get_strategy(), ProxyRotationStrategy::StickySession);
+
+    // 2. Register 2 proxies with a 1-second TTL (mirrors 600s default 10-minute window in tests)
+    let p1 = UpstreamProxy::parse(
+        "http://u1:p1@10.20.0.1:8080",
+        Some("node-1"),
+        Some("US"),
+        None,
+    )
+    .expect("parse p1")
+    .with_pool_and_sticky(
+        Some("surfshark".to_string()),
+        Some(StickySessionConfig {
+            enabled: true,
+            ttl_secs: 1,
+            username_template: None,
+        }),
+    );
+    let p2 = UpstreamProxy::parse(
+        "http://u2:p2@10.20.0.2:8080",
+        Some("node-2"),
+        Some("US"),
+        None,
+    )
+    .expect("parse p2")
+    .with_pool_and_sticky(
+        Some("surfshark".to_string()),
+        Some(StickySessionConfig {
+            enabled: true,
+            ttl_secs: 1,
+            username_template: None,
+        }),
+    );
+    svc.add_proxy(p1).expect("add p1");
+    svc.add_proxy(p2).expect("add p2");
+
+    // 3. Without passing session_id: requests within the window stay pinned to the SAME IP
+    let q_no_sid = ProxySelectionQuery {
+        pool: Some("surfshark".to_string()),
+        country: Some("US".to_string()),
+        ..Default::default()
+    };
+    let first = svc.select_proxy(&q_no_sid).expect("select first");
+    let second = svc.select_proxy(&q_no_sid).expect("select second");
+    let third = svc.select_proxy(&q_no_sid).expect("select third");
+    assert_eq!(first.id, second.id);
+    assert_eq!(second.id, third.id);
+
+    // 4. Once the TTL window expires, Proxy Guard MUST switch to a DIFFERENT proxy IP
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let after_window = svc.select_proxy(&q_no_sid).expect("select after expiry");
+    assert_ne!(
+        after_window.id, first.id,
+        "After sticky TTL expires, must switch to a different proxy IP"
+    );
+
+    // Subsequent call within the new window stays pinned to the new IP
+    let still_new = svc.select_proxy(&q_no_sid).expect("stay on new ip");
+    assert_eq!(still_new.id, after_window.id);
+
+    // 5. UI reflects Sticky 10m (Auto-Rotate)
+    let ui_resp = handle_request(json!({ "method": "GET", "path": "/ui" }), &svc);
+    assert_eq!(ui_resp["status"], 200);
+    assert!(ui_resp["body"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Sticky 10m (Auto-Rotate)"));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

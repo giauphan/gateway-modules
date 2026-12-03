@@ -9,7 +9,9 @@ pub mod sqlite_db;
 
 pub use sqlite_db::{resolve_gateway_db_path, GatewaySqliteStorage};
 
-use crate::domain::{DefaultRoute, FlowMetrics, RequestLogEntry, Rule, UpstreamProxy};
+use crate::domain::{
+    DefaultRoute, FlowMetrics, ProxyRotationStrategy, RequestLogEntry, Rule, UpstreamProxy,
+};
 use crate::http_cache::HttpCacheConfig;
 use crate::ports::{MetricsStoragePort, ProxyPoolStoragePort, RuleRepositoryPort};
 use crate::rules_engine::RulesEngine;
@@ -134,6 +136,10 @@ impl FileStorageAdapter {
 
     fn rr_counter_file(&self) -> PathBuf {
         self.base_dir.join(".state").join("rr_counter.txt")
+    }
+
+    fn strategy_file(&self) -> PathBuf {
+        self.base_dir.join(".state").join("rotation_strategy.txt")
     }
 
     pub fn config_file(&self) -> PathBuf {
@@ -422,6 +428,16 @@ impl ProxyPoolStoragePort for FileStorageAdapter {
 
     fn save_rr_counter(&self, counter: usize) -> Result<(), String> {
         atomic_write_file_opts(&self.rr_counter_file(), &counter.to_string(), false)
+    }
+
+    fn load_strategy(&self) -> Option<ProxyRotationStrategy> {
+        fs::read_to_string(self.strategy_file())
+            .ok()
+            .and_then(|s| ProxyRotationStrategy::parse(&s))
+    }
+
+    fn save_strategy(&self, strategy: ProxyRotationStrategy) -> Result<(), String> {
+        atomic_write_file_opts(&self.strategy_file(), strategy.as_str(), true)
     }
 }
 

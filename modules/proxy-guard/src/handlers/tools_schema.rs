@@ -130,7 +130,7 @@ pub(super) fn get_mcp_tools_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "strategy": { "type": "string", "description": "Optional rotation strategy override: round_robin, sticky_session, lowest_failures, or random" },
+                    "strategy": { "type": "string", "description": "Optional rotation strategy override: round_robin, sticky_session (10m auto-rotate), sticky_10m, lowest_failures, or random" },
                     "session_id": { "type": "string", "description": "Optional session key for sticky routing" },
                     "country": { "type": "string", "description": "Optional country filter (e.g. US)" },
                     "tag": { "type": "string", "description": "Optional tag filter" },
@@ -151,14 +151,14 @@ pub(super) fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "proxy-guard__set_rotation_strategy",
-            "description": "Configures proxy rotation strategy (round_robin, random, sticky_session, lowest_failures).",
+            "description": "Configures proxy rotation strategy (round_robin, random, sticky_session [10m auto-rotate], lowest_failures).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "strategy": {
                         "type": "string",
-                        "enum": ["round_robin", "random", "sticky_session", "lowest_failures"],
-                        "description": "Rotation strategy"
+                        "enum": ["round_robin", "random", "sticky_session", "sticky_10m", "lowest_failures"],
+                        "description": "Rotation strategy (sticky_session / sticky_10m holds 1 IP per 10m window then switches to a different IP)"
                     }
                 },
                 "required": ["strategy"]

@@ -45,10 +45,11 @@ impl ProxyPool {
     ) -> Self {
         let loaded = storage.load_proxies();
         let initial_rr = storage.load_rr_counter();
+        let effective_strategy = storage.load_strategy().unwrap_or(initial_strategy);
         Self {
             storage,
             proxies: RwLock::new(loaded),
-            strategy: RwLock::new(initial_strategy),
+            strategy: RwLock::new(effective_strategy),
             rr_counter: AtomicUsize::new(initial_rr),
             session_epoch: AtomicU64::new(1),
             sticky_sessions: RwLock::new(HashMap::new()),
@@ -84,7 +85,7 @@ impl ProxyPool {
         &self,
         strategy: ProxyRotationStrategy,
         candidates: &[Cow<'_, UpstreamProxy>],
-        session_id: Option<&String>,
+        query: &ProxySelectionQuery,
     ) -> Option<UpstreamProxy> {
         if candidates.is_empty() {
             return None;
@@ -102,43 +103,71 @@ impl ProxyPool {
 
         match strategy {
             ProxyRotationStrategy::StickySession => {
-                if let Some(session_id) = session_id {
-                    let now = Instant::now();
-                    if let Ok(sessions) = self.sticky_sessions.read() {
-                        if let Some(assignment) = sessions.get(session_id) {
-                            if now < assignment.expires_at {
-                                if let Some(p) = active.iter().find(|p| p.id == assignment.proxy_id)
-                                {
-                                    return Some((*p).clone());
-                                }
+                let sticky_key = query
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "__timed10m__:pool={}:cc={}:tag={}",
+                            query.pool.as_deref().unwrap_or("*").to_ascii_lowercase(),
+                            query.country.as_deref().unwrap_or("*").to_ascii_uppercase(),
+                            query.tag.as_deref().unwrap_or("*").to_ascii_lowercase()
+                        )
+                    });
+                let now = Instant::now();
+                let mut expired_proxy_id: Option<String> = None;
+                if let Ok(sessions) = self.sticky_sessions.read() {
+                    if let Some(assignment) = sessions.get(&sticky_key) {
+                        if now < assignment.expires_at {
+                            if let Some(p) = active.iter().find(|p| p.id == assignment.proxy_id) {
+                                return Some((*p).clone());
                             }
+                        } else {
+                            expired_proxy_id = Some(assignment.proxy_id.clone());
                         }
                     }
-                    let idx = self.rr_counter.fetch_add(1, Ordering::Relaxed) % active.len();
-                    let selected = active[idx].clone();
-                    let ttl_secs = selected
-                        .sticky_session
-                        .as_ref()
-                        .map(|s| s.ttl_secs)
-                        .unwrap_or(DEFAULT_STICKY_TTL_SECS);
-                    let epoch = self.session_epoch.fetch_add(1, Ordering::Relaxed);
-                    let token = if epoch == 1 {
-                        session_id.clone()
-                    } else {
-                        format!("{session_id}:{epoch}")
-                    };
-                    self.record_sticky_assignment(
-                        session_id.clone(),
-                        selected.id.clone(),
-                        token,
-                        Duration::from_secs(ttl_secs),
-                        now,
-                    );
-                    Some(selected)
-                } else {
-                    let idx = self.rr_counter.fetch_add(1, Ordering::Relaxed) % active.len();
-                    Some(active[idx].clone())
                 }
+                // After the 10-minute window expires, prefer a DIFFERENT proxy IP when available.
+                let rotation_pool: Vec<&UpstreamProxy> = if let Some(ref prev_id) = expired_proxy_id
+                {
+                    let others: Vec<&UpstreamProxy> = active
+                        .iter()
+                        .copied()
+                        .filter(|p| p.id != *prev_id)
+                        .collect();
+                    if others.is_empty() {
+                        active
+                    } else {
+                        others
+                    }
+                } else {
+                    active
+                };
+                let idx = self.rr_counter.fetch_add(1, Ordering::Relaxed) % rotation_pool.len();
+                let selected = rotation_pool[idx].clone();
+                let ttl_secs = selected
+                    .sticky_session
+                    .as_ref()
+                    .filter(|s| s.enabled)
+                    .map(|s| s.ttl_secs.max(1))
+                    .unwrap_or(DEFAULT_STICKY_TTL_SECS);
+                let epoch = self.session_epoch.fetch_add(1, Ordering::Relaxed);
+                let token = if epoch == 1 {
+                    sticky_key.clone()
+                } else {
+                    format!("{sticky_key}:{epoch}")
+                };
+                self.record_sticky_assignment(
+                    sticky_key,
+                    selected.id.clone(),
+                    token,
+                    Duration::from_secs(ttl_secs),
+                    now,
+                );
+                Some(selected)
             }
             ProxyRotationStrategy::LowestFailures => {
                 let min_failures = candidates.iter().map(|p| p.failure_count).min()?;
@@ -414,14 +443,14 @@ impl ProxyPoolManagementPort for ProxyPool {
                 found.clone()
             } else {
                 let candidates = filter_candidates(&guard, query, strategy);
-                self.apply_strategy(strategy, &candidates, query.session_id.as_ref())?
+                self.apply_strategy(strategy, &candidates, query)?
             }
         } else {
             let candidates = filter_candidates(&guard, query, strategy);
             if candidates.is_empty() {
                 return None;
             }
-            self.apply_strategy(strategy, &candidates, query.session_id.as_ref())?
+            self.apply_strategy(strategy, &candidates, query)?
         };
         drop(guard);
 
@@ -471,6 +500,7 @@ impl ProxyPoolManagementPort for ProxyPool {
     }
 
     fn set_strategy(&self, strategy: ProxyRotationStrategy) -> Result<(), String> {
+        self.storage.save_strategy(strategy)?;
         let mut lock = self
             .strategy
             .write()
@@ -500,6 +530,11 @@ impl ProxyPoolManagementPort for ProxyPool {
         if self.dirty_rr_count.load(Ordering::Relaxed) == 0 {
             let counter = self.storage.load_rr_counter();
             self.rr_counter.store(counter, Ordering::Relaxed);
+        }
+        if let Some(persisted_strategy) = self.storage.load_strategy() {
+            if let Ok(mut lock) = self.strategy.write() {
+                *lock = persisted_strategy;
+            }
         }
     }
 }

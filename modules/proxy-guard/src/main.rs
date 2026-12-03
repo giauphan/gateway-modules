@@ -295,13 +295,8 @@ fn init_proxies(
     }
 
     if let Some(strat_str) = effective_strategy {
-        let strat = match strat_str.to_ascii_lowercase().as_str() {
-            "round_robin" | "roundrobin" => ProxyRotationStrategy::RoundRobin,
-            "random" => ProxyRotationStrategy::Random,
-            "sticky_session" | "sticky" => ProxyRotationStrategy::StickySession,
-            "lowest_failures" | "health" | "healthy" => ProxyRotationStrategy::LowestFailures,
-            _ => ProxyRotationStrategy::RoundRobin,
-        };
+        let strat =
+            ProxyRotationStrategy::parse(&strat_str).unwrap_or(ProxyRotationStrategy::RoundRobin);
         let _ = service.set_strategy(strat);
     }
 

@@ -208,13 +208,14 @@ pub(super) fn tool_set_rotation_strategy(arguments: &Value, service: &ProxyGuard
         None => return make_mcp_error("Missing parameter 'strategy'"),
     };
 
-    let strat =
-        match ProxyRotationStrategy::parse(strat_str) {
-            Some(s) => s,
-            None => return make_mcp_error(
-                "Invalid strategy. Options: round_robin, random, sticky_session, lowest_failures",
-            ),
-        };
+    let strat = match ProxyRotationStrategy::parse(strat_str) {
+        Some(s) => s,
+        None => {
+            return make_mcp_error(
+                "Invalid strategy. Options: round_robin, random, sticky_session (10m auto-rotate), sticky_10m, lowest_failures",
+            )
+        }
+    };
 
     match service.set_strategy(strat) {
         Ok(_) => make_mcp_success(&json!({
