@@ -1,6 +1,6 @@
 # Proxy Guard & Multi-Proxy API Payload Reference
 
-> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.33.0).**  
+> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.33.1).**  
 > Covers REST endpoints, query parameters, JSON payloads, Toolcase Gateway `gateway.db` persistence (`mod_proxy_guard__*` tables), auto-detection rules, dashboard UI, and MCP tool arguments.
 
 ---
@@ -516,7 +516,7 @@ When a public password is configured (via Dashboard `🔒 Set Password`, `POST /
 | Account Pattern | Example | Behavior |
 | :--- | :--- | :--- |
 | `auto` (or empty when auth disabled) | `http://auto:<pw>@host:3128` | Uses configured pool & rotation strategy across all healthy upstream proxies. |
-| **Bare 2-letter ISO code** (`CC`) | `http://us:<pw>@host:3128`, `http://jp:<pw>@host:3128` | Routes through proxies matching country `US` / `JP` (does **not** treat 2-letter codes as `session_id`). |
+| **Bare 2-letter ISO code** (`CC`) | `http://us:<pw>@host:3128`, `http://jp:<pw>@host:3128` | Filters to proxies matching country `US` / `JP` and applies the active rotation strategy (`round_robin` cycles all matching proxies for that country automatically; does **not** treat 2-letter codes as `session_id`; fails closed if none match). |
 | `<pool>~<CC>~<session>` | `http://surfshark~US~w1:<pw>@host:3128` | Selects named pool, ISO country, and sticky session key together (any segment may be omitted, e.g. `~VN~s1` or `~~s1`). |
 | `id-<proxy_id>` | `http://id-proxy.example.com:8080:<pw>@host:3128` | Pins traffic directly to the specific upstream proxy ID (available in 1 click via **Use Module** in the dashboard). |
 | `<session_id>` (length != 2) | `http://worker1:<pw>@host:3128` | Treats custom token as sticky `session_id`. |

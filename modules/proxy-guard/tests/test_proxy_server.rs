@@ -2,9 +2,10 @@ use proxy_guard::domain::{DefaultRoute, ProxyRotationStrategy, UpstreamProxy};
 use proxy_guard::http_cache::HttpCacheConfig;
 use proxy_guard::ports::{MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use proxy_guard::proxy_pool::ProxyPool;
+use proxy_guard::proxy_server::utils::base64_encode;
 use proxy_guard::proxy_server::ProxyServer;
 use proxy_guard::service::ProxyGuardService;
-use proxy_guard::storage::FileStorageAdapter;
+use proxy_guard::storage::{FileStorageAdapter, GatewaySqliteStorage};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -1527,6 +1528,250 @@ fn test_public_proxy_password_enforces_407_and_allows_valid_auth() {
     assert!(r4.contains("200 OK"), "Got: {r4}");
 
     let _ = upstream_thread.join();
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+fn spawn_tagged_mock_upstream(
+    tag: &'static str,
+    max_requests: usize,
+) -> (u16, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind tagged upstream");
+    let port = listener.local_addr().expect("local addr").port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_ref = Arc::clone(&hits);
+    let handle = thread::spawn(move || {
+        for _ in 0..max_requests {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                hits_ref.fetch_add(1, Ordering::Relaxed);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    tag.len(),
+                    tag
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        }
+    });
+    (port, hits, handle)
+}
+
+#[test]
+fn test_round_robin_by_country_cycles_all_matching_proxies() {
+    let workspace = TestWorkspace::new("pg_country_round_robin");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    let (us1_port, us1_hits, us1_thread) = spawn_tagged_mock_upstream("us-one", 2);
+    let (us2_port, us2_hits, us2_thread) = spawn_tagged_mock_upstream("us-two", 1);
+    let (jp1_port, jp1_hits, _jp1_thread) = spawn_tagged_mock_upstream("jp-one", 1);
+
+    service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://u1:p1@127.0.0.1:{us1_port}"),
+                Some("us-1"),
+                Some("US"),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://u2:p2@127.0.0.1:{us2_port}"),
+                Some("us-2"),
+                Some("US"),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://j1:p1@127.0.0.1:{jp1_port}"),
+                Some("jp-1"),
+                Some("JP"),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (handle, port) = server.start_background().expect("start proxy server");
+    thread::sleep(Duration::from_millis(40));
+
+    let us_auth = base64_encode(b"us:x");
+    let mut seen_bodies = Vec::new();
+    for idx in 0..3 {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        c.write_all(
+            format!(
+                "GET http://example.com/step-{idx} HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic {us_auth}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let resp = read_full_response(&mut c);
+        assert!(resp.contains("200 OK"), "Got: {resp}");
+        seen_bodies.push(resp);
+    }
+
+    assert!(seen_bodies[0].ends_with("us-one"), "{seen_bodies:?}");
+    assert!(seen_bodies[1].ends_with("us-two"), "{seen_bodies:?}");
+    assert!(seen_bodies[2].ends_with("us-one"), "{seen_bodies:?}");
+    assert_eq!(us1_hits.load(Ordering::Relaxed), 2);
+    assert_eq!(us2_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(jp1_hits.load(Ordering::Relaxed), 0);
+
+    // Unlisted country fails closed instead of leaking US/JP IPs
+    let gb_auth = base64_encode(b"gb:x");
+    let mut c_gb = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect gb");
+    c_gb.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    c_gb.write_all(
+        format!(
+            "GET http://example.com/gb HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic {gb_auth}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let resp_gb = read_full_response(&mut c_gb);
+    assert!(resp_gb.contains("502 Bad Gateway"), "Got: {resp_gb}");
+
+    let _ = us1_thread.join();
+    let _ = us2_thread.join();
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_daemon_syncs_strategy_and_pool_changes_across_shared_sqlite() {
+    let workspace = TestWorkspace::new("pg_daemon_live_sync");
+    let db_path = workspace.path.join("gateway.db");
+
+    let (p1_port, p1_hits, p1_thread) = spawn_tagged_mock_upstream("p1-ok", 2);
+    let (p2_port, p2_hits, p2_thread) = spawn_tagged_mock_upstream("p2-ok", 1);
+
+    let daemon_storage =
+        Arc::new(GatewaySqliteStorage::open(&db_path, &workspace.path).expect("daemon sqlite"));
+    let daemon_pool = Arc::new(ProxyPool::new(
+        Arc::clone(&daemon_storage) as Arc<_>,
+        ProxyRotationStrategy::StickySession,
+    ));
+    let daemon_service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&daemon_storage) as Arc<_>,
+        Arc::clone(&daemon_storage) as Arc<_>,
+        daemon_pool,
+        3.5,
+    ));
+    daemon_service.enable_daemon_batching();
+    daemon_service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://u1:p1@127.0.0.1:{p1_port}"),
+                Some("p1"),
+                Some("US"),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let server = ProxyServer::new(0, None, Arc::clone(&daemon_service));
+    let shutdown = server.shutdown_handle();
+    let (handle, port) = server.start_background().expect("start proxy server");
+    thread::sleep(Duration::from_millis(40));
+
+    // Sibling UI/API service opens same gateway.db, switches strategy to round_robin, and adds p2
+    let ui_storage =
+        Arc::new(GatewaySqliteStorage::open(&db_path, &workspace.path).expect("ui sqlite"));
+    let ui_pool = Arc::new(ProxyPool::new(
+        Arc::clone(&ui_storage) as Arc<_>,
+        ProxyRotationStrategy::StickySession,
+    ));
+    let ui_service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&ui_storage) as Arc<_>,
+        Arc::clone(&ui_storage) as Arc<_>,
+        ui_pool,
+        3.5,
+    ));
+    let strat_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/strategy",
+            "body": { "strategy": "round_robin" }
+        }),
+        &ui_service,
+    );
+    assert_eq!(strat_resp["status"], 200);
+    let add_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/add",
+            "body": {
+                "url": format!("http://u2:p2@127.0.0.1:{p2_port}"),
+                "name": "p2",
+                "country": "US"
+            }
+        }),
+        &ui_service,
+    );
+    assert_eq!(add_resp["status"], 200);
+
+    // Wait past the 2-second daemon sync TTL so ProxyServer automatically picks up both changes
+    thread::sleep(Duration::from_millis(2150));
+
+    let auto_auth = base64_encode(b"auto:x");
+    let mut responses = Vec::new();
+    for idx in 0..3 {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect daemon");
+        c.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        c.write_all(
+            format!(
+                "GET http://example.com/sync-{idx} HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic {auto_auth}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let resp = read_full_response(&mut c);
+        assert!(resp.contains("200 OK"), "Got: {resp}");
+        responses.push(resp);
+    }
+
+    assert_eq!(
+        daemon_service.get_strategy(),
+        ProxyRotationStrategy::RoundRobin
+    );
+    assert!(
+        responses.iter().any(|r| r.ends_with("p1-ok")),
+        "{responses:?}"
+    );
+    assert!(
+        responses.iter().any(|r| r.ends_with("p2-ok")),
+        "{responses:?}"
+    );
+    assert_eq!(p1_hits.load(Ordering::Relaxed), 2);
+    assert_eq!(p2_hits.load(Ordering::Relaxed), 1);
+
+    let _ = p1_thread.join();
+    let _ = p2_thread.join();
     shutdown.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }

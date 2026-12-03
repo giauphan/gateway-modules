@@ -187,6 +187,8 @@ fn handle_client_connection(
     let method = parts[0];
     let raw_target = parts[1];
 
+    service.sync_proxy_daemon_state_if_due();
+
     if let Some(expected_pw) = service.get_proxy_auth_password() {
         if !verify_proxy_auth_header(header_str, &expected_pw) {
             let resp = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Proxy Guard\"\r\nContent-Type: text/plain\r\nContent-Length: 29\r\nConnection: close\r\n\r\nProxy Authentication Required";

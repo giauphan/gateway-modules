@@ -405,13 +405,17 @@ fn dial_upstream(
         }
     }
 
-    if let Some(up) = fallback_url {
-        if let Ok(parsed) = UpstreamProxy::parse(up, None, None, None) {
-            if let Ok(stream) = try_dial_proxy(&parsed, target_host_port) {
-                return Some((stream, Some(parsed)));
+    if !service.has_proxies() {
+        if let Some(up) = fallback_url {
+            if let Ok(parsed) = UpstreamProxy::parse(up, None, None, None) {
+                if let Ok(stream) = try_dial_proxy(&parsed, target_host_port) {
+                    return Some((stream, Some(parsed)));
+                }
             }
         }
-    }
 
-    try_connect_target_socket(target_host_port).map(|s| (UpstreamStream::Plain(s), None))
+        return try_connect_target_socket(target_host_port)
+            .map(|s| (UpstreamStream::Plain(s), None));
+    }
+    None
 }

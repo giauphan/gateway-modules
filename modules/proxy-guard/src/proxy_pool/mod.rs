@@ -23,6 +23,21 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use sticky::{StickyAssignment, DEFAULT_STICKY_TTL_SECS};
 
+fn proxies_config_changed(current: &[UpstreamProxy], disk: &[UpstreamProxy]) -> bool {
+    if current.len() != disk.len() {
+        return true;
+    }
+    current.iter().zip(disk.iter()).any(|(cur, d)| {
+        cur.id != d.id
+            || cur.url != d.url
+            || cur.enabled != d.enabled
+            || cur.country != d.country
+            || cur.pool_name != d.pool_name
+            || (cur.quarantined_until_epoch_secs.is_some()
+                && d.quarantined_until_epoch_secs.is_none())
+    })
+}
+
 const DAEMON_HEALTH_PERSIST_BATCH: usize = 16;
 
 pub struct ProxyPool {
@@ -41,6 +56,7 @@ pub struct ProxyPool {
     proxy_auth_password: RwLock<Option<String>>,
     auth_pw_env_override: AtomicBool,
     last_auth_pw_sync_secs: AtomicU64,
+    last_pool_sync_secs: AtomicU64,
 }
 
 impl ProxyPool {
@@ -69,6 +85,58 @@ impl ProxyPool {
             proxy_auth_password: RwLock::new(initial_auth_pw),
             auth_pw_env_override: AtomicBool::new(false),
             last_auth_pw_sync_secs: AtomicU64::new(now_epoch_secs()),
+            last_pool_sync_secs: AtomicU64::new(now_epoch_secs()),
+        }
+    }
+
+    fn sync_pool_state_from_storage(&self) {
+        let now = now_epoch_secs();
+        self.last_pool_sync_secs.store(now, Ordering::Relaxed);
+
+        let loaded = self.storage.load_proxies();
+        let dirty_health = self.dirty_health_count.load(Ordering::Relaxed);
+        if dirty_health == 0 {
+            if let Ok(mut lock) = self.proxies.write() {
+                *lock = loaded;
+            }
+        } else if let Ok(mut lock) = self.proxies.write() {
+            if proxies_config_changed(&lock, &loaded) {
+                *lock = loaded;
+                self.dirty_health_count.store(0, Ordering::Relaxed);
+            }
+        }
+
+        if self.dirty_rr_count.load(Ordering::Relaxed) == 0 {
+            let counter = self.storage.load_rr_counter();
+            self.rr_counter.store(counter, Ordering::Relaxed);
+        }
+
+        if let Some(persisted_strategy) = self.storage.load_strategy() {
+            let mut changed = false;
+            if let Ok(mut lock) = self.strategy.write() {
+                if *lock != persisted_strategy {
+                    *lock = persisted_strategy;
+                    changed = true;
+                }
+            }
+            if changed {
+                if let Ok(mut sessions) = self.sticky_sessions.write() {
+                    sessions.clear();
+                }
+            }
+        }
+
+        if let Some(persisted_port) = self.storage.load_proxy_listener_port() {
+            self.proxy_listener_port
+                .store(persisted_port, Ordering::Relaxed);
+        }
+
+        if !self.auth_pw_env_override.load(Ordering::Relaxed) {
+            let loaded_pw = self.storage.load_proxy_auth_password();
+            if let Ok(mut lock) = self.proxy_auth_password.write() {
+                *lock = loaded_pw;
+            }
+            self.last_auth_pw_sync_secs.store(now, Ordering::Relaxed);
         }
     }
 
@@ -513,11 +581,24 @@ impl ProxyPoolManagementPort for ProxyPool {
 
     fn set_strategy(&self, strategy: ProxyRotationStrategy) -> Result<(), String> {
         self.storage.save_strategy(strategy)?;
-        let mut lock = self
-            .strategy
-            .write()
-            .map_err(|e| format!("Strategy lock acquisition error: {e}"))?;
-        *lock = strategy;
+        let mut changed = false;
+        {
+            let mut lock = self
+                .strategy
+                .write()
+                .map_err(|e| format!("Strategy lock acquisition error: {e}"))?;
+            if *lock != strategy {
+                *lock = strategy;
+                changed = true;
+            }
+        }
+        if changed {
+            if let Ok(mut sessions) = self.sticky_sessions.write() {
+                sessions.clear();
+            }
+        }
+        self.last_pool_sync_secs
+            .store(now_epoch_secs(), Ordering::Relaxed);
         Ok(())
     }
 
@@ -533,32 +614,19 @@ impl ProxyPoolManagementPort for ProxyPool {
     }
 
     fn reload_from_storage(&self) {
-        if self.dirty_health_count.load(Ordering::Relaxed) == 0 {
-            let loaded = self.storage.load_proxies();
-            if let Ok(mut lock) = self.proxies.write() {
-                *lock = loaded;
-            }
-        }
-        if self.dirty_rr_count.load(Ordering::Relaxed) == 0 {
-            let counter = self.storage.load_rr_counter();
-            self.rr_counter.store(counter, Ordering::Relaxed);
-        }
-        if let Some(persisted_strategy) = self.storage.load_strategy() {
-            if let Ok(mut lock) = self.strategy.write() {
-                *lock = persisted_strategy;
-            }
-        }
-        if let Some(persisted_port) = self.storage.load_proxy_listener_port() {
-            self.proxy_listener_port
-                .store(persisted_port, Ordering::Relaxed);
-        }
-        if !self.auth_pw_env_override.load(Ordering::Relaxed) {
-            let loaded_pw = self.storage.load_proxy_auth_password();
-            if let Ok(mut lock) = self.proxy_auth_password.write() {
-                *lock = loaded_pw;
-            }
-            self.last_auth_pw_sync_secs
-                .store(now_epoch_secs(), Ordering::Relaxed);
+        self.sync_pool_state_from_storage();
+    }
+
+    fn sync_from_storage_if_due(&self) {
+        let now = now_epoch_secs();
+        let last = self.last_pool_sync_secs.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 2
+            && self
+                .last_pool_sync_secs
+                .compare_exchange(last, now, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.sync_pool_state_from_storage();
         }
     }
 
