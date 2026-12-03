@@ -249,6 +249,71 @@ async function removeProxy(id) {
   }
 }
 
+function openEditProxyModal(btn) {
+  const modal = document.getElementById('editProxyModal');
+  if (!modal || !btn) return;
+  const ds = btn.dataset || {};
+  document.getElementById('editProxyId').value = ds.proxyId || '';
+  document.getElementById('editProxyTargetLabel').textContent = ds.proxyId || '';
+  document.getElementById('editProxyName').value = ds.name || '';
+  document.getElementById('editProxyPool').value = ds.pool || '';
+  document.getElementById('editProxyProtocol').value = ds.protocol || 'http';
+  document.getElementById('editProxyHost').value = ds.host || '';
+  document.getElementById('editProxyPort').value = ds.port || '';
+  document.getElementById('editProxyAccount').value = ds.account || '';
+  document.getElementById('editProxyPassword').value = '';
+  document.getElementById('editProxyCountry').value = ds.country || '';
+  document.getElementById('editProxyTags').value = ds.tags || '';
+  document.getElementById('editProxyEnabled').checked = ds.enabled !== 'false';
+  document.getElementById('editProxyResetHealth').checked = false;
+  modal.style.display = 'block';
+  modal.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+function closeEditProxyModal() {
+  const modal = document.getElementById('editProxyModal');
+  if (modal) modal.style.display = 'none';
+}
+
+async function submitEditProxy() {
+  const id = (document.getElementById('editProxyId')?.value || '').trim();
+  const host = (document.getElementById('editProxyHost')?.value || '').trim();
+  const portRaw = (document.getElementById('editProxyPort')?.value || '').trim();
+  const port = Number(portRaw);
+  if (!id) { showToast('Missing proxy ID', true); return; }
+  if (!host) { showToast('Server address cannot be empty', true); return; }
+  if (!portRaw || !Number.isInteger(port) || port < 1 || port > 65535) {
+    showToast('Please enter a valid port (1-65535)', true);
+    return;
+  }
+  const payload = {
+    id,
+    name: (document.getElementById('editProxyName')?.value || '').trim() || undefined,
+    pool_name: (document.getElementById('editProxyPool')?.value || '').trim(),
+    protocol: (document.getElementById('editProxyProtocol')?.value || 'http').trim(),
+    server_address: host,
+    port,
+    account: (document.getElementById('editProxyAccount')?.value || '').trim(),
+    country: (document.getElementById('editProxyCountry')?.value || '').trim(),
+    tags: (document.getElementById('editProxyTags')?.value || '').trim(),
+    enabled: !!document.getElementById('editProxyEnabled')?.checked,
+    reset_health: !!document.getElementById('editProxyResetHealth')?.checked
+  };
+  const newPassword = document.getElementById('editProxyPassword')?.value || '';
+  if (newPassword) payload.password = newPassword;
+  try {
+    const data = await postJson('/proxies/update', payload);
+    if (data.status === 'ok') {
+      showToast('Proxy updated: ' + (data.id || id), false);
+      setTimeout(() => location.reload(), 400);
+    } else {
+      showToast('Update failed: ' + (data.error || JSON.stringify(data)), true);
+    }
+  } catch (err) {
+    showToast('Request failed: ' + err, true);
+  }
+}
+
 async function clearLogs() {
   if (!confirm('Clear recent intercepted request logs?')) return;
   try {

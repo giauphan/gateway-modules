@@ -8,6 +8,7 @@ mod management;
 use crate::domain::{
     DefaultRoute, FilterDecision, FlowMetrics, FlowOptimizationResult, FlowRequestDto,
     ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, RuleAction, UpstreamProxy,
+    UpstreamProxyUpdate,
 };
 use crate::http_cache::{HttpCacheConfig, HttpResponseCache};
 use crate::ports::{
@@ -545,6 +546,10 @@ impl ProxyPoolManagementPort for ProxyGuardService {
 
     fn remove_proxy(&self, id: &str) -> Result<(), String> {
         self.proxy_pool.remove_proxy(id)
+    }
+
+    fn update_proxy(&self, patch: UpstreamProxyUpdate) -> Result<UpstreamProxy, String> {
+        self.proxy_pool.update_proxy(patch)
     }
 
     fn list_proxies(&self) -> Vec<UpstreamProxy> {

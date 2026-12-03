@@ -7,6 +7,7 @@ mod metrics;
 pub mod proxy;
 mod proxy_parser;
 mod proxy_types;
+mod proxy_update;
 pub mod rules;
 
 pub use metrics::{
@@ -16,6 +17,7 @@ pub use proxy::{
     parse_country_input, PlaywrightProxyConfig, ProxyAuth, ProxyProtocol, ProxyRotationStrategy,
     ProxySelectionQuery, StickySessionConfig, UpstreamProxy,
 };
+pub use proxy_update::UpstreamProxyUpdate;
 pub use rules::{
     DefaultRoute, FilterDecision, FlowRequestDto, MockPayload, PatternType, ResourceType, Rule,
     RuleAction, RuleCategory,

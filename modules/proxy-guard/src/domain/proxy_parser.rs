@@ -486,7 +486,7 @@ pub(crate) fn replace_country_in_username(username: &str, target_country: &str) 
     None
 }
 
-fn parse_structured_port(val: &serde_json::Value) -> Result<Option<u16>, String> {
+pub(crate) fn parse_structured_port(val: &serde_json::Value) -> Result<Option<u16>, String> {
     if val.is_null() {
         return Ok(None);
     }

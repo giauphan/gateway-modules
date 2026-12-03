@@ -3,7 +3,9 @@
 //! Clean Architecture: Interface Adapters (Submodule of `mcp`).
 
 use super::{make_mcp_error, make_mcp_success};
-use crate::domain::{ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy};
+use crate::domain::{
+    ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy, UpstreamProxyUpdate,
+};
 use crate::ports::ProxyPoolManagementPort;
 use crate::service::ProxyGuardService;
 use serde_json::{json, Value};
@@ -139,6 +141,24 @@ pub(super) fn tool_remove_upstream_proxy(arguments: &Value, service: &ProxyGuard
         Ok(_) => make_mcp_success(&json!({
             "status": "success",
             "message": format!("Proxy '{id}' removed from pool")
+        })),
+        Err(e) => make_mcp_error(&e),
+    }
+}
+
+pub(super) fn tool_update_upstream_proxy(arguments: &Value, service: &ProxyGuardService) -> Value {
+    let patch = match UpstreamProxyUpdate::from_json(arguments) {
+        Ok(p) => p,
+        Err(e) => return make_mcp_error(&e),
+    };
+    let previous_id = patch.id.clone();
+    match service.update_proxy(patch) {
+        Ok(updated) => make_mcp_success(&json!({
+            "status": "success",
+            "message": format!("Proxy '{}' updated", updated.id),
+            "previous_id": previous_id,
+            "id": updated.id,
+            "proxy": updated.to_masked()
         })),
         Err(e) => make_mcp_error(&e),
     }

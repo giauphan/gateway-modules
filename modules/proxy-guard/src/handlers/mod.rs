@@ -5,6 +5,7 @@
 pub mod chat;
 pub mod config;
 pub mod evaluate;
+pub mod proxy_edit;
 pub mod proxy_pool;
 pub mod proxy_test;
 pub mod rules;
@@ -14,6 +15,7 @@ mod tools_schema;
 pub use chat::*;
 pub use config::*;
 pub use evaluate::*;
+pub use proxy_edit::*;
 pub use proxy_pool::*;
 pub use proxy_test::*;
 pub use rules::*;
@@ -289,6 +291,14 @@ fn handle_proxy_subroutes(
             Err(e) => return Some(make_error_resp(400, &e)),
         };
         return Some(handle_remove_proxy(&body, service));
+    }
+
+    if clean_path.ends_with("/proxies/update") || clean_path.ends_with("/proxies/edit") {
+        let body = match extract_request_body(req) {
+            Ok(b) => b,
+            Err(e) => return Some(make_error_resp(400, &e)),
+        };
+        return Some(handle_update_proxy(&body, service));
     }
 
     if clean_path.ends_with("/module-proxy") || clean_path.ends_with("/proxy/connection") {

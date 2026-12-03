@@ -33,7 +33,9 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
         };
 
         let is_quarantined = p.is_auth_quarantined(now_secs);
-        let status_badge = if is_quarantined {
+        let status_badge = if !p.enabled {
+            "<span class='badge warn'>Disabled</span>".to_string()
+        } else if is_quarantined {
             let rem = p
                 .quarantined_until_epoch_secs
                 .unwrap_or(now_secs)
@@ -64,10 +66,23 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
         let status_cell = format!("{status_badge}{error_detail}");
 
         let escaped_id = html_escape(&p.id);
+        let escaped_name = html_escape(&p.name);
         let escaped_pool = html_escape(pool_display);
+        let escaped_pool_raw = html_escape(p.pool_name.as_deref().unwrap_or(""));
         let escaped_cc = html_escape(country_display);
+        let escaped_cc_raw = html_escape(p.country.as_deref().unwrap_or(""));
+        let escaped_host = html_escape(&p.host);
+        let escaped_account =
+            html_escape(p.auth.as_ref().map(|a| a.username.as_str()).unwrap_or(""));
+        let escaped_tags = html_escape(&p.tags.join(", "));
+        let enabled_str = if p.enabled { "true" } else { "false" };
         let use_module_btn = format!(
             "<button class='btn-sm btn-secondary' data-proxy-id='{escaped_id}' data-pool='{escaped_pool}' data-country='{escaped_cc}' onclick='connectProxyToModule(this.dataset.proxyId, this.dataset.pool, this.dataset.country)' title='Pin Module Proxy to this upstream proxy &amp; copy tool setup'>Use Module</button> "
+        );
+        let edit_btn = format!(
+            "<button class='btn-sm btn-secondary' data-proxy-id='{escaped_id}' data-name='{escaped_name}' data-pool='{escaped_pool_raw}' data-protocol='{}' data-host='{escaped_host}' data-port='{}' data-account='{escaped_account}' data-country='{escaped_cc_raw}' data-tags='{escaped_tags}' data-enabled='{enabled_str}' onclick='openEditProxyModal(this)' title='Edit this proxy record'>Edit</button> ",
+            p.protocol.scheme(),
+            p.port,
         );
         let test_btn = format!(
             "<button class='btn-sm' data-proxy-id='{escaped_id}' onclick='testProxy(this.dataset.proxyId, this)' title='Send a live test request through this proxy'>Test</button> "
@@ -91,7 +106,7 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
                 <td>{}</td>
                 <td><span class='success-count'>{}</span> / <span class='fail-count'>{}</span></td>
                 <td>{}</td>
-                <td style='white-space:nowrap;'>{}{}{}<button class='btn-sm btn-del' data-proxy-id='{}' onclick='removeProxy(this.dataset.proxyId)'>Remove</button></td>
+                <td style='white-space:nowrap;'>{}{}{}{}<button class='btn-sm btn-del' data-proxy-id='{}' onclick='removeProxy(this.dataset.proxyId)'>Remove</button></td>
             </tr>"#,
             html_escape(&p.name),
             html_escape(pool_display),
@@ -104,6 +119,7 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
             p.failure_count,
             status_cell,
             use_module_btn,
+            edit_btn,
             test_btn,
             restore_btn,
             escaped_id,

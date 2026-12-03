@@ -299,6 +299,44 @@ pub fn render_dashboard_html_with_context(
       </thead>
       <tbody>{proxy_rows}</tbody>
     </table>
+    <div id="editProxyModal" style="display:none;padding:16px;border-top:1px solid var(--border);background:var(--surface-2);">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
+        <strong style="font-size:14px;color:var(--title);">✏️ Edit Proxy Record</strong>
+        <span id="editProxyTargetLabel" class="muted" style="font-size:12px;font-family:monospace;"></span>
+      </div>
+      <input type="hidden" id="editProxyId">
+      <div class="row-flex" style="margin-bottom:8px;">
+        <input type="text" id="editProxyName" placeholder="Display name" style="flex:2;min-width:180px;">
+        <input type="text" id="editProxyPool" placeholder="Pool (blank = default)" style="flex:1;min-width:140px;">
+        <select id="editProxyProtocol" aria-label="Edit proxy protocol" style="max-width:110px;">
+          <option value="http">http</option>
+          <option value="https">https</option>
+          <option value="socks5">socks5</option>
+        </select>
+        <input type="text" id="editProxyCountry" placeholder="Country (e.g. US)" style="max-width:130px;">
+      </div>
+      <div class="row-flex" style="margin-bottom:8px;">
+        <input type="text" id="editProxyHost" placeholder="Server address" style="flex:2;min-width:190px;">
+        <input type="number" id="editProxyPort" min="1" max="65535" placeholder="Port" style="max-width:120px;">
+        <input type="text" id="editProxyAccount" placeholder="Account (username)" style="flex:1;min-width:150px;">
+        <input type="password" id="editProxyPassword" placeholder="New password (blank keeps current)" style="flex:1;min-width:190px;">
+      </div>
+      <div class="row-flex" style="align-items:center;justify-content:space-between;">
+        <div class="row-flex" style="gap:12px;flex:1;">
+          <input type="text" id="editProxyTags" placeholder="Tags (comma-separated, e.g. surfshark, residential)" style="flex:1;min-width:220px;">
+          <label class="muted" style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="editProxyEnabled" style="width:auto;margin:0;"> Enabled
+          </label>
+          <label class="muted" style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="editProxyResetHealth" style="width:auto;margin:0;"> Clear failure/quarantine
+          </label>
+        </div>
+        <div class="row-flex" style="gap:8px;">
+          <button class="btn btn-sm" type="button" onclick="submitEditProxy()">Save Changes</button>
+          <button class="btn btn-secondary btn-sm" type="button" onclick="closeEditProxyModal()">Cancel</button>
+        </div>
+      </div>
+    </div>
   </section>
 
   <section id="routing" class="form-box">
