@@ -18,10 +18,13 @@
    - [Batch Proxies Payload](#32-batch-proxies-payload)
    - [Supported Proxy URL Formats](#33-supported-proxy-url-formats)
    - [Automatic Username Country Parsing](#34-automatic-username-country-parsing)
-4. [Proxy Management Endpoints](#4-proxy-management-endpoints)
+4. [Proxy Management & Module Configuration Endpoints](#4-proxy-management-endpoints)
    - [`GET /proxies/list`](#41-get-proxieslist)
    - [`POST /proxies/remove`](#42-post-proxiesremove)
    - [`POST /proxies/strategy`](#43-post-proxiesstrategy)
+   - [`POST /proxies/report`](#44-post-proxiesreport)
+   - [`GET /module-proxy` & Local `:3128` Routing Auth](#45-get-module-proxy--local-3128-routing-auth)
+   - [`GET` / `POST /config`](#46-get--post-config)
 5. [Traffic Optimization & Audit Logs](#5-traffic-optimization--audit-logs)
    - [`GET /logs` & Request Reduction %](#51-get-logs--request-reduction-)
    - [`POST /logs/clear`](#52-post-logsclear)
@@ -39,7 +42,8 @@ All endpoints are reachable under either direct paths (e.g. `http://127.0.0.1:31
 
 | Method | Endpoint Path | Purpose | Request Body |
 | :--- | :--- | :--- | :--- |
-| **POST** / **GET** | `/module-proxy` | Get 4-field module proxy connection info (`server_address`, `port`, `account`, `password`) + URLs | Query `?pool=&country=&session_id=` |
+| **POST** / **GET** | `/module-proxy` | Get 4-field module proxy connection info (`server_address`, `port`, `account`, `password`), `password_required`, `local_url`, `ssh_tunnel`, & Cloudflare note | Query `?pool=&country=&session_id=&preferred_id=` |
+| **GET** / **POST** | `/config` | Read or update module config (`upstream_proxy_pool`, 4-field proxy, `proxy_listener_port`, `proxy_password`, `proxy_password_configured`, rules, cache) | JSON config fields (`proxy_password: null` clears auth) |
 | **POST** / **GET** | `/proxies/next` | Select next upstream proxy with strategy & country filtering | JSON or Query Params |
 | **POST** | `/proxies/add` | Register a single proxy (`url` or `server_address`+`port`+`account`+`password`) or batch | JSON (`url`, 4-field object, or `proxies`) |
 | **POST** | `/proxies/remove` | Unregister a proxy from the pool by ID | `{"id": "host:port"}` |
@@ -280,6 +284,8 @@ Registers one or more upstream proxies into the pool. Changes are immediately pe
 
 ### 3.1 Single Proxy Payload
 
+Supports either a combined `url` **or** separate 4-field attributes (`server_address` / `host`, `port`, `account` / `username`, `password`):
+
 ```json
 {
   "url": "http://customer-resi_e58ec6d4-cc-vn:pass_with_equals=123@pr.oxylabs.io:7777",
@@ -289,9 +295,22 @@ Registers one or more upstream proxies into the pool. Changes are immediately pe
 }
 ```
 
+Or structured 4-field registration (compatible with the Dashboard Quick-Add form):
+```json
+{
+  "server_address": "pr.oxylabs.io",
+  "port": 7777,
+  "account": "customer-resi_e58ec6d4-cc-vn",
+  "password": "secret",
+  "protocol": "http",
+  "country": "VN"
+}
+```
+
 | Field | Type | Required? | Description |
 | :--- | :--- | :---: | :--- |
-| `url` | `string` | **Yes** | Upstream proxy URL. Supports standard formats, SOCKS5, and vendor shorthand. |
+| `url` | `string` | **Yes*** | Upstream proxy URL. Supports standard formats, SOCKS5, and vendor shorthand (*or pass 4-field `server_address` + `port` + `account` + `password`). |
+| `server_address`, `port`, `account`, `password` | `string` / `integer` | Optional | Alternative 4-field proxy specification (`host` and `username` aliases supported). |
 | `name` | `string` | Optional | Friendly identifier (defaults to `host:port`). |
 | `country` | `string` | Optional | ISO alpha-2 country code. If omitted, Proxy Guard inspects username for `-cc-xx`. |
 | `tags` | `array[string]`| Optional | Custom categorizations (e.g. `["residential", "mobile"]`). |
@@ -486,6 +505,28 @@ Reports proxy health feedback (`success: true | false`) from clients so `lowest_
 }
 ```
 
+### 4.5 `GET /module-proxy` & Local `:3128` Routing Auth
+
+Returns 4-field module proxy connection info (`server_address`, `port`, `account`, `password`) plus Cloudflare awareness (`behind_cloudflare`, `cloudflare_note`), `local_url`, and `ssh_tunnel`.
+
+When a public password is configured (via Dashboard `🔒 Set Password`, `POST /config` `{"proxy_password": "..."}`, or `PROXY_GUARD_PROXY_PASSWORD`), API responses set `password_required: true` and return `"<PROXY_PASSWORD>"` as a non-leaking placeholder instead of exposing the secret in plaintext; unauthenticated or invalid requests to `:3128` are rejected with `HTTP 407 Proxy Authentication Required`.
+
+#### Proxy-Authorization `account` Routing Syntax (`http://<account>:<password>@<host>:3128`):
+
+| Account Pattern | Example | Behavior |
+| :--- | :--- | :--- |
+| `auto` (or empty when auth disabled) | `http://auto:<pw>@host:3128` | Uses configured pool & rotation strategy across all healthy upstream proxies. |
+| **Bare 2-letter ISO code** (`CC`) | `http://us:<pw>@host:3128`, `http://jp:<pw>@host:3128` | Routes through proxies matching country `US` / `JP` (does **not** treat 2-letter codes as `session_id`). |
+| `<pool>~<CC>~<session>` | `http://surfshark~US~w1:<pw>@host:3128` | Selects named pool, ISO country, and sticky session key together (any segment may be omitted, e.g. `~VN~s1` or `~~s1`). |
+| `id-<proxy_id>` | `http://id-proxy.example.com:8080:<pw>@host:3128` | Pins traffic directly to the specific upstream proxy ID (available in 1 click via **Use Module** in the dashboard). |
+| `<session_id>` (length != 2) | `http://worker1:<pw>@host:3128` | Treats custom token as sticky `session_id`. |
+
+### 4.6 `GET` / `POST /config`
+
+Reads or persists gateway configuration in `gateway.db` (`mod_proxy_guard__*` tables):
+- **`GET /config`**: Returns `upstream_proxy_pool`, `default_country`, `append_cc_to_username`, `rotation_strategy`, `proxy_listener_port`, `proxy_password_configured` (boolean — never leaks secret), category flags (`block_analytics`, `block_ads`, `block_telemetry`, `block_media`, `block_fonts`), `default_route`, `cache`, and `cost_per_gb_usd`.
+- **`POST /config`**: Accepts any subset of those fields, optional 4-field `server_address`/`port`/`account`/`password`, and `"proxy_password": "<secret>"` (or `null` / `""` to clear public auth; `proxy_auth_password` alias also supported).
+
 ---
 
 ## 5. Traffic Optimization & Audit Logs
@@ -658,6 +699,7 @@ When using AI agents (Gemini, Antigravity, Claude, OpenAI), Proxy Guard register
 
 | HTTP Status | Error Body / Cause | Solution |
 | :---: | :--- | :--- |
+| **407** | `HTTP 407 Proxy Authentication Required` (on local `:3128`) | Public module proxy password protection (`proxy_password` / `PROXY_GUARD_PROXY_PASSWORD`) is active. Provide the configured password in `http://<account>:<password>@host:3128` (e.g. `auto:<pw>` or `us:<pw>`). |
 | **404** | `{"error": "No healthy upstream proxy available in pool"}` | Pool is empty or all registered proxies are offline. Add proxies via UI (`/custom/proxy-guard/ui`), Settings (`/modules/proxy-guard/config`), or API (`POST /proxies/add`). Ensure client catches 404 for local fallback. |
 | **400** | `{"error": "Missing required 'url' field"}` | The payload sent to `/proxies/add` did not include a valid `"url"` string. |
 | **400** | `{"error": "Missing required 'id' field"}` | The payload sent to `/proxies/remove` did not include the `"id"` string. |
