@@ -202,6 +202,27 @@ pub(super) fn get_mcp_tools_list() -> Value {
             }
         },
         {
+            "name": "proxy-guard__range_check_proxies",
+            "description": "Expands a host/IP range expression (e.g. jp-tok-v150-159.prod.surfshark.com:443 or 192.0.2.150-159), concurrently checks reachability/exit IP, and optionally registers healthy hosts with automatic round_robin.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Range proxy URL (e.g. https://user:pass@jp-tok-v150-159.prod.surfshark.com:443)" },
+                    "protocol": { "type": "string", "description": "Optional scheme: http, https, or socks5" },
+                    "server_address": { "type": "string", "description": "Host/IP range pattern (e.g. jp-tok-v150-159.prod.surfshark.com:443)" },
+                    "port": { "type": "integer", "description": "Proxy port (1-65535)" },
+                    "account": { "type": "string", "description": "Optional proxy username" },
+                    "password": { "type": "string", "description": "Optional proxy password" },
+                    "country": { "type": "string", "description": "Optional ISO country code (e.g. JP, US)" },
+                    "pool_name": { "type": "string", "description": "Optional named pool" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "add_healthy": { "type": "boolean", "description": "Register all healthy expanded hosts into the pool" },
+                    "round_robin": { "type": "boolean", "description": "Automatically switch pool strategy to round_robin when adding (default: true)" },
+                    "timeout_secs": { "type": "integer", "description": "Per-host timeout in seconds (1..=10, default: 5)" }
+                }
+            }
+        },
+        {
             "name": "proxy-guard__chat",
             "description": "Send a chat completion prompt, status query, or URL evaluation question to Proxy Guard.",
             "inputSchema": {

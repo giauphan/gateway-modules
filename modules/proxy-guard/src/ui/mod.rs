@@ -395,21 +395,36 @@ pub fn render_dashboard_html_with_context(
   <section id="add-proxies" class="form-box">
     <h3>➕ Add Multiple Upstream Proxies</h3>
     <div style="border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:14px;background:var(--surface-2);">
-      <div style="font-size:13px;font-weight:600;color:var(--title);margin-bottom:8px;">Quick Add Single Proxy (Server address / Port / Account / Password)</div>
+      <div style="font-size:13px;font-weight:600;color:var(--title);margin-bottom:8px;">Quick Add Single Proxy or Host Range (<code>Server address / Port / Account / Password</code> &middot; e.g. <code>jp-tok-v150-159.prod.surfshark.com:443</code>)</div>
       <div class="row-flex" style="margin-bottom:8px;">
         <select id="singleProtocol" aria-label="Proxy protocol" style="max-width:110px;">
           <option value="http">http</option>
           <option value="https">https</option>
           <option value="socks5">socks5</option>
         </select>
-        <input type="text" id="singleServer" placeholder="Server address (e.g. us-nyc.prod.surfshark.com)" style="flex:2;min-width:200px;">
-        <input type="number" id="singlePort" min="1" max="65535" placeholder="Port (e.g. 443)" style="max-width:140px;">
+        <input type="text" id="singleServer" placeholder="Server address or range (e.g. jp-tok-v150-159.prod.surfshark.com:443)" style="flex:2;min-width:240px;">
+        <input type="number" id="singlePort" min="1" max="65535" placeholder="Port (or :port above)" style="max-width:155px;">
         <input type="text" id="singleAccount" placeholder="Account (username)" style="flex:1;min-width:150px;">
         <input type="password" id="singlePassword" placeholder="Password" style="flex:1;min-width:150px;">
-        <button class="btn btn-sm" type="button" onclick="submitStructuredProxy()">Add Proxy</button>
       </div>
+      <div class="row-flex" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div class="row-flex" style="gap:14px;">
+          <label class="muted" style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="expandRangeChk" checked style="width:auto;margin:0;"> Expand Range (<code>150-159</code>)
+          </label>
+          <label class="muted" style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="autoRoundRobinChk" checked style="width:auto;margin:0;"> Auto Round-Robin
+          </label>
+        </div>
+        <div class="row-flex" style="gap:8px;">
+          <button class="btn btn-secondary btn-sm" type="button" onclick="checkProxyRange(this, false)">🔍 Check Range</button>
+          <button class="btn btn-secondary btn-sm" type="button" onclick="checkProxyRange(this, true)">⚡ Check &amp; Add Healthy</button>
+          <button class="btn btn-sm" type="button" onclick="submitStructuredProxy()">Add Proxy</button>
+        </div>
+      </div>
+      <div id="rangeCheckResults" style="display:none;margin-top:12px;border-top:1px solid var(--border);padding-top:10px;font-size:12px;"></div>
     </div>
-    <p class="muted" style="font-size:13px;margin-top:0;">Or bulk import multiple proxies (1 per line): <code>1.2.3.4</code>, <code>host:port</code>, <code>http://user:pass@host:port</code>, <code>https://user:pass@host:443</code>, or <code>socks5://user:pass@host:port</code> (also accepts pasted <code>curl -x ...</code>).</p>
+    <p class="muted" style="font-size:13px;margin-top:0;">Or bulk import multiple proxies / ranges (1 per line): <code>1.2.3.4</code>, <code>192.0.2.150-159</code>, <code>https://user:pass@jp-tok-v150-159.prod.surfshark.com:443</code>, or <code>socks5://user:pass@host:port</code> (also accepts pasted <code>curl -x ...</code>).</p>
     <textarea id="proxyLines" placeholder="1.2.3.4 (defaults to port 8080)&#10;https://user:pass@host:443&#10;http://username:password@host:port&#10;socks5://username:password@host:port"></textarea>
     <div class="row-flex" style="margin-bottom:12px;">
       <input type="text" id="countryCode" value="" placeholder="Country (optional, e.g. US, VN)" style="max-width:210px;">

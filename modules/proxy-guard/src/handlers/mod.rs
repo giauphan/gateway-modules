@@ -7,6 +7,7 @@ pub mod config;
 pub mod evaluate;
 pub mod proxy_edit;
 pub mod proxy_pool;
+pub mod proxy_range;
 pub mod proxy_test;
 pub mod rules;
 pub mod stats;
@@ -17,6 +18,7 @@ pub use config::*;
 pub use evaluate::*;
 pub use proxy_edit::*;
 pub use proxy_pool::*;
+pub use proxy_range::*;
 pub use proxy_test::*;
 pub use rules::*;
 pub use stats::*;
@@ -299,6 +301,15 @@ fn handle_proxy_subroutes(
             Err(e) => return Some(make_error_resp(400, &e)),
         };
         return Some(handle_update_proxy(&body, service));
+    }
+
+    if clean_path.ends_with("/proxies/range-check") || clean_path.ends_with("/proxies/check-range")
+    {
+        let body = match extract_request_body(req) {
+            Ok(b) => b,
+            Err(e) => return Some(make_error_resp(400, &e)),
+        };
+        return Some(handle_range_check(&body, service));
     }
 
     if clean_path.ends_with("/module-proxy") || clean_path.ends_with("/proxy/connection") {

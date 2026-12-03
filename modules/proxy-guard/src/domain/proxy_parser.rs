@@ -30,6 +30,22 @@ pub(crate) fn is_country_acronym(s: &str) -> bool {
     t.len() == 2 && t.chars().all(|c| c.is_ascii_alphabetic())
 }
 
+pub(crate) fn infer_provider_host_country(host: &str) -> Option<String> {
+    let lower = host.trim().to_ascii_lowercase();
+    if lower.ends_with(".surfshark.com") {
+        let first_label = lower.split('.').next()?;
+        let (cc_prefix, _) = first_label.split_once('-')?;
+        if cc_prefix.len() == 2 && cc_prefix.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Some(if cc_prefix == "uk" {
+                "GB".to_string()
+            } else {
+                cc_prefix.to_ascii_uppercase()
+            });
+        }
+    }
+    None
+}
+
 /// Parses a country input such as `"VN"` or `"-cc-vn"`, returning `(normalized_cc, force_cc_username)`.
 pub fn parse_country_input(raw: &str) -> Option<(String, bool)> {
     let trimmed = raw.trim();

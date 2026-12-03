@@ -4,7 +4,8 @@
 //! Provides endpoints to register, list, query, and balance multiple upstream proxies.
 
 use crate::domain::{
-    ProxyReportMetrics, ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, UpstreamProxy,
+    expand_proxy_input_items, ProxyReportMetrics, ProxyRotationStrategy, ProxySelectionQuery,
+    RequestLogEntry, UpstreamProxy,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::rpc::{make_error_resp, make_json_resp};
@@ -32,23 +33,34 @@ pub fn handle_list_proxies(service: &ProxyGuardService) -> Value {
 }
 
 /// POST /proxies/add
-/// Supports adding a single proxy or a batch of multiple proxies at once
-/// (via `url` string or separate `server_address`/`host`, `port`, `account`/`username`, `password`).
+/// Supports adding a single proxy, a host/IP range (e.g. `jp-tok-v150-159.prod.surfshark.com:443`),
+/// or a batch of multiple proxies (`url` or structured `server_address` + `port` + `account` + `password`).
 pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
+    let switch_to_round_robin = body
+        .get("round_robin")
+        .or_else(|| body.get("switch_to_round_robin"))
+        .or_else(|| body.get("auto_round_robin"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
     // Check if batch array provided: { "proxies": [ "...", { "url": "..." } ] }
     if let Some(arr) = body.get("proxies").and_then(|v| v.as_array()) {
         let mut parsed_proxies = Vec::with_capacity(arr.len());
         let mut errors = Vec::new();
 
         for (idx, item) in arr.iter().enumerate() {
-            match UpstreamProxy::parse_from_json(item) {
-                Ok(proxy) => parsed_proxies.push((idx, proxy)),
+            match expand_proxy_input_items(item) {
+                Ok(items) => {
+                    for proxy in items {
+                        parsed_proxies.push((idx, proxy));
+                    }
+                }
                 Err(e) => errors.push(format!("Index {idx}: {e}")),
             }
         }
 
         let batch_indices: Vec<usize> = parsed_proxies.iter().map(|(idx, _)| *idx).collect();
-        let batch_items: Vec<UpstreamProxy> = parsed_proxies.into_iter().map(|(_, p)| p).collect();
+        let batch_items: Vec<_> = parsed_proxies.into_iter().map(|(_, p)| p).collect();
         let added_ids = match service.add_proxies_batch(batch_items) {
             Ok(ids) => ids,
             Err(e) => {
@@ -58,6 +70,10 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
                 Vec::new()
             }
         };
+
+        if switch_to_round_robin && !added_ids.is_empty() {
+            let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
+        }
 
         return make_json_resp(
             200,
@@ -70,18 +86,47 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         );
     }
 
-    // Single proxy addition (`url` or `server_address` + `port` + `account` + `password`)
-    match UpstreamProxy::parse_from_json(body) {
-        Ok(proxy) => match service.add_proxy(proxy) {
-            Ok(id) => make_json_resp(
-                200,
-                json!({
-                    "status": "ok",
-                    "message": "Proxy registered successfully",
-                    "id": id
-                }),
-            ),
+    // Single proxy or host-range addition (`url` or `server_address` + `port` + `account` + `password`)
+    match expand_proxy_input_items(body) {
+        Ok(items) if items.len() > 1 => match service.add_proxies_batch(items) {
+            Ok(added_ids) => {
+                if switch_to_round_robin && !added_ids.is_empty() {
+                    let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
+                }
+                let first_id = added_ids.first().cloned().unwrap_or_default();
+                make_json_resp(
+                    200,
+                    json!({
+                        "status": "ok",
+                        "message": format!("Expanded range and registered {} proxies", added_ids.len()),
+                        "id": first_id,
+                        "added_count": added_ids.len(),
+                        "added_ids": added_ids,
+                        "expanded_range": true,
+                        "strategy": service.get_strategy()
+                    }),
+                )
+            }
             Err(e) => make_error_resp(500, &e),
+        },
+        Ok(mut items) => match items.pop() {
+            Some(proxy) => match service.add_proxy(proxy) {
+                Ok(id) => {
+                    if switch_to_round_robin {
+                        let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
+                    }
+                    make_json_resp(
+                        200,
+                        json!({
+                            "status": "ok",
+                            "message": "Proxy registered successfully",
+                            "id": id
+                        }),
+                    )
+                }
+                Err(e) => make_error_resp(500, &e),
+            },
+            None => make_error_resp(400, "No valid proxy resolved from payload"),
         },
         Err(e) => make_error_resp(400, &format!("Invalid proxy definition: {e}")),
     }

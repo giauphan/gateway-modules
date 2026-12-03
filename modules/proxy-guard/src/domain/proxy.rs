@@ -5,9 +5,9 @@
 
 pub use super::proxy_parser::parse_country_input;
 use super::proxy_parser::{
-    build_url_from_structured_fields, extract_country_from_username, infer_proxy_tier_tag,
-    parse_proxy_components, replace_country_in_username, split_inline_country_and_tag,
-    strip_cli_proxy_prefix, url_encode_userinfo,
+    build_url_from_structured_fields, extract_country_from_username, infer_provider_host_country,
+    infer_proxy_tier_tag, parse_proxy_components, replace_country_in_username,
+    split_inline_country_and_tag, strip_cli_proxy_prefix, url_encode_userinfo,
 };
 pub use super::proxy_types::{
     PlaywrightProxyConfig, ProxyRotationStrategy, ProxySelectionQuery, StickySessionConfig,
@@ -134,7 +134,8 @@ impl UpstreamProxy {
             .or_else(|| {
                 auth.as_ref()
                     .and_then(|a| extract_country_from_username(&a.username))
-            });
+            })
+            .or_else(|| infer_provider_host_country(&host));
 
         let mut merged_tags = tags.unwrap_or_default();
         if let Some(t) = inline_tag {

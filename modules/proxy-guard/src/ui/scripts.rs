@@ -343,20 +343,27 @@ async function exportMetricsJson() {
   }
 }
 
-async function submitStructuredProxy() {
+function buildStructuredProxyPayload(forceExpandRange) {
   const protocol = (document.getElementById('singleProtocol')?.value || 'http').trim();
   const server_address = (document.getElementById('singleServer')?.value || '').trim();
   const portRaw = (document.getElementById('singlePort')?.value || '').trim();
   const account = (document.getElementById('singleAccount')?.value || '').trim();
   const password = document.getElementById('singlePassword')?.value || '';
 
-  if (!server_address) { showToast('Please enter the Server address', true); return; }
-  const port = Number(portRaw);
-  if (!portRaw || !Number.isInteger(port) || port < 1 || port > 65535) {
-    showToast('Please enter a valid port value (1-65535)', true);
-    return;
+  if (!server_address) { showToast('Please enter the Server address or range', true); return null; }
+  const hasEmbeddedPort = /:\d{1,5}(?:[/?#]|$)/.test(server_address);
+  let port;
+  if (portRaw) {
+    port = Number(portRaw);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      showToast('Please enter a valid port value (1-65535)', true);
+      return null;
+    }
+  } else if (!hasEmbeddedPort) {
+    showToast('Please enter a valid port value (1-65535) or include :port in Server address', true);
+    return null;
   }
-  if (password && !account) { showToast('Please enter your account', true); return; }
+  if (password && !account) { showToast('Please enter your account', true); return null; }
 
   let country = document.getElementById('countryCode')?.value.trim() || undefined;
   const appendCc = document.getElementById('appendCc')?.checked;
@@ -366,15 +373,94 @@ async function submitStructuredProxy() {
   const tag = document.getElementById('proxyTag')?.value.trim() || undefined;
   const pool_name = document.getElementById('proxyPoolName')?.value.trim() || undefined;
   const tags = tag ? [tag] : undefined;
+  const expand_range = forceExpandRange !== undefined
+    ? !!forceExpandRange
+    : !!document.getElementById('expandRangeChk')?.checked;
+  const round_robin = !!document.getElementById('autoRoundRobinChk')?.checked;
 
-  const payload = { protocol, server_address, port, country, pool_name, tags };
+  const payload = { protocol, server_address, country, pool_name, tags, expand_range, round_robin };
+  if (port !== undefined) payload.port = port;
   if (account) payload.account = account;
   if (password) payload.password = password;
+  return payload;
+}
 
+function renderRangeCheckResults(container, data) {
+  container.style.display = 'block';
+  container.textContent = '';
+  const summary = document.createElement('div');
+  summary.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px;';
+  const titleSpan = document.createElement('strong');
+  titleSpan.textContent = 'Range Check: ' + data.healthy_count + ' / ' + data.total_expanded + ' healthy' + (data.added_count > 0 ? (' · Added ' + data.added_count + ' (' + (data.strategy || 'round_robin') + ')') : '');
+  titleSpan.style.color = data.healthy_count > 0 ? '#3fb950' : '#f85149';
+  summary.appendChild(titleSpan);
+  container.appendChild(summary);
+
+  const tbl = document.createElement('table');
+  tbl.style.cssText = 'width:100%;font-size:12px;border-collapse:collapse;';
+  const thead = document.createElement('thead');
+  thead.innerHTML = '<tr><th style="text-align:left;padding:4px 8px;">Host:Port</th><th style="text-align:left;padding:4px 8px;">Mode</th><th style="text-align:left;padding:4px 8px;">Status</th><th style="text-align:left;padding:4px 8px;">Exit / Resolved IP</th><th style="text-align:left;padding:4px 8px;">Latency</th></tr>';
+  tbl.appendChild(thead);
+  const tbody = document.createElement('tbody');
+  (data.results || []).forEach((r) => {
+    const tr = document.createElement('tr');
+    const cHost = document.createElement('td');
+    cHost.style.cssText = 'padding:4px 8px;font-family:monospace;';
+    cHost.textContent = r.host + ':' + r.port + (r.country ? (' (' + r.country + ')') : '');
+    const cMode = document.createElement('td');
+    cMode.style.padding = '4px 8px';
+    cMode.textContent = r.check_mode || '';
+    const cStatus = document.createElement('td');
+    cStatus.style.padding = '4px 8px';
+    cStatus.style.color = r.ok ? '#3fb950' : '#f85149';
+    cStatus.textContent = r.ok ? ('✅ OK' + (r.http_status ? (' (' + r.http_status + ')') : '')) : ('❌ ' + (r.error || 'Failed'));
+    const cIp = document.createElement('td');
+    cIp.style.cssText = 'padding:4px 8px;font-family:monospace;';
+    cIp.textContent = r.exit_ip || r.resolved_ip || '-';
+    const cLat = document.createElement('td');
+    cLat.style.padding = '4px 8px';
+    cLat.textContent = String(r.latency_ms || 0) + ' ms';
+    tr.appendChild(cHost); tr.appendChild(cMode); tr.appendChild(cStatus); tr.appendChild(cIp); tr.appendChild(cLat);
+    tbody.appendChild(tr);
+  });
+  tbl.appendChild(tbody);
+  container.appendChild(tbl);
+}
+
+async function checkProxyRange(btn, addHealthy) {
+  const payload = buildStructuredProxyPayload(true);
+  if (!payload) return;
+  if (addHealthy) payload.add_healthy = true;
+  const box = document.getElementById('rangeCheckResults');
+  const prevText = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = addHealthy ? 'Checking & Adding...' : 'Checking...'; }
+  try {
+    const data = await postJson('/proxies/range-check', payload);
+    if (data.status === 'ok') {
+      if (box) renderRangeCheckResults(box, data);
+      const msg = 'Range check: ' + data.healthy_count + '/' + data.total_expanded + ' healthy' + (data.added_count > 0 ? (', added ' + data.added_count + ' (round_robin)') : '');
+      showToast(msg, data.healthy_count === 0);
+      if (data.added_count > 0) setTimeout(() => location.reload(), 900);
+    } else {
+      showToast('Range check failed: ' + (data.error || JSON.stringify(data)), true);
+    }
+  } catch (err) {
+    showToast('Range check error: ' + err, true);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = prevText; }
+  }
+}
+
+async function submitStructuredProxy() {
+  const payload = buildStructuredProxyPayload();
+  if (!payload) return;
   try {
     const data = await postJson('/proxies/add', payload);
     if (data.status === 'ok') {
-      showToast('Proxy registered: ' + (data.id || server_address), false);
+      const msg = data.expanded_range
+        ? ('Expanded & added ' + data.added_count + ' proxies' + (payload.round_robin ? ' (round_robin)' : ''))
+        : ('Proxy registered: ' + (data.id || payload.server_address));
+      showToast(msg, false);
       setTimeout(() => location.reload(), 450);
     } else {
       showToast('Error adding proxy: ' + (data.error || JSON.stringify(data)), true);
