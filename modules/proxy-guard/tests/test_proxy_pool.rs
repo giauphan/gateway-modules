@@ -2248,3 +2248,128 @@ fn test_v1_36_0_multi_select_proxy_batch_delete_http_mcp_and_ui() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_v1_36_1_zero_padded_asymmetric_range_and_group_test_all_hosts() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pg_v1_36_1_group_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let svc = make_service_with_pool(&temp_dir);
+
+    // 1. Asymmetric zero-padded ranges like `us-ash-v060-69` must keep leading zeros across all 10 hosts
+    let expanded_ash = proxy_guard::domain::expand_host_range("us-ash-v060-69.prod.surfshark.com")
+        .expect("expand ash");
+    let expected_ash: Vec<String> = (60..=69)
+        .map(|n| format!("us-ash-v{n:03}.prod.surfshark.com"))
+        .collect();
+    assert_eq!(expanded_ash, expected_ash);
+
+    let expanded_bracket =
+        proxy_guard::domain::expand_host_range("us-nyc-v{008-12}.example.invalid")
+            .expect("expand 008-12");
+    assert_eq!(
+        expanded_bracket,
+        vec![
+            "us-nyc-v008.example.invalid",
+            "us-nyc-v009.example.invalid",
+            "us-nyc-v010.example.invalid",
+            "us-nyc-v011.example.invalid",
+            "us-nyc-v012.example.invalid",
+        ]
+    );
+
+    // 2. Register group `us-ash-v060-69.invalid:443` and run POST /proxies/test -> must probe ALL 10 concrete hosts
+    let add_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/add",
+            "body": {
+                "protocol": "https",
+                "server_address": "us-ash-v060-69.invalid:443",
+                "account": "u_ash",
+                "password": "p_ash"
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(add_resp["status"], 200, "add_resp: {add_resp:?}");
+    let gid = "us-ash-v060-69.invalid:443:u_ash";
+
+    let test_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/test",
+            "body": {
+                "id": gid,
+                "target_url": "http://93.184.216.34/ip",
+                "timeout_secs": 1
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(test_resp["status"], 200, "test_resp: {test_resp:?}");
+    let test_json: serde_json::Value =
+        serde_json::from_str(test_resp["body"].as_str().unwrap_or("{}")).unwrap();
+    assert_eq!(test_json["group_test"], true);
+    assert_eq!(test_json["group_size"], 10);
+    assert_eq!(test_json["healthy_count"], 0);
+    let results = test_json["group_results"]
+        .as_array()
+        .expect("group_results array");
+    assert_eq!(results.len(), 10);
+    let tested_hosts: Vec<String> = results
+        .iter()
+        .filter_map(|item| item["host"].as_str().map(str::to_string))
+        .collect();
+    let expected_invalid: Vec<String> = (60..=69)
+        .map(|n| format!("us-ash-v{n:03}.invalid"))
+        .collect();
+    assert_eq!(tested_hosts, expected_invalid);
+    let err_str = test_json["result"]["error"].as_str().unwrap_or("");
+    assert!(err_str.contains("0/10 hosts healthy"));
+    assert!(
+        !err_str.contains("us-ash-v60.invalid"),
+        "Must NOT drop leading zero: {err_str}"
+    );
+
+    // 3. MCP test_proxy also returns full group_test breakdown, and UI exposes renderGroupTestBanner
+    let mcp_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/tools/call",
+            "body": {
+                "name": "test_proxy",
+                "arguments": {
+                    "id": gid,
+                    "target_url": "http://93.184.216.34/ip",
+                    "timeout_secs": 1,
+                    "record_health": false
+                }
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(mcp_resp["status"], 200);
+    let mcp_json: serde_json::Value =
+        serde_json::from_str(mcp_resp["body"].as_str().unwrap_or("{}")).unwrap();
+    let mcp_text = mcp_json["content"][0]["text"].as_str().unwrap_or("{}");
+    let mcp_payload: serde_json::Value = serde_json::from_str(mcp_text).unwrap();
+    assert_eq!(mcp_payload["group_test"], true);
+    assert_eq!(mcp_payload["group_size"], 10);
+    assert_eq!(
+        mcp_payload["group_results"].as_array().map(|a| a.len()),
+        Some(10)
+    );
+
+    let ui_resp = handle_request(json!({ "method": "GET", "path": "/ui" }), &svc);
+    let html = ui_resp["body"].as_str().unwrap_or("");
+    assert!(html.contains("renderGroupTestBanner"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

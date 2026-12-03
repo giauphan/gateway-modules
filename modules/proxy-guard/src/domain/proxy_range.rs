@@ -44,8 +44,9 @@ fn expand_numeric_span(
             "Proxy range '{start_str}-{end_str}' expands to {count} hosts (max {MAX_PROXY_RANGE_EXPANSION})"
         ));
     }
-    let preserve_padding = start_str.starts_with('0') && start_str.len() == end_str.len();
-    let width = start_str.len();
+    let preserve_padding = (start_str.starts_with('0') && start_str.len() > 1)
+        || (end_str.starts_with('0') && end_str.len() > 1);
+    let width = start_str.len().max(end_str.len());
     let mut out = Vec::with_capacity(count);
     for n in start..=end {
         let num = format_range_value(n, width, preserve_padding);
