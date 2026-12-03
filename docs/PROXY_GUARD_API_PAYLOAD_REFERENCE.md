@@ -1,6 +1,6 @@
 # Proxy Guard & Multi-Proxy API Payload Reference
 
-> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.30.0).**  
+> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.31.0).**  
 > Covers REST endpoints, query parameters, JSON payloads, Toolcase Gateway `gateway.db` persistence (`mod_proxy_guard__*` tables), auto-detection rules, dashboard UI, and MCP tool arguments.
 
 ---
@@ -39,8 +39,9 @@ All endpoints are reachable under either direct paths (e.g. `http://127.0.0.1:31
 
 | Method | Endpoint Path | Purpose | Request Body |
 | :--- | :--- | :--- | :--- |
+| **POST** / **GET** | `/module-proxy` | Get 4-field module proxy connection info (`server_address`, `port`, `account`, `password`) + URLs | Query `?pool=&country=&session_id=` |
 | **POST** / **GET** | `/proxies/next` | Select next upstream proxy with strategy & country filtering | JSON or Query Params |
-| **POST** | `/proxies/add` | Register a single proxy or batch of proxies into pool | JSON (`url` or `proxies`) |
+| **POST** | `/proxies/add` | Register a single proxy (`url` or `server_address`+`port`+`account`+`password`) or batch | JSON (`url`, 4-field object, or `proxies`) |
 | **POST** | `/proxies/remove` | Unregister a proxy from the pool by ID | `{"id": "host:port"}` |
 | **GET** | `/proxies/list` | List all registered proxies with credentials masked | *(none)* |
 | **POST** | `/proxies/strategy` | Update global default rotation strategy | `{"strategy": "..."}` |
@@ -160,6 +161,26 @@ Candidates = VN Proxies       Fallback: Candidates = All Healthy Proxies
     "username": "customer-resi_e58ec6d4-cc-vn",
     "password": "secret_password_here"
   },
+  "interceptor_server": "http://127.0.0.1:3128",
+  "module_proxy": {
+    "enabled": true,
+    "protocol": "http",
+    "server_address": "127.0.0.1",
+    "host": "127.0.0.1",
+    "port": 3128,
+    "account": "id-pr.oxylabs.io:7777",
+    "username": "id-pr.oxylabs.io:7777",
+    "password": "x",
+    "server": "http://127.0.0.1:3128",
+    "http_proxy": "http://id-pr.oxylabs.io%3A7777:x@127.0.0.1:3128",
+    "https_proxy": "http://id-pr.oxylabs.io%3A7777:x@127.0.0.1:3128",
+    "url": "http://id-pr.oxylabs.io%3A7777:x@127.0.0.1:3128",
+    "playwright_config": {
+      "server": "http://127.0.0.1:3128",
+      "username": "id-pr.oxylabs.io:7777",
+      "password": "x"
+    }
+  },
   "puppeteer_args": [
     "--proxy-server=http://pr.oxylabs.io:7777"
   ]
@@ -170,7 +191,9 @@ Candidates = VN Proxies       Fallback: Candidates = All Healthy Proxies
 - **`status`**: `"ok"` when selection succeeds.
 - **`strategy_applied`**: The exact strategy evaluated for this lease.
 - **`proxy`**: Full domain entity including health counters and resolved country.
-- **`playwright_config`**: Drop-in configuration object directly usable in `playwright.chromium.launch({ proxy: data.playwright_config })`.
+- **`playwright_config`**: Drop-in configuration object directly usable in `playwright.chromium.launch({ proxy: data.playwright_config })`. Pass `mode=intercept` to automatically point `playwright_config.server` at the local HTTP module proxy instead of the raw upstream proxy.
+- **`interceptor_server`**: Dynamically resolved `http://<host>:<port>` endpoint for the module's local HTTP/CONNECT proxy listener (`3128` by default).
+- **`module_proxy`**: Drop-in HTTP/HTTPS client & Playwright proxy configuration pointing at `interceptor_server` with embedded routing auth (`<pool>~<CC>~<session>` when `session_id` is supplied, or `id-<proxy.id>` otherwise), preventing tool bugs when upstream pools use `https://` proxies.
 - **`puppeteer_args`**: Drop-in CLI arguments for Puppeteer's `--proxy-server` launch flag.
 
 #### HTTP 404 Not Found (Pool Empty or Unhealthy):
@@ -286,7 +309,7 @@ Registers one or more upstream proxies into the pool. Changes are immediately pe
 
 ### 3.2 Batch Proxies Payload
 
-Add an array of proxy objects or raw strings:
+Add an array of proxy objects (`url` or structured 4-field `server_address` + `port` + `account` + `password`) or raw strings:
 
 ```json
 {

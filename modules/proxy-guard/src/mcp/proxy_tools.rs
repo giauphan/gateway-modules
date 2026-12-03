@@ -3,40 +3,10 @@
 //! Clean Architecture: Interface Adapters (Submodule of `mcp`).
 
 use super::{make_mcp_error, make_mcp_success};
-use crate::domain::{
-    ProxyRotationStrategy, ProxySelectionQuery, StickySessionConfig, UpstreamProxy,
-};
+use crate::domain::{ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy};
 use crate::ports::ProxyPoolManagementPort;
 use crate::service::ProxyGuardService;
 use serde_json::{json, Value};
-
-fn parse_proxy_item(item: &Value, idx: usize) -> Result<UpstreamProxy, String> {
-    match item {
-        Value::String(s) => UpstreamProxy::parse(s, None, None, None),
-        Value::Object(obj) => {
-            let url = obj.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            let name = obj.get("name").and_then(|v| v.as_str());
-            let country = obj.get("country").and_then(|v| v.as_str());
-            let tags = obj.get("tags").and_then(|v| v.as_array()).map(|t| {
-                t.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect()
-            });
-            let pool_name = obj
-                .get("pool_name")
-                .or_else(|| obj.get("pool"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let sticky = StickySessionConfig::parse_optional_from_json(item)?;
-            let explicit_auth = UpstreamProxy::extract_auth_from_json(item);
-            UpstreamProxy::parse(url, name, country, tags).map(|p| {
-                p.with_auth(explicit_auth)
-                    .with_pool_and_sticky(pool_name, sticky)
-            })
-        }
-        _ => Err(format!("Item at index {idx} has invalid format")),
-    }
-}
 
 pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardService) -> Value {
     if let Some(arr) = arguments.get("proxies").and_then(|v| v.as_array()) {
@@ -44,7 +14,7 @@ pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardSer
         let mut errors = Vec::new();
 
         for (idx, item) in arr.iter().enumerate() {
-            match parse_proxy_item(item, idx).and_then(|p| service.add_proxy(p)) {
+            match UpstreamProxy::parse_from_json(item).and_then(|p| service.add_proxy(p)) {
                 Ok(id) => added_ids.push(id),
                 Err(e) => errors.push(format!("Index {idx}: {e}")),
             }
@@ -57,41 +27,13 @@ pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardSer
             "errors": errors
         }))
     } else {
-        let url = match arguments.get("url").and_then(|v| v.as_str()) {
-            Some(u) => u,
-            None => return make_mcp_error("Missing required parameter 'url'"),
-        };
-        let name = arguments.get("name").and_then(|v| v.as_str());
-        let country = arguments.get("country").and_then(|v| v.as_str());
-        let tags = arguments.get("tags").and_then(|v| v.as_array()).map(|t| {
-            t.iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                .collect()
-        });
-        let pool_name = arguments
-            .get("pool_name")
-            .or_else(|| arguments.get("pool"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let sticky = match StickySessionConfig::parse_optional_from_json(arguments) {
-            Ok(cfg) => cfg,
-            Err(e) => return make_mcp_error(&e),
-        };
-
-        let explicit_auth = UpstreamProxy::extract_auth_from_json(arguments);
-        match UpstreamProxy::parse(url, name, country, tags).map(|p| {
-            p.with_auth(explicit_auth)
-                .with_pool_and_sticky(pool_name, sticky)
-        }) {
-            Ok(proxy) => match service.add_proxy(proxy) {
-                Ok(id) => make_mcp_success(&json!({
-                    "status": "success",
-                    "message": "Proxy registered in pool",
-                    "id": id
-                })),
-                Err(e) => make_mcp_error(&e),
-            },
-            Err(e) => make_mcp_error(&format!("Invalid proxy URL: {e}")),
+        match UpstreamProxy::parse_from_json(arguments).and_then(|p| service.add_proxy(p)) {
+            Ok(id) => make_mcp_success(&json!({
+                "status": "success",
+                "message": "Proxy registered in pool",
+                "id": id
+            })),
+            Err(e) => make_mcp_error(&format!("Invalid proxy definition: {e}")),
         }
     }
 }

@@ -259,13 +259,12 @@ fn probe_via_http_or_https_proxy(
     };
 
     let auth_hdr = build_proxy_auth_header(proxy);
-    let host_hdr = if (target.is_https && target.port == 443)
-        || (!target.is_https && target.port == 80)
-    {
-        target.host.to_string()
-    } else {
-        format!("{}:{}", target.host, target.port)
-    };
+    let host_hdr =
+        if (target.is_https && target.port == 443) || (!target.is_https && target.port == 80) {
+            target.host.to_string()
+        } else {
+            format!("{}:{}", target.host, target.port)
+        };
 
     let request = if target.is_https {
         format!(
@@ -439,8 +438,12 @@ pub fn probe_upstream_proxy(
     };
 
     let result = match proxy.protocol {
-        ProxyProtocol::Http => probe_via_http_or_https_proxy(proxy, &target, timeout, started, false),
-        ProxyProtocol::Https => probe_via_http_or_https_proxy(proxy, &target, timeout, started, true),
+        ProxyProtocol::Http => {
+            probe_via_http_or_https_proxy(proxy, &target, timeout, started, false)
+        }
+        ProxyProtocol::Https => {
+            probe_via_http_or_https_proxy(proxy, &target, timeout, started, true)
+        }
         ProxyProtocol::Socks5 => probe_via_socks5_proxy(proxy, &target, timeout, started),
     };
 

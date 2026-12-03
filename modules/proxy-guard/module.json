@@ -2,7 +2,7 @@
   "id": "proxy-guard",
   "name": "Proxy Guard",
   "short_name": "Proxy Guard",
-  "version": "1.30.0",
+  "version": "1.31.0",
   "namespace": "/custom/proxy-guard",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -272,11 +272,15 @@
     },
     {
       "name": "add_upstream_proxy",
-      "description": "Registers one or multiple upstream proxies into the multi-proxy pool.",
+      "description": "Registers one or multiple upstream proxies into the multi-proxy pool via URL or structured Server address / Port / Account / Password fields.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "url": { "type": "string", "description": "Proxy URL (e.g. http://user:pass@host:port, https://user:pass@host:443, or socks5://host:port)" },
+          "protocol": { "type": "string", "description": "Optional scheme when specifying server_address + port: http, https, or socks5" },
+          "server_address": { "type": "string", "description": "Server address / hostname or IP (alternative to url)" },
+          "port": { "type": "integer", "description": "Proxy port 1-65535 (when specifying server_address)" },
+          "account": { "type": "string", "description": "Proxy account / username (alias: username)" },
           "username": { "type": "string", "description": "Optional proxy username (if not embedded in url)" },
           "password": { "type": "string", "description": "Optional proxy password (if not embedded in url)" },
           "name": { "type": "string", "description": "Friendly name" },

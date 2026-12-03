@@ -3,28 +3,36 @@
 //! Clean Architecture: Interface Adapters / Infrastructure Layer.
 
 use super::http_stream::{
-    forward_request_body, pipe_response, read_bounded_response, send_blocked_response,
+    forward_request_body, is_http_407_prefix, pipe_response_with_prefix, read_bounded_response,
+    send_blocked_response,
 };
 use super::upstream_stream::UpstreamStream;
 use super::utils::{
-    base64_encode, extract_host_port, perform_socks5_connect, split_host_port, try_connect_socket,
-    try_connect_target_socket,
+    base64_encode, extract_host_port, is_chunked_transfer_encoding, parse_content_length,
+    perform_socks5_connect, split_host_port, try_connect_socket, try_connect_target_socket,
 };
 use crate::domain::{
     ProxyProtocol, ProxySelectionQuery, RequestLogEntry, RuleAction, UpstreamProxy,
 };
 use crate::http_cache::{is_not_modified_response, CacheLookup, HttpResponseCache};
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
-use crate::request_optimizer::optimize_request_headers;
+use crate::request_optimizer::optimize_request_headers_for_target;
 use crate::service::{current_utc_time_str, ProxyGuardService};
-use std::io::Write;
-use std::net::{Shutdown, TcpStream};
+use std::io::{Read, Write};
+use std::net::TcpStream;
 
-fn inject_proxy_auth(headers: &[u8], proxy_opt: Option<&UpstreamProxy>) -> Vec<u8> {
-    let mut optimized = optimize_request_headers(headers);
-    let proxy = match proxy_opt {
-        Some(p) if matches!(p.protocol, ProxyProtocol::Http | ProxyProtocol::Https) => p,
-        _ => return optimized,
+const MAX_HTTP_FAILOVER_ATTEMPTS: usize = 5;
+
+fn build_upstream_request_headers(headers: &[u8], proxy_opt: Option<&UpstreamProxy>) -> Vec<u8> {
+    let via_http_proxy = matches!(
+        proxy_opt.map(|p| p.protocol),
+        Some(ProxyProtocol::Http | ProxyProtocol::Https)
+    );
+    let mut optimized = optimize_request_headers_for_target(headers, via_http_proxy);
+    let Some(proxy) =
+        proxy_opt.filter(|p| matches!(p.protocol, ProxyProtocol::Http | ProxyProtocol::Https))
+    else {
+        return optimized;
     };
 
     if let Some(ref a) = proxy.auth {
@@ -33,14 +41,7 @@ fn inject_proxy_auth(headers: &[u8], proxy_opt: Option<&UpstreamProxy>) -> Vec<u
             "Proxy-Authorization: Basic {}\r\n",
             base64_encode(creds.as_bytes())
         );
-        if optimized.ends_with(b"\r\n\r\n") {
-            let insert_pos = optimized.len() - 2;
-            let mut new_hdr = Vec::with_capacity(optimized.len() + auth_line.len());
-            new_hdr.extend_from_slice(&optimized[..insert_pos]);
-            new_hdr.extend_from_slice(auth_line.as_bytes());
-            new_hdr.extend_from_slice(b"\r\n");
-            optimized = new_hdr;
-        }
+        optimized = inject_header_before_end(optimized, &auth_line);
     }
     optimized
 }
@@ -103,63 +104,22 @@ pub fn handle_http_request(
     }
 
     let target_host_port = extract_host_port(target, 80);
-    let (mut upstream, proxy_opt, pool_label): (UpstreamStream, Option<UpstreamProxy>, String) =
-        match &decision.action {
-            RuleAction::BypassDirect => match try_connect_target_socket(&target_host_port) {
-                Some(s) => (UpstreamStream::Plain(s), None, "direct".to_string()),
-                None => {
-                    service.log_request(RequestLogEntry {
-                        id: format!("err_http_{target_host_port}"),
-                        timestamp: current_utc_time_str(),
-                        method: method.to_ascii_uppercase(),
-                        url: target.to_string(),
-                        host: target_host_port.clone(),
-                        action: "Upstream Failed (502)".to_string(),
-                        category: "ProxyError".to_string(),
-                        reason: format!("Direct TCP connect failed to {target_host_port}"),
-                        bytes_saved: 0,
-                        client_ip: client_ip.clone(),
-                        upstream_proxy: None,
-                    });
-                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
-                    return;
-                }
-            },
-            RuleAction::RoutePool(pool_name) => {
-                let mut pool_query = query.clone();
-                pool_query.pool = Some(pool_name.clone());
-                match dial_named_pool_upstream(service, &pool_query, &target_host_port) {
-                    Some((s, p)) => (s, Some(p), pool_name.clone()),
-                    None => {
-                        service.log_request(RequestLogEntry {
-                            id: format!("err_http_{pool_name}"),
-                            timestamp: current_utc_time_str(),
-                            method: method.to_ascii_uppercase(),
-                            url: target.to_string(),
-                            host: target_host_port.clone(),
-                            action: "Upstream Failed (502)".to_string(),
-                            category: "ProxyError".to_string(),
-                            reason: format!(
-                                "All upstream proxies in pool '{pool_name}' failed or unavailable"
-                            ),
-                            bytes_saved: 0,
-                            client_ip: client_ip.clone(),
-                            upstream_proxy: None,
-                        });
-                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
-                        return;
-                    }
-                }
-            }
-            _ => {
-                let label = query.pool.clone().unwrap_or_else(|| "default".to_string());
-                match dial_upstream(
-                    service,
-                    query,
-                    fallback_upstream.as_deref(),
-                    &target_host_port,
-                ) {
-                    Some((s, p)) => (s, p, label),
+    let has_streaming_body = is_chunked_transfer_encoding(header_bytes)
+        || parse_content_length(header_bytes).unwrap_or(0) > body_prefix.len();
+    let max_attempts = if has_streaming_body {
+        1
+    } else {
+        MAX_HTTP_FAILOVER_ATTEMPTS
+    };
+
+    let mut attempt_query = query.clone();
+    let mut last_407_chunk: Option<(Vec<u8>, u64)> = None;
+
+    for attempt in 0..max_attempts {
+        let (mut upstream, proxy_opt, pool_label): (UpstreamStream, Option<UpstreamProxy>, String) =
+            match &decision.action {
+                RuleAction::BypassDirect => match try_connect_target_socket(&target_host_port) {
+                    Some(s) => (UpstreamStream::Plain(s), None, "direct".to_string()),
                     None => {
                         service.log_request(RequestLogEntry {
                             id: format!("err_http_{target_host_port}"),
@@ -169,9 +129,7 @@ pub fn handle_http_request(
                             host: target_host_port.clone(),
                             action: "Upstream Failed (502)".to_string(),
                             category: "ProxyError".to_string(),
-                            reason: format!(
-                                "Upstream proxy dial failed for {target_host_port} (pool={label})"
-                            ),
+                            reason: format!("Direct TCP connect failed to {target_host_port}"),
                             bytes_saved: 0,
                             client_ip: client_ip.clone(),
                             upstream_proxy: None,
@@ -179,90 +137,211 @@ pub fn handle_http_request(
                         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
                         return;
                     }
+                },
+                RuleAction::RoutePool(pool_name) => {
+                    let mut pool_query = attempt_query.clone();
+                    pool_query.pool = Some(pool_name.clone());
+                    match dial_named_pool_upstream(service, &pool_query, &target_host_port) {
+                        Some((s, p)) => (s, Some(p), pool_name.clone()),
+                        None => {
+                            if let Some((ref chunk407, tx407)) = last_407_chunk {
+                                service.record_upstream_transfer(
+                                    pool_name,
+                                    tx407,
+                                    chunk407.len() as u64,
+                                );
+                                let _ = client.write_all(chunk407);
+                                let _ = client.flush();
+                                return;
+                            }
+                            service.log_request(RequestLogEntry {
+                                id: format!("err_http_{pool_name}"),
+                                timestamp: current_utc_time_str(),
+                                method: method.to_ascii_uppercase(),
+                                url: target.to_string(),
+                                host: target_host_port.clone(),
+                                action: "Upstream Failed (502)".to_string(),
+                                category: "ProxyError".to_string(),
+                                reason: format!(
+                                    "All upstream proxies in pool '{pool_name}' failed or unavailable"
+                                ),
+                                bytes_saved: 0,
+                                client_ip: client_ip.clone(),
+                                upstream_proxy: None,
+                            });
+                            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                            return;
+                        }
+                    }
+                }
+                _ => {
+                    let label = attempt_query
+                        .pool
+                        .clone()
+                        .unwrap_or_else(|| "default".to_string());
+                    match dial_upstream(
+                        service,
+                        &attempt_query,
+                        fallback_upstream.as_deref(),
+                        &target_host_port,
+                    ) {
+                        Some((s, p)) => (s, p, label),
+                        None => {
+                            if let Some((ref chunk407, tx407)) = last_407_chunk {
+                                service.record_upstream_transfer(
+                                    &label,
+                                    tx407,
+                                    chunk407.len() as u64,
+                                );
+                                let _ = client.write_all(chunk407);
+                                let _ = client.flush();
+                                return;
+                            }
+                            service.log_request(RequestLogEntry {
+                                id: format!("err_http_{target_host_port}"),
+                                timestamp: current_utc_time_str(),
+                                method: method.to_ascii_uppercase(),
+                                url: target.to_string(),
+                                host: target_host_port.clone(),
+                                action: "Upstream Failed (502)".to_string(),
+                                category: "ProxyError".to_string(),
+                                reason: format!(
+                                    "Upstream proxy dial failed for {target_host_port} (pool={label})"
+                                ),
+                                bytes_saved: 0,
+                                client_ip: client_ip.clone(),
+                                upstream_proxy: None,
+                            });
+                            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                            return;
+                        }
+                    }
+                }
+            };
+
+        let mut optimized_headers =
+            build_upstream_request_headers(header_bytes, proxy_opt.as_ref());
+        if let Some((ref etag, _)) = revalidate_state {
+            optimized_headers =
+                inject_header_before_end(optimized_headers, &format!("If-None-Match: {etag}\r\n"));
+        }
+
+        let mut bytes_tx = optimized_headers.len() as u64;
+        if upstream.write_all(&optimized_headers).is_err() {
+            if let Some(ref proxy) = proxy_opt {
+                service.record_proxy_failure_with_reason(
+                    &proxy.id,
+                    Some("Failed to write HTTP request headers to upstream proxy"),
+                );
+                if attempt + 1 < max_attempts && !has_streaming_body {
+                    attempt_query.exclude_ids.push(proxy.id.clone());
+                    continue;
                 }
             }
-        };
-
-    let mut optimized_headers = inject_proxy_auth(header_bytes, proxy_opt.as_ref());
-    if let Some((ref etag, _)) = revalidate_state {
-        optimized_headers =
-            inject_header_before_end(optimized_headers, &format!("If-None-Match: {etag}\r\n"));
-    }
-
-    let mut bytes_tx = optimized_headers.len() as u64;
-    if upstream.write_all(&optimized_headers).is_err() {
-        if let Some(ref proxy) = proxy_opt {
-            service.record_proxy_failure_with_reason(
-                &proxy.id,
-                Some("Failed to write HTTP request headers to upstream proxy"),
-            );
-        }
-        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
-        return;
-    }
-
-    if forward_request_body(client, &mut upstream, header_bytes, body_prefix).is_err() {
-        if let Some(ref proxy) = proxy_opt {
-            service.record_proxy_failure_with_reason(
-                &proxy.id,
-                Some("Failed to forward HTTP request body to upstream proxy"),
-            );
-        }
-        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
-        return;
-    }
-    bytes_tx = bytes_tx.saturating_add(body_prefix.len() as u64);
-
-    if let Some(ref proxy) = proxy_opt {
-        service.record_proxy_result(&proxy.id, true);
-    }
-
-    let _ = upstream.flush();
-    let _ = client.shutdown(Shutdown::Read);
-    upstream.shutdown_write();
-
-    let cache_cfg = cache.config();
-    let max_capture = if cacheable {
-        cache_cfg.max_body_bytes.saturating_add(16_384)
-    } else {
-        0
-    };
-
-    if let (Some(key), Some((_, cached_raw))) = (&cache_key, revalidate_state) {
-        if let Some(resp_bytes) = read_bounded_response(&mut upstream, max_capture.max(65536)) {
-            let rx = resp_bytes.len() as u64;
-            service.record_upstream_transfer(&pool_label, bytes_tx, rx);
-            if is_not_modified_response(&resp_bytes) {
-                let served = cache
-                    .refresh_not_modified(key, target)
-                    .map(|e| e.raw_response)
-                    .unwrap_or(cached_raw);
-                let _ = client.write_all(&served);
-                let _ = client.flush();
-                service.record_cache_hit(served.len() as u64);
-                return;
-            }
-            cache.store(key, target, &resp_bytes);
-            let _ = client.write_all(&resp_bytes);
-            let _ = client.flush();
+            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
             return;
         }
-    }
 
-    let (bytes_rx, captured_opt, saw_407) = pipe_response(&mut upstream, client, max_capture);
-    if saw_407 {
-        if let Some(ref proxy) = proxy_opt {
-            service.record_proxy_auth_failure_with_reason(
-                &proxy.id,
-                Some("HTTP 407 Proxy Authentication Required"),
-            );
+        if forward_request_body(client, &mut upstream, header_bytes, body_prefix).is_err() {
+            if let Some(ref proxy) = proxy_opt {
+                service.record_proxy_failure_with_reason(
+                    &proxy.id,
+                    Some("Failed to forward HTTP request body to upstream proxy"),
+                );
+            }
+            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+            return;
         }
-    }
-    service.record_upstream_transfer(&pool_label, bytes_tx, bytes_rx);
-    if !saw_407 {
-        if let (Some(key), Some(captured)) = (cache_key, captured_opt) {
-            cache.store(&key, target, &captured);
+        bytes_tx = bytes_tx.saturating_add(body_prefix.len() as u64);
+        let _ = upstream.flush();
+
+        let cache_cfg = cache.config();
+        let max_capture = if cacheable {
+            cache_cfg.max_body_bytes.saturating_add(16_384)
+        } else {
+            0
+        };
+
+        if let (Some(key), Some((_, cached_raw))) = (&cache_key, revalidate_state.as_ref()) {
+            if let Some(resp_bytes) = read_bounded_response(&mut upstream, max_capture.max(65536)) {
+                let rx = resp_bytes.len() as u64;
+                if is_http_407_prefix(&resp_bytes) {
+                    if let Some(ref proxy) = proxy_opt {
+                        service.record_proxy_auth_failure_with_reason(
+                            &proxy.id,
+                            Some("HTTP 407 Proxy Authentication Required"),
+                        );
+                        if attempt + 1 < max_attempts && !has_streaming_body {
+                            attempt_query.exclude_ids.push(proxy.id.clone());
+                            last_407_chunk = Some((resp_bytes, bytes_tx));
+                            continue;
+                        }
+                    }
+                } else if let Some(ref proxy) = proxy_opt {
+                    service.record_proxy_result(&proxy.id, true);
+                }
+                service.record_upstream_transfer(&pool_label, bytes_tx, rx);
+                if is_not_modified_response(&resp_bytes) {
+                    let served = cache
+                        .refresh_not_modified(key, target)
+                        .map(|e| e.raw_response)
+                        .unwrap_or_else(|| cached_raw.clone());
+                    let _ = client.write_all(&served);
+                    let _ = client.flush();
+                    service.record_cache_hit(served.len() as u64);
+                    return;
+                }
+                cache.store(key, target, &resp_bytes);
+                let _ = client.write_all(&resp_bytes);
+                let _ = client.flush();
+                return;
+            }
         }
+
+        // Peek the first chunk before writing to client so HTTP 407 triggers transparent failover
+        let mut first_buf = [0u8; 4096];
+        let first_n: usize = upstream.read(&mut first_buf).unwrap_or_default();
+
+        if first_n == 0 {
+            if let Some(ref proxy) = proxy_opt {
+                service.record_proxy_failure_with_reason(
+                    &proxy.id,
+                    Some("Empty response from upstream proxy"),
+                );
+                if attempt + 1 < max_attempts && !has_streaming_body {
+                    attempt_query.exclude_ids.push(proxy.id.clone());
+                    continue;
+                }
+            }
+            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+            return;
+        }
+
+        if is_http_407_prefix(&first_buf[..first_n]) {
+            if let Some(ref proxy) = proxy_opt {
+                service.record_proxy_auth_failure_with_reason(
+                    &proxy.id,
+                    Some("HTTP 407 Proxy Authentication Required"),
+                );
+                if attempt + 1 < max_attempts && !has_streaming_body {
+                    attempt_query.exclude_ids.push(proxy.id.clone());
+                    last_407_chunk = Some((first_buf[..first_n].to_vec(), bytes_tx));
+                    continue;
+                }
+            }
+        } else if let Some(ref proxy) = proxy_opt {
+            service.record_proxy_result(&proxy.id, true);
+        }
+
+        let (bytes_rx, captured_opt, saw_407) =
+            pipe_response_with_prefix(&first_buf[..first_n], &mut upstream, client, max_capture);
+        service.record_upstream_transfer(&pool_label, bytes_tx, bytes_rx);
+        if !saw_407 {
+            if let (Some(key), Some(captured)) = (cache_key, captured_opt) {
+                cache.store(&key, target, &captured);
+            }
+        }
+        return;
     }
 }
 

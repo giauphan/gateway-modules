@@ -984,3 +984,344 @@ fn test_v1_28_2_live_proxy_server_records_client_ip_and_native_tls_error_handlin
     shutdown.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn test_http_forwarding_407_failover_across_upstreams() {
+    let workspace = TestWorkspace::new("pg_http_407_failover");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    // Mock upstream #1: always returns HTTP 407 Proxy Authentication Required
+    let bad_listener = TcpListener::bind("127.0.0.1:0").expect("bind bad proxy");
+    let bad_port = bad_listener.local_addr().expect("bad addr").port();
+    let bad_hits = Arc::new(AtomicUsize::new(0));
+    let bad_hits_c = Arc::clone(&bad_hits);
+    let bad_thread = thread::spawn(move || {
+        if let Ok((mut s, _)) = bad_listener.accept() {
+            bad_hits_c.fetch_add(1, Ordering::Relaxed);
+            let mut req_buf = [0u8; 1024];
+            let _ = s.read(&mut req_buf);
+            let _ = s.write_all(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 4\r\nConnection: close\r\n\r\nAuth",
+            );
+        }
+    });
+
+    // Mock upstream #2: returns HTTP 200 OK
+    let good_listener = TcpListener::bind("127.0.0.1:0").expect("bind good proxy");
+    let good_port = good_listener.local_addr().expect("good addr").port();
+    let good_seen_req = Arc::new(std::sync::Mutex::new(String::new()));
+    let good_seen_req_c = Arc::clone(&good_seen_req);
+    let good_thread = thread::spawn(move || {
+        if let Ok((mut s, _)) = good_listener.accept() {
+            let mut req_buf = [0u8; 2048];
+            if let Ok(n) = s.read(&mut req_buf) {
+                if let Ok(mut guard) = good_seen_req_c.lock() {
+                    *guard = String::from_utf8_lossy(&req_buf[..n]).to_string();
+                }
+            }
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            );
+        }
+    });
+
+    let bad_id = service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://127.0.0.1:{bad_port}"),
+                Some("bad-1"),
+                None,
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let good_id = service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://127.0.0.1:{good_port}"),
+                Some("good-2"),
+                None,
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (handle, port) = server.start_background().expect("start proxy server");
+    thread::sleep(Duration::from_millis(50));
+
+    let mut client = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect local proxy");
+    client.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    client
+        .write_all(
+            b"GET http://example.com/hello HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+        )
+        .expect("write http request");
+    let resp = read_full_response(&mut client);
+
+    assert!(
+        resp.contains("200 OK"),
+        "Expected 200 OK failover response, got: {resp}"
+    );
+    assert!(
+        resp.ends_with("hello"),
+        "Expected body 'hello', got: {resp}"
+    );
+    assert_eq!(bad_hits.load(Ordering::Relaxed), 1);
+
+    let captured_good = good_seen_req.lock().map(|g| g.clone()).unwrap_or_default();
+    assert!(
+        captured_good.starts_with("GET http://example.com/hello HTTP/1.1"),
+        "Upstream HTTP proxy must receive absolute-form URL, got: {captured_good}"
+    );
+
+    let proxies = service.list_proxies();
+    let bad_proxy = proxies.iter().find(|p| p.id == bad_id).unwrap();
+    let good_proxy = proxies.iter().find(|p| p.id == good_id).unwrap();
+    assert!(
+        bad_proxy.failure_count >= 3,
+        "407 must quarantine bad proxy"
+    );
+    assert!(
+        good_proxy.success_count >= 1,
+        "Fallback proxy must record success"
+    );
+
+    let _ = bad_thread.join();
+    let _ = good_thread.join();
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_next_proxy_exposes_module_proxy_and_dynamic_interceptor() {
+    let workspace = TestWorkspace::new("pg_module_proxy_next");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    service
+        .add_proxy(
+            UpstreamProxy::parse(
+                "https://u1:p1@us-nyc.prod.surfshark.com:443",
+                Some("surf-us"),
+                Some("US"),
+                None,
+            )
+            .unwrap()
+            .with_pool_and_sticky(Some("surfshark".to_string()), None),
+        )
+        .unwrap();
+
+    // Persist a custom listener port via POST /config and verify reflection
+    let cfg_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/config",
+            "body": { "proxy_listener_port": 4128 }
+        }),
+        &service,
+    );
+    assert_eq!(cfg_resp["status"], 200);
+    assert_eq!(service.get_proxy_listener_port(), 4128);
+
+    let next_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "GET",
+            "path": "/proxies/next",
+            "headers": { "host": "mygateway.local:8090" }
+        }),
+        &service,
+    );
+    assert_eq!(next_resp["status"], 200);
+    let next_json: serde_json::Value =
+        serde_json::from_str(next_resp["body"].as_str().unwrap_or("{}")).unwrap();
+    assert_eq!(
+        next_json["interceptor_server"].as_str(),
+        Some("http://mygateway.local:4128")
+    );
+    assert_eq!(next_json["module_proxy"]["enabled"], true);
+    assert_eq!(
+        next_json["module_proxy"]["server"].as_str(),
+        Some("http://mygateway.local:4128")
+    );
+    let http_proxy = next_json["module_proxy"]["http_proxy"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        http_proxy.starts_with("http://id-") && http_proxy.ends_with("@mygateway.local:4128"),
+        "Unexpected module_proxy.http_proxy: {http_proxy}"
+    );
+    assert_eq!(
+        next_json["module_proxy"]["playwright_config"]["server"].as_str(),
+        Some("http://mygateway.local:4128")
+    );
+
+    // mode=intercept overrides playwright_config directly & encodes session routing
+    let intercept_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "GET",
+            "path": "/proxies/next?mode=intercept&session_id=sess9",
+            "headers": { "host": "mygateway.local:8090" }
+        }),
+        &service,
+    );
+    assert_eq!(intercept_resp["status"], 200);
+    let intercept_json: serde_json::Value =
+        serde_json::from_str(intercept_resp["body"].as_str().unwrap_or("{}")).unwrap();
+    assert_eq!(
+        intercept_json["playwright_config"]["server"].as_str(),
+        Some("http://mygateway.local:4128")
+    );
+    assert_eq!(
+        intercept_json["playwright_config"]["username"].as_str(),
+        Some("surfshark~US~sess9")
+    );
+    assert_eq!(
+        next_json["module_proxy"]["server_address"].as_str(),
+        Some("mygateway.local")
+    );
+    assert_eq!(next_json["module_proxy"]["port"], 4128);
+    assert_eq!(next_json["module_proxy"]["password"].as_str(), Some("x"));
+}
+
+#[test]
+fn test_structured_4_field_proxy_add_config_and_module_proxy_endpoint() {
+    let workspace = TestWorkspace::new("pg_structured_4field");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    // 1. Validation errors for missing Server address, invalid Port, missing Account when password set
+    let missing_srv = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/add",
+            "body": { "server_address": "", "port": 8080 }
+        }),
+        &service,
+    );
+    assert_eq!(missing_srv["status"], 400);
+    assert!(missing_srv["body"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Please enter the Server address"));
+
+    let bad_port = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/add",
+            "body": { "server_address": "1.2.3.4", "port": 99999 }
+        }),
+        &service,
+    );
+    assert_eq!(bad_port["status"], 400);
+    assert!(bad_port["body"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Please enter a valid port value"));
+
+    let missing_acc = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/add",
+            "body": { "server_address": "1.2.3.4", "port": 8080, "password": "secret" }
+        }),
+        &service,
+    );
+    assert_eq!(missing_acc["status"], 400);
+    assert!(missing_acc["body"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Please enter your account"));
+
+    // 2. Valid 4-field single add (with string port, protocol, account, password)
+    let ok_add = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/add",
+            "body": {
+                "protocol": "https",
+                "server_address": "us-nyc.prod.surfshark.com",
+                "port": "443",
+                "account": "u_surf",
+                "password": "p_surf",
+                "pool_name": "surfshark",
+                "country": "US"
+            }
+        }),
+        &service,
+    );
+    assert_eq!(ok_add["status"], 200);
+    assert_eq!(service.list_proxies().len(), 1);
+
+    // 3. Dedicated GET /module-proxy exposes Server address / Port / Account / Password
+    let mp_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "GET",
+            "path": "/module-proxy?pool=surfshark&country=US&session_id=s1",
+            "headers": { "host": "192.168.10.5:8090" }
+        }),
+        &service,
+    );
+    assert_eq!(mp_resp["status"], 200);
+    let mp_json: serde_json::Value =
+        serde_json::from_str(mp_resp["body"].as_str().unwrap_or("{}")).unwrap();
+    assert_eq!(
+        mp_json["module_proxy"]["server_address"].as_str(),
+        Some("192.168.10.5")
+    );
+    assert_eq!(mp_json["module_proxy"]["port"], 3128);
+    assert_eq!(
+        mp_json["module_proxy"]["account"].as_str(),
+        Some("surfshark~US~s1")
+    );
+    assert_eq!(mp_json["module_proxy"]["password"].as_str(), Some("x"));
+
+    // 4. Dashboard HTML includes Module Proxy Connection section & Quick Add 4-field form
+    let ui_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "GET",
+            "path": "/ui",
+            "headers": { "host": "192.168.10.5:8090" }
+        }),
+        &service,
+    );
+    assert_eq!(ui_resp["status"], 200);
+    let html = ui_resp["body"].as_str().unwrap_or("");
+    assert!(html.contains("Module Proxy Connection"));
+    assert!(html.contains("192.168.10.5"));
+    assert!(html.contains("singleServer"));
+    assert!(html.contains("singlePort"));
+    assert!(html.contains("singleAccount"));
+    assert!(html.contains("singlePassword"));
+}

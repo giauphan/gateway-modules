@@ -245,6 +245,19 @@ pub trait ProxyPoolManagementPort: Send + Sync {
 
     /// Enables batched non-blocking health/cursor persistence for long-lived proxy daemons.
     fn enable_daemon_batching(&self) {}
+
+    /// Returns the active local proxy listener port (`0` means explicitly disabled).
+    fn get_proxy_listener_port(&self) -> u16 {
+        3128
+    }
+
+    /// Persists the local proxy listener port (`0` disables auto-start).
+    fn set_proxy_listener_port(&self, _port: u16) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Updates only the in-memory runtime listener port (used by CLI/env/config.json overrides).
+    fn set_runtime_proxy_listener_port(&self, _port: u16) {}
 }
 
 /// Outward Port: Storage abstraction for upstream proxy pool persistence.
@@ -277,6 +290,16 @@ pub trait ProxyPoolStoragePort: Send + Sync {
 
     /// Persists the active rotation strategy across restarts and sibling processes.
     fn save_strategy(&self, _strategy: ProxyRotationStrategy) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Loads persisted local proxy listener port (`Some(0)` disables listener).
+    fn load_proxy_listener_port(&self) -> Option<u16> {
+        None
+    }
+
+    /// Persists the local proxy listener port across restarts.
+    fn save_proxy_listener_port(&self, _port: u16) -> Result<(), String> {
         Ok(())
     }
 }

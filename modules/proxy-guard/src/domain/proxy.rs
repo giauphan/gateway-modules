@@ -5,9 +5,9 @@
 
 pub use super::proxy_parser::parse_country_input;
 use super::proxy_parser::{
-    extract_country_from_username, infer_proxy_tier_tag, parse_proxy_components,
-    replace_country_in_username, split_inline_country_and_tag, strip_cli_proxy_prefix,
-    url_encode_userinfo,
+    build_url_from_structured_fields, extract_country_from_username, infer_proxy_tier_tag,
+    parse_proxy_components, replace_country_in_username, split_inline_country_and_tag,
+    strip_cli_proxy_prefix, url_encode_userinfo,
 };
 pub use super::proxy_types::{
     PlaywrightProxyConfig, ProxyRotationStrategy, ProxySelectionQuery, StickySessionConfig,
@@ -427,11 +427,12 @@ impl UpstreamProxy {
     }
 
     /// Extracts optional explicit proxy credentials from a JSON object supporting
-    /// `username`/`user` + `password`/`pass` or nested `auth: { username, password }`.
+    /// `account`/`username`/`user` + `password`/`pass` or nested `auth: { account, username, password }`.
     pub fn extract_auth_from_json(obj: &serde_json::Value) -> Option<ProxyAuth> {
         if let Some(auth_obj) = obj.get("auth").and_then(|v| v.as_object()) {
             let user = auth_obj
-                .get("username")
+                .get("account")
+                .or_else(|| auth_obj.get("username"))
                 .or_else(|| auth_obj.get("user"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
@@ -449,7 +450,8 @@ impl UpstreamProxy {
             }
         }
         let user = obj
-            .get("username")
+            .get("account")
+            .or_else(|| obj.get("username"))
             .or_else(|| obj.get("user"))
             .and_then(|v| v.as_str())
             .map(str::trim)
@@ -466,6 +468,69 @@ impl UpstreamProxy {
             });
         }
         None
+    }
+
+    /// Parses a proxy from either a JSON string URL or a JSON object (`url` or separate
+    /// `server_address`/`host`/`server`, `port`, `protocol`, `account`/`username`, `password`,
+    /// `country`, `pool_name`, `tags`, `sticky_session`), validating credentials and bounds.
+    pub fn parse_from_json(val: &serde_json::Value) -> Result<Self, String> {
+        match val {
+            serde_json::Value::String(s) => {
+                let p = Self::parse(s, None, None, None)?;
+                p.validate_for_persistence()?;
+                Ok(p)
+            }
+            serde_json::Value::Object(obj) => {
+                let name = obj.get("name").and_then(|v| v.as_str());
+                let country = obj.get("country").and_then(|v| v.as_str());
+                let tags = obj.get("tags").and_then(|v| v.as_array()).map(|t| {
+                    t.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                });
+                let pool_name = obj
+                    .get("pool_name")
+                    .or_else(|| obj.get("pool"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let sticky = StickySessionConfig::parse_optional_from_json(val)?;
+
+                // Fail closed if caller entered a password without specifying an account/username
+                let has_nonempty_password = obj
+                    .get("password")
+                    .or_else(|| obj.get("pass"))
+                    .or_else(|| {
+                        obj.get("auth")
+                            .and_then(|a| a.get("password").or_else(|| a.get("pass")))
+                    })
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|p| !p.is_empty());
+                let explicit_auth = Self::extract_auth_from_json(val);
+
+                let url_candidate = if let Some(url) = obj
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    url.to_string()
+                } else {
+                    build_url_from_structured_fields(obj)?
+                };
+
+                if has_nonempty_password && explicit_auth.is_none() && !url_candidate.contains('@')
+                {
+                    return Err("Please enter your account".to_string());
+                }
+
+                let proxy = Self::parse(&url_candidate, name, country, tags)?
+                    .with_auth(explicit_auth)
+                    .with_pool_and_sticky(pool_name, sticky);
+                proxy.validate_for_persistence()?;
+                Ok(proxy)
+            }
+            _ => Err("Invalid proxy item format: expected URL string or object".to_string()),
+        }
     }
 
     /// Attaches or overrides upstream proxy authentication credentials (e.g. from separate

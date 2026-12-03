@@ -84,7 +84,7 @@ fn sanitize_client_ip(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn extract_header_value<'a>(req: &'a Value, target_lower: &str) -> Option<&'a str> {
+pub fn extract_header_value<'a>(req: &'a Value, target_lower: &str) -> Option<&'a str> {
     let headers = req.get("headers")?;
     if let Some(map) = headers.as_object() {
         for (k, v) in map {

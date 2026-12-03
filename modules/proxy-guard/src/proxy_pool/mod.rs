@@ -18,7 +18,7 @@ use identity::{
 use selection::{filter_candidates, select_fallback_candidate};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use sticky::{StickyAssignment, DEFAULT_STICKY_TTL_SECS};
@@ -36,6 +36,7 @@ pub struct ProxyPool {
     batch_daemon_mode: AtomicBool,
     dirty_health_count: AtomicUsize,
     dirty_rr_count: AtomicUsize,
+    proxy_listener_port: AtomicU16,
 }
 
 impl ProxyPool {
@@ -46,6 +47,7 @@ impl ProxyPool {
         let loaded = storage.load_proxies();
         let initial_rr = storage.load_rr_counter();
         let effective_strategy = storage.load_strategy().unwrap_or(initial_strategy);
+        let initial_listener_port = storage.load_proxy_listener_port().unwrap_or(3128);
         Self {
             storage,
             proxies: RwLock::new(loaded),
@@ -57,6 +59,7 @@ impl ProxyPool {
             batch_daemon_mode: AtomicBool::new(false),
             dirty_health_count: AtomicUsize::new(0),
             dirty_rr_count: AtomicUsize::new(0),
+            proxy_listener_port: AtomicU16::new(initial_listener_port),
         }
     }
 
@@ -536,5 +539,23 @@ impl ProxyPoolManagementPort for ProxyPool {
                 *lock = persisted_strategy;
             }
         }
+        if let Some(persisted_port) = self.storage.load_proxy_listener_port() {
+            self.proxy_listener_port
+                .store(persisted_port, Ordering::Relaxed);
+        }
+    }
+
+    fn get_proxy_listener_port(&self) -> u16 {
+        self.proxy_listener_port.load(Ordering::Relaxed)
+    }
+
+    fn set_proxy_listener_port(&self, port: u16) -> Result<(), String> {
+        self.storage.save_proxy_listener_port(port)?;
+        self.proxy_listener_port.store(port, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn set_runtime_proxy_listener_port(&self, port: u16) {
+        self.proxy_listener_port.store(port, Ordering::Relaxed);
     }
 }

@@ -14,7 +14,10 @@ pub fn handle_config_route(req: &Value, method: &str, service: &ProxyGuardServic
     match method {
         "GET" => {
             if wants_html(req) {
-                let html = crate::ui::render_dashboard_html(service);
+                let html = crate::ui::render_dashboard_html_with_host(
+                    service,
+                    crate::handlers::extract_request_host_header(req),
+                );
                 make_text_resp(200, "text/html; charset=utf-8", &html)
             } else {
                 make_json_resp(200, get_config_json(service))
@@ -67,7 +70,7 @@ pub fn get_config_json(service: &ProxyGuardService) -> Value {
         "append_cc_to_username": append_cc_to_username,
         "rotation_strategy": strategy,
         "upstream_proxy_url": upstream_proxy_url,
-        "proxy_listener_port": 3128,
+        "proxy_listener_port": service.get_proxy_listener_port(),
         "block_analytics": has_enabled(RuleCategory::Analytics),
         "block_ads": has_enabled(RuleCategory::Advertising),
         "block_telemetry": has_enabled(RuleCategory::Telemetry),
@@ -129,18 +132,47 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
         let _ = service.replace_proxies(new_proxies);
     }
 
-    // 2. Fallback single proxy url (only used when multi-proxy pool is empty/absent)
+    // 2. Fallback single proxy url or structured 4-field proxy (server_address/host, port, account/username, password)
     if !pool_populated {
-        if let Some(single_url) = body.get("upstream_proxy_url").and_then(|v| v.as_str()) {
-            let trimmed = single_url.trim();
-            if !trimmed.is_empty() {
-                if let Ok(proxy) = UpstreamProxy::parse(trimmed, None, None, None) {
-                    let _ = service.add_proxy(apply_default_country(
-                        proxy,
-                        default_country.as_deref(),
-                        force_cc_username,
-                    ));
-                }
+        let single_url = body
+            .get("upstream_proxy_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_structured_input = [
+            "server_address",
+            "serverAddress",
+            "host",
+            "server",
+            "account",
+            "password",
+        ]
+        .iter()
+        .any(|k| {
+            body.get(*k)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+        });
+
+        if let Some(trimmed) = single_url {
+            if let Ok(proxy) = UpstreamProxy::parse(trimmed, None, None, None) {
+                let _ = service.add_proxy(apply_default_country(
+                    proxy,
+                    default_country.as_deref(),
+                    force_cc_username,
+                ));
+            }
+        } else if has_structured_input {
+            let proxy = match UpstreamProxy::parse_from_json(body) {
+                Ok(p) => p,
+                Err(e) => return make_error_resp(400, &e),
+            };
+            if let Err(e) = service.add_proxy(apply_default_country(
+                proxy,
+                default_country.as_deref(),
+                force_cc_username,
+            )) {
+                return make_error_resp(500, &e);
             }
         }
     }
@@ -187,6 +219,22 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
             Err(e) => return make_error_resp(400, &e),
         };
         service.configure_cache(merged);
+    }
+
+    // 7. Optional local module proxy listener port (`0` disables auto-start on next launch)
+    if let Some(port_val) = body.get("proxy_listener_port") {
+        let port_num = match port_val.as_u64() {
+            Some(p) if p <= 65535 => p as u16,
+            _ => {
+                return make_error_resp(
+                    400,
+                    "Invalid proxy_listener_port: expected integer between 0 and 65535",
+                );
+            }
+        };
+        if let Err(e) = service.set_proxy_listener_port(port_num) {
+            return make_error_resp(500, &e);
+        }
     }
 
     make_json_resp(

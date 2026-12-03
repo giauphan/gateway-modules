@@ -195,11 +195,8 @@ impl RulesEngine {
         let method_upper = method.to_ascii_uppercase();
 
         // 1. Explicit user-defined Pool split-routing rules take precedence over generic whitelist
-        let pool_dom_idx = Self::best_domain_index(
-            &lower_host,
-            &self.pool_exact_best,
-            &self.pool_suffix_best,
-        );
+        let pool_dom_idx =
+            Self::best_domain_index(&lower_host, &self.pool_exact_best, &self.pool_suffix_best);
         let pool_other_idx = self.find_first_matching(
             &self.pool_non_domain_indices,
             pool_dom_idx,
@@ -244,7 +241,8 @@ impl RulesEngine {
         // 3. Indexed lookup over pre-sorted rules (higher priority first, exact before suffix)
         let dom_idx = Self::best_domain_index(&lower_host, &self.exact_best, &self.suffix_best);
         let ext_idx = if !self.extension_best.is_empty() {
-            extract_dotted_extension(lower_path).and_then(|ext| self.extension_best.get(ext).copied())
+            extract_dotted_extension(lower_path)
+                .and_then(|ext| self.extension_best.get(ext).copied())
         } else {
             None
         };

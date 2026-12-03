@@ -278,6 +278,96 @@ async function exportMetricsJson() {
   }
 }
 
+async function submitStructuredProxy() {
+  const protocol = (document.getElementById('singleProtocol')?.value || 'http').trim();
+  const server_address = (document.getElementById('singleServer')?.value || '').trim();
+  const portRaw = (document.getElementById('singlePort')?.value || '').trim();
+  const account = (document.getElementById('singleAccount')?.value || '').trim();
+  const password = document.getElementById('singlePassword')?.value || '';
+
+  if (!server_address) { showToast('Please enter the Server address', true); return; }
+  const port = Number(portRaw);
+  if (!portRaw || !Number.isInteger(port) || port < 1 || port > 65535) {
+    showToast('Please enter a valid port value (1-65535)', true);
+    return;
+  }
+  if (password && !account) { showToast('Please enter your account', true); return; }
+
+  let country = document.getElementById('countryCode')?.value.trim() || undefined;
+  const appendCc = document.getElementById('appendCc')?.checked;
+  if (country && appendCc && !country.toLowerCase().startsWith('-cc-') && !country.toLowerCase().startsWith('_cc_')) {
+    country = '-cc-' + country.toLowerCase();
+  }
+  const tag = document.getElementById('proxyTag')?.value.trim() || undefined;
+  const pool_name = document.getElementById('proxyPoolName')?.value.trim() || undefined;
+  const tags = tag ? [tag] : undefined;
+
+  const payload = { protocol, server_address, port, country, pool_name, tags };
+  if (account) payload.account = account;
+  if (password) payload.password = password;
+
+  try {
+    const data = await postJson('/proxies/add', payload);
+    if (data.status === 'ok') {
+      showToast('Proxy registered: ' + (data.id || server_address), false);
+      setTimeout(() => location.reload(), 450);
+    } else {
+      showToast('Error adding proxy: ' + (data.error || JSON.stringify(data)), true);
+    }
+  } catch (err) {
+    showToast('Request failed: ' + err, true);
+  }
+}
+
+function updateModuleProxyPreview() {
+  const host = (document.getElementById('mpServerHost')?.value || '127.0.0.1').trim();
+  const portRaw = (document.getElementById('mpPort')?.value || '3128').trim();
+  const portNum = parseInt(portRaw, 10);
+  const port = (Number.isInteger(portNum) && portNum > 0 && portNum <= 65535) ? portNum : 3128;
+  const pool = (document.getElementById('mpFilterPool')?.value || '').trim();
+  const cc = (document.getElementById('mpFilterCountry')?.value || '').trim().toUpperCase();
+  const sess = (document.getElementById('mpFilterSession')?.value || '').trim();
+  const pass = document.getElementById('mpPassword')?.value || 'x';
+
+  const account = (pool || cc || sess) ? (pool + '~' + cc + '~' + sess) : 'auto';
+  const accEl = document.getElementById('mpAccount');
+  if (accEl) accEl.value = account;
+  const urlEl = document.getElementById('mpFullUrl');
+  if (urlEl) urlEl.value = 'http://' + account + ':' + pass + '@' + host + ':' + port;
+}
+
+async function saveModuleProxyPort() {
+  const raw = (document.getElementById('mpPort')?.value || '').trim();
+  const port = Number(raw);
+  if (raw === '' || !Number.isInteger(port) || port < 0 || port > 65535) {
+    showToast('Please enter a valid port value (0-65535)', true);
+    return;
+  }
+  try {
+    const data = await postJson('/config', { proxy_listener_port: port });
+    if (data.status === 'success' || data.status === 'ok') {
+      showToast('Module proxy port saved (' + port + '). Restart module to rebind listener.', false);
+      updateModuleProxyPreview();
+    } else {
+      showToast('Save failed: ' + (data.error || JSON.stringify(data)), true);
+    }
+  } catch (err) {
+    showToast('Request failed: ' + err, true);
+  }
+}
+
+function copyField(inputId, label) {
+  const el = document.getElementById(inputId);
+  if (!el) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(el.value).then(() => showToast('Copied ' + label, false));
+  } else {
+    el.select();
+    document.execCommand('copy');
+    showToast('Copied ' + label, false);
+  }
+}
+
 async function submitMultiProxy() {
   const raw = document.getElementById('proxyLines').value.trim();
   if (!raw) { showToast('Please enter at least one proxy URL', true); return; }

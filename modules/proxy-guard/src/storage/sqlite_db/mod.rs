@@ -397,4 +397,14 @@ impl ProxyPoolStoragePort for GatewaySqliteStorage {
         let conn = self.lock_conn()?;
         save_setting_conn(&conn, "rotation_strategy", &strategy)
     }
+
+    fn load_proxy_listener_port(&self) -> Option<u16> {
+        let conn = self.lock_conn().ok()?;
+        load_setting_conn(&conn, "proxy_listener_port")
+    }
+
+    fn save_proxy_listener_port(&self, port: u16) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        save_setting_conn(&conn, "proxy_listener_port", &port)
+    }
 }

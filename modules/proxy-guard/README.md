@@ -24,13 +24,13 @@ When running automated browser workflows (Playwright, Puppeteer, Selenium), scra
 
 ---
 
-## 2. Architecture & Clean Architecture Layers (v1.30.0)
+## 2. Architecture & Clean Architecture Layers (v1.31.0)
 
 `proxy-guard` is authored in **100% Native Rust** following Clean Architecture and Domain-Driven Design (DDD) principles:
 
 ```text
 modules/proxy-guard/
-├── Cargo.toml          # Single source of truth (v1.30.0)
+├── Cargo.toml          # Single source of truth (v1.31.0)
 ├── module.json         # Declarative gateway manifest & MCP schemas
 ├── run.sh              # Sub-millisecond precompiled binary launcher
 ├── proxy-guard         # Native prebuilt release binary
@@ -82,15 +82,19 @@ modules/proxy-guard/
 
 ## 3. Deployment Modes
 
-### Mode A: Standalone Intercepting HTTP/CONNECT Proxy
-Run Proxy Guard on a local port (e.g. `127.0.0.1:3128`) chained to your upstream paid proxy:
+### Mode A: Standalone / Gateway Module HTTP & HTTPS Proxy (`:3128`)
+Inside Toolcase Gateway, the local intercepting proxy listener auto-starts on port `3128` (configurable via `proxy_listener_port`, CLI `--proxy-port`, or `PROXY_GUARD_PROXY_PORT`; set `0` to disable), or run standalone chained to your upstream paid proxy:
 ```bash
 ./proxy-guard --proxy-port 3128 --upstream "http://user:pass@pr.oxylabs.io:7777"
 ```
 
-Configure your browser or scraper to use `http://127.0.0.1:3128` as its proxy:
+Configure HTTP or HTTPS tools (`curl`, `httpx`, `requests`, Playwright, Puppeteer, Camoufox) to route via `http://127.0.0.1:3128` — avoiding client tool errors against `https://` or authenticated upstream proxies:
 ```bash
+# Unauthenticated (auto-rotates pool)
 curl -x http://127.0.0.1:3128 https://example.com
+
+# Pool / country / sticky session routing via Proxy-Authorization (<pool>~<CC>~<session> or id-<proxy_id>)
+curl -x "http://surfshark~US~worker1:x@127.0.0.1:3128" https://api.ipify.org
 ```
 
 ### Mode B: Upstream Multi-Proxy Pool with Dynamic Rotation

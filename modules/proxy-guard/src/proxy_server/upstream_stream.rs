@@ -120,7 +120,7 @@ impl Write for UpstreamStream {
     }
 }
 
-fn write_all_nonblocking(writer: &mut impl Write, data: &[u8]) -> io::Result<()> {
+fn write_all_nonblocking_tcp(writer: &mut TcpStream, data: &[u8]) -> io::Result<()> {
     let mut offset = 0usize;
     let deadline = Instant::now() + TLS_WRITE_RETRY_TIMEOUT;
     while offset < data.len() {
@@ -148,8 +148,37 @@ fn write_all_nonblocking(writer: &mut impl Write, data: &[u8]) -> io::Result<()>
     Ok(())
 }
 
+fn flush_tls_writes(conn: &mut ClientConnection, sock: &mut TcpStream) -> io::Result<bool> {
+    let mut wrote_any = false;
+    let deadline = Instant::now() + TLS_WRITE_RETRY_TIMEOUT;
+    while conn.wants_write() {
+        match conn.write_tls(sock) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "TLS socket closed during write_tls",
+                ));
+            }
+            Ok(_) => wrote_any = true,
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(ErrorKind::TimedOut, "TLS write_tls timeout"));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(wrote_any)
+}
+
 /// Non-blocking single-thread bidirectional splice between a plaintext client `TcpStream`
 /// and a TLS-wrapped upstream proxy stream, returning `(tx_bytes, rx_bytes)`.
+///
+/// Drives `rustls::ClientConnection` (`writer()` / `write_tls()` / `read_tls()` / `reader()`)
+/// directly instead of `StreamOwned::write()` so non-blocking `WouldBlock` never causes
+/// duplicate plaintext encryption into the TLS stream.
 pub fn bidirectional_splice_tls(
     client: &mut TcpStream,
     upstream: &mut StreamOwned<ClientConnection, TcpStream>,
@@ -172,13 +201,27 @@ pub fn bidirectional_splice_tls(
             match client.read(&mut client_buf) {
                 Ok(0) => {
                     client_eof = true;
-                    upstream.conn.send_close_notify();
-                    let _ = upstream.conn.write_tls(&mut upstream.sock);
-                    let _ = upstream.sock.shutdown(Shutdown::Write);
+                    // Flush any queued TLS records without prematurely sending close_notify
+                    // while the upstream response may still be streaming back to the client.
+                    if flush_tls_writes(&mut upstream.conn, &mut upstream.sock).is_err() {
+                        break;
+                    }
                     did_work = true;
                 }
                 Ok(n) => {
-                    if write_all_nonblocking(upstream, &client_buf[..n]).is_err() {
+                    // Buffer plaintext directly into rustls (in-memory only, never returns WouldBlock)
+                    let mut written = 0usize;
+                    while written < n {
+                        match upstream.conn.writer().write(&client_buf[written..n]) {
+                            Ok(0) => break,
+                            Ok(k) => written += k,
+                            Err(_) => break,
+                        }
+                    }
+                    if written != n {
+                        break;
+                    }
+                    if flush_tls_writes(&mut upstream.conn, &mut upstream.sock).is_err() {
                         break;
                     }
                     tx_bytes = tx_bytes.saturating_add(n as u64);
@@ -201,36 +244,62 @@ pub fn bidirectional_splice_tls(
                 }
                 Ok(_) => {}
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => {
+                    did_work = true;
+                }
                 Err(_) => break,
             }
         }
 
         if !upstream_eof {
-            match upstream.read(&mut upstream_buf) {
-                Ok(0) => {
-                    upstream_eof = true;
-                    let _ = client.flush();
-                    let _ = client.shutdown(Shutdown::Write);
-                    did_work = true;
+            if upstream.conn.wants_read() {
+                match upstream.conn.read_tls(&mut upstream.sock) {
+                    Ok(0) => {
+                        upstream_eof = true;
+                        did_work = true;
+                    }
+                    Ok(_) => {
+                        if upstream.conn.process_new_packets().is_err() {
+                            break;
+                        }
+                        last_activity = Instant::now();
+                        did_work = true;
+                    }
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(ref e) if e.kind() == ErrorKind::Interrupted => {
+                        did_work = true;
+                    }
+                    Err(_) => break,
                 }
-                Ok(n) => {
-                    if write_all_nonblocking(client, &upstream_buf[..n]).is_err() {
+            }
+
+            loop {
+                match upstream.conn.reader().read(&mut upstream_buf) {
+                    Ok(0) => {
+                        if upstream_eof {
+                            let _ = client.flush();
+                            let _ = client.shutdown(Shutdown::Write);
+                        }
                         break;
                     }
-                    rx_bytes = rx_bytes.saturating_add(n as u64);
-                    last_activity = Instant::now();
-                    did_work = true;
+                    Ok(n) => {
+                        if write_all_nonblocking_tcp(client, &upstream_buf[..n]).is_err() {
+                            upstream_eof = true;
+                            client_eof = true;
+                            break;
+                        }
+                        rx_bytes = rx_bytes.saturating_add(n as u64);
+                        last_activity = Instant::now();
+                        did_work = true;
+                    }
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        upstream_eof = true;
+                        let _ = client.flush();
+                        let _ = client.shutdown(Shutdown::Write);
+                        break;
+                    }
                 }
-                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(ref e) if e.kind() == ErrorKind::Interrupted => {
-                    did_work = true;
-                }
-                Err(ref e) if e.kind() == ErrorKind::UnexpectedEof => {
-                    upstream_eof = true;
-                    let _ = client.shutdown(Shutdown::Write);
-                    did_work = true;
-                }
-                Err(_) => break,
             }
         }
 

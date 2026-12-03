@@ -16,6 +16,13 @@ pub use constants::*;
 ///
 /// Returns the rewritten header bytes. If parsing fails, returns the original unchanged.
 pub fn optimize_request_headers(raw_headers: &[u8]) -> Vec<u8> {
+    optimize_request_headers_for_target(raw_headers, true)
+}
+
+/// Rewrites an HTTP header block for either an upstream HTTP/HTTPS proxy (`via_http_proxy = true`,
+/// keeping absolute-form request targets) or a direct/SOCKS5 origin connection (`via_http_proxy = false`,
+/// converting `GET http://host/path HTTP/1.1` into origin-form `GET /path HTTP/1.1` and ensuring `Host:`).
+pub fn optimize_request_headers_for_target(raw_headers: &[u8], via_http_proxy: bool) -> Vec<u8> {
     let header_str = match std::str::from_utf8(raw_headers) {
         Ok(s) => s,
         Err(_) => return raw_headers.to_vec(),
@@ -27,8 +34,12 @@ pub fn optimize_request_headers(raw_headers: &[u8]) -> Vec<u8> {
         None => return raw_headers.to_vec(),
     };
 
-    // Rewrite the request line to strip tracking query params
-    let rewritten_request_line = strip_tracking_params_from_request_line(request_line);
+    // Rewrite the request line to strip tracking query params (and convert to origin-form when direct/SOCKS5)
+    let (rewritten_request_line, derived_host) = if via_http_proxy {
+        (strip_tracking_params_from_request_line(request_line), None)
+    } else {
+        to_origin_form_request_line(request_line)
+    };
 
     let mut output = Vec::with_capacity(raw_headers.len());
     output.extend_from_slice(rewritten_request_line.as_bytes());
@@ -56,10 +67,15 @@ pub fn optimize_request_headers(raw_headers: &[u8]) -> Vec<u8> {
 
     // Pass 2: Emit filtered and optimized headers
     let mut has_accept_encoding = false;
+    let mut has_host = false;
 
     for line in header_lines {
         let lower_line = line.to_ascii_lowercase();
         let header_name = get_header_name(&lower_line);
+
+        if header_name == "host" {
+            has_host = true;
+        }
 
         // Strip headers named by client Connection options
         if connection_options.iter().any(|opt| opt == header_name) {
@@ -93,6 +109,12 @@ pub fn optimize_request_headers(raw_headers: &[u8]) -> Vec<u8> {
         output.extend_from_slice(b"\r\n");
     }
 
+    if !has_host {
+        if let Some(host) = derived_host {
+            output.extend_from_slice(format!("Host: {host}\r\n").as_bytes());
+        }
+    }
+
     // Add missing headers
     if !has_accept_encoding {
         output.extend_from_slice(b"Accept-Encoding: gzip, deflate\r\n");
@@ -100,6 +122,47 @@ pub fn optimize_request_headers(raw_headers: &[u8]) -> Vec<u8> {
     output.extend_from_slice(b"Connection: close\r\n\r\n");
 
     output
+}
+
+fn to_origin_form_request_line(request_line: &str) -> (String, Option<String>) {
+    let cleaned = strip_tracking_params_from_request_line(request_line);
+    let parts: Vec<&str> = cleaned.splitn(3, ' ').collect();
+    if parts.len() < 3 {
+        return (cleaned, None);
+    }
+    let method = parts[0];
+    let target = parts[1];
+    let version = parts[2];
+
+    let rest = if let Some(r) = target.strip_prefix("http://") {
+        r
+    } else if let Some(r) = target.strip_prefix("https://") {
+        r
+    } else {
+        return (cleaned, None);
+    };
+
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => match rest.find('?') {
+            Some(q_idx) => (&rest[..q_idx], &rest[q_idx..]),
+            None => (rest, "/"),
+        },
+    };
+    let origin_path = if path.starts_with('?') {
+        format!("/{path}")
+    } else if path.is_empty() {
+        "/".to_string()
+    } else {
+        path.to_string()
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority)
+        .to_string();
+    let derived = (!host.is_empty()).then_some(host);
+    (format!("{method} {origin_path} {version}"), derived)
 }
 
 fn get_header_name(lower_line: &str) -> &str {

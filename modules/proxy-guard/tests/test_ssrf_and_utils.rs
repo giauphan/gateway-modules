@@ -236,3 +236,74 @@ fn test_v1_18_0_dns_cache_preserves_ssrf_blocking_for_localhost() {
     assert!(stream.is_some());
     assert!(stream.unwrap().nodelay().unwrap_or(false));
 }
+
+#[test]
+fn test_optimize_request_headers_for_target_origin_vs_proxy_form() {
+    use proxy_guard::request_optimizer::optimize_request_headers_for_target;
+
+    let raw = b"GET http://example.com/api/data?utm_source=x&ok=1 HTTP/1.1\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\nProxy-Connection: keep-alive\r\n\r\n";
+
+    // Upstream HTTP/HTTPS proxy receives absolute-form request target (tracking params stripped)
+    let via_proxy = String::from_utf8(optimize_request_headers_for_target(raw, true)).unwrap();
+    assert!(via_proxy.starts_with("GET http://example.com/api/data?ok=1 HTTP/1.1\r\n"));
+    assert!(!via_proxy
+        .to_ascii_lowercase()
+        .contains("proxy-authorization"));
+    assert!(!via_proxy.to_ascii_lowercase().contains("proxy-connection"));
+
+    // Direct / SOCKS5 origin receives origin-form + synthesized Host header
+    let direct = String::from_utf8(optimize_request_headers_for_target(raw, false)).unwrap();
+    assert!(direct.starts_with("GET /api/data?ok=1 HTTP/1.1\r\n"));
+    assert!(direct
+        .to_ascii_lowercase()
+        .contains("\nhost: example.com\r\n"));
+}
+
+#[test]
+fn test_proxy_authorization_tilde_country_and_id_routing() {
+    use proxy_guard::proxy_server::utils::base64_encode;
+
+    // 1. `<pool>~<CC>~<session>` format
+    let b64_tilde = base64_encode(b"surfshark~US~worker1:x");
+    let hdr1 =
+        format!("CONNECT api.ipify.org HTTP/1.1\r\nProxy-Authorization: Basic {b64_tilde}\r\n\r\n");
+    let q1 = extract_proxy_query_from_headers(&hdr1);
+    assert_eq!(q1.pool.as_deref(), Some("surfshark"));
+    assert_eq!(q1.country.as_deref(), Some("US"));
+    assert_eq!(q1.session_id.as_deref(), Some("worker1"));
+    assert_eq!(q1.preferred_id, None);
+
+    // 2. `cc-<CC>` and `country-<CC>`
+    let b64_cc = base64_encode(b"cc-jp:x");
+    let q2 = extract_proxy_query_from_headers(&format!(
+        "GET http://example.com/ HTTP/1.1\r\nProxy-Authorization: Basic {b64_cc}\r\n\r\n"
+    ));
+    assert_eq!(q2.country.as_deref(), Some("JP"));
+
+    // 3. `id-<proxy_id>` containing colons and `%3A` URL escapes
+    let b64_id = base64_encode(b"id-us-nyc.prod.surfshark.com:443:user1:x");
+    let q3 = extract_proxy_query_from_headers(&format!(
+        "CONNECT api.ipify.org:443 HTTP/1.1\r\nProxy-Authorization: Basic {b64_id}\r\n\r\n"
+    ));
+    assert_eq!(
+        q3.preferred_id.as_deref(),
+        Some("us-nyc.prod.surfshark.com:443:user1")
+    );
+    assert_eq!(q3.pool, None);
+    assert_eq!(q3.session_id, None);
+
+    let b64_id_esc = base64_encode(b"id-1.2.3.4%3A8080:x");
+    let q4 = extract_proxy_query_from_headers(&format!(
+        "GET http://example.com/ HTTP/1.1\r\nProxy-Authorization: Basic {b64_id_esc}\r\n\r\n"
+    ));
+    assert_eq!(q4.preferred_id.as_deref(), Some("1.2.3.4:8080"));
+
+    // 4. `auto` / `default` account treats credentials as unpinned auto-rotation
+    let b64_auto = base64_encode(b"auto:x");
+    let q5 = extract_proxy_query_from_headers(&format!(
+        "CONNECT api.ipify.org:443 HTTP/1.1\r\nProxy-Authorization: Basic {b64_auto}\r\n\r\n"
+    ));
+    assert_eq!(q5.session_id, None);
+    assert_eq!(q5.pool, None);
+    assert_eq!(q5.preferred_id, None);
+}

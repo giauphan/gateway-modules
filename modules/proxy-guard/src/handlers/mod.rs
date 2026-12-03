@@ -34,6 +34,48 @@ fn attach_client_ip(body: &mut Value, req: &Value) {
     }
 }
 
+pub(crate) fn extract_request_host_header(req: &Value) -> Option<&str> {
+    let raw_host = crate::rpc::extract_header_value(req, "x-forwarded-host")
+        .or_else(|| crate::rpc::extract_header_value(req, "host"))?;
+    let trimmed = raw_host.split(',').next().map(str::trim).unwrap_or("");
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn attach_request_host(body: &mut Value, req: &Value) {
+    if let Some(trimmed) = extract_request_host_header(req) {
+        if let Some(obj) = body.as_object_mut() {
+            obj.entry("request_host".to_string())
+                .or_insert_with(|| Value::String(trimmed.to_string()));
+        }
+    }
+}
+
+fn extract_body_with_query(req: &Value, query_str: &str) -> Value {
+    let mut body = extract_request_body(req).unwrap_or_else(|_| json!({}));
+    if !query_str.is_empty() {
+        let q_map = crate::rpc::parse_query_params(query_str);
+        if let Some(obj) = body.as_object_mut() {
+            for (k, v) in q_map {
+                obj.entry(k).or_insert(v);
+            }
+        } else {
+            body = Value::Object(q_map);
+        }
+    }
+    if let Some(q_obj) = req.get("query").and_then(|v| v.as_object()) {
+        if let Some(obj) = body.as_object_mut() {
+            for (k, v) in q_obj {
+                obj.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        } else {
+            body = Value::Object(q_obj.clone());
+        }
+    }
+    attach_client_ip(&mut body, req);
+    attach_request_host(&mut body, req);
+    body
+}
+
 pub fn handle_request(req: Value, service: &ProxyGuardService) -> Value {
     let method = req
         .get("method")
@@ -120,7 +162,8 @@ fn handle_core_route(
         || clean_path == "/custom/proxy-guard/ui"
         || clean_path.ends_with("/ui")
     {
-        let html = crate::ui::render_dashboard_html(service);
+        let html =
+            crate::ui::render_dashboard_html_with_host(service, extract_request_host_header(req));
         return Some(crate::rpc::make_text_resp(
             200,
             "text/html; charset=utf-8",
@@ -234,28 +277,13 @@ fn handle_proxy_subroutes(
         return Some(handle_remove_proxy(&body, service));
     }
 
+    if clean_path.ends_with("/module-proxy") || clean_path.ends_with("/proxy/connection") {
+        let body = extract_body_with_query(req, query_str);
+        return Some(handle_get_module_proxy(&body, service));
+    }
+
     if clean_path.ends_with("/proxies/next") {
-        let mut body = extract_request_body(req).unwrap_or_else(|_| json!({}));
-        if !query_str.is_empty() {
-            let q_map = crate::rpc::parse_query_params(query_str);
-            if let Some(obj) = body.as_object_mut() {
-                for (k, v) in q_map {
-                    obj.entry(k).or_insert(v);
-                }
-            } else {
-                body = Value::Object(q_map);
-            }
-        }
-        if let Some(q_obj) = req.get("query").and_then(|v| v.as_object()) {
-            if let Some(obj) = body.as_object_mut() {
-                for (k, v) in q_obj {
-                    obj.entry(k.clone()).or_insert_with(|| v.clone());
-                }
-            } else {
-                body = Value::Object(q_obj.clone());
-            }
-        }
-        attach_client_ip(&mut body, req);
+        let body = extract_body_with_query(req, query_str);
         return Some(handle_get_next_proxy(&body, service));
     }
 
@@ -277,18 +305,7 @@ fn handle_proxy_subroutes(
     }
 
     if clean_path.ends_with("/proxies/test") {
-        let mut body = extract_request_body(req).unwrap_or_else(|_| json!({}));
-        if !query_str.is_empty() {
-            let q_map = crate::rpc::parse_query_params(query_str);
-            if let Some(obj) = body.as_object_mut() {
-                for (k, v) in q_map {
-                    obj.entry(k).or_insert(v);
-                }
-            } else {
-                body = Value::Object(q_map);
-            }
-        }
-        attach_client_ip(&mut body, req);
+        let body = extract_body_with_query(req, query_str);
         return Some(handle_test_proxy(&body, service));
     }
 
