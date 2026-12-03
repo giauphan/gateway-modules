@@ -3,6 +3,7 @@
 //! Clean Architecture: Presentation / Interface Adapters Layer.
 
 mod charts;
+mod module_proxy;
 mod scripts;
 mod styles;
 mod tables;
@@ -47,12 +48,20 @@ fn default_route_label(route: &DefaultRoute) -> String {
 }
 
 pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
-    render_dashboard_html_with_host(service, None)
+    render_dashboard_html_with_context(service, None, false)
 }
 
 pub fn render_dashboard_html_with_host(
     service: &ProxyGuardService,
     request_host: Option<&str>,
+) -> String {
+    render_dashboard_html_with_context(service, request_host, false)
+}
+
+pub fn render_dashboard_html_with_context(
+    service: &ProxyGuardService,
+    request_host: Option<&str>,
+    behind_cloudflare: bool,
 ) -> String {
     service.reload_live_state();
     let now_secs = current_epoch_secs();
@@ -62,8 +71,13 @@ pub fn render_dashboard_html_with_host(
     let default_route = service.get_default_route();
     let rules = service.get_rules();
     let listener_port = service.get_proxy_listener_port();
-    let (mp_host_raw, mp_port, mp_server_raw) =
-        crate::handlers::resolve_module_proxy_endpoint(request_host, listener_port);
+    let detected_ip = service.get_detected_public_ip();
+    let (mp_host_raw, mp_port, mp_server_raw) = crate::handlers::resolve_module_proxy_endpoint(
+        request_host,
+        listener_port,
+        detected_ip.as_deref(),
+        behind_cloudflare,
+    );
     let mp_host = html_escape(&mp_host_raw);
     let mp_server = html_escape(&mp_server_raw);
     let mp_status_badge = if listener_port > 0 {
@@ -116,6 +130,14 @@ pub fn render_dashboard_html_with_host(
     let pool_total_fail: u64 = proxies.iter().map(|p| u64::from(p.failure_count)).sum();
 
     let charts_html = charts::render_charts_section(&metrics, &proxies, now_secs);
+    let module_proxy_html = module_proxy::render_module_proxy_section(
+        &mp_host,
+        mp_port,
+        listener_port,
+        &mp_server,
+        mp_status_badge,
+        behind_cloudflare,
+    );
     let proxy_rows = render_proxy_rows(&proxies, now_secs);
     let (logs_count, log_rows) = render_log_rows(service);
 
@@ -238,55 +260,7 @@ pub fn render_dashboard_html_with_host(
     </div>
   </div>
 
-  <section id="module-proxy" class="form-box">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:10px;">
-      <div>
-        <h3 style="margin:0;">🔌 Module Proxy Connection (HTTP &amp; HTTPS Clients)</h3>
-        <div class="muted" style="font-size:12px;">Use <code>http://</code> in external browsers, scrapers, or 4-field proxy apps to avoid tool bugs with <code>https://</code> upstream proxies.</div>
-      </div>
-      {mp_status_badge}
-    </div>
-    <div class="row-flex" style="margin-bottom:10px;align-items:flex-end;">
-      <div style="flex:2;min-width:190px;">
-        <label class="muted" style="font-size:12px;display:block;margin-bottom:4px;">Server address</label>
-        <div class="row-flex" style="gap:6px;">
-          <input type="text" id="mpServerHost" value="{mp_host}" readonly style="font-family:monospace;">
-          <button class="btn btn-secondary btn-sm" type="button" onclick="copyField('mpServerHost', 'Server address')">Copy</button>
-        </div>
-      </div>
-      <div style="flex:1;min-width:150px;">
-        <label class="muted" style="font-size:12px;display:block;margin-bottom:4px;">Port (0 disables)</label>
-        <div class="row-flex" style="gap:6px;">
-          <input type="number" id="mpPort" value="{listener_port}" min="0" max="65535" oninput="updateModuleProxyPreview()" style="font-family:monospace;">
-          <button class="btn btn-sm" type="button" onclick="saveModuleProxyPort()">Save</button>
-        </div>
-      </div>
-      <div style="flex:2;min-width:200px;">
-        <label class="muted" style="font-size:12px;display:block;margin-bottom:4px;">Account</label>
-        <div class="row-flex" style="gap:6px;">
-          <input type="text" id="mpAccount" value="auto" readonly style="font-family:monospace;">
-          <button class="btn btn-secondary btn-sm" type="button" onclick="copyField('mpAccount', 'Account')">Copy</button>
-        </div>
-      </div>
-      <div style="flex:1;min-width:130px;">
-        <label class="muted" style="font-size:12px;display:block;margin-bottom:4px;">Password</label>
-        <div class="row-flex" style="gap:6px;">
-          <input type="text" id="mpPassword" value="x" readonly style="font-family:monospace;">
-          <button class="btn btn-secondary btn-sm" type="button" onclick="copyField('mpPassword', 'Password')">Copy</button>
-        </div>
-      </div>
-    </div>
-    <div class="row-flex" style="align-items:center;margin-bottom:10px;">
-      <input type="text" id="mpFilterPool" placeholder="Optional pool (e.g. surfshark)" oninput="updateModuleProxyPreview()" style="flex:1;min-width:150px;">
-      <input type="text" id="mpFilterCountry" placeholder="Country (e.g. US)" oninput="updateModuleProxyPreview()" style="max-width:130px;">
-      <input type="text" id="mpFilterSession" placeholder="Session ID (e.g. worker1)" oninput="updateModuleProxyPreview()" style="flex:1;min-width:160px;">
-    </div>
-    <div class="row-flex" style="align-items:center;">
-      <input type="text" id="mpFullUrl" value="http://auto:x@{mp_host}:{mp_port}" readonly style="flex:1;min-width:260px;font-family:monospace;font-size:12px;">
-      <button class="btn btn-secondary btn-sm" type="button" onclick="copyField('mpFullUrl', 'Module Proxy URL')">Copy URL</button>
-      <span class="muted" style="font-size:11px;">Server: <code>{mp_server}</code></span>
-    </div>
-  </section>
+  {module_proxy_html}
 
   {charts_html}
 

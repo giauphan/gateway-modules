@@ -37,6 +37,7 @@ pub struct ProxyPool {
     dirty_health_count: AtomicUsize,
     dirty_rr_count: AtomicUsize,
     proxy_listener_port: AtomicU16,
+    detected_public_ip: RwLock<Option<String>>,
 }
 
 impl ProxyPool {
@@ -60,6 +61,7 @@ impl ProxyPool {
             dirty_health_count: AtomicUsize::new(0),
             dirty_rr_count: AtomicUsize::new(0),
             proxy_listener_port: AtomicU16::new(initial_listener_port),
+            detected_public_ip: RwLock::new(None),
         }
     }
 
@@ -557,5 +559,15 @@ impl ProxyPoolManagementPort for ProxyPool {
 
     fn set_runtime_proxy_listener_port(&self, port: u16) {
         self.proxy_listener_port.store(port, Ordering::Relaxed);
+    }
+
+    fn get_detected_public_ip(&self) -> Option<String> {
+        self.detected_public_ip.read().ok().and_then(|g| g.clone())
+    }
+
+    fn set_detected_public_ip(&self, ip: String) {
+        if let Ok(mut guard) = self.detected_public_ip.write() {
+            *guard = Some(ip);
+        }
     }
 }

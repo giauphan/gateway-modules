@@ -1324,4 +1324,56 @@ fn test_structured_4_field_proxy_add_config_and_module_proxy_endpoint() {
     assert!(html.contains("singlePort"));
     assert!(html.contains("singleAccount"));
     assert!(html.contains("singlePassword"));
+    assert!(html.contains("selectToolSetup"));
+    assert!(html.contains("testModuleProxyConnection"));
+    assert!(html.contains("connectProxyToModule"));
+    assert!(html.contains("mpToolSnippet"));
+    assert!(html.contains("Use Module"));
+
+    // 5. Requests arriving via Cloudflare CDN (`cf-ray`) never advertise Cloudflare hostname for port 3128
+    service.set_detected_public_ip("203.0.113.45".to_string());
+    let cf_mp_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "GET",
+            "path": "/module-proxy",
+            "headers": {
+                "host": "gateway.genrostore.com",
+                "cf-ray": "a641213f8d4ea667-SIN"
+            }
+        }),
+        &service,
+    );
+    assert_eq!(cf_mp_resp["status"], 200);
+    let cf_mp_json: serde_json::Value =
+        serde_json::from_str(cf_mp_resp["body"].as_str().unwrap_or("{}")).unwrap();
+    assert_eq!(cf_mp_json["behind_cloudflare"], true);
+    assert_eq!(
+        cf_mp_json["module_proxy"]["server_address"].as_str(),
+        Some("203.0.113.45")
+    );
+    assert_eq!(
+        cf_mp_json["module_proxy"]["local_url"].as_str(),
+        Some("http://auto:x@127.0.0.1:3128")
+    );
+    assert!(cf_mp_json["module_proxy"]["ssh_tunnel"]
+        .as_str()
+        .unwrap_or("")
+        .contains("ssh -N -L 3128:127.0.0.1:3128"));
+
+    let cf_ui_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "GET",
+            "path": "/ui",
+            "headers": {
+                "host": "gateway.genrostore.com",
+                "cf-connecting-ip": "140.245.103.185"
+            }
+        }),
+        &service,
+    );
+    assert_eq!(cf_ui_resp["status"], 200);
+    let cf_html = cf_ui_resp["body"].as_str().unwrap_or("");
+    assert!(cf_html.contains("203.0.113.45"));
+    assert!(cf_html.contains("Cloudflare CDN blocks raw TCP proxy port"));
+    assert!(cf_html.contains("setModuleHostMode"));
 }

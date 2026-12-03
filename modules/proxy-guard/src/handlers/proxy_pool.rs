@@ -160,7 +160,9 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 .unwrap_or_else(|| service.get_strategy())
                 .as_str();
             let listener_port = service.get_proxy_listener_port();
-            let interceptor_server = resolve_interceptor_server(query_val, listener_port);
+            let detected_ip = service.get_detected_public_ip();
+            let interceptor_server =
+                resolve_interceptor_server(query_val, listener_port, detected_ip.as_deref());
             let (module_username, module_password) = build_module_proxy_credentials(&proxy, &query);
 
             if use_interceptor {
@@ -482,6 +484,8 @@ pub(crate) fn extract_hostname(raw_host: &str) -> Option<&str> {
 pub(crate) fn resolve_module_proxy_endpoint(
     request_host: Option<&str>,
     listener_port: u16,
+    detected_public_ip: Option<&str>,
+    behind_cloudflare: bool,
 ) -> (String, u16, String) {
     let fallback_port = if listener_port > 0 {
         listener_port
@@ -495,18 +499,38 @@ pub(crate) fn resolve_module_proxy_endpoint(
             return (h, p, trimmed.to_string());
         }
     }
-    let host = std::env::var("PROXY_GUARD_PUBLIC_HOST")
+    let env_host = std::env::var("PROXY_GUARD_PUBLIC_HOST")
         .ok()
-        .and_then(|s| extract_hostname(&s).map(str::to_string))
-        .or_else(|| request_host.and_then(extract_hostname).map(str::to_string))
+        .and_then(|s| extract_hostname(&s).map(str::to_string));
+    // Never advertise a Cloudflare-proxied hostname on port 3128 (Cloudflare drops non-HTTP ports & CONNECT).
+    let direct_req_host = if behind_cloudflare {
+        None
+    } else {
+        request_host.and_then(extract_hostname).map(str::to_string)
+    };
+    let detected = detected_public_ip
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let host = env_host
+        .or(direct_req_host)
+        .or(detected)
         .unwrap_or_else(|| "132.226.92.23".to_string());
     let server = format!("http://{host}:{fallback_port}");
     (host, fallback_port, server)
 }
 
-fn resolve_interceptor_server(query_val: &Value, listener_port: u16) -> String {
+fn resolve_interceptor_server(
+    query_val: &Value,
+    listener_port: u16,
+    detected_public_ip: Option<&str>,
+) -> String {
     let req_host = query_val.get("request_host").and_then(|v| v.as_str());
-    resolve_module_proxy_endpoint(req_host, listener_port).2
+    let behind_cf = query_val
+        .get("behind_cloudflare")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    resolve_module_proxy_endpoint(req_host, listener_port, detected_public_ip, behind_cf).2
 }
 
 fn parse_server_host_port(server: &str, fallback_port: u16) -> (String, u16) {
@@ -582,6 +606,9 @@ pub fn build_module_proxy_json(
     };
     let (host, port) = parse_server_host_port(server, fallback_port);
     let authed_url = build_authenticated_proxy_url(server, account, password);
+    let local_url =
+        build_authenticated_proxy_url(&format!("http://127.0.0.1:{port}"), account, password);
+    let ssh_tunnel = format!("ssh -N -L {port}:127.0.0.1:{port} ubuntu@{host}");
     json!({
         "enabled": listener_port > 0,
         "protocol": "http",
@@ -595,6 +622,8 @@ pub fn build_module_proxy_json(
         "http_proxy": authed_url,
         "https_proxy": authed_url,
         "url": authed_url,
+        "local_url": local_url,
+        "ssh_tunnel": ssh_tunnel,
         "playwright_config": {
             "server": server,
             "username": account,
@@ -610,7 +639,13 @@ pub fn handle_get_module_proxy(query_val: &Value, service: &ProxyGuardService) -
     service.reload_live_state();
     let listener_port = service.get_proxy_listener_port();
     let req_host = query_val.get("request_host").and_then(|v| v.as_str());
-    let (_host, _port, server) = resolve_module_proxy_endpoint(req_host, listener_port);
+    let behind_cf = query_val
+        .get("behind_cloudflare")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let detected_ip = service.get_detected_public_ip();
+    let (_host, _port, server) =
+        resolve_module_proxy_endpoint(req_host, listener_port, detected_ip.as_deref(), behind_cf);
 
     let pool = query_val
         .get("pool")
@@ -650,12 +685,21 @@ pub fn handle_get_module_proxy(query_val: &Value, service: &ProxyGuardService) -
         "auto".to_string()
     };
 
-    make_json_resp(
-        200,
-        json!({
-            "status": "ok",
-            "interceptor_server": server,
-            "module_proxy": build_module_proxy_json(&server, listener_port, &account, "x")
-        }),
-    )
+    let mut payload = json!({
+        "status": "ok",
+        "interceptor_server": server,
+        "behind_cloudflare": behind_cf,
+        "module_proxy": build_module_proxy_json(&server, listener_port, &account, "x")
+    });
+    if behind_cf {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "cloudflare_note".to_string(),
+                Value::String(
+                    "Gateway hostname is behind Cloudflare CDN, which drops port 3128. Connect using the direct origin IP (with TCP 3128 open in firewall), SSH tunnel (ssh_tunnel), or 127.0.0.1 on the gateway host.".to_string(),
+                ),
+            );
+        }
+    }
+    make_json_resp(200, payload)
 }

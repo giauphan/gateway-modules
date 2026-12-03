@@ -332,6 +332,7 @@ fn start_optional_proxy_server(proxy_port: Option<u16>, service: Arc<ProxyGuardS
     if let Some(port) = proxy_port {
         if port > 0 {
             service.enable_daemon_batching();
+            let svc_ip = Arc::clone(&service);
             let default_upstream = service.list_proxies().first().map(|p| p.url.clone());
             let server = ProxyServer::new(port, default_upstream, service);
             match server.start_background() {
@@ -339,6 +340,11 @@ fn start_optional_proxy_server(proxy_port: Option<u16>, service: Arc<ProxyGuardS
                     eprintln!(
                         "[proxy-guard] Intercepting traffic optimizer proxy listening on 0.0.0.0:{bound_port}"
                     );
+                    std::thread::spawn(move || {
+                        if let Some(ip) = proxy_guard::proxy_server::probe::detect_public_ipv4() {
+                            svc_ip.set_detected_public_ip(ip);
+                        }
+                    });
                 }
                 Err(e) => {
                     eprintln!("[proxy-guard] Warning: Failed to start proxy server: {e}");

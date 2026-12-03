@@ -1,0 +1,111 @@
+//! Module Proxy Connection & 1-Click Tool Setup Card for the Proxy Guard Dashboard.
+//!
+//! Clean Architecture: Presentation / Interface Adapters Layer.
+
+/// Renders the `#module-proxy` dashboard section with copyable 4-field credentials
+/// (`Server address`, `Port`, `Account`, `Password`), live probe button, and
+/// 1-click connection setup tabs for browser/scraper/4-field proxy tools.
+pub(super) fn render_module_proxy_section(
+    mp_host: &str,
+    mp_port: u16,
+    listener_port: u16,
+    mp_server: &str,
+    mp_status_badge: &str,
+    behind_cloudflare: bool,
+) -> String {
+    let cf_notice = if behind_cloudflare {
+        format!(
+            r#"<div style="padding:8px 12px;border-radius:6px;margin-bottom:10px;font-size:12px;background:rgba(210,153,34,0.12);border:1px solid rgba(210,153,34,0.4);color:#e3b341;">⚠️ Cloudflare CDN blocks raw TCP proxy port <code>{mp_port}</code> on proxied domains. Use <strong>Direct Origin IP</strong> (<code>{mp_host}:{mp_port}</code> with TCP/{mp_port} open in firewall), <strong>127.0.0.1:{mp_port}</strong> on the same server, or an <strong>SSH Tunnel</strong>.</div>"#
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r##"  <section id="module-proxy" class="form-box">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:10px;">
+      <div>
+        <h3 style="margin:0;">🔌 Module Proxy Connection &amp; Tool Setup</h3>
+        <div class="muted" style="font-size:12px;">Click a tool below to generate &amp; copy ready-to-paste setup config using <code>http://</code> (avoids <code>https://</code> proxy client errors).</div>
+      </div>
+      <div class="row-flex" style="gap:8px;">
+        <select id="mpTestScheme" aria-label="Module proxy test scheme" style="width:auto;padding:4px 8px;font-size:12px;">
+          <option value="https">HTTPS Test</option>
+          <option value="http">HTTP Test</option>
+        </select>
+        <button class="btn btn-sm" type="button" onclick="testModuleProxyConnection(this)">🧪 Test Module Proxy</button>
+        {mp_status_badge}
+      </div>
+    </div>
+    {cf_notice}
+    <div class="row-flex" style="margin-bottom:10px;gap:6px;">
+      <span class="muted" style="font-size:12px;">Target:</span>
+      <button class="btn btn-sm host-mode-btn active" data-host-mode="origin" type="button" onclick="setModuleHostMode('origin')">🎯 Direct Origin ({mp_host})</button>
+      <button class="btn btn-secondary btn-sm host-mode-btn" data-host-mode="local" type="button" onclick="setModuleHostMode('local')">🏠 Same Server / Tunnel (127.0.0.1)</button>
+      <button class="btn btn-secondary btn-sm" type="button" onclick="copySshTunnel()">🔐 Copy SSH Tunnel</button>
+    </div>
+    <div id="moduleProxyTestResult" style="display:none;padding:8px 12px;border-radius:6px;margin-bottom:10px;font-size:12px;border:1px solid var(--border);"></div>
+    <div class="row-flex" style="margin-bottom:10px;align-items:flex-end;">
+      <div style="flex:2;min-width:190px;">
+        <label class="muted" style="font-size:12px;display:block;margin-bottom:4px;">Server address</label>
+        <div class="row-flex" style="gap:6px;">
+          <input type="text" id="mpServerHost" value="{mp_host}" data-origin-host="{mp_host}" readonly style="font-family:monospace;">
+          <button class="btn btn-secondary btn-sm" type="button" onclick="copyField('mpServerHost', 'Server address')">Copy</button>
+        </div>
+      </div>
+      <div style="flex:1;min-width:150px;">
+        <label class="muted" style="font-size:12px;display:block;margin-bottom:4px;">Port (0 disables)</label>
+        <div class="row-flex" style="gap:6px;">
+          <input type="number" id="mpPort" value="{listener_port}" min="0" max="65535" oninput="updateModuleProxyPreview()" style="font-family:monospace;">
+          <button class="btn btn-sm" type="button" onclick="saveModuleProxyPort()">Save</button>
+        </div>
+      </div>
+      <div style="flex:2;min-width:210px;">
+        <label class="muted" style="font-size:12px;display:block;margin-bottom:4px;">Account</label>
+        <div class="row-flex" style="gap:6px;">
+          <input type="text" id="mpAccount" value="auto" readonly style="font-family:monospace;">
+          <button class="btn btn-secondary btn-sm" type="button" onclick="copyField('mpAccount', 'Account')">Copy</button>
+          <button class="btn btn-secondary btn-sm" type="button" onclick="resetModuleProxyAccount()" title="Reset to auto pool rotation">Auto</button>
+        </div>
+      </div>
+      <div style="flex:1;min-width:130px;">
+        <label class="muted" style="font-size:12px;display:block;margin-bottom:4px;">Password</label>
+        <div class="row-flex" style="gap:6px;">
+          <input type="text" id="mpPassword" value="x" readonly style="font-family:monospace;">
+          <button class="btn btn-secondary btn-sm" type="button" onclick="copyField('mpPassword', 'Password')">Copy</button>
+        </div>
+      </div>
+    </div>
+    <div class="row-flex" style="align-items:center;margin-bottom:10px;">
+      <input type="text" id="mpFilterPool" placeholder="Optional pool (e.g. surfshark)" oninput="onModuleFilterInput()" style="flex:1;min-width:150px;">
+      <input type="text" id="mpFilterCountry" placeholder="Country (e.g. US)" oninput="onModuleFilterInput()" style="max-width:130px;">
+      <input type="text" id="mpFilterSession" placeholder="Session ID (e.g. worker1)" oninput="onModuleFilterInput()" style="flex:1;min-width:160px;">
+    </div>
+    <div class="row-flex" style="align-items:center;margin-bottom:12px;">
+      <input type="text" id="mpFullUrl" value="http://auto:x@{mp_host}:{mp_port}" readonly style="flex:1;min-width:260px;font-family:monospace;font-size:12px;">
+      <button class="btn btn-secondary btn-sm" type="button" onclick="copyField('mpFullUrl', 'Module Proxy URL')">Copy URL</button>
+      <span class="muted" style="font-size:11px;">Server: <code>{mp_server}</code></span>
+    </div>
+    <div style="border-top:1px solid var(--border);padding-top:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+        <strong style="font-size:13px;color:var(--title);">⚡ Click Tool to Setup &amp; Copy Connection</strong>
+        <div class="row-flex" style="gap:6px;">
+          <button class="btn btn-sm tool-tab active" data-tool="4field" type="button" onclick="selectToolSetup('4field', true)">4-Field Apps</button>
+          <button class="btn btn-secondary btn-sm tool-tab" data-tool="playwright_ts" type="button" onclick="selectToolSetup('playwright_ts', true)">Playwright TS</button>
+          <button class="btn btn-secondary btn-sm tool-tab" data-tool="playwright_py" type="button" onclick="selectToolSetup('playwright_py', true)">Playwright Py</button>
+          <button class="btn btn-secondary btn-sm tool-tab" data-tool="puppeteer" type="button" onclick="selectToolSetup('puppeteer', true)">Puppeteer</button>
+          <button class="btn btn-secondary btn-sm tool-tab" data-tool="camoufox" type="button" onclick="selectToolSetup('camoufox', true)">Camoufox</button>
+          <button class="btn btn-secondary btn-sm tool-tab" data-tool="python_http" type="button" onclick="selectToolSetup('python_http', true)">requests / httpx</button>
+          <button class="btn btn-secondary btn-sm tool-tab" data-tool="curl" type="button" onclick="selectToolSetup('curl', true)">cURL &amp; Env</button>
+        </div>
+      </div>
+      <div class="row-flex" style="align-items:flex-start;">
+        <textarea id="mpToolSnippet" readonly style="flex:1;min-height:84px;margin-bottom:0;font-size:12px;"></textarea>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <button class="btn btn-sm" type="button" onclick="copyField('mpToolSnippet', 'Tool Setup')">📋 Copy Setup</button>
+          <button class="btn btn-secondary btn-sm" type="button" onclick="copyModuleProxyJson()">Copy JSON</button>
+        </div>
+      </div>
+    </div>
+  </section>"##
+    )
+}

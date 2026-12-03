@@ -14,9 +14,10 @@ pub fn handle_config_route(req: &Value, method: &str, service: &ProxyGuardServic
     match method {
         "GET" => {
             if wants_html(req) {
-                let html = crate::ui::render_dashboard_html_with_host(
+                let html = crate::ui::render_dashboard_html_with_context(
                     service,
                     crate::handlers::extract_request_host_header(req),
+                    crate::handlers::is_behind_cloudflare(req),
                 );
                 make_text_resp(200, "text/html; charset=utf-8", &html)
             } else {

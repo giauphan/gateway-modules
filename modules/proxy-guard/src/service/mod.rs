@@ -584,4 +584,12 @@ impl ProxyPoolManagementPort for ProxyGuardService {
     fn set_runtime_proxy_listener_port(&self, port: u16) {
         self.proxy_pool.set_runtime_proxy_listener_port(port);
     }
+
+    fn get_detected_public_ip(&self) -> Option<String> {
+        self.proxy_pool.get_detected_public_ip()
+    }
+
+    fn set_detected_public_ip(&self, ip: String) {
+        self.proxy_pool.set_detected_public_ip(ip);
+    }
 }

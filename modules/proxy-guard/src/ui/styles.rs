@@ -188,7 +188,7 @@ th { background: var(--surface-2); color: var(--muted); font-weight: 600; }
 
 /* Forms & Buttons */
 .form-box { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 18px; margin-bottom: 22px; }
-textarea, select, input[type=text] {
+textarea, select, input[type=text], input[type=number], input[type=password] {
   width: 100%;
   background: var(--bg);
   border: 1px solid var(--border);
@@ -197,6 +197,11 @@ textarea, select, input[type=text] {
   border-radius: 6px;
   font-family: monospace;
   font-size: 13px;
+}
+.tool-tab.active, .host-mode-btn.active {
+  background: var(--accent);
+  color: #0d1117;
+  border-color: var(--accent);
 }
 textarea { min-height: 92px; resize: vertical; margin-bottom: 12px; }
 .row-flex { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
