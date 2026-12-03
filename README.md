@@ -56,10 +56,10 @@ gateway-modules/
 
 ### Module Highlights: `proxy-guard`
 - **Native Rust Proxy Bandwidth Saver**: Cuts paid proxy traffic by 70%–95% per flow by intercepting heavy media, tracking beacons, ads, and telemetry at the early `HTTP CONNECT` stage (zero MITM, preserving client TLS JA3/JA4 fingerprints).
+- **Local HTTP/CONNECT Gateway Proxy (`:3128`) & Public Auth**: Exposes an HTTP/HTTPS proxy listener with optional `HTTP 407` public password protection (`proxy_password` / `PROXY_GUARD_PROXY_PASSWORD`), dynamic pool/country/session routing (`auto`, bare 2-letter `US`/`JP`/`VN`, `<pool>~<CC>~<session>`, or `id-<proxy_id>`), and Cloudflare-aware origin/SSH-tunnel guidance.
 - **Domain Split Routing & Sticky Sessions**: Routes traffic cleanly across `Reject`, `Direct` (0 GB paid proxy), and named upstream proxy pools (`residential`, `static_isp_us`, etc.) with TTL sticky sessions and HTTP 407 quarantine caching.
-- **Interactive Dashboard UI (`/custom/proxy-guard/ui`)**: Self-contained zero-CDN web dashboard featuring a sticky `⚡ Actions ▾` menu (strategy/default-route switchers, auto-refresh, metrics export/reset), 4 inline SVG charts (request disposition, bandwidth saved vs. upstream TX/RX, per-pool traffic, 407 health), one-click proxy quarantine restore, and live split-routing rule controls.
-- **Non-Crashing Synthetic Mocks**: Injects harmless stub JavaScript for Google Analytics, GTM, Meta Pixel, and TikTok so client automation scripts never crash.
-- **Dual Mode Operation & Script Generators**: Functions as both an in-process MCP module for AI agents and a standalone multithreaded HTTP/CONNECT intercepting proxy listener, with persistent-context Playwright, Puppeteer, and mitmproxy script generators.
+- **Interactive Dashboard UI (`/custom/proxy-guard/ui`)**: Self-contained zero-CDN web dashboard featuring a `🔌 Module Proxy Connection & Tool Setup` panel (4-field copy, 1-click setup tabs for 4-Field Apps / Playwright / Puppeteer / Camoufox / Python / cURL, `🧪 Test Module Proxy`, `🔒 Set Password`, and per-row `Use Module` binding), sticky `⚡ Actions ▾` menu, 4 inline SVG charts, one-click proxy quarantine restore, 4-field Quick Add form, and live split-routing rule controls.
+- **Non-Crashing Synthetic Mocks & Script Generators**: Injects harmless stub JavaScript for Google Analytics, GTM, Meta Pixel, and TikTok so client automation scripts never crash, and generates persistent-context Playwright, Puppeteer, and mitmproxy interceptors.
 
 
 ### Module Highlights: `facebook-suite`

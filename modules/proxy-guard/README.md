@@ -64,14 +64,15 @@ modules/proxy-guard/
 │   ├── storage/        # Gateway SQLite (`gateway.db` `mod_proxy_guard__*` tables) + File fallback & legacy `.state` migration
 │   ├── ui/             # Embedded interactive dashboard (0 external CDN bytes)
 │   │   ├── mod.rs      # Sticky top action bar, KPI cards, proxy pool, split-routing & logs UI
+│   │   ├── module_proxy.rs # Module proxy 4-field card, password controls & 1-click tool setup tabs
 │   │   ├── charts.rs   # Inline SVG charts (disposition donut, bandwidth bars, per-pool & 407 health)
-│   │   ├── tables.rs   # Dashboard table renderers (proxies, rules, logs, pools)
+│   │   ├── tables.rs   # Dashboard table renderers (proxies + Use Module pin, rules, logs, pools)
 │   │   ├── styles.rs   # Embedded dark-theme CSS
-│   │   └── scripts.rs  # Client-side action menu, rule editor, auto-refresh & toast notifications
+│   │   └── scripts.rs  # Client-side action menu, tool-tab copy, rule editor, auto-refresh & toasts
 │   ├── handlers/       # Interface adapters (HTTP routes, MCP schema generation & dispatcher)
 │   ├── rpc.rs          # stdio-stream framing helpers
 │   └── mcp/            # Model Context Protocol tools adapter
-└── tests/              # Automated integration & unit test suite (129 tests)
+└── tests/              # Automated integration & unit test suite (143 tests)
 ```
 
 > [!NOTE]
@@ -88,14 +89,18 @@ Inside Toolcase Gateway, the local intercepting proxy listener auto-starts on po
 ./proxy-guard --proxy-port 3128 --upstream "http://user:pass@pr.oxylabs.io:7777"
 ```
 
-Configure HTTP or HTTPS tools (`curl`, `httpx`, `requests`, Playwright, Puppeteer, Camoufox) to route via `http://127.0.0.1:3128` — avoiding client tool errors against `https://` or authenticated upstream proxies:
+Configure HTTP or HTTPS tools (`curl`, `httpx`, `requests`, Playwright, Puppeteer, Camoufox, or 4-field `Server address` / `Port` / `Account` / `Password` apps) to route via `http://127.0.0.1:3128` (or a direct DNS-only hostname / origin IP with TCP `3128` open, since Cloudflare-proxied hostnames drop non-HTTP raw proxy ports):
 ```bash
-# Unauthenticated (auto-rotates pool)
-curl -x http://127.0.0.1:3128 https://example.com
+# Unauthenticated (when public proxy password is not set; auto-rotates pool)
+curl -x http://auto:x@127.0.0.1:3128 https://example.com
+
+# Bare 2-letter ISO country routing (selects US / JP / VN proxies; password required if configured)
+curl -x "http://us:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
 
 # Pool / country / sticky session routing via Proxy-Authorization (<pool>~<CC>~<session> or id-<proxy_id>)
-curl -x "http://surfshark~US~worker1:x@127.0.0.1:3128" https://api.ipify.org
+curl -x "http://surfshark~US~worker1:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
 ```
+Set a public proxy password via Dashboard (`🔒 Set Password`), `POST /config` (`{"proxy_password": "..."}`), or `PROXY_GUARD_PROXY_PASSWORD` so unauthenticated/wrong-password requests fail closed with `407 Proxy Authentication Required`. Pass `country`, `pool`, `session_id`, or `preferred_id` to `GET /module-proxy` for ready-to-use 4-field JSON (`server_address`, `port`, `account`, `password`) plus `local_url` and `ssh_tunnel`.
 
 ### Mode B: Upstream Multi-Proxy Pool with Dynamic Rotation
 Proxy Guard manages a pool of paid upstream proxies with automatic rotation:
@@ -137,6 +142,8 @@ Integrated out of the box with Toolcase Gateway via `stdio-stream`:
 
 ### Interactive Dashboard UI (`/custom/proxy-guard/ui`)
 `proxy-guard` serves a self-contained, zero-CDN HTML dashboard at `/custom/proxy-guard` and `/custom/proxy-guard/ui` (and `/ui` or `/`):
+- **`🔌 Module Proxy Connection & Tool Setup` Card**: Copyable 4-field credentials (`Server address`, `Port`, `Account`, `Password`), public password controls (`🔒 Set Password` / `Clear`, displaying `<PROXY_PASSWORD>` without leaking secrets), Target switcher (`🎯 Direct Origin`, `🏠 127.0.0.1`, `🔐 Copy SSH Tunnel`, with Cloudflare CDN warning when proxied), `🧪 Test Module Proxy` HTTP/HTTPS live probe, and 1-click setup tabs (`4-Field Apps`, `Playwright TS`, `Playwright Py`, `Puppeteer`, `Camoufox`, `requests / httpx`, `cURL & Env`).
+- **4-Field Upstream Registration & Per-Row `Use Module`**: Quick-Add accepts full proxy URLs or separate `Server address`, `Port`, `Account`, and `Password` fields; every registered upstream row includes a 1-click **Use Module** button to pin `#module-proxy` to `id-<proxy_id>`.
 - **Sticky Navigation & `⚡ Actions ▾` Menu**: Switch rotation strategy (`round_robin`, `lowest_failures`, `sticky_session`, `random`), switch default split route (`forward_upstream` / `direct`), toggle 10s auto-refresh, export `/metrics` JSON, reset cumulative metrics, or clear request logs.
 - **4 Inline SVG Charts**: Request Disposition Donut (Blocked / Direct / Upstream / Cached), Bandwidth Saved vs. Upstream TX/RX, Per-Pool Traffic Breakdown, and Proxy Pool Health & HTTP 407 Quarantine summary.
 - **407 Quarantine Controls, Client IP Audit & Split-Routing Panel**: Shows remaining quarantine TTL per proxy with one-click **Restore** (`POST /proxies/report`), live **Client IP** tracking per request in the Live Intercepted Request Logs table (searchable by host, IP, or action), live category toggles, and quick domain rule creation (`Route to Pool`, `Direct Bypass`, `Block`, `Whitelist`).
@@ -156,4 +163,4 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
 ```
 
-All 129 automated tests pass with zero warnings, zero `unsafe`, and zero host dependencies.
+All 143 automated tests pass with zero warnings, zero `unsafe`, and zero host dependencies.
