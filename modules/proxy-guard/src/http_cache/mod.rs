@@ -380,7 +380,11 @@ mod tests {
         let body = b"HTTP/1.1 200 OK\r\nCache-Control: public, max-age=60\r\nETag: \"v1\"\r\nContent-Length: 2\r\n\r\nok";
 
         for i in 0..4 {
-            assert!(cache.store(&format!("GET:https://example.com/{i}"), "https://example.com/", body));
+            assert!(cache.store(
+                &format!("GET:https://example.com/{i}"),
+                "https://example.com/",
+                body
+            ));
         }
         assert_eq!(cache.len(), 4);
 
@@ -396,6 +400,9 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(cache.len(), 2);
-        assert!(matches!(cache.lookup("GET:https://example.com/0"), CacheLookup::Hit(_)));
+        assert!(matches!(
+            cache.lookup("GET:https://example.com/0"),
+            CacheLookup::Hit(_)
+        ));
     }
 }

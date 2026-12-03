@@ -4,8 +4,7 @@
 //! Provides endpoints to register, list, query, and balance multiple upstream proxies.
 
 use crate::domain::{
-    ProxyReportMetrics, ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry,
-    StickySessionConfig, UpstreamProxy,
+    ProxyReportMetrics, ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, UpstreamProxy,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::rpc::{make_error_resp, make_json_resp};
@@ -33,7 +32,8 @@ pub fn handle_list_proxies(service: &ProxyGuardService) -> Value {
 }
 
 /// POST /proxies/add
-/// Supports adding a single proxy or a batch of multiple proxies at once.
+/// Supports adding a single proxy or a batch of multiple proxies at once
+/// (via `url` string or separate `server_address`/`host`, `port`, `account`/`username`, `password`).
 pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
     // Check if batch array provided: { "proxies": [ "...", { "url": "..." } ] }
     if let Some(arr) = body.get("proxies").and_then(|v| v.as_array()) {
@@ -41,38 +41,7 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         let mut errors = Vec::new();
 
         for (idx, item) in arr.iter().enumerate() {
-            let proxy_res = match item {
-                Value::String(s) => UpstreamProxy::parse(s, None, None, None),
-                Value::Object(obj) => {
-                    let url = obj.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                    let name = obj.get("name").and_then(|v| v.as_str());
-                    let country = obj.get("country").and_then(|v| v.as_str());
-                    let tags = obj.get("tags").and_then(|v| v.as_array()).map(|t| {
-                        t.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                            .collect()
-                    });
-                    let pool_name = obj
-                        .get("pool_name")
-                        .or_else(|| obj.get("pool"))
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-                    let explicit_auth = UpstreamProxy::extract_auth_from_json(item);
-                    match StickySessionConfig::parse_optional_from_json(item) {
-                        Ok(sticky) => UpstreamProxy::parse(url, name, country, tags).map(|p| {
-                            p.with_auth(explicit_auth)
-                                .with_pool_and_sticky(pool_name, sticky)
-                        }),
-                        Err(e) => Err(e),
-                    }
-                }
-                _ => Err(format!("Item at index {idx} has invalid format")),
-            };
-
-            match proxy_res.and_then(|p| {
-                p.validate_for_persistence()?;
-                Ok(p)
-            }) {
+            match UpstreamProxy::parse_from_json(item) {
                 Ok(proxy) => parsed_proxies.push((idx, proxy)),
                 Err(e) => errors.push(format!("Index {idx}: {e}")),
             }
@@ -101,38 +70,8 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         );
     }
 
-    // Single proxy addition
-    let url = match body.get("url").and_then(|v| v.as_str()) {
-        Some(u) => u,
-        None => return make_error_resp(400, "Missing required 'url' field"),
-    };
-    let name = body.get("name").and_then(|v| v.as_str());
-    let country = body.get("country").and_then(|v| v.as_str());
-    let tags = body.get("tags").and_then(|v| v.as_array()).map(|t| {
-        t.iter()
-            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-            .collect()
-    });
-    let pool_name = body
-        .get("pool_name")
-        .or_else(|| body.get("pool"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let sticky = match StickySessionConfig::parse_optional_from_json(body) {
-        Ok(cfg) => cfg,
-        Err(e) => return make_error_resp(400, &e),
-    };
-
-    let explicit_auth = UpstreamProxy::extract_auth_from_json(body);
-    match UpstreamProxy::parse(url, name, country, tags)
-        .map(|p| {
-            p.with_auth(explicit_auth)
-                .with_pool_and_sticky(pool_name, sticky)
-        })
-        .and_then(|p| {
-            p.validate_for_persistence()?;
-            Ok(p)
-        }) {
+    // Single proxy addition (`url` or `server_address` + `port` + `account` + `password`)
+    match UpstreamProxy::parse_from_json(body) {
         Ok(proxy) => match service.add_proxy(proxy) {
             Ok(id) => make_json_resp(
                 200,
@@ -220,9 +159,14 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             let applied_strategy = strategy_override
                 .unwrap_or_else(|| service.get_strategy())
                 .as_str();
+            let listener_port = service.get_proxy_listener_port();
+            let interceptor_server = resolve_interceptor_server(query_val, listener_port);
+            let (module_username, module_password) = build_module_proxy_credentials(&proxy, &query);
 
             if use_interceptor {
-                playwright_cfg.server = "http://132.226.92.23:3128".to_string();
+                playwright_cfg.server.clone_from(&interceptor_server);
+                playwright_cfg.username = Some(module_username.clone());
+                playwright_cfg.password = Some(module_password.to_string());
             }
 
             let pool_label = proxy
@@ -272,7 +216,13 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                     "strategy_applied": applied_strategy,
                     "proxy": proxy,
                     "playwright_config": playwright_cfg,
-                    "interceptor_server": "http://132.226.92.23:3128",
+                    "interceptor_server": interceptor_server,
+                    "module_proxy": build_module_proxy_json(
+                        &interceptor_server,
+                        listener_port,
+                        &module_username,
+                        module_password,
+                    ),
                     "recommended_launch_args": [
                         "--disable-background-networking",
                         "--disable-component-update",
@@ -510,4 +460,202 @@ fn parse_exclude_ids(val: &Value) -> Vec<String> {
             .collect();
     }
     Vec::new()
+}
+
+pub(crate) fn extract_hostname(raw_host: &str) -> Option<&str> {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let host = if trimmed.starts_with('[') {
+        let end = trimmed.find(']')?;
+        &trimmed[..=end]
+    } else {
+        trimmed.split_once(':').map(|(h, _)| h).unwrap_or(trimmed)
+    };
+    if host.is_empty() || host.contains(['/', ' ', '\t', '@']) {
+        return None;
+    }
+    Some(host)
+}
+
+pub(crate) fn resolve_module_proxy_endpoint(
+    request_host: Option<&str>,
+    listener_port: u16,
+) -> (String, u16, String) {
+    let fallback_port = if listener_port > 0 {
+        listener_port
+    } else {
+        3128
+    };
+    if let Ok(explicit_url) = std::env::var("PROXY_GUARD_INTERCEPTOR_URL") {
+        let trimmed = explicit_url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            let (h, p) = parse_server_host_port(trimmed, fallback_port);
+            return (h, p, trimmed.to_string());
+        }
+    }
+    let host = std::env::var("PROXY_GUARD_PUBLIC_HOST")
+        .ok()
+        .and_then(|s| extract_hostname(&s).map(str::to_string))
+        .or_else(|| request_host.and_then(extract_hostname).map(str::to_string))
+        .unwrap_or_else(|| "132.226.92.23".to_string());
+    let server = format!("http://{host}:{fallback_port}");
+    (host, fallback_port, server)
+}
+
+fn resolve_interceptor_server(query_val: &Value, listener_port: u16) -> String {
+    let req_host = query_val.get("request_host").and_then(|v| v.as_str());
+    resolve_module_proxy_endpoint(req_host, listener_port).2
+}
+
+fn parse_server_host_port(server: &str, fallback_port: u16) -> (String, u16) {
+    let rest = server
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(server)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(server);
+    let authority = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest);
+    if authority.starts_with('[') {
+        if let Some((h, after)) = authority.split_once(']') {
+            let port = after
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|&p| p > 0)
+                .unwrap_or(fallback_port);
+            return (format!("{h}]"), port);
+        }
+    }
+    if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if !h.contains(':') {
+            if let Ok(port) = p_str.parse::<u16>() {
+                if port > 0 {
+                    return (h.to_string(), port);
+                }
+            }
+        }
+    }
+    (authority.to_string(), fallback_port)
+}
+
+fn build_module_proxy_credentials(
+    proxy: &UpstreamProxy,
+    query: &ProxySelectionQuery,
+) -> (String, &'static str) {
+    if let Some(ref session) = query.session_id {
+        let pool_part = proxy
+            .pool_name
+            .as_deref()
+            .or(query.pool.as_deref())
+            .unwrap_or("");
+        let cc_part = proxy
+            .country
+            .as_deref()
+            .or(query.country.as_deref())
+            .unwrap_or("");
+        return (format!("{pool_part}~{cc_part}~{session}"), "x");
+    }
+    (format!("id-{}", proxy.id), "x")
+}
+
+fn build_authenticated_proxy_url(server: &str, username: &str, password: &str) -> String {
+    let encoded_user = username.replace(':', "%3A");
+    if let Some((scheme, rest)) = server.split_once("://") {
+        format!("{scheme}://{encoded_user}:{password}@{rest}")
+    } else {
+        format!("http://{encoded_user}:{password}@{server}")
+    }
+}
+
+pub fn build_module_proxy_json(
+    server: &str,
+    listener_port: u16,
+    account: &str,
+    password: &str,
+) -> Value {
+    let fallback_port = if listener_port > 0 {
+        listener_port
+    } else {
+        3128
+    };
+    let (host, port) = parse_server_host_port(server, fallback_port);
+    let authed_url = build_authenticated_proxy_url(server, account, password);
+    json!({
+        "enabled": listener_port > 0,
+        "protocol": "http",
+        "server_address": host,
+        "host": host,
+        "port": port,
+        "account": account,
+        "username": account,
+        "password": password,
+        "server": server,
+        "http_proxy": authed_url,
+        "https_proxy": authed_url,
+        "url": authed_url,
+        "playwright_config": {
+            "server": server,
+            "username": account,
+            "password": password
+        }
+    })
+}
+
+/// GET /module-proxy
+/// Returns 4-field connection details (`server_address`, `port`, `account`, `password`) plus URLs
+/// for configuring external HTTP/HTTPS tools & browsers against Proxy Guard's local listener.
+pub fn handle_get_module_proxy(query_val: &Value, service: &ProxyGuardService) -> Value {
+    service.reload_live_state();
+    let listener_port = service.get_proxy_listener_port();
+    let req_host = query_val.get("request_host").and_then(|v| v.as_str());
+    let (_host, _port, server) = resolve_module_proxy_endpoint(req_host, listener_port);
+
+    let pool = query_val
+        .get("pool")
+        .or_else(|| query_val.get("pool_name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let country = query_val
+        .get("country")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let session = query_val
+        .get("session_id")
+        .or_else(|| query_val.get("session"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let preferred_id = query_val
+        .get("preferred_id")
+        .or_else(|| query_val.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let account = if pool.is_some() || country.is_some() || session.is_some() {
+        format!(
+            "{}~{}~{}",
+            pool.unwrap_or(""),
+            country.as_deref().unwrap_or(""),
+            session.unwrap_or("")
+        )
+    } else if let Some(pid) = preferred_id {
+        format!("id-{pid}")
+    } else {
+        "auto".to_string()
+    };
+
+    make_json_resp(
+        200,
+        json!({
+            "status": "ok",
+            "interceptor_server": server,
+            "module_proxy": build_module_proxy_json(&server, listener_port, &account, "x")
+        }),
+    )
 }

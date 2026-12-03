@@ -103,12 +103,18 @@ pub fn extract_proxy_query_from_headers(header_str: &str) -> ProxySelectionQuery
             let val_trimmed = val.trim();
             match name_lower.as_str() {
                 "proxy-authorization" => {
-                    if let Some((pool_opt, sess_opt)) = parse_proxy_auth_session(val_trimmed) {
-                        if pool_opt.is_some() {
-                            auth_pool = pool_opt;
+                    if let Some(routing) = parse_proxy_auth_routing(val_trimmed) {
+                        if routing.pool.is_some() {
+                            auth_pool = routing.pool;
                         }
-                        if sess_opt.is_some() {
-                            auth_session = sess_opt;
+                        if routing.country.is_some() && query.country.is_none() {
+                            query.country = routing.country;
+                        }
+                        if routing.session_id.is_some() {
+                            auth_session = routing.session_id;
+                        }
+                        if routing.preferred_id.is_some() && query.preferred_id.is_none() {
+                            query.preferred_id = routing.preferred_id;
                         }
                     }
                 }
@@ -140,12 +146,24 @@ pub fn extract_proxy_query_from_headers(header_str: &str) -> ProxySelectionQuery
     query
 }
 
-/// Parses `Basic <base64>` from a client `Proxy-Authorization` header into `(pool, session_id)`.
+#[derive(Default)]
+struct ProxyAuthRouting {
+    pool: Option<String>,
+    country: Option<String>,
+    session_id: Option<String>,
+    preferred_id: Option<String>,
+}
+
+/// Parses `Basic <base64>` from a client `Proxy-Authorization` header into
+/// structured pool / country / session / preferred-id routing fields.
 /// Supported username conventions:
 /// - `<pool>:<session_id>` (e.g. `residential:sheerid-01`)
+/// - `<pool>~<COUNTRY>~<session_id>` (e.g. `surfshark~US~s1`, or `~US~` for country only)
+/// - `cc-<COUNTRY>` or `country-<COUNTRY>`
+/// - `id-<proxy_id>` (pins to exact registered proxy ID)
 /// - `session-<id>` (e.g. `session-abc123`)
-/// - `<session_id>` (any non-empty username)
-fn parse_proxy_auth_session(header_val: &str) -> Option<(Option<String>, Option<String>)> {
+/// - `<session_id>` (any non-empty username except `auto`/`default`)
+fn parse_proxy_auth_routing(header_val: &str) -> Option<ProxyAuthRouting> {
     let mut parts = header_val.split_whitespace();
     let scheme = parts.next()?;
     if !scheme.eq_ignore_ascii_case("basic") {
@@ -154,30 +172,95 @@ fn parse_proxy_auth_session(header_val: &str) -> Option<(Option<String>, Option<
     let encoded = parts.next()?;
     let decoded_bytes = base64_decode(encoded)?;
     let decoded = std::str::from_utf8(&decoded_bytes).ok()?;
-    let username = decoded.split(':').next().unwrap_or(decoded).trim();
+    let trimmed_decoded = decoded.trim();
+    if let Some(after_id) = trimmed_decoded.strip_prefix("id-") {
+        let raw_id = after_id
+            .rsplit_once(':')
+            .map(|(id_part, _pass)| id_part)
+            .unwrap_or(after_id)
+            .trim();
+        let unescaped = if raw_id.contains("%3A") || raw_id.contains("%3a") {
+            raw_id.replace("%3A", ":").replace("%3a", ":")
+        } else {
+            raw_id.to_string()
+        };
+        if !unescaped.is_empty() {
+            return Some(ProxyAuthRouting {
+                preferred_id: Some(unescaped),
+                ..Default::default()
+            });
+        }
+    }
+
+    let username = trimmed_decoded
+        .split(':')
+        .next()
+        .unwrap_or(trimmed_decoded)
+        .trim();
     if username.is_empty() {
         return None;
     }
 
-    // Check `<pool>~<session>` or `<pool>/<session>` or `pool-<name>-session-<id>` or `<pool>.<session>`
-    // Also handle when client passes `Basic base64("residential:sheerid-01:password")` -> splitn
-    if let Some((first, rest)) = decoded.split_once(':') {
+    // Check `<pool>:<session_id>:<password>` first for backward compatibility
+    if let Some((first, rest)) = trimmed_decoded.split_once(':') {
         if let Some((second, _third)) = rest.split_once(':') {
             let p = first.trim();
             let s = second.trim();
             if !p.is_empty() && !s.is_empty() {
-                return Some((Some(p.to_string()), Some(s.to_string())));
+                return Some(ProxyAuthRouting {
+                    pool: Some(p.to_string()),
+                    session_id: Some(s.to_string()),
+                    ..Default::default()
+                });
             }
+        }
+    }
+
+    // Check `<pool>~<COUNTRY>~<session_id>` (any segment may be empty, e.g. `surfshark~US~` or `~US~s1`)
+    if username.contains('~') {
+        let mut segs = username.splitn(3, '~');
+        let p = segs.next().unwrap_or("").trim();
+        let cc = segs.next().unwrap_or("").trim();
+        let s = segs.next().unwrap_or("").trim();
+        return Some(ProxyAuthRouting {
+            pool: (!p.is_empty()).then(|| p.to_string()),
+            country: (cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()))
+                .then(|| cc.to_ascii_uppercase()),
+            session_id: (!s.is_empty()).then(|| s.to_string()),
+            preferred_id: None,
+        });
+    }
+
+    if let Some(cc) = username
+        .strip_prefix("cc-")
+        .or_else(|| username.strip_prefix("country-"))
+    {
+        let cc_trimmed = cc.trim();
+        if cc_trimmed.len() == 2 && cc_trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Some(ProxyAuthRouting {
+                country: Some(cc_trimmed.to_ascii_uppercase()),
+                ..Default::default()
+            });
         }
     }
 
     if let Some(rest) = username.strip_prefix("session-") {
         if !rest.trim().is_empty() {
-            return Some((None, Some(rest.trim().to_string())));
+            return Some(ProxyAuthRouting {
+                session_id: Some(rest.trim().to_string()),
+                ..Default::default()
+            });
         }
     }
 
-    Some((None, Some(username.to_string())))
+    if username.eq_ignore_ascii_case("auto") || username.eq_ignore_ascii_case("default") {
+        return None;
+    }
+
+    Some(ProxyAuthRouting {
+        session_id: Some(username.to_string()),
+        ..Default::default()
+    })
 }
 
 pub fn extract_host_port(url_or_addr: &str, default_port: u16) -> String {

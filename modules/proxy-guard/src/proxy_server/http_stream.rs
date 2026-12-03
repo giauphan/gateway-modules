@@ -132,7 +132,7 @@ pub(super) fn forward_request_body<W: Write>(
     }
 }
 
-fn is_http_407_prefix(chunk: &[u8]) -> bool {
+pub(super) fn is_http_407_prefix(chunk: &[u8]) -> bool {
     let head_len = chunk.len().min(64);
     if let Ok(s) = std::str::from_utf8(&chunk[..head_len]) {
         if let Some(first_line) = s.lines().next() {
@@ -142,7 +142,8 @@ fn is_http_407_prefix(chunk: &[u8]) -> bool {
     false
 }
 
-pub(super) fn pipe_response<R: Read>(
+pub(super) fn pipe_response_with_prefix<R: Read>(
+    initial_chunk: &[u8],
     upstream: &mut R,
     client: &mut TcpStream,
     max_capture_bytes: usize,
@@ -155,6 +156,24 @@ pub(super) fn pipe_response<R: Read>(
     } else {
         None
     };
+
+    if !initial_chunk.is_empty() {
+        if is_http_407_prefix(initial_chunk) {
+            saw_407 = true;
+        }
+        total_rx = initial_chunk.len() as u64;
+        if let Some(ref mut buf) = captured {
+            if initial_chunk.len() <= max_capture_bytes {
+                buf.extend_from_slice(initial_chunk);
+            } else {
+                captured = None;
+            }
+        }
+        if client.write_all(initial_chunk).is_err() {
+            let _ = client.flush();
+            return (total_rx, captured, saw_407);
+        }
+    }
 
     loop {
         match upstream.read(&mut resp_buf) {
@@ -182,7 +201,10 @@ pub(super) fn pipe_response<R: Read>(
     (total_rx, captured, saw_407)
 }
 
-pub(super) fn read_bounded_response<R: Read>(upstream: &mut R, max_bytes: usize) -> Option<Vec<u8>> {
+pub(super) fn read_bounded_response<R: Read>(
+    upstream: &mut R,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; HTTP_STREAM_BUF_SIZE];
     loop {

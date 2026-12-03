@@ -572,4 +572,16 @@ impl ProxyPoolManagementPort for ProxyGuardService {
     fn reload_from_storage(&self) {
         self.proxy_pool.reload_from_storage();
     }
+
+    fn get_proxy_listener_port(&self) -> u16 {
+        self.proxy_pool.get_proxy_listener_port()
+    }
+
+    fn set_proxy_listener_port(&self, port: u16) -> Result<(), String> {
+        self.proxy_pool.set_proxy_listener_port(port)
+    }
+
+    fn set_runtime_proxy_listener_port(&self, port: u16) {
+        self.proxy_pool.set_runtime_proxy_listener_port(port);
+    }
 }

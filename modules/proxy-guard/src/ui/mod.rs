@@ -47,6 +47,13 @@ fn default_route_label(route: &DefaultRoute) -> String {
 }
 
 pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
+    render_dashboard_html_with_host(service, None)
+}
+
+pub fn render_dashboard_html_with_host(
+    service: &ProxyGuardService,
+    request_host: Option<&str>,
+) -> String {
     service.reload_live_state();
     let now_secs = current_epoch_secs();
     let metrics = service.get_metrics();
@@ -54,6 +61,16 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
     let strategy = service.get_strategy();
     let default_route = service.get_default_route();
     let rules = service.get_rules();
+    let listener_port = service.get_proxy_listener_port();
+    let (mp_host_raw, mp_port, mp_server_raw) =
+        crate::handlers::resolve_module_proxy_endpoint(request_host, listener_port);
+    let mp_host = html_escape(&mp_host_raw);
+    let mp_server = html_escape(&mp_server_raw);
+    let mp_status_badge = if listener_port > 0 {
+        "<span class='badge ok'>Active</span>"
+    } else {
+        "<span class='badge warn'>Disabled (Port 0)</span>"
+    };
 
     let strat_str = match strategy {
         ProxyRotationStrategy::RoundRobin => "Round-Robin",
@@ -143,6 +160,7 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
     </div>
     <nav class="nav-links" aria-label="Dashboard sections">
       <a class="nav-link" href="#overview">Overview</a>
+      <a class="nav-link" href="#module-proxy">Module Proxy</a>
       <a class="nav-link" href="#charts">Charts</a>
       <a class="nav-link" href="#proxies">Proxy Pool</a>
       <a class="nav-link" href="#routing">Split Routing</a>
@@ -219,6 +237,56 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
       <div class="bar-seg" style="width:{data_opt_pct:.1}%;background:linear-gradient(90deg,#238636,#3fb950);"></div>
     </div>
   </div>
+
+  <section id="module-proxy" class="form-box">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:10px;">
+      <div>
+        <h3 style="margin:0;">🔌 Module Proxy Connection (HTTP &amp; HTTPS Clients)</h3>
+        <div class="muted" style="font-size:12px;">Use <code>http://</code> in external browsers, scrapers, or 4-field proxy apps to avoid tool bugs with <code>https://</code> upstream proxies.</div>
+      </div>
+      {mp_status_badge}
+    </div>
+    <div class="row-flex" style="margin-bottom:10px;align-items:flex-end;">
+      <div style="flex:2;min-width:190px;">
+        <label class="muted" style="font-size:12px;display:block;margin-bottom:4px;">Server address</label>
+        <div class="row-flex" style="gap:6px;">
+          <input type="text" id="mpServerHost" value="{mp_host}" readonly style="font-family:monospace;">
+          <button class="btn btn-secondary btn-sm" type="button" onclick="copyField('mpServerHost', 'Server address')">Copy</button>
+        </div>
+      </div>
+      <div style="flex:1;min-width:150px;">
+        <label class="muted" style="font-size:12px;display:block;margin-bottom:4px;">Port (0 disables)</label>
+        <div class="row-flex" style="gap:6px;">
+          <input type="number" id="mpPort" value="{listener_port}" min="0" max="65535" oninput="updateModuleProxyPreview()" style="font-family:monospace;">
+          <button class="btn btn-sm" type="button" onclick="saveModuleProxyPort()">Save</button>
+        </div>
+      </div>
+      <div style="flex:2;min-width:200px;">
+        <label class="muted" style="font-size:12px;display:block;margin-bottom:4px;">Account</label>
+        <div class="row-flex" style="gap:6px;">
+          <input type="text" id="mpAccount" value="auto" readonly style="font-family:monospace;">
+          <button class="btn btn-secondary btn-sm" type="button" onclick="copyField('mpAccount', 'Account')">Copy</button>
+        </div>
+      </div>
+      <div style="flex:1;min-width:130px;">
+        <label class="muted" style="font-size:12px;display:block;margin-bottom:4px;">Password</label>
+        <div class="row-flex" style="gap:6px;">
+          <input type="text" id="mpPassword" value="x" readonly style="font-family:monospace;">
+          <button class="btn btn-secondary btn-sm" type="button" onclick="copyField('mpPassword', 'Password')">Copy</button>
+        </div>
+      </div>
+    </div>
+    <div class="row-flex" style="align-items:center;margin-bottom:10px;">
+      <input type="text" id="mpFilterPool" placeholder="Optional pool (e.g. surfshark)" oninput="updateModuleProxyPreview()" style="flex:1;min-width:150px;">
+      <input type="text" id="mpFilterCountry" placeholder="Country (e.g. US)" oninput="updateModuleProxyPreview()" style="max-width:130px;">
+      <input type="text" id="mpFilterSession" placeholder="Session ID (e.g. worker1)" oninput="updateModuleProxyPreview()" style="flex:1;min-width:160px;">
+    </div>
+    <div class="row-flex" style="align-items:center;">
+      <input type="text" id="mpFullUrl" value="http://auto:x@{mp_host}:{mp_port}" readonly style="flex:1;min-width:260px;font-family:monospace;font-size:12px;">
+      <button class="btn btn-secondary btn-sm" type="button" onclick="copyField('mpFullUrl', 'Module Proxy URL')">Copy URL</button>
+      <span class="muted" style="font-size:11px;">Server: <code>{mp_server}</code></span>
+    </div>
+  </section>
 
   {charts_html}
 
@@ -312,7 +380,22 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
 
   <section id="add-proxies" class="form-box">
     <h3>➕ Add Multiple Upstream Proxies</h3>
-    <p class="muted" style="font-size:13px;margin-top:0;">Enter one or more proxies (even a single IP works with Round-Robin) using <code>1.2.3.4</code>, <code>host:port</code>, <code>http://user:pass@host:port</code>, <code>https://user:pass@host:443</code>, or <code>socks5://user:pass@host:port</code> (also accepts pasted <code>curl -x ...</code>).</p>
+    <div style="border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:14px;background:var(--surface-2);">
+      <div style="font-size:13px;font-weight:600;color:var(--title);margin-bottom:8px;">Quick Add Single Proxy (Server address / Port / Account / Password)</div>
+      <div class="row-flex" style="margin-bottom:8px;">
+        <select id="singleProtocol" aria-label="Proxy protocol" style="max-width:110px;">
+          <option value="http">http</option>
+          <option value="https">https</option>
+          <option value="socks5">socks5</option>
+        </select>
+        <input type="text" id="singleServer" placeholder="Server address (e.g. us-nyc.prod.surfshark.com)" style="flex:2;min-width:200px;">
+        <input type="number" id="singlePort" min="1" max="65535" placeholder="Port (e.g. 443)" style="max-width:140px;">
+        <input type="text" id="singleAccount" placeholder="Account (username)" style="flex:1;min-width:150px;">
+        <input type="password" id="singlePassword" placeholder="Password" style="flex:1;min-width:150px;">
+        <button class="btn btn-sm" type="button" onclick="submitStructuredProxy()">Add Proxy</button>
+      </div>
+    </div>
+    <p class="muted" style="font-size:13px;margin-top:0;">Or bulk import multiple proxies (1 per line): <code>1.2.3.4</code>, <code>host:port</code>, <code>http://user:pass@host:port</code>, <code>https://user:pass@host:443</code>, or <code>socks5://user:pass@host:port</code> (also accepts pasted <code>curl -x ...</code>).</p>
     <textarea id="proxyLines" placeholder="1.2.3.4 (defaults to port 8080)&#10;https://user:pass@host:443&#10;http://username:password@host:port&#10;socks5://username:password@host:port"></textarea>
     <div class="row-flex" style="margin-bottom:12px;">
       <input type="text" id="countryCode" value="" placeholder="Country (optional, e.g. US, VN)" style="max-width:210px;">
@@ -322,7 +405,7 @@ pub fn render_dashboard_html(service: &ProxyGuardService) -> String {
         <input type="checkbox" id="appendCc" style="width:auto;margin:0;"> Append <code>-cc-&lt;country&gt;</code>
       </label>
     </div>
-    <button class="btn" onclick="submitMultiProxy()">Add to Proxy Pool</button>
+    <button class="btn" onclick="submitMultiProxy()">Add Bulk Proxies to Pool</button>
   </section>
 </div>
 

@@ -142,6 +142,10 @@ impl FileStorageAdapter {
         self.base_dir.join(".state").join("rotation_strategy.txt")
     }
 
+    fn proxy_listener_port_file(&self) -> PathBuf {
+        self.base_dir.join(".state").join("proxy_listener_port.txt")
+    }
+
     pub fn config_file(&self) -> PathBuf {
         config_sync::resolve_config_file(&self.base_dir)
     }
@@ -438,6 +442,16 @@ impl ProxyPoolStoragePort for FileStorageAdapter {
 
     fn save_strategy(&self, strategy: ProxyRotationStrategy) -> Result<(), String> {
         atomic_write_file_opts(&self.strategy_file(), strategy.as_str(), true)
+    }
+
+    fn load_proxy_listener_port(&self) -> Option<u16> {
+        fs::read_to_string(self.proxy_listener_port_file())
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+    }
+
+    fn save_proxy_listener_port(&self, port: u16) -> Result<(), String> {
+        atomic_write_file_opts(&self.proxy_listener_port_file(), &port.to_string(), true)
     }
 }
 

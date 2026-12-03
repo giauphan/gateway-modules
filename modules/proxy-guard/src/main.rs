@@ -148,7 +148,7 @@ fn init_proxies(
                         if let Some(port_num) =
                             val.get("proxy_listener_port").and_then(|v| v.as_u64())
                         {
-                            if port_num > 0 && port_num <= 65535 {
+                            if port_num <= 65535 {
                                 effective_port = Some(port_num as u16);
                             }
                         }
@@ -312,6 +312,17 @@ fn init_proxies(
                 }
             }
         }
+    }
+
+    if effective_port.is_none() && resolve_gateway_db_path(base_dir).is_some() {
+        let persisted_port = service.get_proxy_listener_port();
+        if persisted_port > 0 {
+            effective_port = Some(persisted_port);
+        }
+    }
+
+    if let Some(port) = effective_port {
+        service.set_runtime_proxy_listener_port(port);
     }
 
     effective_port

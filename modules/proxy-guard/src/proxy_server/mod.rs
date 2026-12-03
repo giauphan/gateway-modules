@@ -196,9 +196,14 @@ fn handle_client_connection(
     };
 
     if method.eq_ignore_ascii_case("CONNECT") {
+        let connect_target = if target.contains(':') {
+            target
+        } else {
+            format!("{target}:443")
+        };
         handle_https_connect(
             &mut client,
-            &target,
+            &connect_target,
             body_prefix,
             &service,
             &proxy_query,

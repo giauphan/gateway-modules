@@ -36,35 +36,36 @@ pub fn handle_https_connect(
         return;
     }
 
-    let (mut upstream, leftover, pool_label): (UpstreamStream, Vec<u8>, String) =
-        match &decision.action {
-            RuleAction::BypassDirect => match try_connect_target_socket(host_port) {
-                Some(s) => (UpstreamStream::Plain(s), Vec::new(), "direct".to_string()),
+    let (mut upstream, leftover, pool_label): (UpstreamStream, Vec<u8>, String) = match &decision
+        .action
+    {
+        RuleAction::BypassDirect => match try_connect_target_socket(host_port) {
+            Some(s) => (UpstreamStream::Plain(s), Vec::new(), "direct".to_string()),
+            None => {
+                service.log_request(RequestLogEntry {
+                    id: format!("err_connect_{host_port}"),
+                    timestamp: current_utc_time_str(),
+                    method: "CONNECT".to_string(),
+                    url: fake_url,
+                    host: host_port.to_string(),
+                    action: "Upstream Failed (502)".to_string(),
+                    category: "ProxyError".to_string(),
+                    reason: format!("Direct CONNECT failed to {host_port}"),
+                    bytes_saved: 0,
+                    client_ip,
+                    upstream_proxy: None,
+                });
+                let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                return;
+            }
+        },
+        RuleAction::RoutePool(pool_name) => {
+            let mut pool_query = query.clone();
+            pool_query.pool = Some(pool_name.clone());
+            match dial_named_pool_connect_tunnel(service, &pool_query, host_port) {
+                Some((s, l)) => (s, l, pool_name.clone()),
                 None => {
                     service.log_request(RequestLogEntry {
-                        id: format!("err_connect_{host_port}"),
-                        timestamp: current_utc_time_str(),
-                        method: "CONNECT".to_string(),
-                        url: fake_url,
-                        host: host_port.to_string(),
-                        action: "Upstream Failed (502)".to_string(),
-                        category: "ProxyError".to_string(),
-                        reason: format!("Direct CONNECT failed to {host_port}"),
-                        bytes_saved: 0,
-                        client_ip,
-                        upstream_proxy: None,
-                    });
-                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
-                    return;
-                }
-            },
-            RuleAction::RoutePool(pool_name) => {
-                let mut pool_query = query.clone();
-                pool_query.pool = Some(pool_name.clone());
-                match dial_named_pool_connect_tunnel(service, &pool_query, host_port) {
-                    Some((s, l)) => (s, l, pool_name.clone()),
-                    None => {
-                        service.log_request(RequestLogEntry {
                             id: format!("err_connect_{pool_name}"),
                             timestamp: current_utc_time_str(),
                             method: "CONNECT".to_string(),
@@ -79,37 +80,37 @@ pub fn handle_https_connect(
                             client_ip,
                             upstream_proxy: None,
                         });
-                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
-                        return;
-                    }
+                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                    return;
                 }
             }
-            _ => {
-                let label = query.pool.clone().unwrap_or_else(|| "default".to_string());
-                match dial_connect_tunnel(service, query, fallback_upstream.as_deref(), host_port) {
-                    Some((s, l)) => (s, l, label),
-                    None => {
-                        service.log_request(RequestLogEntry {
-                            id: format!("err_connect_{host_port}"),
-                            timestamp: current_utc_time_str(),
-                            method: "CONNECT".to_string(),
-                            url: fake_url,
-                            host: host_port.to_string(),
-                            action: "Upstream Failed (502)".to_string(),
-                            category: "ProxyError".to_string(),
-                            reason: format!(
-                                "Upstream CONNECT tunnel failed for {host_port} (pool={label})"
-                            ),
-                            bytes_saved: 0,
-                            client_ip,
-                            upstream_proxy: None,
-                        });
-                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
-                        return;
-                    }
+        }
+        _ => {
+            let label = query.pool.clone().unwrap_or_else(|| "default".to_string());
+            match dial_connect_tunnel(service, query, fallback_upstream.as_deref(), host_port) {
+                Some((s, l)) => (s, l, label),
+                None => {
+                    service.log_request(RequestLogEntry {
+                        id: format!("err_connect_{host_port}"),
+                        timestamp: current_utc_time_str(),
+                        method: "CONNECT".to_string(),
+                        url: fake_url,
+                        host: host_port.to_string(),
+                        action: "Upstream Failed (502)".to_string(),
+                        category: "ProxyError".to_string(),
+                        reason: format!(
+                            "Upstream CONNECT tunnel failed for {host_port} (pool={label})"
+                        ),
+                        bytes_saved: 0,
+                        client_ip,
+                        upstream_proxy: None,
+                    });
+                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                    return;
                 }
             }
-        };
+        }
+    };
 
     // Disable Nagle's algorithm to avoid 40ms delayed-ACK stalls during TLS handshakes
     let _ = client.set_nodelay(true);
@@ -246,9 +247,11 @@ fn try_dial_connect_proxy(
                 .map_err(ConnectError::TlsFailed)?;
             perform_connect_handshake(tls_stream, host_port, proxy.auth.as_ref())
         }
-        ProxyProtocol::Http => {
-            perform_connect_handshake(UpstreamStream::Plain(stream), host_port, proxy.auth.as_ref())
-        }
+        ProxyProtocol::Http => perform_connect_handshake(
+            UpstreamStream::Plain(stream),
+            host_port,
+            proxy.auth.as_ref(),
+        ),
     }
 }
 
