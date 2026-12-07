@@ -102,11 +102,23 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let provider = body
+        .get("provider")
+        .or_else(|| body.get("service"))
+        .or_else(|| body.get("target_provider"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
     let failure_reason = explicit_error.clone().or_else(|| {
         if is_auth_error {
             Some("HTTP 407 Proxy Authentication Required".to_string())
         } else if let Some(code) = status_code {
             Some(format!("Client reported failure (HTTP {code})"))
+        } else if let (Some(ref ip), Some(ref prov)) = (&client_ip, &provider) {
+            Some(format!(
+                "Client {ip} ({prov}) reported failure (no error detail provided)"
+            ))
         } else if let Some(ref ip) = client_ip {
             Some(format!(
                 "Client {ip} reported failure (no error detail provided)"
@@ -129,13 +141,18 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         service.record_proxy_rate_limit_cooldown(id, cooldown_code, failure_reason.as_deref());
     } else if is_client_scoped_failure {
         if let Some(ref cip) = client_ip {
-            service.record_proxy_client_failure(id, cip, failure_reason.as_deref());
+            service.record_proxy_client_failure(
+                id,
+                cip,
+                provider.as_deref(),
+                failure_reason.as_deref(),
+            );
         }
     } else if !success {
         service.record_proxy_failure_with_reason(id, failure_reason.as_deref());
     } else {
         if let Some(ref cip) = client_ip {
-            service.clear_proxy_client_failure(id, cip);
+            service.clear_proxy_client_failure(id, cip, provider.as_deref());
         }
         service.record_proxy_result(id, true);
     }
@@ -146,7 +163,11 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
     } else if is_rate_limited {
         format!("Cooldown ({cooldown_code})")
     } else if let Some(cip) = client_ip.as_deref().filter(|_| is_client_scoped_failure) {
-        format!("Client Blocked ({cip})")
+        if let Some(ref prov) = provider {
+            format!("Client Blocked ({cip} · {prov})")
+        } else {
+            format!("Client Blocked ({cip})")
+        }
     } else {
         "Report Fail".to_string()
     };
@@ -223,6 +244,7 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             "quarantined": !success && is_auth_error,
             "cooldown": !success && !is_auth_error && is_rate_limited,
             "client_scoped": is_client_scoped_failure,
+            "provider": provider,
             "metrics_recorded": true,
             "message": "Proxy health result recorded"
         }),

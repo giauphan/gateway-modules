@@ -180,6 +180,14 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        provider: arguments
+            .get("provider")
+            .or_else(|| arguments.get("service"))
+            .or_else(|| arguments.get("target_provider"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase),
         exclude_ids,
     };
 

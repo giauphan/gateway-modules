@@ -3014,7 +3014,10 @@ fn test_client_ip_scoped_failure_isolates_only_reporting_client_ip() {
         "Different client IP 203.0.113.99 must still be able to use p1"
     );
 
-    // 5. When 132.226.92.23 reports success=true on p1, its client block is cleared
+    // 5. Same client IP 132.226.92.23 reporting failure for provider "muse" blocks p1 ONLY for (132.226.92.23, "muse"):
+    //    - same client IP requesting provider "muse" -> skips p1 (gets p2)
+    //    - same client IP requesting a DIFFERENT provider "sheerid" -> CAN round-robin p1!
+    //    - different client IP requesting provider "muse" -> CAN use p1!
     let ok_resp = handle_request(
         json!({
             "method": "POST",
@@ -3025,7 +3028,93 @@ fn test_client_ip_scoped_failure_isolates_only_reporting_client_ip() {
         &service,
     );
     assert_eq!(ok_resp["status"], 200);
-    assert!(!service.is_proxy_blocked_for_client(&p1_id, "132.226.92.23"));
+    assert!(!service.is_proxy_blocked_for_client(&p1_id, "132.226.92.23", None));
+
+    let rep_muse = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/report",
+            "headers": { "X-Forwarded-For": "132.226.92.23", "X-Proxy-Provider": "muse" },
+            "body": { "id": p1_id, "success": false }
+        }),
+        &service,
+    );
+    assert_eq!(rep_muse["status"], 200);
+    let rep_muse_body: serde_json::Value =
+        serde_json::from_str(rep_muse["body"].as_str().expect("body")).expect("json");
+    assert_eq!(rep_muse_body["client_scoped"], true);
+    assert_eq!(rep_muse_body["provider"], "muse");
+
+    // 5a. Same client IP + same provider "muse" MUST skip p1
+    for _ in 0..3 {
+        let next_muse = handle_request(
+            json!({
+                "method": "POST",
+                "path": "/proxies/next",
+                "headers": { "X-Forwarded-For": "132.226.92.23", "X-Proxy-Provider": "muse" },
+                "body": { "country": "US" }
+            }),
+            &service,
+        );
+        let body_muse: serde_json::Value =
+            serde_json::from_str(next_muse["body"].as_str().expect("body")).expect("json");
+        assert_eq!(
+            body_muse["proxy"]["id"], p2_id,
+            "Same (client_ip, provider='muse') must skip failed p1"
+        );
+    }
+
+    // 5b. Same client IP + DIFFERENT provider "sheerid" MUST be able to round-robin p1!
+    let mut sheerid_picks = Vec::new();
+    for _ in 0..4 {
+        let next_sheerid = handle_request(
+            json!({
+                "method": "POST",
+                "path": "/proxies/next",
+                "headers": { "X-Forwarded-For": "132.226.92.23", "X-Proxy-Provider": "sheerid" },
+                "body": { "country": "US" }
+            }),
+            &service,
+        );
+        let body_sheerid: serde_json::Value =
+            serde_json::from_str(next_sheerid["body"].as_str().expect("body")).expect("json");
+        sheerid_picks.push(
+            body_sheerid["proxy"]["id"]
+                .as_str()
+                .expect("id")
+                .to_string(),
+        );
+    }
+    assert!(
+        sheerid_picks.contains(&p1_id) && sheerid_picks.contains(&p2_id),
+        "Same client IP 132.226.92.23 with different provider 'sheerid' must round-robin both p1 and p2, got: {sheerid_picks:?}"
+    );
+
+    // 5c. Different client IP + same provider "muse" MUST still be able to use p1
+    let mut other_muse_picks = Vec::new();
+    for _ in 0..4 {
+        let next_other_muse = handle_request(
+            json!({
+                "method": "POST",
+                "path": "/proxies/next",
+                "headers": { "X-Forwarded-For": "203.0.113.77" },
+                "body": { "country": "US", "provider": "muse" }
+            }),
+            &service,
+        );
+        let body_other_muse: serde_json::Value =
+            serde_json::from_str(next_other_muse["body"].as_str().expect("body")).expect("json");
+        other_muse_picks.push(
+            body_other_muse["proxy"]["id"]
+                .as_str()
+                .expect("id")
+                .to_string(),
+        );
+    }
+    assert!(
+        other_muse_picks.contains(&p1_id),
+        "Different client IP requesting provider 'muse' must still be able to use p1"
+    );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

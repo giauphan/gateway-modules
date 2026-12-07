@@ -1,6 +1,6 @@
 # Proxy Guard & Multi-Proxy API Payload Reference
 
-> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.42.0).**  
+> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.43.0).**  
 > Covers REST endpoints, query parameters, JSON payloads, Toolcase Gateway `gateway.db` persistence (`mod_proxy_guard__*` tables), auto-detection rules, dashboard UI, and MCP tool arguments.
 
 ---
@@ -500,15 +500,17 @@ Updates the global rotation strategy for the pool.
 
 ### 4.4 `POST /proxies/report`
 Reports proxy health feedback (`success: true | false`) from clients so routing avoids blocked, rate-limited, or failing proxies, and records run/traffic telemetry into `mod_proxy_guard__metrics`:
-- `success: true`: Increments `success_count`, resets `failure_count`, and clears any 407 quarantine or 429/403 cooldown.
+- `success: true`: Increments `success_count`, resets `failure_count`, clears any 407 quarantine or 429/403 cooldown, and clears the caller's `(client_ip, provider)` block.
 - `success: false` with `status_code: 407` or `auth_error: true`: Places proxy in **300s 407 quarantine** (`quarantined: true`).
 - `success: false` with `status_code: 429 | 403` or `rate_limited: true`: Places proxy in **60s rate-limit/anti-bot cooldown** (`cooldown: true`) so `proxy-guard` automatically routes traffic to healthy proxies until recovery.
+- `success: false` from a `client_ip` (without 407/429/403 or `"global": true`): Isolates the block to **`(client_ip, provider)`** for 300s (`"client_scoped": true`, `"provider": "..."`) without poisoning global health (`Recovering` / `Failing`). Other client IPs—and even the same client IP requesting for a different `provider`—continue round-robining that proxy normally. (Optional `provider` may be passed via `"provider"`, `"service"`, `"target_provider"`, or `X-Proxy-Provider` header.)
 
 #### Request Payload:
 ```json
 {
   "id": "pr.oxylabs.io:7777:customer-resi_f4012494",
   "success": true,
+  "provider": "muse",
   "status_code": 200,
   "blocked_requests": 24,
   "forwarded_requests": 8,
@@ -528,6 +530,8 @@ Reports proxy health feedback (`success: true | false`) from clients so routing 
   "success": true,
   "quarantined": false,
   "cooldown": false,
+  "client_scoped": false,
+  "provider": "muse",
   "metrics_recorded": true,
   "message": "Proxy health result recorded"
 }
@@ -551,7 +555,7 @@ Port `:3128` auto-detects both **HTTP/HTTPS CONNECT** and **inbound SOCKS5 (RFC 
 | `id-<proxy_id>` | `http://id-proxy.example.com:8080:<pw>@host:3128` | Pins traffic directly to the specific upstream proxy ID (available in 1 click via **Use Module** in the dashboard). |
 | `<session_id>` (length != 2) | `http://worker1:<pw>@host:3128` | Treats custom token as sticky `session_id`. |
 
-*(For HTTP/HTTPS requests, you can also pass `X-Proxy-Dynamic-Clean: true` or `X-Proxy-Strategy: dynamic_clean` headers.)*
+*(For HTTP/HTTPS requests, you can also pass `X-Proxy-Dynamic-Clean: true`, `X-Proxy-Strategy: dynamic_clean`, and `X-Proxy-Provider: <name>` headers.)*
 
 ### 4.6 `GET` / `POST /config`
 

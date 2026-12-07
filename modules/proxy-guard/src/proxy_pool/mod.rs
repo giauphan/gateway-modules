@@ -450,7 +450,7 @@ impl ProxyPoolManagementPort for ProxyPool {
         );
         let blocked_for_client = self
             .client_ip_blocks
-            .blocked_ids_for_client(query.client_ip.as_deref());
+            .blocked_ids_for_client(query.client_ip.as_deref(), query.provider.as_deref());
 
         let selected = if let Some(ref pref_id) = query.preferred_id {
             if let Some(found) = guard.iter().find(|p| {
@@ -534,7 +534,7 @@ impl ProxyPoolManagementPort for ProxyPool {
         );
         let blocked_for_client = self
             .client_ip_blocks
-            .blocked_ids_for_client(query.client_ip.as_deref());
+            .blocked_ids_for_client(query.client_ip.as_deref(), query.provider.as_deref());
         let fallback_ctx = FallbackContext {
             active_slots: &slots,
             max_concurrent,
@@ -624,16 +624,27 @@ impl ProxyPoolManagementPort for ProxyPool {
         );
     }
 
-    fn record_proxy_client_failure(&self, id: &str, client_ip: &str, _reason: Option<&str>) {
-        self.client_ip_blocks.record_block(client_ip, id);
+    fn record_proxy_client_failure(
+        &self,
+        id: &str,
+        client_ip: &str,
+        provider: Option<&str>,
+        _reason: Option<&str>,
+    ) {
+        self.client_ip_blocks.record_block(client_ip, provider, id);
     }
 
-    fn clear_proxy_client_failure(&self, id: &str, client_ip: &str) {
-        self.client_ip_blocks.clear_block(client_ip, id);
+    fn clear_proxy_client_failure(&self, id: &str, client_ip: &str, provider: Option<&str>) {
+        self.client_ip_blocks.clear_block(client_ip, provider, id);
     }
 
-    fn is_proxy_blocked_for_client(&self, id: &str, client_ip: &str) -> bool {
-        self.client_ip_blocks.is_blocked(client_ip, id)
+    fn is_proxy_blocked_for_client(
+        &self,
+        id: &str,
+        client_ip: &str,
+        provider: Option<&str>,
+    ) -> bool {
+        self.client_ip_blocks.is_blocked(client_ip, provider, id)
     }
 
     fn get_client_ip_allowlist(&self) -> Vec<String> {

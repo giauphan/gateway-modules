@@ -1,20 +1,31 @@
-//! Per-Client-IP Failure Isolation Store.
+//! Per-`(client_ip, provider)` Failure Isolation Store.
 //!
 //! Clean Architecture: Application Layer Submodule (`proxy_pool`).
-//! Isolates client-reported failures to the reporting `client_ip` so other client IPs
-//! can continue using the proxy without triggering global `Recovering` / `Failing` status.
+//! Isolates client-reported failures to the reporting `(client_ip, provider)` pair so:
+//! - Other client IPs can continue using the proxy normally;
+//! - The same client IP requesting for a DIFFERENT provider can still round-robin the proxy;
+//! - The proxy does not enter a global `Recovering` / `Failing` state.
 
 use super::identity::{now_epoch_secs, same_proxy_identity};
 use crate::domain::UpstreamProxy;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-/// Default TTL (5 minutes) for per-client-IP proxy failure isolation.
+/// Default TTL (5 minutes) for per-`(client_ip, provider)` proxy failure isolation.
 pub(super) const CLIENT_IP_FAILURE_TTL_SECS: u64 = 300;
 const MAX_CLIENT_BLOCK_ENTRIES: usize = 4096;
 
+fn normalize_provider(provider: Option<&str>) -> String {
+    provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default()
+}
+
 pub(super) struct ClientIpBlockStore {
-    entries: RwLock<HashMap<(String, String), u64>>,
+    /// Key: `(client_ip, normalized_provider, proxy_id)` -> `expires_at_epoch_secs`.
+    entries: RwLock<HashMap<(String, String, String), u64>>,
 }
 
 impl ClientIpBlockStore {
@@ -24,12 +35,13 @@ impl ClientIpBlockStore {
         }
     }
 
-    pub(super) fn record_block(&self, client_ip: &str, proxy_id: &str) {
+    pub(super) fn record_block(&self, client_ip: &str, provider: Option<&str>, proxy_id: &str) {
         let cip = client_ip.trim();
         let pid = proxy_id.trim();
         if cip.is_empty() || pid.is_empty() {
             return;
         }
+        let prov = normalize_provider(provider);
         let now = now_epoch_secs();
         let expires = now.saturating_add(CLIENT_IP_FAILURE_TTL_SECS);
         if let Ok(mut map) = self.entries.write() {
@@ -39,18 +51,19 @@ impl ClientIpBlockStore {
                     map.clear();
                 }
             }
-            map.insert((cip.to_string(), pid.to_string()), expires);
+            map.insert((cip.to_string(), prov, pid.to_string()), expires);
         }
     }
 
-    pub(super) fn clear_block(&self, client_ip: &str, proxy_id: &str) {
+    pub(super) fn clear_block(&self, client_ip: &str, provider: Option<&str>, proxy_id: &str) {
         let cip = client_ip.trim();
         let pid = proxy_id.trim();
         if cip.is_empty() || pid.is_empty() {
             return;
         }
+        let prov = normalize_provider(provider);
         if let Ok(mut map) = self.entries.write() {
-            map.remove(&(cip.to_string(), pid.to_string()));
+            map.remove(&(cip.to_string(), prov, pid.to_string()));
         }
     }
 
@@ -60,31 +73,42 @@ impl ClientIpBlockStore {
         }
     }
 
-    pub(super) fn blocked_ids_for_client(&self, client_ip: Option<&str>) -> Vec<String> {
+    pub(super) fn blocked_ids_for_client(
+        &self,
+        client_ip: Option<&str>,
+        provider: Option<&str>,
+    ) -> Vec<String> {
         let Some(cip) = client_ip.map(str::trim).filter(|s| !s.is_empty()) else {
             return Vec::new();
         };
+        let prov = normalize_provider(provider);
         let now = now_epoch_secs();
         let Ok(map) = self.entries.read() else {
             return Vec::new();
         };
         map.iter()
-            .filter(|((ip, _), exp)| ip == cip && **exp > now)
-            .map(|((_, pid), _)| pid.clone())
+            .filter(|((ip, p, _), exp)| ip == cip && *p == prov && **exp > now)
+            .map(|((_, _, pid), _)| pid.clone())
             .collect()
     }
 
-    pub(super) fn is_blocked(&self, client_ip: &str, proxy_id: &str) -> bool {
+    pub(super) fn is_blocked(
+        &self,
+        client_ip: &str,
+        provider: Option<&str>,
+        proxy_id: &str,
+    ) -> bool {
         let cip = client_ip.trim();
         let pid = proxy_id.trim();
         if cip.is_empty() || pid.is_empty() {
             return false;
         }
+        let prov = normalize_provider(provider);
         let now = now_epoch_secs();
         self.entries
             .read()
             .ok()
-            .and_then(|map| map.get(&(cip.to_string(), pid.to_string())).copied())
+            .and_then(|map| map.get(&(cip.to_string(), prov, pid.to_string())).copied())
             .is_some_and(|exp| exp > now)
     }
 }

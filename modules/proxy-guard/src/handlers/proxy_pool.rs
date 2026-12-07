@@ -207,6 +207,14 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        provider: query_val
+            .get("provider")
+            .or_else(|| query_val.get("service"))
+            .or_else(|| query_val.get("target_provider"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase),
         exclude_ids,
     };
 
