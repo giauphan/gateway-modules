@@ -4,11 +4,12 @@
 //! Provides endpoints to register, list, and select upstream proxies.
 
 use super::proxy_lease::{
-    build_module_proxy_credentials, build_module_proxy_json, resolve_interceptor_server,
+    build_module_proxy_credentials, build_module_proxy_json, force_http_bridge_scheme,
+    resolve_interceptor_server,
 };
 use crate::domain::{
-    parse_proxy_input_with_mode, prefers_group_proxy, ProxyRotationStrategy, ProxySelectionQuery,
-    RequestLogEntry,
+    parse_proxy_input_with_mode, prefers_group_proxy, ProxyProtocol, ProxyRotationStrategy,
+    ProxySelectionQuery, RequestLogEntry,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::rpc::{make_error_resp, make_json_resp};
@@ -235,17 +236,30 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             let interceptor_server =
                 resolve_interceptor_server(query_val, listener_port, detected_ip.as_deref());
             let (module_username, _) = build_module_proxy_credentials(&proxy, &query);
-            let password_required = service.get_proxy_auth_password().is_some();
+            let auth_password = service.get_proxy_auth_password();
+            let password_required = auth_password.is_some();
             let module_password = if password_required {
                 "<PROXY_PASSWORD>"
             } else {
                 "x"
             };
 
+            // Playwright / Camoufox / Firefox / Chromium do not support authenticated `socks5://` proxies.
+            // Automatically bridge `playwright_config` through Proxy Guard's local HTTP→SOCKS5 interceptor
+            // when the selected upstream proxy is authenticated SOCKS5 and the local listener is enabled.
+            let auto_socks5_http_bridge = !use_interceptor
+                && proxy.protocol == ProxyProtocol::Socks5
+                && proxy.auth.is_some()
+                && listener_port > 0;
+
             if use_interceptor {
                 playwright_cfg.server.clone_from(&interceptor_server);
                 playwright_cfg.username = Some(module_username.clone());
                 playwright_cfg.password = Some(module_password.to_string());
+            } else if auto_socks5_http_bridge {
+                playwright_cfg.server = force_http_bridge_scheme(&interceptor_server);
+                playwright_cfg.username = Some(module_username.clone());
+                playwright_cfg.password = Some(auth_password.unwrap_or_else(|| "x".to_string()));
             }
 
             let pool_label = proxy
@@ -260,6 +274,8 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 .unwrap_or("-");
             let mode_label = if use_interceptor {
                 "intercept"
+            } else if auto_socks5_http_bridge {
+                "socks5-http-bridge"
             } else {
                 "direct-proxy"
             };
@@ -293,6 +309,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 json!({
                     "status": "ok",
                     "strategy_applied": applied_strategy,
+                    "playwright_socks5_bridged": auto_socks5_http_bridge,
                     "proxy": proxy,
                     "playwright_config": playwright_cfg,
                     "interceptor_server": interceptor_server,

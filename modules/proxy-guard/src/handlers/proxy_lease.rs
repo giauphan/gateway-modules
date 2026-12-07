@@ -354,7 +354,17 @@ fn normalize_interceptor_url(trimmed: &str, fallback_port: u16) -> (String, u16,
     (h, p, normalized)
 }
 
-pub(super) fn build_module_proxy_credentials(
+/// Forces `http://` scheme on an interceptor URL for Playwright / Camoufox HTTP→SOCKS5 bridging
+/// (Playwright & Firefox/Camoufox reject authenticated `socks5://` proxy URLs).
+pub(crate) fn force_http_bridge_scheme(server: &str) -> String {
+    if let Some((_, rest)) = server.split_once("://") {
+        format!("http://{rest}")
+    } else {
+        format!("http://{server}")
+    }
+}
+
+pub(crate) fn build_module_proxy_credentials(
     proxy: &UpstreamProxy,
     query: &ProxySelectionQuery,
 ) -> (String, &'static str) {

@@ -2829,3 +2829,204 @@ fn test_auto_cooldown_on_429_failover_report_and_ui() {
     let _ = rl_thread.join();
     let _ = ok_thread.join();
 }
+
+#[test]
+fn test_authenticated_socks5_auto_bridges_playwright_config_over_http() {
+    use proxy_guard::proxy_server::utils::base64_encode;
+
+    // 1. Start a mock authenticated SOCKS5 upstream server (RFC 1928 + RFC 1929)
+    let socks_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock socks5");
+    let socks_port = socks_listener.local_addr().expect("socks addr").port();
+    let observed_auth = Arc::new(std::sync::Mutex::new(None::<(String, String)>));
+    let observed_auth_clone = Arc::clone(&observed_auth);
+
+    let socks_thread = thread::spawn(move || {
+        if let Ok((mut s, _)) = socks_listener.accept() {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            // Greeting: VER=5, NMETHODS, METHODS...
+            let mut hdr = [0u8; 2];
+            if s.read_exact(&mut hdr).is_err() || hdr[0] != 0x05 {
+                return;
+            }
+            let mut methods = vec![0u8; usize::from(hdr[1])];
+            if s.read_exact(&mut methods).is_err() {
+                return;
+            }
+            // Require RFC 1929 username/password auth (0x02)
+            let _ = s.write_all(&[0x05, 0x02]);
+            let mut auth_hdr = [0u8; 2];
+            if s.read_exact(&mut auth_hdr).is_err() || auth_hdr[0] != 0x01 {
+                return;
+            }
+            let mut user_buf = vec![0u8; usize::from(auth_hdr[1])];
+            if s.read_exact(&mut user_buf).is_err() {
+                return;
+            }
+            let mut plen = [0u8; 1];
+            if s.read_exact(&mut plen).is_err() {
+                return;
+            }
+            let mut pass_buf = vec![0u8; usize::from(plen[0])];
+            if s.read_exact(&mut pass_buf).is_err() {
+                return;
+            }
+            let user = String::from_utf8_lossy(&user_buf).to_string();
+            let pass = String::from_utf8_lossy(&pass_buf).to_string();
+            if let Ok(mut g) = observed_auth_clone.lock() {
+                *g = Some((user, pass));
+            }
+            let _ = s.write_all(&[0x01, 0x00]); // Auth OK
+
+            // CONNECT request: VER, CMD, RSV, ATYP, ...
+            let mut req_hdr = [0u8; 4];
+            if s.read_exact(&mut req_hdr).is_err() {
+                return;
+            }
+            match req_hdr[3] {
+                0x01 => {
+                    let mut b = [0u8; 6];
+                    let _ = s.read_exact(&mut b);
+                }
+                0x03 => {
+                    let mut dlen = [0u8; 1];
+                    if s.read_exact(&mut dlen).is_ok() {
+                        let mut b = vec![0u8; usize::from(dlen[0]) + 2];
+                        let _ = s.read_exact(&mut b);
+                    }
+                }
+                0x04 => {
+                    let mut b = [0u8; 18];
+                    let _ = s.read_exact(&mut b);
+                }
+                _ => return,
+            }
+            // Reply success
+            let _ = s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]);
+            // Echo a single tunneled payload from the browser client
+            let mut payload = [0u8; 64];
+            if let Ok(n) = s.read(&mut payload) {
+                if n > 0 {
+                    let _ = s.write_all(b"SOCKS5_BRIDGE_OK:");
+                    let _ = s.write_all(&payload[..n]);
+                    let _ = s.flush();
+                }
+            }
+        }
+    });
+
+    // 2. Start Proxy Guard local HTTP→SOCKS5 bridge on ephemeral port
+    let workspace = TestWorkspace::new("socks5_playwright_bridge");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+    let socks_url = format!(
+        "socks5://resi_user-country-us-session-111-ttl-300:secret_pw@127.0.0.1:{socks_port}"
+    );
+    let mut proxy = UpstreamProxy::parse(&socks_url, Some("Bifrost Test"), Some("US"), None)
+        .expect("parse socks5 proxy");
+    proxy.pool_name = Some("residential".to_string());
+    service.add_proxy(proxy).expect("add socks5 proxy");
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (_handle, bridge_port) = server.start_background().expect("start bridge");
+    service.set_runtime_proxy_listener_port(bridge_port);
+    thread::sleep(Duration::from_millis(40));
+
+    // 3. POST /proxies/next (default mode, NO mode=intercept) auto-bridges playwright_config to http://
+    let next_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/next",
+            "body": { "country": "US", "session_id": "camoufox1" }
+        }),
+        &service,
+    );
+    assert_eq!(next_resp["status"], 200);
+    let next_json: serde_json::Value =
+        serde_json::from_str(next_resp["body"].as_str().unwrap_or("{}")).expect("json");
+    assert_eq!(next_json["playwright_socks5_bridged"], true);
+    assert_eq!(
+        next_json["playwright_config"]["server"].as_str(),
+        Some(format!("http://127.0.0.1:{bridge_port}").as_str()),
+        "playwright_config.server must be http:// bridge (Playwright rejects authenticated socks5://)"
+    );
+    let pw_user = next_json["playwright_config"]["username"]
+        .as_str()
+        .expect("pw username");
+    let pw_pass = next_json["playwright_config"]["password"]
+        .as_str()
+        .expect("pw password");
+    assert!(
+        next_json["proxy"]["url"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("socks5://"),
+        "raw proxy.url should remain socks5:// for CLI/httpx clients"
+    );
+
+    // 4. MCP get_next_proxy also auto-bridges playwright_config to http://
+    let mcp_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/tools/call",
+            "body": { "name": "get_next_proxy", "arguments": { "country": "US" } }
+        }),
+        &service,
+    );
+    assert_eq!(mcp_resp["status"], 200);
+    let mcp_outer: serde_json::Value =
+        serde_json::from_str(mcp_resp["body"].as_str().unwrap_or("{}")).expect("mcp json");
+    let mcp_inner: serde_json::Value =
+        serde_json::from_str(mcp_outer["content"][0]["text"].as_str().unwrap_or("{}"))
+            .expect("mcp inner");
+    assert_eq!(mcp_inner["playwright_socks5_bridged"], true);
+    assert_eq!(
+        mcp_inner["playwright_config"]["server"].as_str(),
+        Some(format!("http://127.0.0.1:{bridge_port}").as_str())
+    );
+
+    // 5. Simulate Camoufox/Playwright HTTP CONNECT using playwright_config through the HTTP→SOCKS5 bridge
+    let mut client =
+        TcpStream::connect(format!("127.0.0.1:{bridge_port}")).expect("connect bridge");
+    let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+    let auth_b64 = base64_encode(format!("{pw_user}:{pw_pass}").as_bytes());
+    let connect_req = format!(
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic {auth_b64}\r\n\r\n"
+    );
+    client
+        .write_all(connect_req.as_bytes())
+        .expect("write connect");
+    let mut resp_buf = [0u8; 256];
+    let n = client.read(&mut resp_buf).expect("read connect resp");
+    let resp_str = String::from_utf8_lossy(&resp_buf[..n]);
+    assert!(
+        resp_str.contains("200 Connection Established"),
+        "expected 200 Connection Established from HTTP→SOCKS5 bridge, got: {resp_str}"
+    );
+
+    client.write_all(b"HELLO_CAMOUFOX").expect("write tunneled");
+    let mut echo_buf = [0u8; 128];
+    let en = client.read(&mut echo_buf).expect("read echoed");
+    let echo_str = String::from_utf8_lossy(&echo_buf[..en]);
+    assert_eq!(echo_str, "SOCKS5_BRIDGE_OK:HELLO_CAMOUFOX");
+
+    let auth_seen = observed_auth.lock().expect("lock").clone();
+    let (seen_user, seen_pass) = auth_seen.expect("mock socks5 must receive RFC 1929 auth");
+    assert!(
+        seen_user.starts_with("resi_user-country-us-session-") && seen_user.ends_with("-ttl-300"),
+        "unexpected upstream socks5 username: {seen_user}"
+    );
+    assert_eq!(seen_pass, "secret_pw");
+
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = socks_thread.join();
+}
