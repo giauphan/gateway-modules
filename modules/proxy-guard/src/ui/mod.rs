@@ -326,7 +326,7 @@ pub fn render_dashboard_html_with_context(
       <input type="text" id="proxySearch" oninput="filterProxies()" placeholder="Filter name, host, country, tag..." style="flex:2;min-width:190px;padding:4px 8px;font-size:12px;">
       <select id="proxyPoolFilter" aria-label="Filter by pool" onchange="filterProxies()" style="width:auto;min-width:130px;padding:4px 8px;font-size:12px;">{pool_options}</select>
       <select id="proxyCountryFilter" aria-label="Filter by country" onchange="filterProxies()" style="width:auto;min-width:125px;padding:4px 8px;font-size:12px;">{country_options}</select>
-      <button type="button" id="groupByCountryBtn" class="btn btn-secondary btn-sm filter-chip" onclick="toggleGroupByCountry(this)" title="Group proxy rows by country">🌍 Group by Country</button>
+      <button type="button" id="groupByCountryBtn" class="btn btn-secondary btn-sm filter-chip active" onclick="toggleGroupByCountry(this)" title="Group proxy rows by country">🌍 Group by Country</button>
       <button type="button" class="btn btn-secondary btn-sm filter-chip proxy-status-chip active" onclick="setProxyStatusFilter('all', this)">All</button>
       <button type="button" class="btn btn-secondary btn-sm filter-chip proxy-status-chip" onclick="setProxyStatusFilter('healthy', this)">Healthy</button>
       <button type="button" class="btn btn-secondary btn-sm filter-chip proxy-status-chip" onclick="setProxyStatusFilter('issues', this)">Issues / 407</button>
