@@ -2688,3 +2688,218 @@ fn test_ui_group_proxies_by_country_and_load_balancer_controls() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_dynamic_clean_prioritizes_static_ip_then_round_robins_residential() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_dynamic_clean_tiered_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    // Tier 1: 2 Static IP proxies (Surfshark + static_ip)
+    let mut static1 = UpstreamProxy::parse(
+        "https://u1:p1@us-nyc.prod.surfshark.com:443",
+        Some("Surfshark US 1"),
+        Some("US"),
+        Some(vec!["static_ip".to_string()]),
+    )
+    .expect("parse static1");
+    static1.pool_name = Some("static_ip".to_string());
+    let static1_id = service.add_proxy(static1).expect("add static1");
+
+    let mut static2 = UpstreamProxy::parse(
+        "http://u2:p2@198.51.100.20:8080",
+        Some("Static ISP US 2"),
+        Some("US"),
+        Some(vec!["static_isp".to_string()]),
+    )
+    .expect("parse static2");
+    static2.pool_name = Some("static_ip".to_string());
+    let static2_id = service.add_proxy(static2).expect("add static2");
+
+    // Tier 2: 2 Residential proxies
+    let mut resi1 = UpstreamProxy::parse(
+        "socks5://resi.eco_aaa-country-us-session-111-ttl-300:pass@gw-us.bifrostnetwork.cc:9521",
+        Some("Bifrost Resi 1"),
+        Some("US"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse resi1");
+    resi1.pool_name = Some("residential".to_string());
+    let resi1_id = service.add_proxy(resi1).expect("add resi1");
+
+    let mut resi2 = UpstreamProxy::parse(
+        "http://customer-resi_bbb-cc-us:pass@pr.oxylabs.io:7777",
+        Some("Oxylabs Resi 2"),
+        Some("US"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse resi2");
+    resi2.pool_name = Some("residential".to_string());
+    let resi2_id = service.add_proxy(resi2).expect("add resi2");
+
+    // 1. With dynamic_clean = true, Tier 1 (static_ip) is always preferred and balanced across both static IPs.
+    let q_clean = ProxySelectionQuery {
+        country: Some("US".to_string()),
+        dynamic_clean: true,
+        client_ip: Some("203.0.113.5".to_string()),
+        ..Default::default()
+    };
+    let s1 = service.select_proxy(&q_clean).expect("select static 1");
+    let s2 = service.select_proxy(&q_clean).expect("select static 2");
+    assert!(
+        (s1.id == static1_id && s2.id == static2_id)
+            || (s1.id == static2_id && s2.id == static1_id),
+        "Expected dynamic_clean to balance across static_ip tier first, got {} and {}",
+        s1.id,
+        s2.id
+    );
+
+    // 2. When max_concurrent_per_proxy = 1 and both static proxies are saturated,
+    //    dynamic_clean overflows to Tier 2 Residential and strictly round-robins across Resi1 <-> Resi2.
+    service
+        .set_max_concurrent_per_proxy(1)
+        .expect("set max concurrent");
+    assert!(service.try_acquire_proxy_slot(&static1_id));
+    assert!(service.try_acquire_proxy_slot(&static2_id));
+
+    let r1 = service.select_proxy(&q_clean).expect("overflow resi 1");
+    let r2 = service.select_proxy(&q_clean).expect("overflow resi 2");
+    let r3 = service.select_proxy(&q_clean).expect("overflow resi 3");
+    assert!(
+        r1.id == resi1_id || r1.id == resi2_id,
+        "Expected residential overflow, got {}",
+        r1.id
+    );
+    assert_ne!(
+        r1.id, r2.id,
+        "Residential overflow must round-robin across Resi proxies to avoid hammering one IP"
+    );
+    assert_eq!(r1.id, r3.id, "Residential round-robin should cycle cleanly");
+
+    // 3. Releasing one static slot immediately returns traffic to clean static_ip tier.
+    service.release_proxy_slot(&static1_id);
+    let back_to_static = service
+        .select_proxy(&q_clean)
+        .expect("return to clean static");
+    assert_eq!(back_to_static.id, static1_id);
+    service.release_proxy_slot(&static2_id);
+
+    // 3b. High success-rate prioritization within Static IP tier & Residential overflow band:
+    // Record 5 successes on static2 (100% = 10_000 bps) vs 1 failure on static1 (0% = 0 bps).
+    for _ in 0..5 {
+        service.record_proxy_result(&static2_id, true);
+    }
+    service.record_proxy_result(&static1_id, false);
+    for _ in 0..3 {
+        let high_sr = service
+            .select_proxy(&q_clean)
+            .expect("prefer high success rate static");
+        assert_eq!(
+            high_sr.id, static2_id,
+            "dynamic_clean must prioritize static proxy with higher success rate"
+        );
+    }
+
+    // Add a degraded residential proxy (1 ok / 2 fails = 33%) and verify overflow round-robins
+    // strictly across the high-success-rate residential proxies (resi1 & resi2), skipping resi3.
+    let mut resi3 = UpstreamProxy::parse(
+        "http://customer-resi_ccc-cc-us:pass@pr.oxylabs.io:7778",
+        Some("Degraded Resi 3"),
+        Some("US"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse resi3");
+    resi3.pool_name = Some("residential".to_string());
+    let resi3_id = service.add_proxy(resi3).expect("add resi3");
+    service.record_proxy_result(&resi1_id, true);
+    service.record_proxy_result(&resi2_id, true);
+    service.record_proxy_result(&resi3_id, true);
+    service.record_proxy_result(&resi3_id, false);
+    service.record_proxy_result(&resi3_id, false);
+
+    assert!(service.try_acquire_proxy_slot(&static1_id));
+    assert!(service.try_acquire_proxy_slot(&static2_id));
+    let mut overflow_picks = Vec::new();
+    for _ in 0..4 {
+        let pick = service
+            .select_proxy(&q_clean)
+            .expect("high-success-rate resi overflow");
+        assert_ne!(
+            pick.id, resi3_id,
+            "Degraded residential proxy (33% success rate) must be deprioritized"
+        );
+        overflow_picks.push(pick.id);
+    }
+    assert!(overflow_picks.contains(&resi1_id));
+    assert!(overflow_picks.contains(&resi2_id));
+    service.release_proxy_slot(&static1_id);
+    service.release_proxy_slot(&static2_id);
+
+    // 4. REST API POST /proxies/next with dynamic_clean: true & GET /module-proxy?dynamic_clean=true
+    let next_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/next",
+            "body": { "country": "US", "dynamic_clean": true, "client_ip": "203.0.113.9" }
+        }),
+        &service,
+    );
+    assert_eq!(next_resp["status"], 200);
+    let next_body: serde_json::Value =
+        serde_json::from_str(next_resp["body"].as_str().expect("body")).expect("json");
+    assert_eq!(next_body["strategy_applied"], "dynamic_clean");
+
+    let mp_resp = handle_request(
+        json!({
+            "method": "GET",
+            "path": "/module-proxy?dynamic_clean=true&country=US&session_id=s1"
+        }),
+        &service,
+    );
+    assert_eq!(mp_resp["status"], 200);
+    let mp_body: serde_json::Value =
+        serde_json::from_str(mp_resp["body"].as_str().expect("body")).expect("json");
+    assert_eq!(mp_body["module_proxy"]["account"], "~US~s1~clean");
+
+    // 4b. MCP get_next_proxy reports strategy_applied: "dynamic_clean" when dynamic_clean overrides strategy
+    let mcp_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/tools/call",
+            "body": {
+                "name": "get_next_proxy",
+                "arguments": {
+                    "country": "US",
+                    "strategy": "round_robin",
+                    "dynamic_clean": true
+                }
+            }
+        }),
+        &service,
+    );
+    assert_eq!(mcp_resp["status"], 200);
+    let mcp_body: serde_json::Value =
+        serde_json::from_str(mcp_resp["body"].as_str().expect("mcp body")).expect("json");
+    let mcp_text = mcp_body["content"][0]["text"].as_str().expect("mcp text");
+    let mcp_payload: serde_json::Value = serde_json::from_str(mcp_text).expect("mcp payload json");
+    assert_eq!(mcp_payload["strategy_applied"], "dynamic_clean");
+
+    // 5. Dashboard HTML includes dynamic_clean strategy, #mpDynamicClean toggle, and static_ip preset
+    let html = proxy_guard::ui::render_dashboard_html(&service);
+    assert!(html.contains(r#"value="dynamic_clean""#));
+    assert!(html.contains(r#"id="mpDynamicClean""#));
+    assert!(html.contains(r#"<option value="static_ip">static_ip</option>"#));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

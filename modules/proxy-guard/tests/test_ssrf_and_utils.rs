@@ -527,3 +527,43 @@ fn test_ip_allowlist_parsing_and_cidr_matching() {
         );
     }
 }
+
+#[test]
+fn test_dynamic_clean_header_and_username_routing() {
+    let q_hdr = extract_proxy_query_from_headers(
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nX-Proxy-Dynamic-Clean: true\r\nX-Proxy-Country: US\r\n\r\n",
+    );
+    assert!(q_hdr.dynamic_clean);
+    assert_eq!(q_hdr.country.as_deref(), Some("US"));
+
+    let b64_clean = proxy_guard::proxy_server::utils::base64_encode(b"~JP~worker1~clean:secret");
+    let q_auth = extract_proxy_query_from_headers(&format!(
+        "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {b64_clean}\r\n\r\n"
+    ));
+    assert!(q_auth.dynamic_clean);
+    assert_eq!(q_auth.pool, None);
+    assert_eq!(q_auth.country.as_deref(), Some("JP"));
+    assert_eq!(q_auth.session_id.as_deref(), Some("worker1"));
+
+    let q_socks_plain = extract_proxy_query_from_socks5_username("clean");
+    assert!(q_socks_plain.dynamic_clean);
+    assert_eq!(q_socks_plain.pool, None);
+
+    let q_socks_cc = extract_proxy_query_from_socks5_username("clean-de");
+    assert!(q_socks_cc.dynamic_clean);
+    assert_eq!(q_socks_cc.country.as_deref(), Some("DE"));
+
+    // Preserves `~` inside session_id when trailing `~clean` mode flag is present
+    let q_socks_flag = extract_proxy_query_from_socks5_username("residential~US~worker~east~clean");
+    assert!(q_socks_flag.dynamic_clean);
+    assert_eq!(q_socks_flag.pool.as_deref(), Some("residential"));
+    assert_eq!(q_socks_flag.country.as_deref(), Some("US"));
+    assert_eq!(q_socks_flag.session_id.as_deref(), Some("worker~east"));
+
+    // Preserves literal pool name `clean` when Dynamic Clean suffix is not set
+    let q_literal_pool = extract_proxy_query_from_socks5_username("clean~US~s1");
+    assert!(!q_literal_pool.dynamic_clean);
+    assert_eq!(q_literal_pool.pool.as_deref(), Some("clean"));
+    assert_eq!(q_literal_pool.country.as_deref(), Some("US"));
+    assert_eq!(q_literal_pool.session_id.as_deref(), Some("s1"));
+}

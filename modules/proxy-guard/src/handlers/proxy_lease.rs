@@ -17,7 +17,7 @@ pub fn handle_set_strategy(body: &Value, service: &ProxyGuardService) -> Value {
             Some(s) => s,
             None => return make_error_resp(
                 400,
-                "Missing 'strategy' field (round_robin, random, sticky_session, lowest_failures)",
+                "Missing 'strategy' field (round_robin, random, sticky_session, lowest_failures, dynamic_clean)",
             ),
         };
 
@@ -481,7 +481,33 @@ pub fn handle_get_module_proxy(query_val: &Value, service: &ProxyGuardService) -
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let account = if pool.is_some() || country.is_some() || session.is_some() {
+    let dynamic_clean = query_val
+        .get("dynamic_clean")
+        .or_else(|| query_val.get("clean_balance"))
+        .and_then(|v| {
+            v.as_bool().or_else(|| {
+                v.as_str().map(|s| {
+                    matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+            })
+        })
+        .unwrap_or(false);
+
+    let account = if dynamic_clean {
+        if pool.is_some() || country.is_some() || session.is_some() {
+            format!(
+                "{}~{}~{}~clean",
+                pool.unwrap_or(""),
+                country.as_deref().unwrap_or(""),
+                session.unwrap_or("")
+            )
+        } else {
+            "clean".to_string()
+        }
+    } else if pool.is_some() || country.is_some() || session.is_some() {
         format!(
             "{}~{}~{}",
             pool.unwrap_or(""),

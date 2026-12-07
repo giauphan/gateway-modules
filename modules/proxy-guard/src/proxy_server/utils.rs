@@ -206,6 +206,9 @@ pub fn extract_proxy_query_from_headers(header_str: &str) -> ProxySelectionQuery
                         if routing.preferred_id.is_some() && query.preferred_id.is_none() {
                             query.preferred_id = routing.preferred_id;
                         }
+                        if routing.dynamic_clean {
+                            query.dynamic_clean = true;
+                        }
                     }
                 }
                 "x-proxy-session" | "x-proxy-session-id" => {
@@ -221,6 +224,14 @@ pub fn extract_proxy_query_from_headers(header_str: &str) -> ProxySelectionQuery
                 "x-proxy-country" => query.country = Some(val_trimmed.to_string()),
                 "x-proxy-tag" => query.tag = Some(val_trimmed.to_string()),
                 "x-proxy-id" => query.preferred_id = Some(val_trimmed.to_string()),
+                "x-proxy-dynamic-clean" | "x-proxy-clean" => {
+                    if matches!(
+                        val_trimmed.to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    ) {
+                        query.dynamic_clean = true;
+                    }
+                }
                 "x-proxy-strategy" | "x-proxy-rotation-strategy" => {
                     query.strategy = ProxyRotationStrategy::parse(val_trimmed);
                 }
@@ -242,6 +253,7 @@ struct ProxyAuthRouting {
     country: Option<String>,
     session_id: Option<String>,
     preferred_id: Option<String>,
+    dynamic_clean: bool,
 }
 
 fn unescape_proxy_id(raw_id: &str) -> String {
@@ -268,9 +280,25 @@ fn parse_username_routing(username: &str) -> Option<ProxyAuthRouting> {
         }
     }
 
-    // Check `<pool>~<COUNTRY>~<session_id>` (any segment may be empty, e.g. `surfshark~US~` or `~US~s1`)
+    // Check `<pool>~<COUNTRY>~<session_id>` with optional trailing `~clean` / `~dynamic_clean` mode suffix.
+    // Preserves literal pool names (including pools named `clean`) when no trailing mode suffix is present,
+    // and preserves `~` characters inside `<session_id>` (e.g. `residential~US~worker~east~clean`).
     if username.contains('~') {
-        let mut segs = username.splitn(3, '~');
+        let mut core = username;
+        let mut dynamic_clean = false;
+        if username.matches('~').count() >= 3 {
+            if let Some((prefix, last)) = username.rsplit_once('~') {
+                let last_trimmed = last.trim();
+                if last_trimmed.eq_ignore_ascii_case("clean")
+                    || last_trimmed.eq_ignore_ascii_case("dynamic_clean")
+                    || last_trimmed.eq_ignore_ascii_case("clean_balance")
+                {
+                    core = prefix;
+                    dynamic_clean = true;
+                }
+            }
+        }
+        let mut segs = core.splitn(3, '~');
         let p = segs.next().unwrap_or("").trim();
         let cc = segs.next().unwrap_or("").trim();
         let s = segs.next().unwrap_or("").trim();
@@ -280,7 +308,32 @@ fn parse_username_routing(username: &str) -> Option<ProxyAuthRouting> {
                 .then(|| cc.to_ascii_uppercase()),
             session_id: (!s.is_empty()).then(|| s.to_string()),
             preferred_id: None,
+            dynamic_clean,
         });
+    }
+
+    if username.eq_ignore_ascii_case("clean")
+        || username.eq_ignore_ascii_case("dynamic_clean")
+        || username.eq_ignore_ascii_case("clean_balance")
+    {
+        return Some(ProxyAuthRouting {
+            dynamic_clean: true,
+            ..Default::default()
+        });
+    }
+
+    if let Some(cc) = username
+        .strip_prefix("clean-")
+        .or_else(|| username.strip_prefix("dynamic_clean-"))
+    {
+        let cc_trimmed = cc.trim();
+        if cc_trimmed.len() == 2 && cc_trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Some(ProxyAuthRouting {
+                country: Some(cc_trimmed.to_ascii_uppercase()),
+                dynamic_clean: true,
+                ..Default::default()
+            });
+        }
     }
 
     if let Some(cc) = username
@@ -335,6 +388,7 @@ pub fn extract_proxy_query_from_socks5_username(username: &str) -> ProxySelectio
         country: routing.country,
         session_id: routing.session_id,
         preferred_id: routing.preferred_id,
+        dynamic_clean: routing.dynamic_clean,
         ..Default::default()
     }
 }

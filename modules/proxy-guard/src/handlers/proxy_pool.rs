@@ -161,6 +161,21 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
 
     let exclude_ids = parse_exclude_ids(query_val);
 
+    let dynamic_clean = query_val
+        .get("dynamic_clean")
+        .or_else(|| query_val.get("clean_balance"))
+        .and_then(|v| {
+            v.as_bool().or_else(|| {
+                v.as_str().map(|s| {
+                    matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+            })
+        })
+        .unwrap_or(false);
+
     let query = ProxySelectionQuery {
         session_id: query_val
             .get("session_id")
@@ -184,6 +199,13 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
         strategy: strategy_override,
+        dynamic_clean,
+        client_ip: query_val
+            .get("client_ip")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         exclude_ids,
     };
 
@@ -201,9 +223,13 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
     match service.select_proxy(&query) {
         Some(proxy) => {
             let mut playwright_cfg = proxy.to_playwright_config();
-            let applied_strategy = strategy_override
-                .unwrap_or_else(|| service.get_strategy())
-                .as_str();
+            let applied_strategy = if query.dynamic_clean {
+                ProxyRotationStrategy::DynamicClean.as_str()
+            } else {
+                strategy_override
+                    .unwrap_or_else(|| service.get_strategy())
+                    .as_str()
+            };
             let listener_port = service.get_proxy_listener_port();
             let detected_ip = service.get_detected_public_ip();
             let interceptor_server =

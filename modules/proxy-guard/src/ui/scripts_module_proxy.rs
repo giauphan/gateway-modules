@@ -65,10 +65,20 @@ function getModuleProxyState() {
   const pool = (document.getElementById('mpFilterPool')?.value || '').trim();
   const cc = (document.getElementById('mpFilterCountry')?.value || '').trim().toUpperCase();
   const sess = (document.getElementById('mpFilterSession')?.value || '').trim();
+  const dynamicClean = !!document.getElementById('mpDynamicClean')?.checked;
   const pass = document.getElementById('mpPassword')?.value || 'x';
-  const account = window.__mpPinnedId
-    ? ('id-' + window.__mpPinnedId)
-    : ((pool || cc || sess) ? (pool + '~' + cc + '~' + sess) : 'auto');
+  let account = 'auto';
+  if (window.__mpPinnedId) {
+    account = 'id-' + window.__mpPinnedId;
+  } else if (dynamicClean) {
+    if (pool || cc || sess) {
+      account = pool + '~' + cc + '~' + sess + '~clean';
+    } else {
+      account = 'clean';
+    }
+  } else if (pool || cc || sess) {
+    account = pool + '~' + cc + '~' + sess;
+  }
   const url = protocol + '://' + encodeProxyUserinfo(account) + ':' + encodeProxyUserinfo(pass) + '@' + host + ':' + port;
   const server = protocol + '://' + host + ':' + port;
   return { protocol, host, port, account, password: pass, url, server };
@@ -124,6 +134,8 @@ function resetModuleProxyAccount() {
     const el = document.getElementById(id);
     if (el) el.value = '';
   });
+  const dcEl = document.getElementById('mpDynamicClean');
+  if (dcEl) dcEl.checked = false;
   updateModuleProxyPreview();
   showToast('Module Proxy reset to auto-rotation', false);
 }

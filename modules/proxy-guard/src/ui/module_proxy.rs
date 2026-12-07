@@ -124,6 +124,9 @@ pub(super) fn render_module_proxy_section(view: &ModuleProxyView<'_>) -> String 
       {filter_pool_html}
       <input type="text" id="mpFilterCountry" placeholder="Country (e.g. US)" oninput="onModuleFilterInput()" style="max-width:120px;">
       <input type="text" id="mpFilterSession" placeholder="Session ID (e.g. worker1)" oninput="onModuleFilterInput()" style="flex:1;min-width:140px;">
+      <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:5px;white-space:nowrap;cursor:pointer;" title="Prefer clean static_ip (Surfshark/ISP) first, then overflow to Residential Round-Robin">
+        <input type="checkbox" id="mpDynamicClean" onchange="onModuleFilterInput()"> ✨ Dynamic Clean
+      </label>
       <input type="password" id="mpNewPassword" placeholder="Set public proxy password" style="flex:1;min-width:170px;">
       <button class="btn btn-sm" type="button" onclick="saveModuleProxyPassword(false)">🔒 Set Password</button>
       <button class="btn btn-secondary btn-sm" type="button" onclick="saveModuleProxyPassword(true)">Clear</button>

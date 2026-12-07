@@ -55,12 +55,7 @@ pub fn get_config_json(service: &ProxyGuardService) -> Value {
             .map(|a| a.username.to_ascii_lowercase().contains("-cc-"))
             .unwrap_or(false)
     });
-    let strategy = match service.get_strategy() {
-        ProxyRotationStrategy::RoundRobin => "round_robin",
-        ProxyRotationStrategy::Random => "random",
-        ProxyRotationStrategy::StickySession => "sticky_session",
-        ProxyRotationStrategy::LowestFailures => "lowest_failures",
-    };
+    let strategy = service.get_strategy().as_str();
 
     let rules = service.get_rules();
     let has_enabled = |cat: RuleCategory| rules.iter().any(|r| r.category == cat && r.enabled);

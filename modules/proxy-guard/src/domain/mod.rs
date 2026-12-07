@@ -23,6 +23,7 @@ pub use proxy_range::{
     parse_proxy_input_with_mode, parse_proxy_line_with_mode, prefers_group_proxy,
     MAX_PROXY_RANGE_EXPANSION,
 };
+pub use proxy_types::ProxyProductTier;
 pub use proxy_update::UpstreamProxyUpdate;
 pub use rules::{
     DefaultRoute, FilterDecision, FlowRequestDto, MockPayload, PatternType, ResourceType, Rule,

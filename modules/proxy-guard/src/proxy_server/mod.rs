@@ -250,7 +250,8 @@ fn handle_client_connection(
         }
     }
 
-    let proxy_query = extract_proxy_query_from_headers(header_str);
+    let mut proxy_query = extract_proxy_query_from_headers(header_str);
+    proxy_query.client_ip = client.peer_addr().ok().map(|a| a.ip().to_string());
 
     // If origin-form request target (e.g. GET /index.html), reconstruct absolute target from Host header
     let target = if raw_target.starts_with('/') {

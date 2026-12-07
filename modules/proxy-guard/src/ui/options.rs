@@ -7,8 +7,13 @@ use crate::ui::html_escape;
 use std::collections::BTreeMap;
 
 /// Built-in pool and tag presets shown in exact order before dynamic values.
-pub(super) const PRESET_POOL_TAG_OPTIONS: [&str; 4] =
-    ["residential", "datacenter", "mobile", "static_isp"];
+pub(super) const PRESET_POOL_TAG_OPTIONS: [&str; 5] = [
+    "residential",
+    "datacenter",
+    "mobile",
+    "static_isp",
+    "static_ip",
+];
 
 /// Collected, deduplicated, and sorted pool/tag option lists for dashboard dropdowns.
 pub(super) struct PoolTagOptions {
