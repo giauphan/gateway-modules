@@ -76,6 +76,15 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
         || status_code == Some(407);
+    let is_rate_limited = body
+        .get("rate_limited")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || status_code == Some(429)
+        || status_code == Some(403);
+    let cooldown_code = status_code
+        .and_then(|c| u16::try_from(c).ok())
+        .unwrap_or(429);
     let explicit_error = body
         .get("error")
         .or_else(|| body.get("error_message"))
@@ -109,17 +118,21 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
 
     if !success && is_auth_error {
         service.record_proxy_auth_failure_with_reason(id, failure_reason.as_deref());
+    } else if !success && is_rate_limited {
+        service.record_proxy_rate_limit_cooldown(id, cooldown_code, failure_reason.as_deref());
     } else if !success {
         service.record_proxy_failure_with_reason(id, failure_reason.as_deref());
     } else {
         service.record_proxy_result(id, true);
     }
     let report_action = if success {
-        "Report OK"
+        "Report OK".to_string()
     } else if is_auth_error {
-        "Quarantined (407)"
+        "Quarantined (407)".to_string()
+    } else if is_rate_limited {
+        format!("Cooldown ({cooldown_code})")
     } else {
-        "Report Fail"
+        "Report Fail".to_string()
     };
     let report_reason = match (explicit_error, status_code) {
         (Some(err), Some(code)) => format!("HTTP {code}: {err}"),
@@ -178,7 +191,7 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         method: "REPORT".to_string(),
         url: format!("proxy://{id}"),
         host: id.to_string(),
-        action: report_action.to_string(),
+        action: report_action,
         category: "ProxyHealth".to_string(),
         reason: report_reason,
         bytes_saved: report_metrics.bytes_saved,
@@ -192,6 +205,7 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             "id": id,
             "success": success,
             "quarantined": !success && is_auth_error,
+            "cooldown": !success && !is_auth_error && is_rate_limited,
             "metrics_recorded": true,
             "message": "Proxy health result recorded"
         }),

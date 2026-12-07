@@ -263,6 +263,51 @@ pub trait ProxyPoolManagementPort: Send + Sync {
         self.record_proxy_auth_failure(id);
     }
 
+    /// Places a proxy into temporary rate-limit/anti-bot cooldown (e.g. HTTP 429/403).
+    fn record_proxy_rate_limit_cooldown(&self, id: &str, status_code: u16, reason: Option<&str>) {
+        let _ = status_code;
+        self.record_proxy_failure_with_reason(id, reason);
+    }
+
+    /// Returns the configured client IP/CIDR allowlist for the inbound proxy listener.
+    fn get_client_ip_allowlist(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Persists the client IP/CIDR allowlist for the inbound proxy listener.
+    fn set_client_ip_allowlist(&self, _entries: Vec<String>) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Sets an in-memory runtime client IP allowlist override (e.g. from env var).
+    fn set_runtime_client_ip_allowlist(&self, _entries: Vec<String>) {}
+
+    /// Returns the configured maximum concurrent connections per upstream proxy (`0` = unlimited).
+    fn get_max_concurrent_per_proxy(&self) -> usize {
+        0
+    }
+
+    /// Persists the maximum concurrent connections per upstream proxy (`0` = unlimited).
+    fn set_max_concurrent_per_proxy(&self, _limit: usize) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Sets an in-memory runtime max-concurrent-per-proxy override (e.g. from env var).
+    fn set_runtime_max_concurrent_per_proxy(&self, _limit: usize) {}
+
+    /// Attempts to acquire an active connection slot for the given upstream proxy ID.
+    fn try_acquire_proxy_slot(&self, _id: &str) -> bool {
+        true
+    }
+
+    /// Releases an active connection slot for the given upstream proxy ID.
+    fn release_proxy_slot(&self, _id: &str) {}
+
+    /// Returns the current number of active in-flight connections for the given upstream proxy ID.
+    fn active_proxy_connections(&self, _id: &str) -> usize {
+        0
+    }
+
     /// Updates the rotation strategy (e.g. round_robin, random, sticky_session, lowest_failures).
     fn set_strategy(&self, strategy: ProxyRotationStrategy) -> Result<(), String>;
 
@@ -379,6 +424,26 @@ pub trait ProxyPoolStoragePort: Send + Sync {
     /// Increments and persists the health reset sequence number across sibling processes.
     fn bump_health_reset_seq(&self) -> Result<u64, String> {
         Ok(0)
+    }
+
+    /// Loads persisted client IP/CIDR allowlist entries.
+    fn load_client_ip_allowlist(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Persists client IP/CIDR allowlist entries.
+    fn save_client_ip_allowlist(&self, _entries: &[String]) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Loads persisted max concurrent connections per upstream proxy (`Some(0)` = unlimited).
+    fn load_max_concurrent_per_proxy(&self) -> Option<usize> {
+        None
+    }
+
+    /// Persists max concurrent connections per upstream proxy (`0` = unlimited).
+    fn save_max_concurrent_per_proxy(&self, _limit: usize) -> Result<(), String> {
+        Ok(())
     }
 }
 

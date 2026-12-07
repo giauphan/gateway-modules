@@ -142,6 +142,23 @@ pub(super) fn is_http_407_prefix(chunk: &[u8]) -> bool {
     false
 }
 
+/// Detects HTTP 429 (Too Many Requests) or 403 (Forbidden) anti-bot/rate-limit responses
+/// from the initial status line of an upstream HTTP response chunk.
+pub(super) fn detect_http_rate_limit_status(chunk: &[u8]) -> Option<u16> {
+    let head_len = chunk.len().min(64);
+    let s = std::str::from_utf8(&chunk[..head_len]).ok()?;
+    let first_line = s.lines().next()?;
+    if !first_line.starts_with("HTTP/") {
+        return None;
+    }
+    let status_str = first_line.split_whitespace().nth(1)?;
+    match status_str {
+        "429" => Some(429),
+        "403" => Some(403),
+        _ => None,
+    }
+}
+
 pub(super) fn pipe_response_with_prefix<R: Read>(
     initial_chunk: &[u8],
     upstream: &mut R,

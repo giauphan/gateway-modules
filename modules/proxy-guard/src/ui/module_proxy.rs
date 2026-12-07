@@ -13,6 +13,8 @@ pub(super) struct ModuleProxyView<'a> {
     pub mp_status_badge: &'a str,
     pub behind_cloudflare: bool,
     pub password_required: bool,
+    pub client_allowlist_csv: &'a str,
+    pub max_concurrent_per_proxy: usize,
     pub filter_items: &'a [String],
 }
 
@@ -25,6 +27,8 @@ pub(super) fn render_module_proxy_section(view: &ModuleProxyView<'_>) -> String 
     let listener_port = view.listener_port;
     let mp_server = view.mp_server;
     let mp_status_badge = view.mp_status_badge;
+    let client_allowlist_csv = view.client_allowlist_csv;
+    let max_concurrent_per_proxy = view.max_concurrent_per_proxy;
     let cf_notice = if view.behind_cloudflare {
         format!(
             r#"<div style="padding:8px 12px;border-radius:6px;margin-bottom:10px;font-size:12px;background:rgba(210,153,34,0.12);border:1px solid rgba(210,153,34,0.4);color:#e3b341;">⚠️ Cloudflare CDN blocks raw TCP proxy port <code>{mp_port}</code> on proxied domains. Use <strong>Direct Origin IP</strong> (<code>{mp_host}:{mp_port}</code> with TCP/{mp_port} open in firewall), <strong>127.0.0.1:{mp_port}</strong> on the same server, or an <strong>SSH Tunnel</strong>.</div>"#
@@ -123,6 +127,14 @@ pub(super) fn render_module_proxy_section(view: &ModuleProxyView<'_>) -> String 
       <input type="password" id="mpNewPassword" placeholder="Set public proxy password" style="flex:1;min-width:170px;">
       <button class="btn btn-sm" type="button" onclick="saveModuleProxyPassword(false)">🔒 Set Password</button>
       <button class="btn btn-secondary btn-sm" type="button" onclick="saveModuleProxyPassword(true)">Clear</button>
+    </div>
+    <div class="row-flex" style="align-items:center;margin-bottom:10px;">
+      <label class="muted" for="mpClientAllowlist" style="font-size:12px;white-space:nowrap;">🛡️ Client IP Allowlist:</label>
+      <input type="text" id="mpClientAllowlist" value="{client_allowlist_csv}" placeholder="Allowlist IPs/CIDRs (blank = allow all, e.g. 127.0.0.1, 10.0.0.0/8)" style="flex:2;min-width:240px;font-family:monospace;font-size:12px;">
+      <button class="btn btn-sm" type="button" onclick="saveClientAllowlist()">Save</button>
+      <label class="muted" for="mpMaxConcurrent" style="font-size:12px;white-space:nowrap;">⚖️ Max / Proxy:</label>
+      <input type="number" id="mpMaxConcurrent" value="{max_concurrent_per_proxy}" min="0" max="1024" title="0 = unlimited" style="max-width:90px;font-family:monospace;font-size:12px;">
+      <button class="btn btn-sm" type="button" onclick="saveMaxConcurrentPerProxy()">Save</button>
     </div>
     <div class="row-flex" style="align-items:center;margin-bottom:12px;">
       <input type="text" id="mpFullUrl" value="http://auto:{pw_preview}@{mp_host}:{mp_port}" readonly style="flex:1;min-width:260px;font-family:monospace;font-size:12px;">

@@ -74,6 +74,8 @@ pub fn get_config_json(service: &ProxyGuardService) -> Value {
         "upstream_proxy_url": upstream_proxy_url,
         "proxy_listener_port": service.get_proxy_listener_port(),
         "proxy_password_configured": service.get_proxy_auth_password().is_some(),
+        "client_ip_allowlist": service.get_client_ip_allowlist(),
+        "max_concurrent_per_proxy": service.get_max_concurrent_per_proxy(),
         "block_analytics": has_enabled(RuleCategory::Analytics),
         "block_ads": has_enabled(RuleCategory::Advertising),
         "block_telemetry": has_enabled(RuleCategory::Telemetry),
@@ -268,6 +270,76 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
             return make_error_resp(400, "Invalid proxy_password: expected string or null");
         };
         if let Err(e) = service.set_proxy_auth_password(next_pw) {
+            return make_error_resp(500, &e);
+        }
+    }
+
+    // 9. Optional Client IP Allowlist (array of IP/CIDR strings or comma/newline-separated string; empty/null allows all)
+    if let Some(allow_val) = body.get("client_ip_allowlist") {
+        let mut parsed_entries = Vec::new();
+        if allow_val.is_null() {
+            // empty -> allow all
+        } else if let Some(arr) = allow_val.as_array() {
+            for item in arr {
+                let Some(raw) = item.as_str() else {
+                    return make_error_resp(
+                        400,
+                        "Invalid client_ip_allowlist: expected array of IP/CIDR strings",
+                    );
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match crate::proxy_server::utils::parse_and_validate_ip_allowlist_entry(trimmed) {
+                    Ok(normalized) => parsed_entries.push(normalized),
+                    Err(e) => {
+                        return make_error_resp(
+                            400,
+                            &format!("Invalid client_ip_allowlist entry: {e}"),
+                        );
+                    }
+                }
+            }
+        } else if let Some(raw_str) = allow_val.as_str() {
+            for token in raw_str.split([',', '\n', ';']) {
+                let trimmed = token.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match crate::proxy_server::utils::parse_and_validate_ip_allowlist_entry(trimmed) {
+                    Ok(normalized) => parsed_entries.push(normalized),
+                    Err(e) => {
+                        return make_error_resp(
+                            400,
+                            &format!("Invalid client_ip_allowlist entry: {e}"),
+                        );
+                    }
+                }
+            }
+        } else {
+            return make_error_resp(
+                400,
+                "Invalid client_ip_allowlist: expected array of strings, comma-separated string, or null",
+            );
+        }
+        if let Err(e) = service.set_client_ip_allowlist(parsed_entries) {
+            return make_error_resp(500, &e);
+        }
+    }
+
+    // 10. Optional Max Concurrent Connections per Upstream Proxy (`0` = unlimited, max `1024`)
+    if let Some(max_val) = body.get("max_concurrent_per_proxy") {
+        let limit = match max_val.as_u64() {
+            Some(n) if n <= 1024 => n as usize,
+            _ => {
+                return make_error_resp(
+                    400,
+                    "Invalid max_concurrent_per_proxy: expected integer between 0 and 1024",
+                );
+            }
+        };
+        if let Err(e) = service.set_max_concurrent_per_proxy(limit) {
             return make_error_resp(500, &e);
         }
     }

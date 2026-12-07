@@ -33,10 +33,13 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
         };
 
         let is_quarantined = p.is_auth_quarantined(now_secs);
+        let is_in_cooldown = p.is_in_cooldown(now_secs);
         let status_key = if !p.enabled {
             "disabled"
         } else if is_quarantined {
             "quarantined"
+        } else if is_in_cooldown {
+            "cooldown"
         } else if p.failure_count == 0 {
             "healthy"
         } else {
@@ -50,6 +53,12 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
                 .unwrap_or(now_secs)
                 .saturating_sub(now_secs);
             format!("<span class='badge quarantine'>407 Quarantined ({rem}s)</span>")
+        } else if is_in_cooldown {
+            let rem = p
+                .cooldown_until_epoch_secs
+                .unwrap_or(now_secs)
+                .saturating_sub(now_secs);
+            format!("<span class='badge warn'>Cooldown ({rem}s)</span>")
         } else if p.failure_count == 0 {
             "<span class='badge ok'>Healthy</span>".to_string()
         } else if p.failure_count < 3 {
@@ -67,7 +76,7 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
             format!(
                 "<div style='margin-top:4px;max-width:260px;font-size:11px;color:#f85149;white-space:normal;word-break:break-word;line-height:1.3;' title='{escaped_err}'>{escaped_err}{time_suffix}</div>"
             )
-        } else if is_quarantined || p.failure_count > 0 {
+        } else if is_quarantined || is_in_cooldown || p.failure_count > 0 {
             "<div style='margin-top:3px;font-size:11px;color:#8b949e;'>Click Test to inspect live error</div>".to_string()
         } else {
             String::new()
@@ -114,9 +123,9 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
         let test_btn = format!(
             "<button class='btn-sm' data-proxy-id='{escaped_id}' onclick='testProxy(this.dataset.proxyId, this)' title='{test_title}'>Test</button> "
         );
-        let restore_btn = if is_quarantined || p.failure_count > 0 {
+        let restore_btn = if is_quarantined || is_in_cooldown || p.failure_count > 0 {
             format!(
-                "<button class='btn-sm btn-restore' data-proxy-id='{escaped_id}' onclick='unquarantineProxy(this.dataset.proxyId)' title='Clear 407 quarantine & reset failure count'>Restore</button> "
+                "<button class='btn-sm btn-restore' data-proxy-id='{escaped_id}' onclick='unquarantineProxy(this.dataset.proxyId)' title='Clear quarantine/cooldown & reset failure count'>Restore</button> "
             )
         } else {
             String::new()
@@ -132,7 +141,7 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
 
         let escaped_name = html_escape(&p.name);
         proxy_rows.push_str(&format!(
-            r#"<tr data-proxy-row="1" data-pool="{escaped_pool}" data-status="{status_key}">
+            r#"<tr data-proxy-row="1" data-pool="{escaped_pool}" data-country="{escaped_cc}" data-status="{status_key}">
                 <td style='text-align:center;'><input type='checkbox' class='proxy-select-chk' value='{}' aria-label='Select proxy {}' onchange='updateSelectedProxiesBar()' style='width:auto;margin:0;'></td>
                 <td><strong>{}</strong></td>
                 <td><span class='badge info'>{}</span></td>
@@ -192,7 +201,7 @@ pub(super) fn render_log_rows(service: &ProxyGuardService) -> (usize, String) {
                 "<span class='badge err'>{}</span>",
                 html_escape(&log.action)
             )
-        } else if log.action.starts_with("Mocked") {
+        } else if log.action.starts_with("Mocked") || log.action.starts_with("Cooldown") {
             format!(
                 "<span class='badge warn'>{}</span>",
                 html_escape(&log.action)
@@ -230,6 +239,7 @@ pub(super) fn render_log_rows(service: &ProxyGuardService) -> (usize, String) {
         } else if log.action.contains("Failed")
             || log.action.contains("407")
             || log.action.starts_with("Quarantined")
+            || log.action.starts_with("Cooldown")
             || log.action.starts_with("Report Fail")
         {
             "error"

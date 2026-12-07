@@ -2425,3 +2425,407 @@ fn test_module_proxy_and_next_proxy_socks5_protocol_support() {
         Some("http://192.168.10.5:3128")
     );
 }
+
+#[test]
+fn test_client_ip_allowlist_enforced_at_tcp_accept() {
+    let workspace = TestWorkspace::new("pg_client_allowlist");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    // Reject invalid CIDR on POST /config
+    let bad_cfg = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/config",
+            "body": { "client_ip_allowlist": ["10.0.0.0/99"] }
+        }),
+        &service,
+    );
+    assert_eq!(bad_cfg["status"], 400);
+
+    // Restrict allowlist to a non-loopback IP so 127.0.0.1 is rejected at TCP accept
+    let set_cfg = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/config",
+            "body": { "client_ip_allowlist": "198.51.100.10/32" }
+        }),
+        &service,
+    );
+    assert_eq!(set_cfg["status"], 200);
+    assert_eq!(
+        service.get_client_ip_allowlist(),
+        vec!["198.51.100.10/32".to_string()]
+    );
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (_handle, test_port) = server.start_background().expect("start proxy");
+    thread::sleep(Duration::from_millis(40));
+
+    // 1. 127.0.0.1 is NOT allowlisted -> connection must be dropped immediately with 0 bytes response
+    {
+        let mut client = TcpStream::connect(format!("127.0.0.1:{test_port}")).expect("connect");
+        let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = client.write_all(
+            b"GET http://www.google-analytics.com/analytics.js HTTP/1.1\r\nHost: www.google-analytics.com\r\n\r\n",
+        );
+        let resp = read_full_response(&mut client);
+        assert!(
+            resp.is_empty(),
+            "Non-allowlisted client IP must receive 0 bytes, got: {resp}"
+        );
+    }
+
+    // 2. Allow 127.0.0.0/8 -> request must now succeed
+    let allow_local = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/config",
+            "body": { "client_ip_allowlist": ["127.0.0.0/8"] }
+        }),
+        &service,
+    );
+    assert_eq!(allow_local["status"], 200);
+
+    {
+        let mut client = TcpStream::connect(format!("127.0.0.1:{test_port}")).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        client
+            .write_all(
+                b"GET http://www.google-analytics.com/analytics.js HTTP/1.1\r\nHost: www.google-analytics.com\r\n\r\n",
+            )
+            .expect("write");
+        let resp = read_full_response(&mut client);
+        assert!(
+            resp.contains("HTTP/1.1 200 OK"),
+            "Allowlisted 127.0.0.1 client must be served normally, got: {resp}"
+        );
+    }
+
+    shutdown.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn test_max_concurrent_per_proxy_distributes_and_protects_when_saturated() {
+    let workspace = TestWorkspace::new("pg_max_concurrent");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    // Reject out-of-range concurrency limit
+    let bad_limit = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/config",
+            "body": { "max_concurrent_per_proxy": 5000 }
+        }),
+        &service,
+    );
+    assert_eq!(bad_limit["status"], 400);
+
+    let set_limit = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/config",
+            "body": { "max_concurrent_per_proxy": 1 }
+        }),
+        &service,
+    );
+    assert_eq!(set_limit["status"], 200);
+    assert_eq!(service.get_max_concurrent_per_proxy(), 1);
+
+    // Spawn 2 slow mock upstream proxies that hold responses until `release_gate` is set
+    let release_gate = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    let spawn_slow_upstream = |label: &'static str| {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
+        let port = listener.local_addr().expect("addr").port();
+        let _ = listener.set_nonblocking(true);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let gate_c = Arc::clone(&release_gate);
+        let stop_c = Arc::clone(&stop_flag);
+        let handle = thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = listener.accept() {
+                    hits_c.fetch_add(1, Ordering::Relaxed);
+                    let gate_inner = Arc::clone(&gate_c);
+                    thread::spawn(move || {
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 1024];
+                        let _ = s.read(&mut buf);
+                        while !gate_inner.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        let body = format!("{{\"upstream\":\"{label}\"}}");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                        let _ = s.flush();
+                    });
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+        (port, hits, handle)
+    };
+
+    let (p1_port, p1_hits, h1) = spawn_slow_upstream("proxy-1");
+    let (p2_port, p2_hits, h2) = spawn_slow_upstream("proxy-2");
+
+    let p1_id = service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://127.0.0.1:{p1_port}"),
+                Some("p1"),
+                Some("US"),
+                None,
+            )
+            .expect("parse p1"),
+        )
+        .expect("add p1");
+    let p2_id = service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://127.0.0.1:{p2_port}"),
+                Some("p2"),
+                Some("US"),
+                None,
+            )
+            .expect("parse p2"),
+        )
+        .expect("add p2");
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (_srv_handle, test_port) = server.start_background().expect("start proxy");
+    thread::sleep(Duration::from_millis(40));
+
+    let send_http = |port: u16| {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        c.write_all(b"GET http://example.com/slow HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .expect("write");
+        read_full_response(&mut c)
+    };
+
+    // Launch 2 concurrent requests — each should land on a separate upstream proxy (1 each)
+    let c1 = thread::spawn(move || send_http(test_port));
+    let c2 = thread::spawn(move || send_http(test_port));
+
+    // Wait until both proxies have accepted 1 in-flight request
+    for _ in 0..100 {
+        if p1_hits.load(Ordering::Relaxed) >= 1 && p2_hits.load(Ordering::Relaxed) >= 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(p1_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(p2_hits.load(Ordering::Relaxed), 1);
+
+    // While both proxies are saturated (1/1), a 3rd concurrent request must fail closed with 502
+    let r3 = send_http(test_port);
+    assert!(
+        r3.contains("HTTP/1.1 502 Bad Gateway"),
+        "Saturated pool (max_concurrent_per_proxy=1) must protect upstreams with 502, got: {r3}"
+    );
+
+    // Release gate and verify both in-flight requests succeed and release their slots
+    release_gate.store(true, Ordering::Release);
+    let r1 = c1.join().expect("join c1");
+    let r2 = c2.join().expect("join c2");
+    assert!(r1.contains("HTTP/1.1 200 OK"), "r1={r1}");
+    assert!(r2.contains("HTTP/1.1 200 OK"), "r2={r2}");
+
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(service.active_proxy_connections(&p1_id), 0);
+    assert_eq!(service.active_proxy_connections(&p2_id), 0);
+
+    shutdown.store(true, Ordering::Relaxed);
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = h1.join();
+    let _ = h2.join();
+}
+
+#[test]
+fn test_auto_cooldown_on_429_failover_report_and_ui() {
+    let workspace = TestWorkspace::new("pg_429_cooldown");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    // Upstream #1: returns HTTP 429 Too Many Requests
+    let rl_listener = TcpListener::bind("127.0.0.1:0").expect("bind 429 mock");
+    let rl_port = rl_listener.local_addr().expect("addr").port();
+    let _ = rl_listener.set_nonblocking(true);
+    let stop_rl = Arc::clone(&stop_flag);
+    let rl_thread = thread::spawn(move || {
+        while !stop_rl.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = rl_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 12\r\nConnection: close\r\n\r\nRate limited",
+                );
+                let _ = s.flush();
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    // Upstream #2: clean backup returning 200 OK
+    let ok_listener = TcpListener::bind("127.0.0.1:0").expect("bind ok mock");
+    let ok_port = ok_listener.local_addr().expect("addr").port();
+    let _ = ok_listener.set_nonblocking(true);
+    let stop_ok = Arc::clone(&stop_flag);
+    let ok_thread = thread::spawn(move || {
+        while !stop_ok.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = ok_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let body = r#"{"ok":true,"proxy":"clean-backup"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let rl_id = service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://127.0.0.1:{rl_port}"),
+                Some("rate-limited"),
+                Some("US"),
+                None,
+            )
+            .expect("parse rl"),
+        )
+        .expect("add rl");
+    let ok_id = service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://127.0.0.1:{ok_port}"),
+                Some("clean-backup"),
+                Some("US"),
+                None,
+            )
+            .expect("parse ok"),
+        )
+        .expect("add ok");
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (_handle, test_port) = server.start_background().expect("start proxy");
+    thread::sleep(Duration::from_millis(40));
+
+    // 1. Plain HTTP request hits 429 proxy first, puts it in cooldown, and transparently fails over to clean backup
+    let mut client = TcpStream::connect(format!("127.0.0.1:{test_port}")).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    client
+        .write_all(b"GET http://api.example.com/v1/items HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
+        .expect("write");
+    let resp = read_full_response(&mut client);
+    assert!(
+        resp.contains("HTTP/1.1 200 OK") && resp.contains("clean-backup"),
+        "HTTP 429 must trigger cooldown and transparent failover to backup proxy, got: {resp}"
+    );
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let rl_proxy = service
+        .list_proxies()
+        .into_iter()
+        .find(|p| p.id == rl_id)
+        .expect("rl proxy");
+    assert!(
+        rl_proxy.is_in_cooldown(now_secs),
+        "429 proxy must be placed in cooldown"
+    );
+
+    // 2. POST /proxies/report with status_code 429 places backup proxy into cooldown
+    let report_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/report",
+            "body": {
+                "id": ok_id,
+                "success": false,
+                "status_code": 429,
+                "reason": "Target rate limit exceeded"
+            }
+        }),
+        &service,
+    );
+    assert_eq!(report_resp["status"], 200);
+    let report_json: serde_json::Value =
+        serde_json::from_str(report_resp["body"].as_str().unwrap_or("{}")).expect("json");
+    assert_eq!(report_json["cooldown"], true);
+
+    let ok_proxy = service
+        .list_proxies()
+        .into_iter()
+        .find(|p| p.id == ok_id)
+        .expect("ok proxy");
+    assert!(ok_proxy.is_in_cooldown(now_secs));
+
+    // 3. Dashboard UI renders Cooldown badge and Load Balancer / Access Control inputs
+    let html = proxy_guard::ui::render_dashboard_html(&service);
+    assert!(html.contains("Cooldown ("), "UI must render Cooldown badge");
+    assert!(html.contains("id=\"mpClientAllowlist\""));
+    assert!(html.contains("id=\"mpMaxConcurrent\""));
+    assert!(html.contains("saveClientAllowlist()"));
+    assert!(html.contains("saveMaxConcurrentPerProxy()"));
+
+    shutdown.store(true, Ordering::Relaxed);
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = rl_thread.join();
+    let _ = ok_thread.join();
+}

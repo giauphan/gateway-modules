@@ -229,11 +229,16 @@ function saveProxyFilterState() {
   try {
     sessionStorage.setItem('pg_proxy_search', document.getElementById('proxySearch')?.value || '');
     sessionStorage.setItem('pg_proxy_pool', document.getElementById('proxyPoolFilter')?.value || 'all');
+    sessionStorage.setItem('pg_proxy_country', document.getElementById('proxyCountryFilter')?.value || 'all');
     sessionStorage.setItem('pg_proxy_status', window.__proxyStatusFilter || 'all');
+    sessionStorage.setItem('pg_proxy_group_by_country', window.__groupByCountry ? '1' : '0');
   } catch (_) {}
 }
 
 window.__proxyStatusFilter = 'all';
+window.__groupByCountry = false;
+window.__collapsedCountries = {};
+
 function setProxyStatusFilter(status, btn) {
   window.__proxyStatusFilter = status || 'all';
   document.querySelectorAll('.proxy-status-chip').forEach((b) => b.classList.remove('active'));
@@ -241,24 +246,132 @@ function setProxyStatusFilter(status, btn) {
   filterProxies();
 }
 
+function toggleGroupByCountry(btn) {
+  window.__groupByCountry = !window.__groupByCountry;
+  const el = btn || document.getElementById('groupByCountryBtn');
+  if (el) el.classList.toggle('active', window.__groupByCountry);
+  filterProxies();
+}
+
+function toggleCountryGroupCollapse(ccKey) {
+  window.__collapsedCountries[ccKey] = !window.__collapsedCountries[ccKey];
+  filterProxies();
+}
+
+function applyCountryFilterToModule(cc) {
+  if (!cc || cc === '-') return;
+  window.__mpPinnedId = null;
+  const ccEl = document.getElementById('mpFilterCountry');
+  if (ccEl) ccEl.value = cc;
+  if (typeof updateModuleProxyPreview === 'function') updateModuleProxyPreview();
+  document.getElementById('module-proxy')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  showToast('Module Proxy filtered to country ' + cc, false);
+}
+
+function renderCountryGrouping(tbody, rows) {
+  tbody.querySelectorAll('tr.country-group-row').forEach((el) => el.remove());
+  rows.forEach((tr, idx) => {
+    if (tr.dataset.origIdx === undefined) tr.dataset.origIdx = String(idx);
+  });
+  if (!window.__groupByCountry) {
+    rows
+      .slice()
+      .sort((a, b) => Number(a.dataset.origIdx || 0) - Number(b.dataset.origIdx || 0))
+      .forEach((tr) => tbody.appendChild(tr));
+    return;
+  }
+
+  const groups = new Map();
+  rows.forEach((tr) => {
+    if (tr.dataset.filterMatch !== '1') {
+      tr.style.display = 'none';
+      return;
+    }
+    const rawCc = (tr.dataset.country || '-').trim() || '-';
+    if (!groups.has(rawCc)) groups.set(rawCc, []);
+    groups.get(rawCc).push(tr);
+  });
+
+  const sortedKeys = Array.from(groups.keys()).sort((a, b) => {
+    if (a === '-') return 1;
+    if (b === '-') return -1;
+    return a.localeCompare(b);
+  });
+
+  sortedKeys.forEach((ccKey) => {
+    const items = groups.get(ccKey) || [];
+    const healthyCount = items.filter((r) => r.dataset.status === 'healthy').length;
+    const collapsed = !!window.__collapsedCountries[ccKey];
+    const headerRow = document.createElement('tr');
+    headerRow.className = 'country-group-row';
+    headerRow.dataset.countryGroup = ccKey;
+    const td = document.createElement('td');
+    td.colSpan = 11;
+    td.style.cssText = 'background:var(--surface-2);padding:7px 12px;border-bottom:1px solid var(--border);';
+
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;';
+
+    const left = document.createElement('button');
+    left.type = 'button';
+    left.style.cssText = 'background:transparent;border:0;color:var(--title);font-weight:600;font-size:13px;cursor:pointer;padding:0;display:flex;align-items:center;gap:8px;';
+    left.onclick = () => toggleCountryGroupCollapse(ccKey);
+    const labelText = ccKey === '-' ? 'Unspecified Country' : ccKey;
+    left.textContent = (collapsed ? '▸ ' : '▾ ') + '🌍 ' + labelText + ' (' + items.length + ' ' + (items.length === 1 ? 'proxy' : 'proxies') + ' · ' + healthyCount + ' healthy)';
+    wrap.appendChild(left);
+
+    if (ccKey !== '-') {
+      const useBtn = document.createElement('button');
+      useBtn.type = 'button';
+      useBtn.className = 'btn btn-secondary btn-sm';
+      useBtn.textContent = 'Use ' + ccKey + ' in Module Proxy';
+      useBtn.onclick = (ev) => {
+        ev.stopPropagation();
+        applyCountryFilterToModule(ccKey);
+      };
+      wrap.appendChild(useBtn);
+    }
+
+    td.appendChild(wrap);
+    headerRow.appendChild(td);
+    tbody.appendChild(headerRow);
+
+    items.forEach((tr) => {
+      tr.style.display = collapsed ? 'none' : '';
+      tbody.appendChild(tr);
+    });
+  });
+
+  rows.filter((tr) => tr.dataset.filterMatch !== '1').forEach((tr) => tbody.appendChild(tr));
+}
+
 function filterProxies() {
   saveProxyFilterState();
   const q = (document.getElementById('proxySearch')?.value || '').trim().toLowerCase();
   const pool = (document.getElementById('proxyPoolFilter')?.value || 'all').toLowerCase();
+  const country = (document.getElementById('proxyCountryFilter')?.value || 'all').toUpperCase();
   const statusFilter = window.__proxyStatusFilter || 'all';
+  const tbody = document.querySelector('#proxies tbody');
+  const rows = Array.from(document.querySelectorAll('#proxies tbody tr[data-proxy-row]'));
   let visible = 0;
-  document.querySelectorAll('#proxies tbody tr[data-proxy-row]').forEach((tr) => {
+  rows.forEach((tr) => {
     const rowPool = (tr.dataset.pool || '').toLowerCase();
+    const rowCountry = (tr.dataset.country || '-').toUpperCase();
     const rowStatus = tr.dataset.status || '';
     const textOk = !q || tr.textContent.toLowerCase().includes(q);
     const poolOk = pool === 'all' || rowPool === pool;
+    const countryOk = country === 'ALL' || rowCountry === country;
     const statusOk = statusFilter === 'all'
       || (statusFilter === 'healthy' && rowStatus === 'healthy')
       || (statusFilter === 'issues' && rowStatus !== 'healthy');
-    const show = textOk && poolOk && statusOk;
+    const show = textOk && poolOk && countryOk && statusOk;
+    tr.dataset.filterMatch = show ? '1' : '0';
     tr.style.display = show ? '' : 'none';
     if (show) visible += 1;
   });
+  if (tbody && rows.length > 0) {
+    renderCountryGrouping(tbody, rows);
+  }
   const label = document.getElementById('proxyFilterCount');
   if (label) label.textContent = visible + ' shown';
 }
@@ -499,7 +612,9 @@ function restoreFilterState() {
   try {
     const ps = sessionStorage.getItem('pg_proxy_search');
     const pp = sessionStorage.getItem('pg_proxy_pool');
+    const pc = sessionStorage.getItem('pg_proxy_country');
     const pst = sessionStorage.getItem('pg_proxy_status');
+    const pgc = sessionStorage.getItem('pg_proxy_group_by_country');
     const ls = sessionStorage.getItem('pg_log_search');
     const la = sessionStorage.getItem('pg_log_action');
 
@@ -509,6 +624,17 @@ function restoreFilterState() {
     const poolEl = document.getElementById('proxyPoolFilter');
     if (poolEl && pp && Array.from(poolEl.options).some((o) => o.value === pp)) {
       poolEl.value = pp;
+    }
+
+    const ccEl = document.getElementById('proxyCountryFilter');
+    if (ccEl && pc && Array.from(ccEl.options).some((o) => o.value === pc)) {
+      ccEl.value = pc;
+    }
+
+    if (pgc === '1') {
+      window.__groupByCountry = true;
+      const gBtn = document.getElementById('groupByCountryBtn');
+      if (gBtn) gBtn.classList.add('active');
     }
 
     if (pst) {
