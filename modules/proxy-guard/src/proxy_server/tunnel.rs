@@ -7,6 +7,7 @@ use super::utils::{
     base64_encode, find_header_end, perform_socks5_connect, split_host_port, try_connect_socket,
     try_connect_target_socket,
 };
+use super::ProxySlotGuard;
 use crate::domain::{
     ProxyProtocol, ProxySelectionQuery, RequestLogEntry, RuleAction, UpstreamProxy,
 };
@@ -17,10 +18,11 @@ use std::net::{Shutdown, TcpStream};
 use std::thread;
 use std::time::Duration;
 
-pub(super) struct EstablishedTunnel {
+pub(super) struct EstablishedTunnel<'a> {
     pub upstream: UpstreamStream,
     pub leftover: Vec<u8>,
     pub pool_label: String,
+    _slot_guard: Option<ProxySlotGuard<'a>>,
 }
 
 pub(super) enum TunnelOpenError {
@@ -52,13 +54,13 @@ fn log_connect_error(
 }
 
 /// Evaluates Proxy Guard rules and establishes an upstream (or SSRF-protected direct) tunnel.
-pub(super) fn open_connect_tunnel(
+pub(super) fn open_connect_tunnel<'a>(
     client_ip: Option<&str>,
     host_port: &str,
-    service: &ProxyGuardService,
+    service: &'a ProxyGuardService,
     query: &ProxySelectionQuery,
     fallback_upstream: Option<&str>,
-) -> Result<EstablishedTunnel, TunnelOpenError> {
+) -> Result<EstablishedTunnel<'a>, TunnelOpenError> {
     let fake_url = format!("https://{host_port}/");
     let decision = service.evaluate_url_with_client(&fake_url, "CONNECT", None, client_ip);
 
@@ -67,10 +69,19 @@ pub(super) fn open_connect_tunnel(
         return Err(TunnelOpenError::Blocked);
     }
 
-    let (upstream, leftover, pool_label): (UpstreamStream, Vec<u8>, String) = match &decision.action
-    {
+    let (upstream, leftover, pool_label, slot_guard): (
+        UpstreamStream,
+        Vec<u8>,
+        String,
+        Option<ProxySlotGuard<'a>>,
+    ) = match &decision.action {
         RuleAction::BypassDirect => match try_connect_target_socket(host_port) {
-            Some(s) => (UpstreamStream::Plain(s), Vec::new(), "direct".to_string()),
+            Some(s) => (
+                UpstreamStream::Plain(s),
+                Vec::new(),
+                "direct".to_string(),
+                None,
+            ),
             None => {
                 log_connect_error(
                     service,
@@ -87,7 +98,7 @@ pub(super) fn open_connect_tunnel(
             let mut pool_query = query.clone();
             pool_query.pool = Some(pool_name.clone());
             match dial_named_pool_connect_tunnel(service, &pool_query, host_port) {
-                Some((s, l)) => (s, l, pool_name.clone()),
+                Some((s, l, guard)) => (s, l, pool_name.clone(), Some(guard)),
                 None => {
                     log_connect_error(
                         service,
@@ -106,7 +117,7 @@ pub(super) fn open_connect_tunnel(
         _ => {
             let label = query.pool.clone().unwrap_or_else(|| "default".to_string());
             match dial_connect_tunnel(service, query, fallback_upstream, host_port) {
-                Some((s, l)) => (s, l, label),
+                Some((s, l, guard)) => (s, l, label, guard),
                 None => {
                     log_connect_error(
                         service,
@@ -126,6 +137,7 @@ pub(super) fn open_connect_tunnel(
         upstream,
         leftover,
         pool_label,
+        _slot_guard: slot_guard,
     })
 }
 
@@ -133,7 +145,7 @@ pub(super) fn open_connect_tunnel(
 /// and records metered wire transfer bytes on completion.
 pub(super) fn splice_established_tunnel(
     client: &mut TcpStream,
-    mut tunnel: EstablishedTunnel,
+    mut tunnel: EstablishedTunnel<'_>,
     client_prefix: &[u8],
     service: &ProxyGuardService,
 ) {
@@ -328,21 +340,27 @@ fn record_connect_failure(service: &ProxyGuardService, proxy_id: &str, err: Conn
 }
 
 /// Dials strictly through the requested named pool with multi-hop failover (fail-closed: never falls back to direct).
-fn dial_named_pool_connect_tunnel(
-    service: &ProxyGuardService,
+fn dial_named_pool_connect_tunnel<'a>(
+    service: &'a ProxyGuardService,
     query: &ProxySelectionQuery,
     host_port: &str,
-) -> Option<(UpstreamStream, Vec<u8>)> {
+) -> Option<(UpstreamStream, Vec<u8>, ProxySlotGuard<'a>)> {
     let mut attempt_query = query.clone();
     let mut current = service.select_proxy(&attempt_query)?;
 
     for _ in 0..MAX_CONNECT_FAILOVER_ATTEMPTS {
+        let Some(slot_guard) = ProxySlotGuard::try_acquire(service, &current.id) else {
+            attempt_query.exclude_ids.push(current.id.clone());
+            current = service.select_fallback(&current.id, &attempt_query)?;
+            continue;
+        };
         match try_dial_connect_proxy(&current, host_port) {
             Ok((stream, leftover)) => {
                 service.record_proxy_result(&current.id, true);
-                return Some((stream, leftover));
+                return Some((stream, leftover, slot_guard));
             }
             Err(err) => {
+                drop(slot_guard);
                 record_connect_failure(service, &current.id, err);
                 attempt_query.exclude_ids.push(current.id.clone());
                 current = service.select_fallback(&current.id, &attempt_query)?;
@@ -352,22 +370,33 @@ fn dial_named_pool_connect_tunnel(
     None
 }
 
-fn dial_connect_tunnel(
-    service: &ProxyGuardService,
+fn dial_connect_tunnel<'a>(
+    service: &'a ProxyGuardService,
     query: &ProxySelectionQuery,
     fallback_url: Option<&str>,
     host_port: &str,
-) -> Option<(UpstreamStream, Vec<u8>)> {
+) -> Option<(UpstreamStream, Vec<u8>, Option<ProxySlotGuard<'a>>)> {
     // 1. Try pool proxy selection with multi-hop failover across all remaining healthy proxies
     let mut attempt_query = query.clone();
     if let Some(mut current) = service.select_proxy(&attempt_query) {
         for _ in 0..MAX_CONNECT_FAILOVER_ATTEMPTS {
+            let Some(slot_guard) = ProxySlotGuard::try_acquire(service, &current.id) else {
+                attempt_query.exclude_ids.push(current.id.clone());
+                match service.select_fallback(&current.id, &attempt_query) {
+                    Some(next_proxy) => {
+                        current = next_proxy;
+                        continue;
+                    }
+                    None => break,
+                }
+            };
             match try_dial_connect_proxy(&current, host_port) {
                 Ok((stream, leftover)) => {
                     service.record_proxy_result(&current.id, true);
-                    return Some((stream, leftover));
+                    return Some((stream, leftover, Some(slot_guard)));
                 }
                 Err(err) => {
+                    drop(slot_guard);
                     record_connect_failure(service, &current.id, err);
                     attempt_query.exclude_ids.push(current.id.clone());
                     match service.select_fallback(&current.id, &attempt_query) {
@@ -384,7 +413,7 @@ fn dial_connect_tunnel(
         if let Some(up) = fallback_url {
             if let Ok(parsed) = UpstreamProxy::parse(up, None, None, None) {
                 if let Ok((s, leftover)) = try_dial_connect_proxy(&parsed, host_port) {
-                    return Some((s, leftover));
+                    return Some((s, leftover, None));
                 }
             }
         }
@@ -393,7 +422,7 @@ fn dial_connect_tunnel(
     // 3. Direct connection to target with SSRF protection (only when pool is empty)
     if !service.has_proxies() {
         return try_connect_target_socket(host_port)
-            .map(|s| (UpstreamStream::Plain(s), Vec::new()));
+            .map(|s| (UpstreamStream::Plain(s), Vec::new(), None));
     }
     None
 }

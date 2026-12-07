@@ -7,6 +7,8 @@ use crate::domain::UpstreamProxy;
 pub(super) const UNHEALTHY_FAILURE_THRESHOLD: u32 = 3;
 /// Cooldown duration (seconds) to cache HTTP 407 auth/quota failures and avoid redialing dead proxies.
 pub(super) const AUTH_407_QUARANTINE_TTL_SECS: u64 = 300;
+/// Cooldown duration (seconds) after HTTP 429/403 rate-limit or anti-bot rejection.
+pub(super) const RATE_LIMIT_COOLDOWN_TTL_SECS: u64 = 60;
 
 pub(super) fn now_epoch_secs() -> u64 {
     std::time::SystemTime::now()

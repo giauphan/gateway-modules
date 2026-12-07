@@ -231,6 +231,7 @@ impl UpstreamProxyUpdate {
             parsed.success_count = existing.success_count;
             parsed.failure_count = existing.failure_count;
             parsed.quarantined_until_epoch_secs = existing.quarantined_until_epoch_secs;
+            parsed.cooldown_until_epoch_secs = existing.cooldown_until_epoch_secs;
             parsed.last_error.clone_from(&existing.last_error);
             parsed.last_error_at.clone_from(&existing.last_error_at);
             parsed.sticky_session.clone_from(&existing.sticky_session);
@@ -348,6 +349,7 @@ impl UpstreamProxyUpdate {
         if self.reset_health {
             updated.failure_count = 0;
             updated.quarantined_until_epoch_secs = None;
+            updated.cooldown_until_epoch_secs = None;
             updated.last_error = None;
             updated.last_error_at = None;
         }

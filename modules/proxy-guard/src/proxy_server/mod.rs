@@ -16,7 +16,7 @@ use http::handle_http_request;
 use tunnel::handle_https_connect;
 use utils::{
     extract_host_from_headers, extract_proxy_query_from_headers, find_header_end,
-    verify_proxy_auth_header,
+    is_client_ip_allowed, verify_proxy_auth_header,
 };
 
 use crate::ports::ProxyPoolManagementPort;
@@ -30,6 +30,34 @@ use std::time::Duration;
 
 const MAX_ACTIVE_CONNECTIONS: usize = 256;
 const IDLE_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// RAII concurrency slot guard for per-upstream-proxy connection limiting.
+/// Automatically calls `release_proxy_slot` on drop, even on early return or error.
+pub(super) struct ProxySlotGuard<'a> {
+    service: &'a ProxyGuardService,
+    proxy_id: Option<String>,
+}
+
+impl<'a> ProxySlotGuard<'a> {
+    pub(super) fn try_acquire(service: &'a ProxyGuardService, proxy_id: &str) -> Option<Self> {
+        if service.try_acquire_proxy_slot(proxy_id) {
+            Some(Self {
+                service,
+                proxy_id: Some(proxy_id.to_string()),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ProxySlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.proxy_id.take() {
+            self.service.release_proxy_slot(&id);
+        }
+    }
+}
 
 pub struct ProxyServer {
     listener_port: u16,
@@ -93,7 +121,20 @@ impl ProxyServer {
                     return;
                 }
                 match listener.accept() {
-                    Ok((mut client_stream, _)) => {
+                    Ok((mut client_stream, peer_addr)) => {
+                        service.sync_proxy_daemon_state_if_due();
+                        let allowlist = service.get_client_ip_allowlist();
+                        if !allowlist.is_empty()
+                            && !is_client_ip_allowed(peer_addr.ip(), &allowlist)
+                        {
+                            eprintln!(
+                                "[proxy-guard] Rejected connection from non-allowlisted client IP: {}",
+                                peer_addr.ip()
+                            );
+                            drop(client_stream);
+                            continue;
+                        }
+
                         let _ = client_stream.set_nodelay(true);
                         let admitted =
                             active_conns.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {

@@ -16,9 +16,10 @@ use crate::domain::{
 };
 use crate::ports::{ProxyPoolManagementPort, ProxyPoolStoragePort};
 use identity::{
-    now_epoch_secs, same_proxy_identity, AUTH_407_QUARANTINE_TTL_SECS, UNHEALTHY_FAILURE_THRESHOLD,
+    now_epoch_secs, same_proxy_identity, AUTH_407_QUARANTINE_TTL_SECS,
+    RATE_LIMIT_COOLDOWN_TTL_SECS, UNHEALTHY_FAILURE_THRESHOLD,
 };
-use selection::{filter_candidates, select_fallback_candidate};
+use selection::{filter_candidates, is_proxy_saturated, select_fallback_candidate};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
@@ -47,6 +48,22 @@ pub struct ProxyPool {
     last_auth_pw_sync_secs: AtomicU64,
     last_pool_sync_secs: AtomicU64,
     last_health_reset_seq: AtomicU64,
+    active_slots: Mutex<HashMap<String, usize>>,
+    max_concurrent_per_proxy: AtomicUsize,
+    max_concurrent_env_override: AtomicBool,
+    client_ip_allowlist: RwLock<Vec<String>>,
+    allowlist_env_override: AtomicBool,
+}
+
+fn normalize_allowlist(entries: Vec<String>) -> Vec<String> {
+    let mut normalized = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty() && !normalized.iter().any(|e: &String| e == trimmed) {
+            normalized.push(trimmed.to_string());
+        }
+    }
+    normalized
 }
 
 impl ProxyPool {
@@ -60,6 +77,8 @@ impl ProxyPool {
         let initial_listener_port = storage.load_proxy_listener_port().unwrap_or(3128);
         let initial_auth_pw = storage.load_proxy_auth_password();
         let initial_reset_seq = storage.load_health_reset_seq();
+        let initial_allowlist = normalize_allowlist(storage.load_client_ip_allowlist());
+        let initial_max_concurrent = storage.load_max_concurrent_per_proxy().unwrap_or(0);
         Self {
             storage,
             proxies: RwLock::new(loaded),
@@ -79,7 +98,22 @@ impl ProxyPool {
             last_auth_pw_sync_secs: AtomicU64::new(now_epoch_secs()),
             last_pool_sync_secs: AtomicU64::new(now_epoch_secs()),
             last_health_reset_seq: AtomicU64::new(initial_reset_seq),
+            active_slots: Mutex::new(HashMap::new()),
+            max_concurrent_per_proxy: AtomicUsize::new(initial_max_concurrent),
+            max_concurrent_env_override: AtomicBool::new(false),
+            client_ip_allowlist: RwLock::new(initial_allowlist),
+            allowlist_env_override: AtomicBool::new(false),
         }
+    }
+
+    fn active_slots_snapshot(&self, max_concurrent: usize) -> HashMap<String, usize> {
+        if max_concurrent == 0 {
+            return HashMap::new();
+        }
+        self.active_slots
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     fn persist_rr_counter_if_due(&self, next: usize) {
@@ -223,10 +257,12 @@ impl ProxyPool {
         success: bool,
         failure_weight: u32,
         quarantine_ttl_secs: Option<u64>,
+        cooldown_ttl_secs: Option<u64>,
         error_reason: Option<&str>,
     ) {
         let mut flush_now = !success
             || quarantine_ttl_secs.is_some()
+            || cooldown_ttl_secs.is_some()
             || !self.batch_daemon_mode.load(Ordering::Relaxed);
 
         let updated_snapshot = if let Ok(mut list) = self.proxies.write() {
@@ -246,6 +282,7 @@ impl ProxyPool {
                 if success {
                     if p.failure_count > 0
                         || p.quarantined_until_epoch_secs.is_some()
+                        || p.cooldown_until_epoch_secs.is_some()
                         || p.last_error.is_some()
                     {
                         flush_now = true;
@@ -253,12 +290,16 @@ impl ProxyPool {
                     p.success_count = p.success_count.saturating_add(1);
                     p.failure_count = 0;
                     p.quarantined_until_epoch_secs = None;
+                    p.cooldown_until_epoch_secs = None;
                     p.last_error = None;
                     p.last_error_at = None;
                 } else {
                     p.failure_count = p.failure_count.saturating_add(failure_weight);
                     if let Some(ttl) = quarantine_ttl_secs {
                         p.quarantined_until_epoch_secs = Some(now_epoch_secs().saturating_add(ttl));
+                    }
+                    if let Some(ttl) = cooldown_ttl_secs {
+                        p.cooldown_until_epoch_secs = Some(now_epoch_secs().saturating_add(ttl));
                     }
                     if let Some(reason) = error_reason.map(str::trim).filter(|s| !s.is_empty()) {
                         let truncated: String = reason.chars().take(240).collect();
@@ -370,6 +411,8 @@ impl ProxyPoolManagementPort for ProxyPool {
         }
 
         let now_secs = now_epoch_secs();
+        let max_concurrent = self.max_concurrent_per_proxy.load(Ordering::Relaxed);
+        let slots = self.active_slots_snapshot(max_concurrent);
         let strategy = query.strategy.unwrap_or_else(|| {
             self.strategy
                 .read()
@@ -382,6 +425,8 @@ impl ProxyPoolManagementPort for ProxyPool {
                 p.id == *pref_id
                     && p.enabled
                     && !p.is_auth_quarantined(now_secs)
+                    && !p.is_in_cooldown(now_secs)
+                    && !is_proxy_saturated(&p.id, &slots, max_concurrent)
                     && !query
                         .exclude_ids
                         .iter()
@@ -394,13 +439,13 @@ impl ProxyPoolManagementPort for ProxyPool {
                 }
                 preferred
             } else {
-                let candidates = filter_candidates(&guard, query, strategy);
+                let candidates = filter_candidates(&guard, query, strategy, &slots, max_concurrent);
                 let sel = self.apply_strategy(strategy, &candidates, query)?;
                 drop(guard);
                 sel
             }
         } else {
-            let candidates = filter_candidates(&guard, query, strategy);
+            let candidates = filter_candidates(&guard, query, strategy, &slots, max_concurrent);
             if candidates.is_empty() {
                 return None;
             }
@@ -425,13 +470,17 @@ impl ProxyPoolManagementPort for ProxyPool {
         query: &ProxySelectionQuery,
     ) -> Option<UpstreamProxy> {
         let guard = self.proxies.read().ok()?;
+        let max_concurrent = self.max_concurrent_per_proxy.load(Ordering::Relaxed);
+        let slots = self.active_slots_snapshot(max_concurrent);
         let strategy = query.strategy.unwrap_or_else(|| {
             self.strategy
                 .read()
                 .map(|s| *s)
                 .unwrap_or(ProxyRotationStrategy::RoundRobin)
         });
-        if let Some(fallback) = select_fallback_candidate(&guard, failed_id, query) {
+        if let Some(fallback) =
+            select_fallback_candidate(&guard, failed_id, query, &slots, max_concurrent)
+        {
             drop(guard);
             return Some(self.materialize_selected_proxy(fallback, query, strategy));
         }
@@ -443,6 +492,8 @@ impl ProxyPoolManagementPort for ProxyPool {
                 same_proxy_identity(p, failed_id)
                     && p.enabled
                     && !p.is_auth_quarantined(now_secs)
+                    && !p.is_in_cooldown(now_secs)
+                    && !is_proxy_saturated(&p.id, &slots, max_concurrent)
                     && p.group_size() > 1
             })
             .cloned()?;
@@ -451,11 +502,11 @@ impl ProxyPoolManagementPort for ProxyPool {
     }
 
     fn record_proxy_result(&self, id: &str, success: bool) {
-        self.apply_health_update(id, success, 1, None, None);
+        self.apply_health_update(id, success, 1, None, None, None);
     }
 
     fn record_proxy_failure_with_reason(&self, id: &str, reason: Option<&str>) {
-        self.apply_health_update(id, false, 1, None, reason);
+        self.apply_health_update(id, false, 1, None, None, reason);
     }
 
     fn record_proxy_auth_failure(&self, id: &str) {
@@ -464,6 +515,7 @@ impl ProxyPoolManagementPort for ProxyPool {
             false,
             UNHEALTHY_FAILURE_THRESHOLD,
             Some(AUTH_407_QUARANTINE_TTL_SECS),
+            None,
             Some("HTTP 407 Proxy Authentication Required"),
         );
     }
@@ -474,8 +526,117 @@ impl ProxyPoolManagementPort for ProxyPool {
             false,
             UNHEALTHY_FAILURE_THRESHOLD,
             Some(AUTH_407_QUARANTINE_TTL_SECS),
+            None,
             reason.or(Some("HTTP 407 Proxy Authentication Required")),
         );
+    }
+
+    fn record_proxy_rate_limit_cooldown(&self, id: &str, status_code: u16, reason: Option<&str>) {
+        let default_reason = match status_code {
+            429 => format!(
+                "HTTP 429 Too Many Requests (Cooldown {}s)",
+                RATE_LIMIT_COOLDOWN_TTL_SECS
+            ),
+            403 => format!(
+                "HTTP 403 Forbidden / Anti-Bot (Cooldown {}s)",
+                RATE_LIMIT_COOLDOWN_TTL_SECS
+            ),
+            code => format!(
+                "HTTP {code} Rate-Limited (Cooldown {}s)",
+                RATE_LIMIT_COOLDOWN_TTL_SECS
+            ),
+        };
+        let effective_reason = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_reason);
+        self.apply_health_update(
+            id,
+            false,
+            1,
+            None,
+            Some(RATE_LIMIT_COOLDOWN_TTL_SECS),
+            Some(effective_reason),
+        );
+    }
+
+    fn get_client_ip_allowlist(&self) -> Vec<String> {
+        self.client_ip_allowlist
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_client_ip_allowlist(&self, entries: Vec<String>) -> Result<(), String> {
+        let normalized = normalize_allowlist(entries);
+        self.storage.save_client_ip_allowlist(&normalized)?;
+        self.allowlist_env_override.store(false, Ordering::Relaxed);
+        if let Ok(mut guard) = self.client_ip_allowlist.write() {
+            *guard = normalized;
+        }
+        Ok(())
+    }
+
+    fn set_runtime_client_ip_allowlist(&self, entries: Vec<String>) {
+        let normalized = normalize_allowlist(entries);
+        self.allowlist_env_override
+            .store(!normalized.is_empty(), Ordering::Relaxed);
+        if let Ok(mut guard) = self.client_ip_allowlist.write() {
+            *guard = normalized;
+        }
+    }
+
+    fn get_max_concurrent_per_proxy(&self) -> usize {
+        self.max_concurrent_per_proxy.load(Ordering::Relaxed)
+    }
+
+    fn set_max_concurrent_per_proxy(&self, limit: usize) -> Result<(), String> {
+        self.storage.save_max_concurrent_per_proxy(limit)?;
+        self.max_concurrent_env_override
+            .store(false, Ordering::Relaxed);
+        self.max_concurrent_per_proxy
+            .store(limit, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn set_runtime_max_concurrent_per_proxy(&self, limit: usize) {
+        self.max_concurrent_env_override
+            .store(true, Ordering::Relaxed);
+        self.max_concurrent_per_proxy
+            .store(limit, Ordering::Relaxed);
+    }
+
+    fn try_acquire_proxy_slot(&self, id: &str) -> bool {
+        let limit = self.max_concurrent_per_proxy.load(Ordering::Relaxed);
+        let Ok(mut slots) = self.active_slots.lock() else {
+            return true;
+        };
+        let entry = slots.entry(id.to_string()).or_insert(0);
+        if limit == 0 || *entry < limit {
+            *entry = entry.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release_proxy_slot(&self, id: &str) {
+        if let Ok(mut slots) = self.active_slots.lock() {
+            if let Some(cur) = slots.get_mut(id) {
+                *cur = cur.saturating_sub(1);
+                if *cur == 0 {
+                    slots.remove(id);
+                }
+            }
+        }
+    }
+
+    fn active_proxy_connections(&self, id: &str) -> usize {
+        self.active_slots
+            .lock()
+            .ok()
+            .and_then(|slots| slots.get(id).copied())
+            .unwrap_or(0)
     }
 
     fn set_strategy(&self, strategy: ProxyRotationStrategy) -> Result<(), String> {

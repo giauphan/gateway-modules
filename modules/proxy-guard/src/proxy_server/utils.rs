@@ -78,6 +78,96 @@ pub fn is_private_or_restricted(ip: &IpAddr) -> bool {
     }
 }
 
+/// Validates and normalizes an IP or CIDR allowlist entry (IPv4, IPv6, `IPv4/0..=32`, `IPv6/0..=128`).
+pub fn parse_and_validate_ip_allowlist_entry(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Empty IP allowlist entry".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "Invalid IP allowlist entry '{trimmed}': whitespace or control characters are not allowed"
+        ));
+    }
+
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let ip = ip_part
+            .parse::<IpAddr>()
+            .map_err(|_| format!("Invalid IP address '{ip_part}' in CIDR '{trimmed}'"))?;
+        let prefix = prefix_part
+            .parse::<u8>()
+            .map_err(|_| format!("Invalid CIDR prefix length '{prefix_part}' in '{trimmed}'"))?;
+        let max_prefix = match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        if prefix > max_prefix {
+            return Err(format!(
+                "CIDR prefix length /{prefix} out of range (max /{max_prefix}) in '{trimmed}'"
+            ));
+        }
+        Ok(format!("{ip}/{prefix}"))
+    } else {
+        let ip = trimmed
+            .parse::<IpAddr>()
+            .map_err(|_| format!("Invalid IP address '{trimmed}'"))?;
+        Ok(ip.to_string())
+    }
+}
+
+fn ip_matches_allowlist_entry(peer_ip: IpAddr, entry: &str) -> bool {
+    let normalized_peer = match peer_ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(peer_ip),
+        v4 => v4,
+    };
+
+    if let Some((ip_part, prefix_part)) = entry.trim().split_once('/') {
+        let Ok(net_ip) = ip_part.parse::<IpAddr>() else {
+            return false;
+        };
+        let Ok(prefix) = prefix_part.parse::<u8>() else {
+            return false;
+        };
+        match (normalized_peer, net_ip) {
+            (IpAddr::V4(peer_v4), IpAddr::V4(net_v4)) if prefix <= 32 => {
+                let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+                (u32::from(peer_v4) & mask) == (u32::from(net_v4) & mask)
+            }
+            (IpAddr::V6(peer_v6), IpAddr::V6(net_v6)) if prefix <= 128 => {
+                let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+                (u128::from(peer_v6) & mask) == (u128::from(net_v6) & mask)
+            }
+            _ => match (peer_ip, net_ip) {
+                (IpAddr::V6(peer_v6), IpAddr::V6(net_v6)) if prefix <= 128 => {
+                    let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+                    (u128::from(peer_v6) & mask) == (u128::from(net_v6) & mask)
+                }
+                _ => false,
+            },
+        }
+    } else {
+        let Ok(allowed_ip) = entry.trim().parse::<IpAddr>() else {
+            return false;
+        };
+        let normalized_allowed = match allowed_ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(allowed_ip),
+            v4 => v4,
+        };
+        normalized_peer == normalized_allowed || peer_ip == allowed_ip
+    }
+}
+
+/// Returns `true` if `allowlist` is empty or `peer_ip` matches any exact IP or CIDR entry.
+/// Handles IPv4-mapped IPv6 (`::ffff:a.b.c.d`) cleanly against IPv4 rules.
+pub fn is_client_ip_allowed(peer_ip: IpAddr, allowlist: &[String]) -> bool {
+    if allowlist.is_empty() {
+        return true;
+    }
+    allowlist
+        .iter()
+        .any(|entry| ip_matches_allowlist_entry(peer_ip, entry))
+}
+
 pub fn find_header_end(buf: &[u8]) -> Option<usize> {
     for i in 0..buf.len() {
         if i + 4 <= buf.len() && &buf[i..i + 4] == b"\r\n\r\n" {

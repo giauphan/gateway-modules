@@ -2624,3 +2624,62 @@ fn test_bifrost_dynamic_country_session_and_sticky_template_ui() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_ui_group_proxies_by_country_and_load_balancer_controls() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_ui_group_country_lb_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    let p_us = UpstreamProxy::parse(
+        "http://u1:p1@1.1.1.1:8080",
+        None,
+        Some("US"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse US");
+    let p_jp = UpstreamProxy::parse(
+        "http://u2:p2@2.2.2.2:8080",
+        None,
+        Some("JP"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse JP");
+    let p_any = UpstreamProxy::parse(
+        "http://u3:p3@3.3.3.3:8080",
+        None,
+        None,
+        Some(vec!["datacenter".to_string()]),
+    )
+    .expect("parse ANY");
+    service.add_proxy(p_us).expect("add US");
+    service.add_proxy(p_jp).expect("add JP");
+    service.add_proxy(p_any).expect("add ANY");
+
+    let html = proxy_guard::ui::render_dashboard_html(&service);
+    assert!(html.contains(r#"id="proxyCountryFilter""#));
+    assert!(html.contains(r#"id="groupByCountryBtn""#));
+    assert!(html.contains(r#"<option value="US">US</option>"#));
+    assert!(html.contains(r#"<option value="JP">JP</option>"#));
+    assert!(html.contains(r#"<option value="-">Unspecified</option>"#));
+    assert!(html.contains(r#"data-country="US""#));
+    assert!(html.contains(r#"data-country="JP""#));
+    assert!(html.contains(r#"data-country="-""#));
+    assert!(html.contains("function toggleGroupByCountry("));
+    assert!(html.contains("function renderCountryGrouping("));
+    assert!(html.contains(r#"id="mpClientAllowlist""#));
+    assert!(html.contains(r#"id="mpMaxConcurrent""#));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

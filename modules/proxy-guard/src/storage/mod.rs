@@ -154,6 +154,18 @@ impl FileStorageAdapter {
         self.base_dir.join(".state").join("health_reset_seq.txt")
     }
 
+    fn client_ip_allowlist_file(&self) -> PathBuf {
+        self.base_dir
+            .join(".state")
+            .join("client_ip_allowlist.json")
+    }
+
+    fn max_concurrent_per_proxy_file(&self) -> PathBuf {
+        self.base_dir
+            .join(".state")
+            .join("max_concurrent_per_proxy.json")
+    }
+
     pub fn config_file(&self) -> PathBuf {
         config_sync::resolve_config_file(&self.base_dir)
     }
@@ -485,6 +497,33 @@ impl ProxyPoolStoragePort for FileStorageAdapter {
         let next = self.load_health_reset_seq().saturating_add(1);
         atomic_write_file_opts(&self.health_reset_seq_file(), &next.to_string(), true)?;
         Ok(next)
+    }
+
+    fn load_client_ip_allowlist(&self) -> Vec<String> {
+        fs::read_to_string(self.client_ip_allowlist_file())
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_client_ip_allowlist(&self, entries: &[String]) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
+        atomic_write_file_opts(&self.client_ip_allowlist_file(), &json, true)
+    }
+
+    fn load_max_concurrent_per_proxy(&self) -> Option<usize> {
+        fs::read_to_string(self.max_concurrent_per_proxy_file())
+            .ok()
+            .and_then(|s| {
+                serde_json::from_str::<usize>(&s)
+                    .ok()
+                    .or_else(|| s.trim().parse::<usize>().ok())
+            })
+    }
+
+    fn save_max_concurrent_per_proxy(&self, limit: usize) -> Result<(), String> {
+        let json = serde_json::to_string(&limit).map_err(|e| e.to_string())?;
+        atomic_write_file_opts(&self.max_concurrent_per_proxy_file(), &json, true)
     }
 }
 

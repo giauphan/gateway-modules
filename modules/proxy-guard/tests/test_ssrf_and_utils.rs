@@ -3,7 +3,8 @@
 use proxy_guard::proxy_server::utils::{
     extract_host_from_headers, extract_host_port, extract_proxy_query_from_headers,
     extract_proxy_query_from_socks5_username, find_header_end, is_chunked_transfer_encoding,
-    is_private_or_restricted, parse_content_length, split_host_port,
+    is_client_ip_allowed, is_private_or_restricted, parse_and_validate_ip_allowlist_entry,
+    parse_content_length, split_host_port,
 };
 use proxy_guard::rules_engine::extract_host;
 use std::net::IpAddr;
@@ -429,4 +430,100 @@ fn test_socks5_username_routing_parser() {
     assert_eq!(q_plain.session_id.as_deref(), Some("worker-42"));
     assert_eq!(q_plain.country, None);
     assert_eq!(q_plain.pool, None);
+}
+
+#[test]
+fn test_ip_allowlist_parsing_and_cidr_matching() {
+    // Valid exact IPv4 / IPv6 and CIDR entries
+    assert_eq!(
+        parse_and_validate_ip_allowlist_entry(" 127.0.0.1 ").as_deref(),
+        Ok("127.0.0.1")
+    );
+    assert_eq!(
+        parse_and_validate_ip_allowlist_entry("10.0.0.0/8").as_deref(),
+        Ok("10.0.0.0/8")
+    );
+    assert_eq!(
+        parse_and_validate_ip_allowlist_entry("192.168.1.0/24").as_deref(),
+        Ok("192.168.1.0/24")
+    );
+    assert_eq!(
+        parse_and_validate_ip_allowlist_entry("198.51.100.7/32").as_deref(),
+        Ok("198.51.100.7/32")
+    );
+    assert_eq!(
+        parse_and_validate_ip_allowlist_entry("2001:db8::/32").as_deref(),
+        Ok("2001:db8::/32")
+    );
+    assert_eq!(
+        parse_and_validate_ip_allowlist_entry("::1").as_deref(),
+        Ok("::1")
+    );
+
+    // Invalid entries must fail closed
+    for invalid in [
+        "",
+        "   ",
+        "not-an-ip",
+        "10.0.0.0/33",
+        "2001:db8::/129",
+        "10.0.0.1/-1",
+        "10.0.0.1/abc",
+        "127.0.0.1 8.8.8.8",
+    ] {
+        assert!(
+            parse_and_validate_ip_allowlist_entry(invalid).is_err(),
+            "Expected invalid entry to be rejected: {invalid:?}"
+        );
+    }
+
+    // Empty allowlist allows all peers
+    let ip_v4: IpAddr = "203.0.113.5".parse().expect("valid ipv4");
+    assert!(is_client_ip_allowed(ip_v4, &[]));
+
+    let rules = vec![
+        "127.0.0.1".to_string(),
+        "10.0.0.0/8".to_string(),
+        "192.168.1.0/24".to_string(),
+        "198.51.100.42/32".to_string(),
+        "2001:db8::/32".to_string(),
+        "::1".to_string(),
+    ];
+
+    for allowed in [
+        "127.0.0.1",
+        "10.0.0.1",
+        "10.255.255.254",
+        "192.168.1.1",
+        "192.168.1.254",
+        "198.51.100.42",
+        "2001:db8::1",
+        "2001:db8:abcd::42",
+        "::1",
+        // IPv4-mapped IPv6 peers must match IPv4 exact & CIDR rules cleanly
+        "::ffff:127.0.0.1",
+        "::ffff:10.42.0.1",
+        "::ffff:192.168.1.99",
+    ] {
+        let ip: IpAddr = allowed.parse().expect("parse allowed ip");
+        assert!(
+            is_client_ip_allowed(ip, &rules),
+            "Expected IP {allowed} to be allowed"
+        );
+    }
+
+    for denied in [
+        "127.0.0.2",
+        "11.0.0.1",
+        "192.168.2.1",
+        "198.51.100.43",
+        "2001:db9::1",
+        "::ffff:192.168.2.1",
+    ] {
+        let ip: IpAddr = denied.parse().expect("parse denied ip");
+        assert!(
+            !is_client_ip_allowed(ip, &rules),
+            "Expected IP {denied} to be denied"
+        );
+    }
 }

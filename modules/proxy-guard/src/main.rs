@@ -13,6 +13,7 @@ use proxy_guard::ports::{
     RuleRepositoryPort,
 };
 use proxy_guard::proxy_pool::ProxyPool;
+use proxy_guard::proxy_server::utils::parse_and_validate_ip_allowlist_entry;
 use proxy_guard::proxy_server::ProxyServer;
 use proxy_guard::rpc::make_json_resp;
 use proxy_guard::service::ProxyGuardService;
@@ -288,6 +289,46 @@ fn init_proxies(
                             service.configure_cache(merged);
                         }
                     }
+                    if let Some(allow_val) = val.get("client_ip_allowlist") {
+                        let mut entries = Vec::new();
+                        if let Some(arr) = allow_val.as_array() {
+                            for item in arr {
+                                if let Some(raw) = item.as_str() {
+                                    let trimmed = raw.trim();
+                                    if !trimmed.is_empty() {
+                                        match parse_and_validate_ip_allowlist_entry(trimmed) {
+                                            Ok(norm) => entries.push(norm),
+                                            Err(e) => eprintln!(
+                                                "[proxy-guard] Warning: Ignoring invalid client_ip_allowlist entry in config.json: {e}"
+                                            ),
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(raw_str) = allow_val.as_str() {
+                            for token in raw_str.split([',', '\n', ';']) {
+                                let trimmed = token.trim();
+                                if !trimmed.is_empty() {
+                                    match parse_and_validate_ip_allowlist_entry(trimmed) {
+                                        Ok(norm) => entries.push(norm),
+                                        Err(e) => eprintln!(
+                                            "[proxy-guard] Warning: Ignoring invalid client_ip_allowlist entry in config.json: {e}"
+                                        ),
+                                    }
+                                }
+                            }
+                        }
+                        if !entries.is_empty() {
+                            service.set_runtime_client_ip_allowlist(entries);
+                        }
+                    }
+                    if let Some(max_conc) =
+                        val.get("max_concurrent_per_proxy").and_then(|v| v.as_u64())
+                    {
+                        if max_conc <= 1024 {
+                            service.set_runtime_max_concurrent_per_proxy(max_conc as usize);
+                        }
+                    }
                     break;
                 }
             }
@@ -325,6 +366,32 @@ fn init_proxies(
         let trimmed = env_pw.trim();
         if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
             service.set_runtime_proxy_auth_password(Some(trimmed.to_string()));
+        }
+    }
+
+    if let Ok(env_allow) = std::env::var("PROXY_GUARD_CLIENT_IP_ALLOWLIST") {
+        let mut entries = Vec::new();
+        for token in env_allow.split([',', '\n', ';']) {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                match parse_and_validate_ip_allowlist_entry(trimmed) {
+                    Ok(norm) => entries.push(norm),
+                    Err(e) => eprintln!(
+                        "[proxy-guard] Warning: Ignoring invalid PROXY_GUARD_CLIENT_IP_ALLOWLIST entry: {e}"
+                    ),
+                }
+            }
+        }
+        if !entries.is_empty() {
+            service.set_runtime_client_ip_allowlist(entries);
+        }
+    }
+
+    if let Ok(env_max_conc) = std::env::var("PROXY_GUARD_MAX_CONCURRENT_PER_PROXY") {
+        if let Ok(limit) = env_max_conc.trim().parse::<usize>() {
+            if limit <= 1024 {
+                service.set_runtime_max_concurrent_per_proxy(limit);
+            }
         }
     }
 

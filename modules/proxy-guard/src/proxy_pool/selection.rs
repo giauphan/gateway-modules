@@ -5,11 +5,22 @@
 use super::identity::{now_epoch_secs, same_proxy_identity, UNHEALTHY_FAILURE_THRESHOLD};
 use crate::domain::{ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy};
 use std::borrow::Cow;
+use std::collections::HashMap;
+
+pub(super) fn is_proxy_saturated(
+    proxy_id: &str,
+    active_slots: &HashMap<String, usize>,
+    max_concurrent: usize,
+) -> bool {
+    max_concurrent > 0 && active_slots.get(proxy_id).copied().unwrap_or(0) >= max_concurrent
+}
 
 pub(super) fn filter_candidates<'a>(
     all_proxies: &'a [UpstreamProxy],
     query: &ProxySelectionQuery,
     strategy: ProxyRotationStrategy,
+    active_slots: &HashMap<String, usize>,
+    max_concurrent: usize,
 ) -> Vec<Cow<'a, UpstreamProxy>> {
     let now_secs = now_epoch_secs();
     let strict_base: Vec<Cow<'a, UpstreamProxy>> = all_proxies
@@ -17,6 +28,8 @@ pub(super) fn filter_candidates<'a>(
         .filter(|p| {
             p.enabled
                 && !p.is_auth_quarantined(now_secs)
+                && !p.is_in_cooldown(now_secs)
+                && !is_proxy_saturated(&p.id, active_slots, max_concurrent)
                 && !query
                     .exclude_ids
                     .iter()
@@ -34,7 +47,7 @@ pub(super) fn filter_candidates<'a>(
     }
 
     // Single-IP / 1-proxy Round-Robin allowance: only when the entire enabled pool matching
-    // this query consists of 1 healthy, non-quarantined proxy, reuse it instead of 404ing.
+    // this query consists of 1 healthy, non-quarantined, non-cooldown, non-saturated proxy.
     let single_pool_base: Vec<Cow<'a, UpstreamProxy>> = all_proxies
         .iter()
         .filter(|p| p.enabled)
@@ -43,6 +56,8 @@ pub(super) fn filter_candidates<'a>(
     let eligible = apply_pool_country_tag_filters(single_pool_base, query);
     if eligible.len() == 1
         && !eligible[0].is_auth_quarantined(now_secs)
+        && !eligible[0].is_in_cooldown(now_secs)
+        && !is_proxy_saturated(&eligible[0].id, active_slots, max_concurrent)
         && eligible[0].failure_count < UNHEALTHY_FAILURE_THRESHOLD
     {
         return eligible;
@@ -122,6 +137,8 @@ pub(super) fn select_fallback_candidate(
     all_proxies: &[UpstreamProxy],
     failed_id: &str,
     query: &ProxySelectionQuery,
+    active_slots: &HashMap<String, usize>,
+    max_concurrent: usize,
 ) -> Option<UpstreamProxy> {
     let now_secs = now_epoch_secs();
     let mut fallback_candidates: Vec<&UpstreamProxy> = all_proxies
@@ -129,6 +146,8 @@ pub(super) fn select_fallback_candidate(
         .filter(|p| {
             p.enabled
                 && !p.is_auth_quarantined(now_secs)
+                && !p.is_in_cooldown(now_secs)
+                && !is_proxy_saturated(&p.id, active_slots, max_concurrent)
                 && !same_proxy_identity(p, failed_id)
                 && !query
                     .exclude_ids

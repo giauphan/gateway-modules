@@ -72,6 +72,9 @@ pub struct UpstreamProxy {
     /// Unix epoch timestamp (seconds) until which this proxy is quarantined after HTTP 407.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quarantined_until_epoch_secs: Option<u64>,
+    /// Unix epoch timestamp (seconds) until which this proxy is in rate-limit/anti-bot cooldown (429/403).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_until_epoch_secs: Option<u64>,
     /// Most recent failure reason recorded for this proxy (cleared on recovery).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
@@ -175,6 +178,7 @@ impl UpstreamProxy {
             pool_name: inferred_pool,
             sticky_session: None,
             quarantined_until_epoch_secs: None,
+            cooldown_until_epoch_secs: None,
             last_error: None,
             last_error_at: None,
         };
@@ -454,6 +458,12 @@ impl UpstreamProxy {
     /// Returns true if this proxy is currently quarantined due to HTTP 407 authentication failure.
     pub fn is_auth_quarantined(&self, now_epoch_secs: u64) -> bool {
         self.quarantined_until_epoch_secs
+            .is_some_and(|until| now_epoch_secs < until)
+    }
+
+    /// Returns true if this proxy is currently in temporary rate-limit/anti-bot cooldown (HTTP 429/403).
+    pub fn is_in_cooldown(&self, now_epoch_secs: u64) -> bool {
+        self.cooldown_until_epoch_secs
             .is_some_and(|until| now_epoch_secs < until)
     }
 

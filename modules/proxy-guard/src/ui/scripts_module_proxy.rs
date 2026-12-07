@@ -280,6 +280,40 @@ async function saveModuleProxyPort() {
   }
 }
 
+async function saveClientAllowlist() {
+  const raw = (document.getElementById('mpClientAllowlist')?.value || '').trim();
+  try {
+    const data = await postJson('/config', { client_ip_allowlist: raw });
+    if (data.status === 'success' || data.status === 'ok') {
+      const list = data.config?.client_ip_allowlist || [];
+      showToast(list.length ? ('Client IP allowlist saved (' + list.length + ' rule(s))') : 'Client IP allowlist cleared (all IPs allowed)', false);
+    } else {
+      showToast('Save failed: ' + (data.error || JSON.stringify(data)), true);
+    }
+  } catch (err) {
+    showToast('Request failed: ' + err, true);
+  }
+}
+
+async function saveMaxConcurrentPerProxy() {
+  const raw = (document.getElementById('mpMaxConcurrent')?.value || '').trim();
+  const limit = Number(raw);
+  if (raw === '' || !Number.isInteger(limit) || limit < 0 || limit > 1024) {
+    showToast('Please enter a valid limit (0-1024, 0 = unlimited)', true);
+    return;
+  }
+  try {
+    const data = await postJson('/config', { max_concurrent_per_proxy: limit });
+    if (data.status === 'success' || data.status === 'ok') {
+      showToast(limit === 0 ? 'Max concurrent per proxy set to unlimited' : ('Max concurrent per proxy saved (' + limit + ')'), false);
+    } else {
+      showToast('Save failed: ' + (data.error || JSON.stringify(data)), true);
+    }
+  } catch (err) {
+    showToast('Request failed: ' + err, true);
+  }
+}
+
 function copyField(inputId, label) {
   const el = document.getElementById(inputId);
   if (!el) return;

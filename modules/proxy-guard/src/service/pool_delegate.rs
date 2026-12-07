@@ -78,6 +78,47 @@ impl ProxyPoolManagementPort for ProxyGuardService {
             .record_proxy_auth_failure_with_reason(id, reason);
     }
 
+    fn record_proxy_rate_limit_cooldown(&self, id: &str, status_code: u16, reason: Option<&str>) {
+        self.proxy_pool
+            .record_proxy_rate_limit_cooldown(id, status_code, reason);
+    }
+
+    fn get_client_ip_allowlist(&self) -> Vec<String> {
+        self.proxy_pool.get_client_ip_allowlist()
+    }
+
+    fn set_client_ip_allowlist(&self, entries: Vec<String>) -> Result<(), String> {
+        self.proxy_pool.set_client_ip_allowlist(entries)
+    }
+
+    fn set_runtime_client_ip_allowlist(&self, entries: Vec<String>) {
+        self.proxy_pool.set_runtime_client_ip_allowlist(entries);
+    }
+
+    fn get_max_concurrent_per_proxy(&self) -> usize {
+        self.proxy_pool.get_max_concurrent_per_proxy()
+    }
+
+    fn set_max_concurrent_per_proxy(&self, limit: usize) -> Result<(), String> {
+        self.proxy_pool.set_max_concurrent_per_proxy(limit)
+    }
+
+    fn set_runtime_max_concurrent_per_proxy(&self, limit: usize) {
+        self.proxy_pool.set_runtime_max_concurrent_per_proxy(limit);
+    }
+
+    fn try_acquire_proxy_slot(&self, id: &str) -> bool {
+        self.proxy_pool.try_acquire_proxy_slot(id)
+    }
+
+    fn release_proxy_slot(&self, id: &str) {
+        self.proxy_pool.release_proxy_slot(id);
+    }
+
+    fn active_proxy_connections(&self, id: &str) -> usize {
+        self.proxy_pool.active_proxy_connections(id)
+    }
+
     fn set_strategy(&self, strategy: ProxyRotationStrategy) -> Result<(), String> {
         self.proxy_pool.set_strategy(strategy)
     }

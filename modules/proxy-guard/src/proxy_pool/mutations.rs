@@ -20,6 +20,7 @@ pub(super) fn proxies_config_changed(current: &[UpstreamProxy], disk: &[Upstream
             || cur.pool_name != d.pool_name
             || (cur.quarantined_until_epoch_secs.is_some()
                 && d.quarantined_until_epoch_secs.is_none())
+            || (cur.cooldown_until_epoch_secs.is_some() && d.cooldown_until_epoch_secs.is_none())
     })
 }
 
@@ -82,6 +83,20 @@ impl ProxyPool {
                 *lock = loaded_pw;
             }
             self.last_auth_pw_sync_secs.store(now, Ordering::Relaxed);
+        }
+
+        if !self.allowlist_env_override.load(Ordering::Relaxed) {
+            let loaded_allowlist = self.storage.load_client_ip_allowlist();
+            if let Ok(mut lock) = self.client_ip_allowlist.write() {
+                *lock = loaded_allowlist;
+            }
+        }
+
+        if !self.max_concurrent_env_override.load(Ordering::Relaxed) {
+            if let Some(loaded_limit) = self.storage.load_max_concurrent_per_proxy() {
+                self.max_concurrent_per_proxy
+                    .store(loaded_limit, Ordering::Relaxed);
+            }
         }
     }
 
@@ -274,6 +289,9 @@ impl ProxyPool {
                         if live.is_auth_quarantined(now_secs) && !p.is_auth_quarantined(now_secs) {
                             p.quarantined_until_epoch_secs = live.quarantined_until_epoch_secs;
                         }
+                        if live.is_in_cooldown(now_secs) && !p.is_in_cooldown(now_secs) {
+                            p.cooldown_until_epoch_secs = live.cooldown_until_epoch_secs;
+                        }
                         if p.last_error.is_none() && live.last_error.is_some() {
                             p.last_error = live.last_error.clone();
                             p.last_error_at = live.last_error_at.clone();
@@ -287,9 +305,14 @@ impl ProxyPool {
 
         let mut restored = 0usize;
         for p in &mut list {
-            if p.failure_count > 0 || p.is_auth_quarantined(now_secs) || p.last_error.is_some() {
+            if p.failure_count > 0
+                || p.is_auth_quarantined(now_secs)
+                || p.cooldown_until_epoch_secs.is_some()
+                || p.last_error.is_some()
+            {
                 p.failure_count = 0;
                 p.quarantined_until_epoch_secs = None;
+                p.cooldown_until_epoch_secs = None;
                 p.last_error = None;
                 p.last_error_at = None;
                 restored += 1;

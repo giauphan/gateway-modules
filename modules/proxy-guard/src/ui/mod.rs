@@ -136,6 +136,8 @@ pub fn render_dashboard_html_with_context(
     let pool_tag_opts = collect_pool_tag_options(&proxies, &rules);
     let quick_selects = render_dashboard_quick_selects(&pool_tag_opts);
     let charts_html = charts::render_charts_section(&metrics, &proxies, now_secs);
+    let client_allowlist_csv = html_escape(&service.get_client_ip_allowlist().join(", "));
+    let max_concurrent_per_proxy = service.get_max_concurrent_per_proxy();
     let module_proxy_html = module_proxy::render_module_proxy_section(&ModuleProxyView {
         mp_host: &mp_host,
         mp_port,
@@ -144,6 +146,8 @@ pub fn render_dashboard_html_with_context(
         mp_status_badge,
         behind_cloudflare,
         password_required,
+        client_allowlist_csv: &client_allowlist_csv,
+        max_concurrent_per_proxy,
         filter_items: &pool_tag_opts.filter_items,
     });
     let proxy_rows = render_proxy_rows(&proxies, now_secs);
@@ -172,6 +176,20 @@ pub fn render_dashboard_html_with_context(
     for pool in unique_pools {
         let ep = html_escape(pool);
         pool_options.push_str(&format!("<option value=\"{ep}\">{ep}</option>"));
+    }
+    let mut country_options = String::from("<option value=\"all\">All Countries</option>");
+    let unique_countries: BTreeSet<&str> = proxies
+        .iter()
+        .map(|p| p.country.as_deref().unwrap_or("-"))
+        .collect();
+    for cc in unique_countries {
+        let ec = html_escape(cc);
+        let label = if cc == "-" {
+            "Unspecified"
+        } else {
+            ec.as_str()
+        };
+        country_options.push_str(&format!("<option value=\"{ec}\">{label}</option>"));
     }
     let mb_cache_saved = (metrics.cache_bytes_saved as f64) / 1_048_576.0;
 
@@ -306,7 +324,9 @@ pub fn render_dashboard_html_with_context(
     </div>
     <div class="filter-bar">
       <input type="text" id="proxySearch" oninput="filterProxies()" placeholder="Filter name, host, country, tag..." style="flex:2;min-width:190px;padding:4px 8px;font-size:12px;">
-      <select id="proxyPoolFilter" aria-label="Filter by pool" onchange="filterProxies()" style="width:auto;min-width:140px;padding:4px 8px;font-size:12px;">{pool_options}</select>
+      <select id="proxyPoolFilter" aria-label="Filter by pool" onchange="filterProxies()" style="width:auto;min-width:130px;padding:4px 8px;font-size:12px;">{pool_options}</select>
+      <select id="proxyCountryFilter" aria-label="Filter by country" onchange="filterProxies()" style="width:auto;min-width:125px;padding:4px 8px;font-size:12px;">{country_options}</select>
+      <button type="button" id="groupByCountryBtn" class="btn btn-secondary btn-sm filter-chip" onclick="toggleGroupByCountry(this)" title="Group proxy rows by country">🌍 Group by Country</button>
       <button type="button" class="btn btn-secondary btn-sm filter-chip proxy-status-chip active" onclick="setProxyStatusFilter('all', this)">All</button>
       <button type="button" class="btn btn-secondary btn-sm filter-chip proxy-status-chip" onclick="setProxyStatusFilter('healthy', this)">Healthy</button>
       <button type="button" class="btn btn-secondary btn-sm filter-chip proxy-status-chip" onclick="setProxyStatusFilter('issues', this)">Issues / 407</button>
