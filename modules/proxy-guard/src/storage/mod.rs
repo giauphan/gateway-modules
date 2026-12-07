@@ -150,6 +150,10 @@ impl FileStorageAdapter {
         self.base_dir.join(".state").join("proxy_auth_password.txt")
     }
 
+    fn health_reset_seq_file(&self) -> PathBuf {
+        self.base_dir.join(".state").join("health_reset_seq.txt")
+    }
+
     pub fn config_file(&self) -> PathBuf {
         config_sync::resolve_config_file(&self.base_dir)
     }
@@ -468,6 +472,19 @@ impl ProxyPoolStoragePort for FileStorageAdapter {
     fn save_proxy_auth_password(&self, password: Option<&str>) -> Result<(), String> {
         let normalized = password.map(str::trim).unwrap_or("");
         atomic_write_file_opts(&self.proxy_auth_password_file(), normalized, true)
+    }
+
+    fn load_health_reset_seq(&self) -> u64 {
+        fs::read_to_string(self.health_reset_seq_file())
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    fn bump_health_reset_seq(&self) -> Result<u64, String> {
+        let next = self.load_health_reset_seq().saturating_add(1);
+        atomic_write_file_opts(&self.health_reset_seq_file(), &next.to_string(), true)?;
+        Ok(next)
     }
 }
 

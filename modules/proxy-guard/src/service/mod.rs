@@ -4,11 +4,12 @@
 //! Orchestrates the domain rules engine, metrics recording, HTTP cache port, and storage ports.
 
 mod management;
+mod pool_delegate;
+mod telemetry;
 
 use crate::domain::{
     DefaultRoute, FilterDecision, FlowMetrics, FlowOptimizationResult, FlowRequestDto,
-    ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, RuleAction, UpstreamProxy,
-    UpstreamProxyUpdate,
+    RequestLogEntry, RuleAction,
 };
 use crate::http_cache::{HttpCacheConfig, HttpResponseCache};
 use crate::ports::{
@@ -243,84 +244,6 @@ impl ProxyGuardService {
             .store(current_epoch_secs(), Ordering::Relaxed);
     }
 
-    /// Flushes pending in-memory metrics or logs only when mutations actually occurred,
-    /// avoiding overwriting newer sibling-process state during read-only invocations.
-    pub fn flush_dirty_state(&self) -> Result<(), String> {
-        if self.dirty_metrics_count.load(Ordering::Relaxed) > 0 {
-            self.flush_metrics()?;
-        }
-        if self.dirty_logs_count.load(Ordering::Relaxed) > 0 {
-            self.flush_request_logs()?;
-        }
-        Ok(())
-    }
-
-    pub fn flush_request_logs(&self) -> Result<(), String> {
-        let _persist_guard = self.logs_persist_lock.lock().map_err(|e| e.to_string())?;
-        let items: Vec<RequestLogEntry> = self
-            .request_logs
-            .read()
-            .map(|l| l.iter().cloned().collect())
-            .map_err(|e| e.to_string())?;
-        self.metrics_repo.save_request_logs(&items)?;
-        self.dirty_logs_count.store(0, Ordering::Relaxed);
-        if let Ok(mut last) = self.last_logs_flush.lock() {
-            *last = Instant::now();
-        }
-        Ok(())
-    }
-
-    pub fn flush_metrics(&self) -> Result<(), String> {
-        let _guard = self.metrics_lock.lock().map_err(|e| e.to_string())?;
-        let metrics = self
-            .cached_metrics
-            .read()
-            .map(|m| m.clone())
-            .map_err(|e| e.to_string())?;
-        self.metrics_repo.save_metrics(&metrics)?;
-        self.dirty_metrics_count.store(0, Ordering::Relaxed);
-        if let Ok(mut last) = self.last_metrics_flush.lock() {
-            *last = Instant::now();
-        }
-        Ok(())
-    }
-
-    /// Marks metrics dirty and persists when either the configured batch threshold
-    /// or the max flush interval is reached, so short stdio sessions flush immediately
-    /// while high-throughput proxy daemon mode avoids per-request disk I/O contention.
-    pub(super) fn mark_metrics_dirty(&self) {
-        let count = self.dirty_metrics_count.fetch_add(1, Ordering::Relaxed) + 1;
-        let threshold = self.metrics_batch_threshold.load(Ordering::Relaxed).max(1);
-        let interval =
-            Duration::from_millis(self.metrics_flush_interval_ms.load(Ordering::Relaxed));
-        let time_elapsed = count >= threshold
-            || self
-                .last_metrics_flush
-                .lock()
-                .map(|t| t.elapsed() >= interval)
-                .unwrap_or(false);
-        if time_elapsed {
-            self.dirty_metrics_count.store(0, Ordering::Relaxed);
-            self.persist_latest_metrics();
-        }
-    }
-
-    /// Persists the latest in-memory metrics under the metrics lock, preventing
-    /// out-of-order writes or stale snapshots overwriting newer state.
-    pub(super) fn persist_latest_metrics(&self) {
-        if let Ok(_guard) = self.metrics_lock.lock() {
-            if let Ok(metrics) = self.cached_metrics.read() {
-                let snapshot = metrics.clone();
-                drop(metrics);
-                if let Err(e) = self.metrics_repo.save_metrics(&snapshot) {
-                    eprintln!("[proxy-guard] Warning: Failed to persist metrics: {e}");
-                } else if let Ok(mut last) = self.last_metrics_flush.lock() {
-                    *last = Instant::now();
-                }
-            }
-        }
-    }
-
     pub(super) fn rebuild_engine_locked(&self) {
         let rules = self.rule_repo.load_rules();
         let whitelist = self.rule_repo.load_whitelist();
@@ -528,124 +451,5 @@ impl Drop for ProxyGuardService {
                 eprintln!("[proxy-guard] Warning: Failed to flush request logs on shutdown: {e}");
             }
         }
-    }
-}
-
-impl ProxyPoolManagementPort for ProxyGuardService {
-    fn add_proxy(&self, proxy: UpstreamProxy) -> Result<String, String> {
-        self.proxy_pool.add_proxy(proxy)
-    }
-
-    fn add_proxies_batch(&self, proxies: Vec<UpstreamProxy>) -> Result<Vec<String>, String> {
-        self.proxy_pool.add_proxies_batch(proxies)
-    }
-
-    fn replace_proxies(&self, proxies: Vec<UpstreamProxy>) -> Result<(), String> {
-        self.proxy_pool.replace_proxies(proxies)
-    }
-
-    fn remove_proxy(&self, id: &str) -> Result<(), String> {
-        self.proxy_pool.remove_proxy(id)
-    }
-
-    fn remove_proxies_batch(&self, ids: &[String]) -> Result<Vec<String>, String> {
-        self.proxy_pool.remove_proxies_batch(ids)
-    }
-
-    fn update_proxy(&self, patch: UpstreamProxyUpdate) -> Result<UpstreamProxy, String> {
-        self.proxy_pool.update_proxy(patch)
-    }
-
-    fn list_proxies(&self) -> Vec<UpstreamProxy> {
-        self.proxy_pool.list_proxies()
-    }
-
-    fn has_proxies(&self) -> bool {
-        self.proxy_pool.has_proxies()
-    }
-
-    fn find_proxy_pool(&self, id: &str) -> Option<String> {
-        self.proxy_pool.find_proxy_pool(id)
-    }
-
-    fn select_proxy(&self, query: &ProxySelectionQuery) -> Option<UpstreamProxy> {
-        self.proxy_pool.select_proxy(query)
-    }
-
-    fn select_fallback(
-        &self,
-        failed_id: &str,
-        query: &ProxySelectionQuery,
-    ) -> Option<UpstreamProxy> {
-        self.proxy_pool.select_fallback(failed_id, query)
-    }
-
-    fn record_proxy_result(&self, id: &str, success: bool) {
-        self.proxy_pool.record_proxy_result(id, success);
-    }
-
-    fn record_proxy_failure_with_reason(&self, id: &str, reason: Option<&str>) {
-        self.proxy_pool.record_proxy_failure_with_reason(id, reason);
-    }
-
-    fn record_proxy_auth_failure(&self, id: &str) {
-        self.proxy_pool.record_proxy_auth_failure(id);
-    }
-
-    fn record_proxy_auth_failure_with_reason(&self, id: &str, reason: Option<&str>) {
-        self.proxy_pool
-            .record_proxy_auth_failure_with_reason(id, reason);
-    }
-
-    fn set_strategy(&self, strategy: ProxyRotationStrategy) -> Result<(), String> {
-        self.proxy_pool.set_strategy(strategy)
-    }
-
-    fn get_strategy(&self) -> ProxyRotationStrategy {
-        self.proxy_pool.get_strategy()
-    }
-
-    fn enable_daemon_batching(&self) {
-        self.proxy_pool.enable_daemon_batching();
-    }
-
-    fn reload_from_storage(&self) {
-        self.proxy_pool.reload_from_storage();
-    }
-
-    fn sync_from_storage_if_due(&self) {
-        self.proxy_pool.sync_from_storage_if_due();
-    }
-
-    fn get_proxy_listener_port(&self) -> u16 {
-        self.proxy_pool.get_proxy_listener_port()
-    }
-
-    fn set_proxy_listener_port(&self, port: u16) -> Result<(), String> {
-        self.proxy_pool.set_proxy_listener_port(port)
-    }
-
-    fn set_runtime_proxy_listener_port(&self, port: u16) {
-        self.proxy_pool.set_runtime_proxy_listener_port(port);
-    }
-
-    fn get_detected_public_ip(&self) -> Option<String> {
-        self.proxy_pool.get_detected_public_ip()
-    }
-
-    fn set_detected_public_ip(&self, ip: String) {
-        self.proxy_pool.set_detected_public_ip(ip);
-    }
-
-    fn get_proxy_auth_password(&self) -> Option<String> {
-        self.proxy_pool.get_proxy_auth_password()
-    }
-
-    fn set_proxy_auth_password(&self, password: Option<String>) -> Result<(), String> {
-        self.proxy_pool.set_proxy_auth_password(password)
-    }
-
-    fn set_runtime_proxy_auth_password(&self, password: Option<String>) {
-        self.proxy_pool.set_runtime_proxy_auth_password(password);
     }
 }

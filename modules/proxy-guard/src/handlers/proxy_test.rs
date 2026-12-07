@@ -101,6 +101,15 @@ fn probe_group_proxy_hosts(
         group_results.extend(chunk_res);
     }
 
+    let (aggregate, healthy_count) = summarize_group_probe(group, target_url, &group_results);
+    Ok((aggregate, healthy_count, group_results))
+}
+
+fn summarize_group_probe(
+    group: &UpstreamProxy,
+    target_url: &str,
+    group_results: &[ProxyGroupHostTest],
+) -> (ProxyProbeResult, usize) {
     let total = group_results.len();
     let healthy_count = group_results.iter().filter(|r| r.probe.ok).count();
     let all_auth_error = healthy_count == 0 && group_results.iter().any(|r| r.probe.auth_error);
@@ -170,7 +179,7 @@ fn probe_group_proxy_hosts(
         error: summary_error,
     };
 
-    Ok((aggregate, healthy_count, group_results))
+    (aggregate, healthy_count)
 }
 
 fn record_test_health_and_log(
@@ -371,4 +380,180 @@ pub fn handle_test_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         Ok(report) => make_json_resp(200, report.to_json_payload("ok")),
         Err((code, msg)) => make_error_resp(code, &msg),
     }
+}
+
+/// POST /proxies/test-all
+/// Concurrently probes all enabled registered proxies (or concrete group hosts).
+pub fn handle_test_all_proxies(body: &Value, service: &ProxyGuardService) -> Value {
+    service.reload_live_state();
+    let target_url = body
+        .get("target_url")
+        .or_else(|| body.get("test_url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_PROBE_TARGET_URL);
+    if let Err(e) = validate_probe_target_url(target_url) {
+        return make_error_resp(400, &e);
+    }
+    let timeout_secs = body
+        .get("timeout_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_PROBE_TIMEOUT_SECS);
+    let record_health = body
+        .get("record_health")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let enabled_proxies: Vec<UpstreamProxy> = service
+        .list_proxies()
+        .into_iter()
+        .filter(|p| p.enabled)
+        .collect();
+    if enabled_proxies.is_empty() {
+        return make_json_resp(
+            200,
+            json!({
+                "status": "ok",
+                "total_tested": 0,
+                "healthy_count": 0,
+                "results": []
+            }),
+        );
+    }
+
+    // Flatten all concrete probe targets across enabled proxies onto a single bounded pool
+    // so group proxies do not nest a second parallel thread pool.
+    let mut flat_targets: Vec<(usize, UpstreamProxy)> = Vec::new();
+    for (idx, proxy) in enabled_proxies.iter().enumerate() {
+        let hosts = proxy.concrete_hosts();
+        for host in hosts {
+            flat_targets.push((idx, proxy.materialize_host(&host)));
+        }
+    }
+
+    let mut host_probes: Vec<Vec<ProxyGroupHostTest>> = vec![Vec::new(); enabled_proxies.len()];
+    let mut worker_errors: Vec<String> = Vec::new();
+    let total_tasks = flat_targets.len();
+
+    for chunk in flat_targets.chunks(GROUP_TEST_CONCURRENCY) {
+        let chunk_outcomes = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|(idx, concrete)| {
+                    let proxy_idx = *idx;
+                    let proxy_ref = concrete;
+                    scope.spawn(move || {
+                        let res = probe_upstream_proxy(proxy_ref, target_url, timeout_secs);
+                        (proxy_idx, proxy_ref.host.clone(), proxy_ref.port, res)
+                    })
+                })
+                .collect();
+
+            let mut out = Vec::with_capacity(handles.len());
+            for (h_pos, h) in handles.into_iter().enumerate() {
+                match h.join() {
+                    Ok((proxy_idx, host, port, Ok(probe))) => {
+                        out.push(Ok((proxy_idx, ProxyGroupHostTest { host, port, probe })));
+                    }
+                    Ok((proxy_idx, host, port, Err(err))) => {
+                        let parent = &enabled_proxies[proxy_idx];
+                        worker_errors.push(format!("{} ({}:{}): {err}", parent.id, host, port));
+                        out.push(Ok((
+                            proxy_idx,
+                            ProxyGroupHostTest {
+                                host,
+                                port,
+                                probe: ProxyProbeResult {
+                                    ok: false,
+                                    proxy_id: parent.id.clone(),
+                                    proxy_url_masked: parent.to_masked().url,
+                                    protocol: parent.protocol.scheme().to_string(),
+                                    target_url: target_url.to_string(),
+                                    http_status: None,
+                                    auth_error: false,
+                                    exit_ip: None,
+                                    latency_ms: 0,
+                                    body_preview: None,
+                                    error: Some(err),
+                                },
+                            },
+                        )));
+                    }
+                    Err(_) => {
+                        let (fallback_idx, fallback_proxy) = &chunk[h_pos];
+                        let err = format!(
+                            "Probe worker panicked for {} ({}:{})",
+                            fallback_proxy.id, fallback_proxy.host, fallback_proxy.port
+                        );
+                        worker_errors.push(err.clone());
+                        out.push(Err((*fallback_idx, err)));
+                    }
+                }
+            }
+            out
+        });
+
+        for outcome in chunk_outcomes {
+            match outcome {
+                Ok((proxy_idx, item)) => host_probes[proxy_idx].push(item),
+                Err((proxy_idx, err)) => {
+                    let parent = &enabled_proxies[proxy_idx];
+                    host_probes[proxy_idx].push(ProxyGroupHostTest {
+                        host: parent.host.clone(),
+                        port: parent.port,
+                        probe: ProxyProbeResult {
+                            ok: false,
+                            proxy_id: parent.id.clone(),
+                            proxy_url_masked: parent.to_masked().url,
+                            protocol: parent.protocol.scheme().to_string(),
+                            target_url: target_url.to_string(),
+                            http_status: None,
+                            auth_error: false,
+                            exit_ip: None,
+                            latency_ms: 0,
+                            body_preview: None,
+                            error: Some(err),
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    if total_tasks > 0 && worker_errors.len() == total_tasks {
+        return make_error_resp(
+            500,
+            &format!("All proxy probe workers failed: {}", worker_errors.join("; ")),
+        );
+    }
+
+    let mut results: Vec<ProxyProbeResult> = Vec::with_capacity(enabled_proxies.len());
+    for (idx, proxy) in enabled_proxies.iter().enumerate() {
+        let host_results = &host_probes[idx];
+        let (res, group_counts) = if proxy.group_size() > 1 {
+            let (agg, healthy) = summarize_group_probe(proxy, target_url, host_results);
+            (agg, Some((healthy, host_results.len())))
+        } else if let Some(single) = host_results.first() {
+            (single.probe.clone(), None)
+        } else {
+            continue;
+        };
+        if record_health {
+            record_test_health_and_log(service, proxy, target_url, &res, group_counts, body);
+        }
+        results.push(res);
+    }
+
+    let healthy_count = results.iter().filter(|r| r.ok).count();
+    make_json_resp(
+        200,
+        json!({
+            "status": "ok",
+            "total_tested": results.len(),
+            "healthy_count": healthy_count,
+            "worker_errors": worker_errors,
+            "results": results
+        }),
+    )
 }

@@ -132,12 +132,14 @@ def build_masked_config_view(cfg: Dict[str, Any]) -> Dict[str, Any]:
     business_id = cfg.get("business_id") or ""
     fb_dtsg = cfg.get("fb_dtsg") or ""
     cookie = cfg.get("cookie") or ""
+    access_token = cfg.get("access_token") or ""
 
-    configured = bool(fb_dtsg or cookie or user_id)
+    configured = bool(fb_dtsg or cookie or user_id or access_token)
 
     return {
         "base_url": cfg.get("base_url") or "https://business.facebook.com",
         "enabled": cfg.get("enabled", True),
+        "auto_translate": cfg.get("auto_translate", True),
         "configured": configured,
         "user_id": mask_secret(user_id, 4, 3) if user_id else "not set",
         "actor_id": mask_secret(actor_id, 4, 3) if actor_id else "not set",
@@ -145,6 +147,8 @@ def build_masked_config_view(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "business_id": mask_secret(business_id, 4, 3) if business_id else "not set",
         "masked_fb_dtsg": mask_secret(fb_dtsg, 6, 6) if fb_dtsg else "not set",
         "masked_cookie": mask_secret(cookie, 6, 6) if cookie else "not set",
+        "masked_access_token": mask_secret(access_token, 6, 4) if access_token else "not set",
+        "has_access_token": bool(access_token),
         "has_lsd": bool(cfg.get("lsd")),
         "has_jazoest": bool(cfg.get("jazoest")),
         "user_agent": cfg.get("user_agent", ""),

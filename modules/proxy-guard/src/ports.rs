@@ -52,6 +52,26 @@ pub trait RuleManagementPort: Send + Sync {
 
     /// Returns the currently active default fallback route.
     fn get_default_route(&self) -> DefaultRoute;
+
+    /// Returns all explicitly whitelisted domains.
+    fn get_whitelist(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Removes a domain from the whitelist.
+    fn remove_whitelist_domain(&self, _domain: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Removes a custom rule by ID.
+    fn remove_rule(&self, _id: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Enables or disables a single rule by ID.
+    fn toggle_rule(&self, _id: &str, _enabled: bool) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 /// Inbound Port: Tracking and querying bandwidth and cost savings.
@@ -291,6 +311,11 @@ pub trait ProxyPoolManagementPort: Send + Sync {
 
     /// Sets an in-memory runtime password override (e.g. from `PROXY_GUARD_PROXY_PASSWORD` env).
     fn set_runtime_proxy_auth_password(&self, _password: Option<String>) {}
+
+    /// Restores all quarantined or failing proxies back to healthy status.
+    fn restore_unhealthy_proxies(&self) -> Result<usize, String> {
+        Ok(0)
+    }
 }
 
 /// Outward Port: Storage abstraction for upstream proxy pool persistence.
@@ -344,6 +369,16 @@ pub trait ProxyPoolStoragePort: Send + Sync {
     /// Persists inbound proxy authentication password (`None` disables auth).
     fn save_proxy_auth_password(&self, _password: Option<&str>) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Loads monotonic counter incremented whenever another process resets proxy health counters.
+    fn load_health_reset_seq(&self) -> u64 {
+        0
+    }
+
+    /// Increments and persists the health reset sequence number across sibling processes.
+    fn bump_health_reset_seq(&self) -> Result<u64, String> {
+        Ok(0)
     }
 }
 

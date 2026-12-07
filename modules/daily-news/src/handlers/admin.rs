@@ -41,7 +41,7 @@ pub fn handle_models() -> Value {
 
 pub fn handle_ui(service: &DailyNewsService, limit: usize) -> Value {
     let cfg = service.get_config();
-    let candidates = service.get_candidates(limit.max(10));
+    let candidates = service.get_candidates(limit.max(25));
     let html = render_dashboard_html(
         env!("CARGO_PKG_VERSION"),
         "rust-native",

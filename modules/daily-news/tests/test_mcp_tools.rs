@@ -411,3 +411,67 @@ fn test_mcp_header_tool_dispatch() {
 
     let _ = fs::remove_dir_all(tmp);
 }
+
+#[test]
+fn test_mcp_jsonrpc_envelope_validation_and_notifications() {
+    let tmp = std::env::temp_dir().join(format!("test_mcp_jrpc_env_{}", uuid::Uuid::new_v4()));
+    let (service, _) = create_test_service(&tmp);
+
+    // Non-2.0 jsonrpc version must return -32600 Invalid Request
+    let bad_ver = json!({
+        "jsonrpc": "1.0",
+        "id": 10,
+        "method": "ping"
+    });
+    let bad_ver_resp = daily_news::mcp::handle_jsonrpc_mcp_request(&service, &tmp, &bad_ver);
+    assert_eq!(bad_ver_resp["status"], 400);
+    let bad_ver_body: Value = serde_json::from_str(bad_ver_resp["body"].as_str().unwrap()).unwrap();
+    assert_eq!(bad_ver_body["error"]["code"], -32600);
+    assert_eq!(bad_ver_body["id"], 10);
+
+    // Invalid params type (primitive instead of object/array) returns -32600
+    let bad_params = json!({
+        "jsonrpc": "2.0",
+        "id": "p1",
+        "method": "tools/list",
+        "params": 123
+    });
+    let bad_params_resp = daily_news::mcp::handle_jsonrpc_mcp_request(&service, &tmp, &bad_params);
+    assert_eq!(bad_params_resp["status"], 400);
+    let bad_params_body: Value =
+        serde_json::from_str(bad_params_resp["body"].as_str().unwrap()).unwrap();
+    assert_eq!(bad_params_body["error"]["code"], -32600);
+
+    // Missing jsonrpc or empty method returns -32600 even without id
+    let missing_ver = json!({ "method": "ping" });
+    let missing_ver_resp =
+        daily_news::mcp::handle_jsonrpc_mcp_request(&service, &tmp, &missing_ver);
+    assert_eq!(missing_ver_resp["status"], 400);
+    let missing_ver_body: Value =
+        serde_json::from_str(missing_ver_resp["body"].as_str().unwrap()).unwrap();
+    assert_eq!(missing_ver_body["error"]["code"], -32600);
+    assert_eq!(missing_ver_body["id"], Value::Null);
+
+    // Any valid request without 'id' is a notification -> 204 No Content
+    let notif_no_id = json!({
+        "jsonrpc": "2.0",
+        "method": "ping"
+    });
+    let notif_resp = daily_news::mcp::handle_jsonrpc_mcp_request(&service, &tmp, &notif_no_id);
+    assert_eq!(notif_resp["status"], 204);
+
+    // Notification method with an explicit 'id' must still receive a JSON-RPC response
+    let notif_with_id = json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "notifications/initialized"
+    });
+    let notif_id_resp = daily_news::mcp::handle_jsonrpc_mcp_request(&service, &tmp, &notif_with_id);
+    assert_eq!(notif_id_resp["status"], 200);
+    let notif_id_body: Value =
+        serde_json::from_str(notif_id_resp["body"].as_str().unwrap()).unwrap();
+    assert_eq!(notif_id_body["id"], 99);
+    assert!(notif_id_body.get("result").is_some());
+
+    let _ = fs::remove_dir_all(tmp);
+}

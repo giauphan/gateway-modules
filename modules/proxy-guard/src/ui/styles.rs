@@ -234,6 +234,29 @@ textarea { min-height: 92px; resize: vertical; margin-bottom: 12px; }
 .btn-del:hover { background: var(--err); color: #fff; }
 .btn-restore { background: transparent; color: var(--purple); border: 1px solid var(--purple); }
 .btn-restore:hover { background: var(--purple); color: #fff; }
+.filter-bar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(33, 38, 45, 0.45);
+}
+.filter-chip.active {
+  background: var(--accent);
+  color: #0d1117;
+  border-color: var(--accent);
+}
+.sub-card {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+input:focus, select:focus, textarea:focus, button:focus-visible {
+  outline: 2px solid rgba(88, 166, 255, 0.55);
+  outline-offset: 1px;
+}
 
 /* Toast Notification */
 #toast {

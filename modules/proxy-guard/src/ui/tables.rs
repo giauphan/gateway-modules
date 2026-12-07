@@ -33,6 +33,15 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
         };
 
         let is_quarantined = p.is_auth_quarantined(now_secs);
+        let status_key = if !p.enabled {
+            "disabled"
+        } else if is_quarantined {
+            "quarantined"
+        } else if p.failure_count == 0 {
+            "healthy"
+        } else {
+            "failing"
+        };
         let status_badge = if !p.enabled {
             "<span class='badge warn'>Disabled</span>".to_string()
         } else if is_quarantined {
@@ -111,7 +120,7 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
 
         let escaped_name = html_escape(&p.name);
         proxy_rows.push_str(&format!(
-            r#"<tr>
+            r#"<tr data-proxy-row="1" data-pool="{escaped_pool}" data-status="{status_key}">
                 <td style='text-align:center;'><input type='checkbox' class='proxy-select-chk' value='{}' aria-label='Select proxy {}' onchange='updateSelectedProxiesBar()' style='width:auto;margin:0;'></td>
                 <td><strong>{}</strong></td>
                 <td><span class='badge info'>{}</span></td>
@@ -200,8 +209,24 @@ pub(super) fn render_log_rows(service: &ProxyGuardService) -> (usize, String) {
             .map(html_escape)
             .unwrap_or_else(|| "-".to_string());
 
+        let action_key = if log.action.starts_with("Blocked") {
+            "blocked"
+        } else if log.action.starts_with("Mocked") {
+            "mocked"
+        } else if log.action.contains("Direct") {
+            "direct"
+        } else if log.action.contains("Failed")
+            || log.action.contains("407")
+            || log.action.starts_with("Quarantined")
+            || log.action.starts_with("Report Fail")
+        {
+            "error"
+        } else {
+            "proxied"
+        };
+
         log_rows.push_str(&format!(
-            r#"<tr data-log-row="1">
+            r#"<tr data-log-row="1" data-log-action="{action_key}">
                 <td style='white-space:nowrap;font-family:monospace;font-size:12px;color:#8b949e;'>{}</td>
                 <td style='white-space:nowrap;font-family:monospace;font-size:12px;color:#79c0ff;'>{}</td>
                 <td><span class='proto'>{}</span></td>

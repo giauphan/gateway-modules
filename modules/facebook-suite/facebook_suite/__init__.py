@@ -16,6 +16,7 @@ from .client import (
     save_module_config,
 )
 from .domain import (
+    DEFAULT_TRANSLATED_LANGUAGES,
     FacebookCredentials,
     PublishSpec,
     VideoUploadSession,
@@ -24,6 +25,7 @@ from .domain import (
     extract_facebook_config_from_har,
     mask_secret,
 )
+from .mcp import get_mcp_tools_list, handle_mcp_tool_call
 from .ports import (
     ConfigStoragePort,
     FacebookTransportPort,
@@ -43,6 +45,7 @@ from .upload import (
 
 __all__ = [
     "ConfigStoragePort",
+    "DEFAULT_TRANSLATED_LANGUAGES",
     "FacebookCredentials",
     "FacebookTransportPort",
     "FacebookUploadUseCase",
@@ -61,6 +64,8 @@ __all__ = [
     "fetch_page_access_token",
     "fetch_profile_or_scopes",
     "finish_video_upload",
+    "get_mcp_tools_list",
+    "handle_mcp_tool_call",
     "init_video_upload",
     "load_module_config",
     "mask_secret",

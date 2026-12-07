@@ -6,6 +6,7 @@
 
 mod group;
 mod identity;
+mod mutations;
 mod selection;
 mod sticky;
 
@@ -24,21 +25,6 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use sticky::{sticky_session_key, StickyAssignment, DEFAULT_STICKY_TTL_SECS};
-
-fn proxies_config_changed(current: &[UpstreamProxy], disk: &[UpstreamProxy]) -> bool {
-    if current.len() != disk.len() {
-        return true;
-    }
-    current.iter().zip(disk.iter()).any(|(cur, d)| {
-        cur.id != d.id
-            || cur.url != d.url
-            || cur.enabled != d.enabled
-            || cur.country != d.country
-            || cur.pool_name != d.pool_name
-            || (cur.quarantined_until_epoch_secs.is_some()
-                && d.quarantined_until_epoch_secs.is_none())
-    })
-}
 
 const DAEMON_HEALTH_PERSIST_BATCH: usize = 16;
 
@@ -60,6 +46,7 @@ pub struct ProxyPool {
     auth_pw_env_override: AtomicBool,
     last_auth_pw_sync_secs: AtomicU64,
     last_pool_sync_secs: AtomicU64,
+    last_health_reset_seq: AtomicU64,
 }
 
 impl ProxyPool {
@@ -72,6 +59,7 @@ impl ProxyPool {
         let effective_strategy = storage.load_strategy().unwrap_or(initial_strategy);
         let initial_listener_port = storage.load_proxy_listener_port().unwrap_or(3128);
         let initial_auth_pw = storage.load_proxy_auth_password();
+        let initial_reset_seq = storage.load_health_reset_seq();
         Self {
             storage,
             proxies: RwLock::new(loaded),
@@ -90,59 +78,7 @@ impl ProxyPool {
             auth_pw_env_override: AtomicBool::new(false),
             last_auth_pw_sync_secs: AtomicU64::new(now_epoch_secs()),
             last_pool_sync_secs: AtomicU64::new(now_epoch_secs()),
-        }
-    }
-
-    fn sync_pool_state_from_storage(&self) {
-        let now = now_epoch_secs();
-        self.last_pool_sync_secs.store(now, Ordering::Relaxed);
-
-        let loaded = self.storage.load_proxies();
-        let dirty_health = self.dirty_health_count.load(Ordering::Relaxed);
-        if dirty_health == 0 {
-            self.reconcile_group_rr_counters(&loaded);
-            if let Ok(mut lock) = self.proxies.write() {
-                *lock = loaded;
-            }
-        } else if let Ok(mut lock) = self.proxies.write() {
-            if proxies_config_changed(&lock, &loaded) {
-                self.reconcile_group_rr_counters(&loaded);
-                *lock = loaded;
-                self.dirty_health_count.store(0, Ordering::Relaxed);
-            }
-        }
-
-        if self.dirty_rr_count.load(Ordering::Relaxed) == 0 {
-            let counter = self.storage.load_rr_counter();
-            self.rr_counter.store(counter, Ordering::Relaxed);
-        }
-
-        if let Some(persisted_strategy) = self.storage.load_strategy() {
-            let mut changed = false;
-            if let Ok(mut lock) = self.strategy.write() {
-                if *lock != persisted_strategy {
-                    *lock = persisted_strategy;
-                    changed = true;
-                }
-            }
-            if changed {
-                if let Ok(mut sessions) = self.sticky_sessions.write() {
-                    sessions.clear();
-                }
-            }
-        }
-
-        if let Some(persisted_port) = self.storage.load_proxy_listener_port() {
-            self.proxy_listener_port
-                .store(persisted_port, Ordering::Relaxed);
-        }
-
-        if !self.auth_pw_env_override.load(Ordering::Relaxed) {
-            let loaded_pw = self.storage.load_proxy_auth_password();
-            if let Ok(mut lock) = self.proxy_auth_password.write() {
-                *lock = loaded_pw;
-            }
-            self.last_auth_pw_sync_secs.store(now, Ordering::Relaxed);
+            last_health_reset_seq: AtomicU64::new(initial_reset_seq),
         }
     }
 
@@ -379,75 +315,15 @@ impl Drop for ProxyPool {
 
 impl ProxyPoolManagementPort for ProxyPool {
     fn add_proxy(&self, proxy: UpstreamProxy) -> Result<String, String> {
-        proxy.validate_for_persistence()?;
-        let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
-        let proxy_id = proxy.id.clone();
-
-        let mut list = self.storage.load_proxies();
-
-        if let Some(pos) = list.iter().position(|p| p.id == proxy_id) {
-            list[pos] = proxy;
-        } else {
-            list.push(proxy);
-        }
-
-        self.storage.save_proxies(&list)?;
-
-        if let Ok(mut write_lock) = self.proxies.write() {
-            *write_lock = list;
-        }
-
-        Ok(proxy_id)
+        self.add_proxy_impl(proxy)
     }
 
     fn add_proxies_batch(&self, proxies: Vec<UpstreamProxy>) -> Result<Vec<String>, String> {
-        if proxies.is_empty() {
-            return Ok(Vec::new());
-        }
-        for proxy in &proxies {
-            proxy.validate_for_persistence()?;
-        }
-        let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
-        let mut list = self.storage.load_proxies();
-        let mut added_ids = Vec::with_capacity(proxies.len());
-
-        for proxy in proxies {
-            let proxy_id = proxy.id.clone();
-            if let Some(pos) = list.iter().position(|p| p.id == proxy_id) {
-                list[pos] = proxy;
-            } else {
-                list.push(proxy);
-            }
-            added_ids.push(proxy_id);
-        }
-
-        self.storage.save_proxies(&list)?;
-
-        if let Ok(mut write_lock) = self.proxies.write() {
-            *write_lock = list;
-        }
-
-        Ok(added_ids)
+        self.add_proxies_batch_impl(proxies)
     }
 
     fn replace_proxies(&self, proxies: Vec<UpstreamProxy>) -> Result<(), String> {
-        for proxy in &proxies {
-            proxy.validate_for_persistence()?;
-        }
-        let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
-        let mut unique_proxies: Vec<UpstreamProxy> = Vec::with_capacity(proxies.len());
-        let mut seen = std::collections::HashSet::with_capacity(proxies.len());
-        for p in proxies {
-            if seen.insert(p.id.clone()) {
-                unique_proxies.push(p);
-            }
-        }
-        self.storage.save_proxies(&unique_proxies)?;
-        self.reconcile_group_rr_counters(&unique_proxies);
-        if let Ok(mut write_lock) = self.proxies.write() {
-            *write_lock = unique_proxies;
-        }
-        Ok(())
+        self.replace_proxies_impl(proxies)
     }
 
     fn remove_proxy(&self, id: &str) -> Result<(), String> {
@@ -460,84 +336,15 @@ impl ProxyPoolManagementPort for ProxyPool {
     }
 
     fn remove_proxies_batch(&self, ids: &[String]) -> Result<Vec<String>, String> {
-        let targets: std::collections::HashSet<&str> = ids
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if targets.is_empty() {
-            return Err("Missing required 'ids' list".to_string());
-        }
-        let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
-        let mut list = self.storage.load_proxies();
-        let mut removed = Vec::with_capacity(targets.len());
-
-        list.retain(|p| {
-            if targets.contains(p.id.as_str()) {
-                removed.push(p.id.clone());
-                false
-            } else {
-                true
-            }
-        });
-
-        if removed.is_empty() {
-            if ids.len() == 1 {
-                return Err(format!("Proxy with ID '{}' not found in pool", ids[0]));
-            }
-            return Err("No matching proxy IDs found in pool".to_string());
-        }
-
-        self.storage.save_proxies(&list)?;
-        if let Ok(mut write_lock) = self.proxies.write() {
-            *write_lock = list;
-        }
-        if let Ok(mut sessions) = self.sticky_sessions.write() {
-            sessions.retain(|_, v| !removed.contains(&v.proxy_id));
-        }
-        if let Ok(mut counters) = self.group_rr_counters.lock() {
-            for r in &removed {
-                counters.remove(r);
-            }
-        }
-        self.last_pool_sync_secs
-            .store(now_epoch_secs(), Ordering::Relaxed);
-        Ok(removed)
+        self.remove_proxies_batch_impl(ids)
     }
 
     fn update_proxy(&self, patch: UpstreamProxyUpdate) -> Result<UpstreamProxy, String> {
-        let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
-        let mut list = self.storage.load_proxies();
-        let pos = list
-            .iter()
-            .position(|p| p.id == patch.id)
-            .ok_or_else(|| format!("Proxy with ID '{}' not found in pool", patch.id))?;
-        let updated = patch.apply_to(&list[pos])?;
-        if updated.id != patch.id
-            && list
-                .iter()
-                .enumerate()
-                .any(|(idx, p)| idx != pos && p.id == updated.id)
-        {
-            return Err(format!(
-                "Another proxy with ID '{}' already exists in pool",
-                updated.id
-            ));
-        }
+        self.update_proxy_impl(patch)
+    }
 
-        list[pos] = updated.clone();
-        self.storage.save_proxies(&list)?;
-        if let Ok(mut write_lock) = self.proxies.write() {
-            *write_lock = list;
-        }
-        if updated.id != patch.id {
-            if let Ok(mut sessions) = self.sticky_sessions.write() {
-                sessions.retain(|_, v| v.proxy_id != patch.id);
-            }
-        }
-        self.last_pool_sync_secs
-            .store(now_epoch_secs(), Ordering::Relaxed);
-        Ok(updated)
+    fn restore_unhealthy_proxies(&self) -> Result<usize, String> {
+        self.restore_unhealthy_proxies_impl()
     }
 
     fn list_proxies(&self) -> Vec<UpstreamProxy> {

@@ -6,97 +6,118 @@ Clean Architecture Layer: Presentation Layer.
 import html
 import json
 from .client import build_masked_config_view, load_module_config
+from .domain import DEFAULT_TRANSLATED_LANGUAGES
+from .ui_assets import UI_CSS, UI_JS
 
 
 def render_module_ui_html(namespace: str = "/custom/facebook") -> str:
     raw_ns = (namespace or "/custom/facebook").rstrip("/") or "/custom/facebook"
     clean_ns = html.escape(raw_ns, quote=True)
-    ns_js = json.dumps(raw_ns)
+    ns_js = (
+        json.dumps(raw_ns)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
     cfg = load_module_config()
     masked = build_masked_config_view(cfg)
 
     base_url = html.escape(str(masked.get("base_url") or "https://business.facebook.com"), quote=True)
-    enabled = masked.get("enabled", True)
-    configured = masked.get("configured", False)
+    enabled = bool(masked.get("enabled", True))
+    auto_translate = bool(masked.get("auto_translate", True))
+    configured = bool(masked.get("configured", False))
     user_id = html.escape(str(masked.get("user_id") or "not set"), quote=True)
     actor_id = html.escape(str(masked.get("actor_id") or "not set"), quote=True)
     target_id = html.escape(str(masked.get("target_id") or "not set"), quote=True)
     business_id = html.escape(str(masked.get("business_id") or "not set"), quote=True)
     masked_dtsg = html.escape(str(masked.get("masked_fb_dtsg") or "not set"), quote=True)
     masked_cookie = html.escape(str(masked.get("masked_cookie") or "not set"), quote=True)
+    masked_token = html.escape(str(masked.get("masked_access_token") or "not set"), quote=True)
 
     badge_text = "Configured" if configured else "Not Configured"
     badge_class = "badge-ok" if configured else "badge-warn"
+    enabled_text = "Enabled" if enabled else "Disabled"
+    enabled_class = "badge-ok" if enabled else "badge-warn"
+    dub_text = "Auto-Dub ON (14 langs)" if auto_translate else "Auto-Dub OFF"
+
+    lang_chips = "\n".join(
+        f'<label class="lang-chip"><input type="checkbox" class="dub-lang-chk" value="{html.escape(code, quote=True)}" checked> {html.escape(code)}</label>'
+        for code in DEFAULT_TRANSLATED_LANGUAGES
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Meta Business Suite / Facebook Creator Studio Config</title>
-<style>
-  *, *::before, *::after {{ box-sizing: border-box; margin: 0; padding: 0; }}
-  body {{ font-family: system-ui, -apple-system, sans-serif; background: #0d0f14; color: #e2e8f0; padding: 32px 20px; line-height: 1.5; }}
-  .container {{ max-width: 820px; margin: 0 auto; }}
-  .header {{ display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 24px; gap: 12px; flex-wrap: wrap; }}
-  h1 {{ font-size: 1.5rem; color: #f8fafc; margin-bottom: 6px; display: flex; align-items: center; gap: 8px; }}
-  .sub {{ color: #94a3b8; font-size: 0.9rem; }}
-  .nav-links {{ display: flex; gap: 8px; flex-wrap: wrap; }}
-  .nav-link {{ padding: 8px 14px; border-radius: 8px; background: #1e2433; border: 1px solid #2e364f; color: #cbd5e1; text-decoration: none; font-size: 0.85rem; font-weight: 600; }}
-  .card {{ background: #151922; border: 1px solid #232a3b; border-radius: 12px; padding: 24px; margin-bottom: 20px; }}
-  .card-header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; gap: 10px; }}
-  h2 {{ font-size: 1.1rem; color: #f1f5f9; }}
-  .badge {{ padding: 4px 10px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }}
-  .badge-ok {{ background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }}
-  .badge-warn {{ background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.3); }}
-  .grid-2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }}
-  @media (max-width: 640px) {{ .grid-2 {{ grid-template-columns: 1fr; }} }}
-  .field {{ margin-bottom: 14px; }}
-  label {{ display: block; font-size: 0.85rem; font-weight: 600; color: #cbd5e1; margin-bottom: 6px; }}
-  input, select, textarea {{ width: 100%; padding: 10px 12px; border-radius: 8px; background: #0d1017; border: 1px solid #2a3246; color: #f8fafc; font-size: 0.9rem; }}
-  .hint {{ font-size: 0.78rem; color: #64748b; margin-top: 4px; }}
-  .btn {{ padding: 10px 18px; border-radius: 8px; border: none; background: #0866ff; color: #fff; font-weight: 600; cursor: pointer; font-size: 0.9rem; transition: background 0.15s; }}
-  .btn:hover {{ background: #0756d6; }}
-  .btn-secondary {{ background: #1e2433; border: 1px solid #2e364f; color: #e2e8f0; }}
-  .btn-secondary:hover {{ background: #262e40; }}
-  .msg {{ margin-top: 12px; padding: 10px 14px; border-radius: 8px; font-size: 0.86rem; display: none; }}
-  .msg-ok {{ display: block; background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.35); color: #6ee7b7; }}
-  .msg-err {{ display: block; background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.35); color: #fca5a5; }}
-  code {{ background: #0d1017; padding: 2px 6px; border-radius: 4px; color: #38bdf8; font-size: 0.84rem; }}
-  .dropzone {{ border: 2px dashed #2a3246; border-radius: 10px; padding: 24px; text-align: center; cursor: pointer; transition: border-color 0.15s; }}
-  .dropzone:hover {{ border-color: #0866ff; }}
-</style>
+<title>Meta Business Suite / Facebook Creator Studio</title>
+<style>{UI_CSS}</style>
 </head>
 <body>
-<div class="container">
-  <div class="header">
-    <div>
-      <h1>Meta Business Suite / Creator Studio</h1>
-      <p class="sub">Namespace: <code>{clean_ns}</code> · Auto-extracts from <code>download-facebook.har</code></p>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <h1>ⓕ Meta Business Suite / Creator Studio</h1>
+      <span class="badge badge-info">v1.1.0</span>
+      <span class="badge {badge_class}" id="cfg-badge">{badge_text}</span>
     </div>
-    <div class="nav-links">
-      <a class="nav-link" href="/dashboard#provider-settings">← Provider Settings</a>
-      <a class="nav-link" href="/dashboard#modules-section">Installed Modules</a>
-    </div>
+    <nav class="nav-links" aria-label="Dashboard sections">
+      <a class="nav-link" href="#overview">Overview</a>
+      <a class="nav-link" href="#har-import">HAR Import</a>
+      <a class="nav-link" href="#credentials">Credentials</a>
+      <a class="nav-link" href="#studio">Publish Studio</a>
+      <a class="nav-link" href="#scopes">Scopes &amp; Token</a>
+      <a class="nav-link" href="/dashboard#provider-settings">← Gateway</a>
+    </nav>
   </div>
+</header>
 
-  <div class="card">
+<div class="container">
+  <section id="overview" class="kpi-grid">
+    <div class="kpi-card">
+      <div class="kpi-label">Module Status</div>
+      <div class="kpi-val"><span class="badge {enabled_class}">{enabled_text}</span></div>
+      <div class="kpi-sub">Namespace: <code>{clean_ns}</code></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Active Actor / Page</div>
+      <div class="kpi-val">{actor_id}</div>
+      <div class="kpi-sub">Target: <code>{target_id}</code></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Comet CSRF (fb_dtsg)</div>
+      <div class="kpi-val">{masked_dtsg}</div>
+      <div class="kpi-sub">jazoest: {'derived' if masked.get('has_jazoest') else 'pending'} · lsd: {'set' if masked.get('has_lsd') else 'unset'}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Page Access Token</div>
+      <div class="kpi-val">{masked_token}</div>
+      <div class="kpi-sub">{'Direct Graph API ready' if masked.get('has_access_token') else 'Auto-discovered from cookie'}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Auto-Translate Dubbing</div>
+      <div class="kpi-val">{dub_text}</div>
+      <div class="kpi-sub">Multi-language composer audio</div>
+    </div>
+  </section>
+
+  <section id="har-import" class="card">
     <div class="card-header">
       <h2>1. Import HAR Capture (download-facebook.har)</h2>
       <code>POST {clean_ns}/v1/config/har</code>
     </div>
     <div class="dropzone" id="har-dropzone" onclick="document.getElementById('har-file').click()">
-      <p style="margin-bottom: 8px; font-weight: 500;">Click or drop <code>download-facebook.har</code> here</p>
-      <p class="hint">Extracts <code>user_id</code>, <code>actor_id</code>, <code>target_id</code>, <code>__bid</code>, <code>fb_dtsg</code>, and Comet parameters automatically.</p>
+      <p style="margin-bottom: 6px; font-weight: 600;">Click or drop <code>download-facebook.har</code> here</p>
+      <p class="hint">Auto-extracts <code>user_id</code>, <code>actor_id</code>, <code>target_id</code>, <code>__bid</code>, <code>fb_dtsg</code>, <code>jazoest</code>, <code>lsd</code>, and session cookie.</p>
       <input type="file" id="har-file" accept=".har,.json" style="display: none">
     </div>
     <div id="har-status" class="msg"></div>
-  </div>
+  </section>
 
-  <div class="card">
+  <section id="credentials" class="card">
     <div class="card-header">
       <h2>2. Meta Business Suite Credentials &amp; Parameters</h2>
-      <span class="badge {badge_class}" id="cfg-badge">{badge_text}</span>
+      <span class="badge {badge_class}">{badge_text}</span>
     </div>
     <form id="fb-cfg-form">
       <div class="grid-2">
@@ -104,12 +125,21 @@ def render_module_ui_html(namespace: str = "/custom/facebook") -> str:
           <label for="base_url">Base URL</label>
           <input type="text" id="base_url" name="base_url" value="{base_url}">
         </div>
-        <div class="field">
-          <label for="enabled">Status</label>
-          <select id="enabled" name="enabled">
-            <option value="true" {'selected' if enabled else ''}>Enabled</option>
-            <option value="false" {'' if enabled else 'selected'}>Disabled</option>
-          </select>
+        <div class="grid-2">
+          <div class="field">
+            <label for="enabled">Module Status</label>
+            <select id="enabled" name="enabled">
+              <option value="true" {'selected' if enabled else ''}>Enabled</option>
+              <option value="false" {'' if enabled else 'selected'}>Disabled</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="auto_translate">Default Auto-Translate</label>
+            <select id="auto_translate" name="auto_translate">
+              <option value="true" {'selected' if auto_translate else ''}>Enabled (14 langs)</option>
+              <option value="false" {'' if auto_translate else 'selected'}>Disabled</option>
+            </select>
+          </div>
         </div>
       </div>
       <div class="grid-2">
@@ -136,152 +166,142 @@ def render_module_ui_html(namespace: str = "/custom/facebook") -> str:
           <p class="hint">Current: <code>{business_id}</code></p>
         </div>
       </div>
-      <div class="field">
-        <label for="fb_dtsg">Anti-CSRF Token (fb_dtsg)</label>
-        <input type="password" id="fb_dtsg" name="fb_dtsg" placeholder="Leave empty to keep existing token">
-        <p class="hint">Current: <code>{masked_dtsg}</code></p>
+      <div class="grid-2">
+        <div class="field">
+          <label for="fb_dtsg">Anti-CSRF Token (fb_dtsg)</label>
+          <input type="password" id="fb_dtsg" name="fb_dtsg" placeholder="Leave empty to keep existing token">
+          <p class="hint">Current: <code>{masked_dtsg}</code></p>
+        </div>
+        <div class="field">
+          <label for="access_token">Page Access Token (optional override)</label>
+          <input type="password" id="access_token" name="access_token" placeholder="EAAB... (leave empty to keep existing)">
+          <p class="hint">Current: <code>{masked_token}</code></p>
+        </div>
       </div>
       <div class="field">
         <label for="cookie">Session Cookie</label>
         <textarea id="cookie" name="cookie" rows="2" placeholder="Leave empty to keep existing cookie"></textarea>
         <p class="hint">Current: <code>{masked_cookie}</code></p>
       </div>
-      <div style="display: flex; gap: 10px; margin-top: 16px;">
+      <div class="row-flex" style="margin-top: 12px;">
         <button type="submit" class="btn">Save Configuration</button>
-        <button type="button" class="btn btn-secondary" onclick="checkStatus()">Refresh Status</button>
+        <button type="button" class="btn btn-secondary" onclick="location.reload()">Refresh Status</button>
       </div>
       <div id="cfg-status" class="msg"></div>
     </form>
-  </div>
+  </section>
 
-  <div class="card">
+  <section id="studio" class="card">
     <div class="card-header">
-      <h2>3. Active Scopes &amp; Capabilities</h2>
+      <h2>3. Creator Publish Studio (Feed, Reels, Stories &amp; Delete)</h2>
+      <code>POST {clean_ns}/v1/publish</code>
+    </div>
+    <div class="tab-bar">
+      <button type="button" class="btn btn-secondary btn-sm tab-btn studio-tab active" onclick="switchStudioTab('video', this)">🎬 Reel / Story / Video</button>
+      <button type="button" class="btn btn-secondary btn-sm tab-btn studio-tab" onclick="switchStudioTab('feed', this)">📝 Text Feed Post</button>
+      <button type="button" class="btn btn-secondary btn-sm tab-btn studio-tab" onclick="switchStudioTab('delete', this)">🗑️ Delete Object</button>
+    </div>
+
+    <div id="tab-video" class="tab-panel studio-panel active">
+      <div class="grid-2">
+        <div class="field">
+          <label for="pubVideoType">Publish Type</label>
+          <select id="pubVideoType">
+            <option value="REEL">FACEBOOK_REELS (REEL)</option>
+            <option value="STORY">FACEBOOK_STORIES (STORY)</option>
+            <option value="FEED">FACEBOOK_NEWS_FEED (FEED)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="pubVideoTarget">Target Page ID (optional override)</label>
+          <input type="text" id="pubVideoTarget" placeholder="Uses default target_id if blank">
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="pubVideoTitle">Video / Reel Title</label>
+          <input type="text" id="pubVideoTitle" placeholder="New Reel">
+        </div>
+        <div class="field">
+          <label for="pubVideoSchedule">Schedule Time (optional, local time)</label>
+          <input type="datetime-local" id="pubVideoSchedule">
+        </div>
+      </div>
+      <div class="field">
+        <label for="pubVideoDesc">Description / Caption</label>
+        <textarea id="pubVideoDesc" rows="2" placeholder="Write caption, hashtags, or summary..."></textarea>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="pubVideoPath">Server File Path (within MEDIA_DIR or /tmp)</label>
+          <input type="text" id="pubVideoPath" placeholder="/tmp/reel.mp4">
+        </div>
+        <div class="field">
+          <label for="pubVideoFile">Or Select Local Video File (base64 upload)</label>
+          <input type="file" id="pubVideoFile" accept="video/mp4,video/*">
+        </div>
+      </div>
+      <div class="field">
+        <label class="row-flex" style="cursor:pointer;">
+          <input type="checkbox" id="pubAutoTranslate" style="width:auto;" {'checked' if auto_translate else ''}>
+          <span>Enable Multi-Language Auto-Translate &amp; AI Dubbing</span>
+        </label>
+        <div class="lang-grid">{lang_chips}</div>
+      </div>
+      <button type="button" class="btn" onclick="publishVideoOrReel(this)">🚀 Upload &amp; Publish Video</button>
+    </div>
+
+    <div id="tab-feed" class="tab-panel studio-panel">
+      <div class="grid-2">
+        <div class="field">
+          <label for="pubFeedTarget">Target Page ID (optional override)</label>
+          <input type="text" id="pubFeedTarget" placeholder="Uses default target_id if blank">
+        </div>
+        <div class="field">
+          <label for="pubFeedSchedule">Schedule Time (optional)</label>
+          <input type="datetime-local" id="pubFeedSchedule">
+        </div>
+      </div>
+      <div class="field">
+        <label for="pubFeedMessage">Feed Status Message</label>
+        <textarea id="pubFeedMessage" rows="3" placeholder="Share an update to your Facebook Page..."></textarea>
+      </div>
+      <button type="button" class="btn" onclick="publishFeedStatus(this)">📣 Publish Feed Status</button>
+    </div>
+
+    <div id="tab-delete" class="tab-panel studio-panel">
+      <div class="row-flex">
+        <input type="text" id="delObjectId" placeholder="Facebook Post ID or Video ID to delete" style="flex:1;min-width:240px;">
+        <button type="button" class="btn btn-danger" onclick="deletePublishedObject(this)">🗑️ Delete Object</button>
+      </div>
+    </div>
+
+    <div style="margin-top:14px;">
+      <label>Studio Response</label>
+      <pre id="studio-output" class="out-box">Publish results will appear here.</pre>
+    </div>
+  </section>
+
+  <section id="scopes" class="card">
+    <div class="card-header">
+      <h2>4. Active Scopes, Page Token &amp; Diagnostics</h2>
       <code>GET {clean_ns}/v1/scopes</code>
     </div>
-    <p class="hint" style="margin-bottom: 12px;">Discovers connected Facebook Pages and Creator Studio publishing rights.</p>
-    <div id="scopes-box" style="background: #0d1017; padding: 12px; border-radius: 8px; font-family: monospace; font-size: 0.85rem; color: #94a3b8;">
-      Click "Check Scopes" to inspect live connected identities.
-    </div>
-    <div style="margin-top: 12px;">
+    <p class="hint" style="margin-bottom: 12px;">Inspects connected Facebook Pages, Creator Studio rights, Page Access Token discovery, and live health.</p>
+    <div class="row-flex" style="margin-bottom: 12px;">
       <button type="button" class="btn btn-secondary" onclick="fetchScopes()">Check Scopes</button>
+      <button type="button" class="btn btn-secondary" onclick="discoverPageToken()">🔑 Discover Page Token</button>
+      <button type="button" class="btn btn-secondary" onclick="probeHealth()">🩺 Health Check</button>
     </div>
-  </div>
+    <div id="scopes-cards" style="margin-bottom:10px;"></div>
+    <pre id="scopes-box" class="out-box">Click "Check Scopes" to inspect live connected identities.</pre>
+  </section>
 </div>
 
+<div id="toast" role="status" aria-live="polite"></div>
 <script>
   const NS = {ns_js};
-
-  // HAR File Drag and Drop / Selection
-  async function handleHarFile(file) {{
-    if (!file) return;
-    const statusEl = document.getElementById('har-status');
-    statusEl.className = 'msg';
-    statusEl.textContent = 'Parsing ' + file.name + '...';
-    statusEl.style.display = 'block';
-
-    try {{
-      const text = await file.text();
-      const res = await fetch(NS + '/v1/config/har', {{
-        method: 'POST',
-        headers: {{ 'Content-Type': 'application/json' }},
-        body: text
-      }});
-      const data = await res.json();
-      if (res.ok && data.status === 'ok') {{
-        statusEl.className = 'msg msg-ok';
-        statusEl.textContent = 'HAR credentials successfully extracted and saved!';
-        setTimeout(() => location.reload(), 1200);
-      }} else {{
-        statusEl.className = 'msg msg-err';
-        statusEl.textContent = data.error ? data.error.message : 'Failed to import HAR';
-      }}
-    }} catch (err) {{
-      statusEl.className = 'msg msg-err';
-      statusEl.textContent = 'Error reading file: ' + err.message;
-    }}
-  }}
-
-  const dropzoneEl = document.getElementById('har-dropzone');
-  if (dropzoneEl) {{
-    dropzoneEl.addEventListener('dragover', (e) => {{
-      e.preventDefault();
-      e.stopPropagation();
-      dropzoneEl.style.borderColor = '#0866ff';
-    }});
-    dropzoneEl.addEventListener('dragleave', (e) => {{
-      e.preventDefault();
-      e.stopPropagation();
-      dropzoneEl.style.borderColor = '';
-    }});
-    dropzoneEl.addEventListener('drop', (e) => {{
-      e.preventDefault();
-      e.stopPropagation();
-      dropzoneEl.style.borderColor = '';
-      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {{
-        handleHarFile(e.dataTransfer.files[0]);
-      }}
-    }});
-  }}
-
-  document.getElementById('har-file').addEventListener('change', (e) => {{
-    if (e.target.files && e.target.files[0]) {{
-      handleHarFile(e.target.files[0]);
-    }}
-  }});
-
-  // Configuration Save
-  document.getElementById('fb-cfg-form').addEventListener('submit', async (e) => {{
-    e.preventDefault();
-    const statusEl = document.getElementById('cfg-status');
-    const form = e.target;
-    const payload = {{
-      base_url: form.base_url.value,
-      enabled: form.enabled.value === 'true',
-      user_id: form.user_id.value || undefined,
-      actor_id: form.actor_id.value || undefined,
-      target_id: form.target_id.value || undefined,
-      business_id: form.business_id.value || undefined,
-      fb_dtsg: form.fb_dtsg.value || undefined,
-      cookie: form.cookie.value || undefined,
-    }};
-
-    try {{
-      const res = await fetch(NS + '/v1/config', {{
-        method: 'POST',
-        headers: {{ 'Content-Type': 'application/json' }},
-        body: JSON.stringify(payload)
-      }});
-      const data = await res.json();
-      if (res.ok) {{
-        statusEl.className = 'msg msg-ok';
-        statusEl.textContent = 'Configuration updated successfully!';
-        setTimeout(() => location.reload(), 1000);
-      }} else {{
-        statusEl.className = 'msg msg-err';
-        statusEl.textContent = data.error ? data.error.message : 'Save failed';
-      }}
-    }} catch (err) {{
-      statusEl.className = 'msg msg-err';
-      statusEl.textContent = 'Network error: ' + err.message;
-    }}
-  }});
-
-  async function checkStatus() {{
-    location.reload();
-  }}
-
-  async function fetchScopes() {{
-    const box = document.getElementById('scopes-box');
-    box.textContent = 'Fetching scopes...';
-    try {{
-      const res = await fetch(NS + '/v1/scopes');
-      const data = await res.json();
-      box.textContent = JSON.stringify(data, null, 2);
-    }} catch (err) {{
-      box.textContent = 'Error: ' + err.message;
-    }}
-  }}
+{UI_JS}
 </script>
 </body>
 </html>"""

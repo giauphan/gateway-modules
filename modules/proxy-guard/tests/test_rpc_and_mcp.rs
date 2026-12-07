@@ -1,5 +1,6 @@
 use proxy_guard::domain::ProxyRotationStrategy;
 use proxy_guard::handlers::handle_request;
+use proxy_guard::ports::ProxyPoolManagementPort;
 use proxy_guard::proxy_pool::ProxyPool;
 use proxy_guard::service::ProxyGuardService;
 use proxy_guard::storage::FileStorageAdapter;
@@ -1003,6 +1004,179 @@ fn test_v1_26_0_request_logs_capture_and_render_client_ip() {
         .as_str()
         .unwrap()
         .contains("<span class='badge err'>Lease Failed (404)</span>"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_v1_37_0_rule_crud_cache_clear_restore_all_and_ui_controls() {
+    let temp_dir = std::env::temp_dir().join(format!("pg_v137_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let svc = make_test_service(&temp_dir);
+
+    // 1. Add pool route + whitelist domain
+    let add_rules_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/rules",
+            "body": {
+                "add_pool_routes": [{ "domain": "api.example.org", "pool": "residential" }],
+                "add_whitelist_domains": ["trusted.example.com"]
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(add_rules_resp["status"], 200);
+
+    // 2. GET /rules exposes rules, whitelist, default_route, cache
+    let get_rules_resp = handle_request(
+        json!({ "method": "GET", "path": "/custom/proxy-guard/rules" }),
+        &svc,
+    );
+    assert_eq!(get_rules_resp["status"], 200);
+    let rules_body: Value = serde_json::from_str(get_rules_resp["body"].as_str().unwrap()).unwrap();
+    assert!(rules_body["whitelist"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d == "trusted.example.com"));
+    assert!(rules_body["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["id"] == "pool:exact:api.example.org"));
+
+    // 3. Toggle custom rule off -> on, then remove rule + whitelist domain
+    let toggle_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/rules",
+            "body": {
+                "toggle_rules": [{ "id": "pool:exact:api.example.org", "enabled": false }]
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(toggle_resp["status"], 200);
+
+    let eval_paused = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/evaluate",
+            "body": { "url": "https://api.example.org/data", "method": "GET" }
+        }),
+        &svc,
+    );
+    let eval_paused_body: Value = serde_json::from_str(eval_paused["body"].as_str().unwrap()).unwrap();
+    assert_eq!(eval_paused_body["action"], "forward_upstream");
+
+    // 4. UI renders new filter/routing/cache/batch controls
+    let ui_resp = handle_request(json!({ "method": "GET", "path": "/custom/proxy-guard/ui" }), &svc);
+    let ui_html = ui_resp["body"].as_str().unwrap();
+    assert!(ui_html.contains("proxySearch"));
+    assert!(ui_html.contains("proxyPoolFilter"));
+    assert!(ui_html.contains("customRulesTable"));
+    assert!(ui_html.contains("costPerGbInput"));
+    assert!(ui_html.contains("cacheTtlInput"));
+    assert!(ui_html.contains("log-action-chip"));
+    assert!(ui_html.contains("Test All"));
+    assert!(ui_html.contains("Restore Unhealthy"));
+
+    let remove_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/rules",
+            "body": {
+                "remove_rule_ids": ["pool:exact:api.example.org"],
+                "remove_whitelist_domains": ["trusted.example.com"]
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(remove_resp["status"], 200);
+
+    let after_remove = handle_request(
+        json!({ "method": "GET", "path": "/custom/proxy-guard/rules" }),
+        &svc,
+    );
+    let after_body: Value = serde_json::from_str(after_remove["body"].as_str().unwrap()).unwrap();
+    assert!(!after_body["whitelist"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d == "trusted.example.com"));
+    assert!(!after_body["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["id"] == "pool:exact:api.example.org"));
+
+    // 5. POST /cache/clear succeeds
+    let clear_cache = handle_request(
+        json!({ "method": "POST", "path": "/custom/proxy-guard/cache/clear" }),
+        &svc,
+    );
+    assert_eq!(clear_cache["status"], 200);
+    let clear_body: Value = serde_json::from_str(clear_cache["body"].as_str().unwrap()).unwrap();
+    assert_eq!(clear_body["cleared"], true);
+
+    // 6. Add proxy, quarantine with 407, then restore-all
+    let add_proxy = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/add",
+            "body": { "url": "http://u:p@198.51.100.10:8080" }
+        }),
+        &svc,
+    );
+    assert_eq!(add_proxy["status"], 200);
+    let _ = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/report",
+            "body": { "id": "198.51.100.10:8080:u", "success": false, "status_code": 407 }
+        }),
+        &svc,
+    );
+    let restore_resp = handle_request(
+        json!({ "method": "POST", "path": "/custom/proxy-guard/proxies/restore-all" }),
+        &svc,
+    );
+    assert_eq!(restore_resp["status"], 200);
+    let restore_body: Value = serde_json::from_str(restore_resp["body"].as_str().unwrap()).unwrap();
+    assert_eq!(restore_body["restored_count"], 1);
+
+    // 7. Sibling pool with dirty batched health picks up soft-failure reset across shared storage
+    let daemon_pool = Arc::new(proxy_guard::proxy_pool::ProxyPool::new(
+        Arc::new(proxy_guard::storage::FileStorageAdapter::new(&temp_dir)),
+        proxy_guard::domain::ProxyRotationStrategy::RoundRobin,
+    ));
+    let daemon_svc = Arc::new(proxy_guard::service::ProxyGuardService::new(
+        Arc::new(proxy_guard::storage::FileStorageAdapter::new(&temp_dir)),
+        Arc::new(proxy_guard::storage::FileStorageAdapter::new(&temp_dir)),
+        daemon_pool,
+        3.5,
+    ));
+    daemon_svc.enable_daemon_batching();
+    // Simulate in-memory dirty health + soft failure inside daemon while sibling UI service resets it
+    daemon_svc.record_proxy_failure_with_reason("198.51.100.10:8080:u", Some("timeout"));
+    svc.reload_live_state();
+    // Save a soft failure on svc storage so restore-all clears & bumps health_reset_seq
+    svc.record_proxy_failure_with_reason("198.51.100.10:8080:u", Some("upstream reset"));
+    let reset_resp = handle_request(
+        json!({ "method": "POST", "path": "/custom/proxy-guard/proxies/restore-all" }),
+        &svc,
+    );
+    assert_eq!(reset_resp["status"], 200);
+    // Daemon forces reload -> picks up soft reset even though dirty_health_count was > 0
+    daemon_svc.reload_live_state();
+    let daemon_list = daemon_svc.list_proxies();
+    let target = daemon_list
+        .iter()
+        .find(|p| p.id == "198.51.100.10:8080:u")
+        .expect("proxy present");
+    assert_eq!(target.failure_count, 0);
+    assert!(target.last_error.is_none());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

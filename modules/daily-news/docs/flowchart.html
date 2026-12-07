@@ -464,7 +464,7 @@
             <div>
                 <div class="brand-title">
                     Daily News Architecture Explorer
-                    <span class="badge-version">v1.21.0</span>
+                    <span class="badge-version">v1.22.0</span>
                     <span class="badge-engine">rust-native</span>
                 </div>
                 <div style="font-size: 0.75rem; color: var(--text-muted);">
@@ -473,30 +473,28 @@
             </div>
         </div>
         <div class="header-actions">
-            <a href="MODULE_FLOW_AND_SPEC.md" class="btn-action">📄 Module Spec</a>
-            <a href="API_REFERENCE.md" class="btn-action">🔌 API Reference</a>
-            <a href="/ui" class="btn-action">🖥️ Live Dashboard</a>
+            <a href="/custom/daily-news/ui" id="dashboardBackLink" class="btn-action">← Live Dashboard</a>
         </div>
     </header>
 
     <!-- Navigation Tabs -->
     <nav class="flow-tabs">
-        <button class="tab-btn active" onclick="switchTab('arch')">
+        <button class="tab-btn active" onclick="switchTab('arch', this)">
             🏛️ Clean Architecture & Ports
         </button>
-        <button class="tab-btn" onclick="switchTab('ingest')">
+        <button class="tab-btn" onclick="switchTab('ingest', this)">
             ⚡ Ingestion & Normalization
         </button>
-        <button class="tab-btn" onclick="switchTab('discovery')">
+        <button class="tab-btn" onclick="switchTab('discovery', this)">
             🧭 Tiered Discovery Cascade
         </button>
-        <button class="tab-btn" onclick="switchTab('capture')">
+        <button class="tab-btn" onclick="switchTab('capture', this)">
             🛡️ Primary Source Capture (SSRF)
         </button>
-        <button class="tab-btn" onclick="switchTab('readiness')">
+        <button class="tab-btn" onclick="switchTab('readiness', this)">
             🎬 Video Readiness Gate
         </button>
-        <button class="tab-btn" onclick="switchTab('scoring')">
+        <button class="tab-btn" onclick="switchTab('scoring', this)">
             📊 Deterministic 6-Axis Scoring
         </button>
     </nav>
@@ -1211,12 +1209,20 @@
             }
         };
 
-        function switchTab(viewId) {
+        (function initNavLinks() {
+            const back = document.getElementById('dashboardBackLink');
+            if (back) {
+                back.href = window.location.pathname.includes('/custom/daily-news')
+                    ? '/custom/daily-news/ui'
+                    : '/ui';
+            }
+        })();
+
+        function switchTab(viewId, btnEl) {
             document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
             document.querySelectorAll('.flow-view').forEach(view => view.classList.remove('active'));
 
-            const activeBtn = event.currentTarget;
-            if (activeBtn) activeBtn.classList.add('active');
+            if (btnEl) btnEl.classList.add('active');
 
             const activeView = document.getElementById('view-' + viewId);
             if (activeView) activeView.classList.add('active');

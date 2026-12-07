@@ -4,14 +4,17 @@
 
 mod charts;
 mod module_proxy;
+mod routing;
 mod scripts;
 mod scripts_bulk;
+mod scripts_module_proxy;
 mod styles;
 mod tables;
 
-use crate::domain::{DefaultRoute, ProxyRotationStrategy, Rule, RuleCategory};
+use crate::domain::{DefaultRoute, ProxyRotationStrategy};
 use crate::ports::{MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use crate::service::ProxyGuardService;
+use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tables::{render_log_rows, render_proxy_rows};
 
@@ -36,11 +39,7 @@ fn current_epoch_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn category_enabled(rules: &[Rule], cat: RuleCategory) -> bool {
-    rules.iter().any(|r| r.category == cat && r.enabled)
-}
-
-fn default_route_label(route: &DefaultRoute) -> String {
+pub(super) fn default_route_label(route: &DefaultRoute) -> String {
     match route {
         DefaultRoute::ForwardUpstream => "Forward Upstream".to_string(),
         DefaultRoute::Direct => "Direct Bypass".to_string(),
@@ -151,22 +150,26 @@ pub fn render_dashboard_html_with_context(
             ""
         }
     };
-    let checked_attr = |cond: bool| if cond { "checked" } else { "" };
 
-    let chk_analytics = checked_attr(category_enabled(&rules, RuleCategory::Analytics));
-    let chk_ads = checked_attr(category_enabled(&rules, RuleCategory::Advertising));
-    let chk_telemetry = checked_attr(category_enabled(&rules, RuleCategory::Telemetry));
-    let chk_media = checked_attr(category_enabled(&rules, RuleCategory::HeavyMedia));
-    let chk_fonts = checked_attr(category_enabled(&rules, RuleCategory::Font));
-    let chk_http_cache = checked_attr(service.http_cache().config().enabled);
+    let routing_html = routing::render_routing_section(service, &rules, &default_route, cost_per_gb);
+    let mut pool_options = String::from("<option value=\"all\">All Pools</option>");
+    let unique_pools: BTreeSet<&str> = proxies
+        .iter()
+        .map(|p| p.pool_name.as_deref().unwrap_or("default"))
+        .collect();
+    for pool in unique_pools {
+        let ep = html_escape(pool);
+        pool_options.push_str(&format!("<option value=\"{ep}\">{ep}</option>"));
+    }
     let mb_cache_saved = (metrics.cache_bytes_saved as f64) / 1_048_576.0;
 
     let version = env!("CARGO_PKG_VERSION");
     let storage_label = html_escape(service.storage_backend_label());
     let css = styles::DASHBOARD_CSS;
     let js = format!(
-        "{}\n{}",
+        "{}\n{}\n{}",
         scripts_bulk::BULK_ACTIONS_JS,
+        scripts_module_proxy::MODULE_PROXY_JS,
         scripts::DASHBOARD_JS
     );
 
@@ -275,8 +278,10 @@ pub fn render_dashboard_html_with_context(
     <div class="card-header">
       <h3 style="margin:0;">Registered Upstream Proxies</h3>
       <div class="row-flex">
-        <input type="text" id="testTargetUrl" value="http://api.ipify.org?format=json" placeholder="Test URL (http://...)" style="width:230px;padding:4px 8px;font-size:12px;">
+        <input type="text" id="testTargetUrl" value="http://api.ipify.org?format=json" placeholder="Test URL (http://...)" style="width:210px;padding:4px 8px;font-size:12px;">
         <button class="btn btn-sm" onclick="testProxy(null, this)" title="Test next proxy via active rotation strategy">🧪 Test Next</button>
+        <button class="btn btn-secondary btn-sm" onclick="testAllProxies(this)" title="Concurrently probe all enabled proxies">🧪 Test All</button>
+        <button class="btn btn-secondary btn-sm" onclick="restoreAllProxies()" title="Clear 407 quarantine and failure counters on all proxies">♻️ Restore Unhealthy</button>
         <button id="deleteSelectedProxiesBtn" class="btn btn-sm btn-del" onclick="removeSelectedProxies()" disabled style="display:none;" title="Delete checked proxy records">🗑️ Delete Selected (<span id="selectedProxyCount">0</span>)</button>
         <span class="muted" style="font-size:13px;">Strategy: <strong>{strat_str}</strong></span>
         <select aria-label="Rotation strategy" onchange="setStrategy(this.value)" style="width:auto;padding:4px 8px;font-size:12px;">
@@ -286,6 +291,14 @@ pub fn render_dashboard_html_with_context(
           <option value="random" {rn_sel}>Random</option>
         </select>
       </div>
+    </div>
+    <div class="filter-bar">
+      <input type="text" id="proxySearch" oninput="filterProxies()" placeholder="Filter name, host, country, tag..." style="flex:2;min-width:190px;padding:4px 8px;font-size:12px;">
+      <select id="proxyPoolFilter" aria-label="Filter by pool" onchange="filterProxies()" style="width:auto;min-width:140px;padding:4px 8px;font-size:12px;">{pool_options}</select>
+      <button type="button" class="btn btn-secondary btn-sm filter-chip proxy-status-chip active" onclick="setProxyStatusFilter('all', this)">All</button>
+      <button type="button" class="btn btn-secondary btn-sm filter-chip proxy-status-chip" onclick="setProxyStatusFilter('healthy', this)">Healthy</button>
+      <button type="button" class="btn btn-secondary btn-sm filter-chip proxy-status-chip" onclick="setProxyStatusFilter('issues', this)">Issues / 407</button>
+      <span id="proxyFilterCount" class="muted" style="font-size:12px;margin-left:auto;">{total_proxies} shown</span>
     </div>
     <div id="proxyTestResult" style="display:none;padding:10px 16px;font-size:12px;border-bottom:1px solid #30363d;"></div>
     <table>
@@ -346,31 +359,7 @@ pub fn render_dashboard_html_with_context(
     </div>
   </section>
 
-  <section id="routing" class="form-box">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:10px;">
-      <h3 style="margin:0;">🔀 Split-Routing &amp; Filter Rules</h3>
-      <span class="muted" style="font-size:12px;">Default fallback: <strong>{default_route_str}</strong></span>
-    </div>
-    <div class="row-flex" style="margin-bottom:14px;">
-      <label class="toggle-chip"><input type="checkbox" {chk_analytics} onchange="toggleCategory('block_analytics', this.checked)"> Block Analytics</label>
-      <label class="toggle-chip"><input type="checkbox" {chk_ads} onchange="toggleCategory('block_ads', this.checked)"> Block Ads</label>
-      <label class="toggle-chip"><input type="checkbox" {chk_telemetry} onchange="toggleCategory('block_telemetry', this.checked)"> Block Telemetry</label>
-      <label class="toggle-chip"><input type="checkbox" {chk_media} onchange="toggleCategory('block_media', this.checked)"> Block Heavy Media</label>
-      <label class="toggle-chip"><input type="checkbox" {chk_fonts} onchange="toggleCategory('block_fonts', this.checked)"> Block Fonts</label>
-      <label class="toggle-chip"><input type="checkbox" {chk_http_cache} onchange="toggleHttpCache(this.checked)"> HTTP Cache (GET/HEAD)</label>
-    </div>
-    <div class="row-flex">
-      <input type="text" id="ruleDomain" placeholder="Domain (e.g. services.sheerid.com or cdn.example.com)" style="flex:2;min-width:220px;">
-      <select id="ruleAction" onchange="toggleRulePoolInput()" style="flex:1;min-width:170px;">
-        <option value="pool">Route to Pool</option>
-        <option value="direct">Direct Bypass (0 GB)</option>
-        <option value="block">Block (Reject)</option>
-        <option value="whitelist">Whitelist (Upstream)</option>
-      </select>
-      <input type="text" id="rulePool" placeholder="Pool name (e.g. residential)" style="flex:1;min-width:160px;">
-      <button class="btn btn-sm" onclick="submitQuickRule()">Save Rule</button>
-    </div>
-  </section>
+{routing_html}
 
   <section id="logs" class="card card-table">
     <div class="card-header">
@@ -382,6 +371,14 @@ pub fn render_dashboard_html_with_context(
         <input type="text" id="logSearch" oninput="filterLogs()" placeholder="Filter host / IP / action..." style="width:200px;padding:5px 8px;font-size:12px;">
         <button class="btn btn-sm btn-del" onclick="clearLogs()">Clear Logs</button>
       </div>
+    </div>
+    <div class="filter-bar">
+      <button type="button" class="btn btn-secondary btn-sm filter-chip log-action-chip active" onclick="setLogActionFilter('all', this)">All</button>
+      <button type="button" class="btn btn-secondary btn-sm filter-chip log-action-chip" onclick="setLogActionFilter('blocked', this)">Blocked</button>
+      <button type="button" class="btn btn-secondary btn-sm filter-chip log-action-chip" onclick="setLogActionFilter('mocked', this)">Mocked</button>
+      <button type="button" class="btn btn-secondary btn-sm filter-chip log-action-chip" onclick="setLogActionFilter('direct', this)">Direct</button>
+      <button type="button" class="btn btn-secondary btn-sm filter-chip log-action-chip" onclick="setLogActionFilter('proxied', this)">Proxied / Leases</button>
+      <button type="button" class="btn btn-secondary btn-sm filter-chip log-action-chip" onclick="setLogActionFilter('error', this)">Errors / 407</button>
     </div>
     <table id="logsTable">
       <thead>

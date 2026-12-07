@@ -10,6 +10,7 @@ use crate::domain::{
 };
 use crate::mock_factory::MockFactory;
 pub use catalog::builtin_rules;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 pub struct RulesEngine {
@@ -189,8 +190,12 @@ impl RulesEngine {
     pub fn evaluate(&self, url: &str, method: &str, resource_hint: Option<&str>) -> FilterDecision {
         let clean_url = url.trim();
         let lower_host = extract_host(clean_url);
-        let lower_url = clean_url.to_ascii_lowercase();
-        let lower_path = lower_url.split('?').next().unwrap_or(&lower_url);
+        let lower_url: Cow<'_, str> = if clean_url.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(clean_url.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(clean_url)
+        };
+        let lower_path = lower_url.split('?').next().unwrap_or(lower_url.as_ref());
         let resource_type = ResourceType::infer(clean_url, resource_hint);
         let method_upper = method.to_ascii_uppercase();
 
