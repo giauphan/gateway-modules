@@ -2,8 +2,8 @@
 
 use proxy_guard::proxy_server::utils::{
     extract_host_from_headers, extract_host_port, extract_proxy_query_from_headers,
-    find_header_end, is_chunked_transfer_encoding, is_private_or_restricted, parse_content_length,
-    split_host_port,
+    extract_proxy_query_from_socks5_username, find_header_end, is_chunked_transfer_encoding,
+    is_private_or_restricted, parse_content_length, split_host_port,
 };
 use proxy_guard::rules_engine::extract_host;
 use std::net::IpAddr;
@@ -363,4 +363,70 @@ fn test_verify_proxy_auth_header_handles_colons_and_rejects_invalid() {
         "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
         "MySecret!123"
     ));
+}
+
+#[test]
+fn test_socks5_username_routing_parser() {
+    // 1. `id-<id>` preserves `:port` and `:user` colons and unescapes `%3A`
+    let q_id = extract_proxy_query_from_socks5_username("id-us-nyc.prod.surfshark.com:443:user1");
+    assert_eq!(
+        q_id.preferred_id.as_deref(),
+        Some("us-nyc.prod.surfshark.com:443:user1")
+    );
+    assert_eq!(q_id.pool, None);
+    assert_eq!(q_id.country, None);
+    assert_eq!(q_id.session_id, None);
+
+    let q_id_esc = extract_proxy_query_from_socks5_username("id-1.2.3.4%3A8080");
+    assert_eq!(q_id_esc.preferred_id.as_deref(), Some("1.2.3.4:8080"));
+    let q_id_esc_lower = extract_proxy_query_from_socks5_username("id-1.2.3.4%3a8080");
+    assert_eq!(q_id_esc_lower.preferred_id.as_deref(), Some("1.2.3.4:8080"));
+
+    // 2. `<pool>~<CC>~<session>` with full or partial segments
+    let q_tilde = extract_proxy_query_from_socks5_username("surfshark~US~worker1");
+    assert_eq!(q_tilde.pool.as_deref(), Some("surfshark"));
+    assert_eq!(q_tilde.country.as_deref(), Some("US"));
+    assert_eq!(q_tilde.session_id.as_deref(), Some("worker1"));
+    assert_eq!(q_tilde.preferred_id, None);
+
+    let q_cc_only = extract_proxy_query_from_socks5_username("~us~");
+    assert_eq!(q_cc_only.pool, None);
+    assert_eq!(q_cc_only.country.as_deref(), Some("US"));
+    assert_eq!(q_cc_only.session_id, None);
+
+    let q_pool_sess = extract_proxy_query_from_socks5_username("pool~~sess2");
+    assert_eq!(q_pool_sess.pool.as_deref(), Some("pool"));
+    assert_eq!(q_pool_sess.country, None);
+    assert_eq!(q_pool_sess.session_id.as_deref(), Some("sess2"));
+
+    // 3. `cc-<CC>` and `country-<CC>`
+    let q_cc = extract_proxy_query_from_socks5_username("cc-jp");
+    assert_eq!(q_cc.country.as_deref(), Some("JP"));
+    let q_country = extract_proxy_query_from_socks5_username("country-de");
+    assert_eq!(q_country.country.as_deref(), Some("DE"));
+
+    // 4. `session-<id>`
+    let q_sess = extract_proxy_query_from_socks5_username("session-alpha99");
+    assert_eq!(q_sess.session_id.as_deref(), Some("alpha99"));
+    assert_eq!(q_sess.pool, None);
+
+    // 5. `auto`, `default`, and empty usernames return default unpinned query
+    for unpinned in ["auto", "AUTO", "default", "", "   "] {
+        let q = extract_proxy_query_from_socks5_username(unpinned);
+        assert_eq!(q.pool, None, "input={unpinned:?}");
+        assert_eq!(q.country, None, "input={unpinned:?}");
+        assert_eq!(q.session_id, None, "input={unpinned:?}");
+        assert_eq!(q.preferred_id, None, "input={unpinned:?}");
+    }
+
+    // 6. Bare 2-letter ISO code routes by country
+    let q_iso = extract_proxy_query_from_socks5_username("us");
+    assert_eq!(q_iso.country.as_deref(), Some("US"));
+    assert_eq!(q_iso.session_id, None);
+
+    // 7. Plain session ID
+    let q_plain = extract_proxy_query_from_socks5_username("worker-42");
+    assert_eq!(q_plain.session_id.as_deref(), Some("worker-42"));
+    assert_eq!(q_plain.country, None);
+    assert_eq!(q_plain.pool, None);
 }

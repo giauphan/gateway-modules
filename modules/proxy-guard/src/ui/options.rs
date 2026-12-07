@@ -1,0 +1,249 @@
+//! Quick-select `<select>` option collectors and HTML renderers for pools and tags.
+//!
+//! Clean Architecture: Presentation / Interface Adapters Layer.
+
+use crate::domain::{Rule, RuleAction, UpstreamProxy};
+use crate::ui::html_escape;
+use std::collections::BTreeMap;
+
+/// Built-in pool and tag presets shown in exact order before dynamic values.
+pub(super) const PRESET_POOL_TAG_OPTIONS: [&str; 4] =
+    ["residential", "datacenter", "mobile", "static_isp"];
+
+/// Collected, deduplicated, and sorted pool/tag option lists for dashboard dropdowns.
+pub(super) struct PoolTagOptions {
+    pub pools: Vec<String>,
+    pub tags: Vec<String>,
+    pub filter_items: Vec<String>,
+}
+
+/// Configuration for rendering a quick-select `<select>` paired with a custom `<input>`.
+pub(super) struct QuickSelectSpec<'a> {
+    pub select_id: &'a str,
+    pub aria_label: &'a str,
+    pub empty_label: &'a str,
+    pub select_style: &'a str,
+    pub input_id: &'a str,
+    pub input_placeholder: &'a str,
+    pub input_style: &'a str,
+    pub callback_js: Option<&'a str>,
+}
+
+fn is_preset_or_default(value: &str, exclude_default: bool) -> bool {
+    if exclude_default && value.eq_ignore_ascii_case("default") {
+        return true;
+    }
+    PRESET_POOL_TAG_OPTIONS
+        .iter()
+        .any(|preset| preset.eq_ignore_ascii_case(value))
+}
+
+fn insert_unique_value(map: &mut BTreeMap<String, String>, raw: &str, exclude_default: bool) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_preset_or_default(trimmed, exclude_default) {
+        return;
+    }
+    map.entry(trimmed.to_ascii_lowercase())
+        .or_insert_with(|| trimmed.to_string());
+}
+
+/// Collects distinct dynamic pools and tags from registered proxies and routing rules.
+pub(super) fn collect_pool_tag_options(
+    proxies: &[UpstreamProxy],
+    rules: &[Rule],
+) -> PoolTagOptions {
+    let mut pools_map = BTreeMap::new();
+    let mut tags_map = BTreeMap::new();
+
+    for proxy in proxies {
+        if let Some(pool) = proxy.pool_name.as_deref() {
+            insert_unique_value(&mut pools_map, pool, true);
+        }
+        for tag in &proxy.tags {
+            insert_unique_value(&mut tags_map, tag, false);
+        }
+    }
+
+    for rule in rules {
+        if let RuleAction::RoutePool(ref pool) = rule.action {
+            insert_unique_value(&mut pools_map, pool, true);
+        }
+    }
+
+    let mut filter_map = BTreeMap::new();
+    for (k, v) in &pools_map {
+        filter_map.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    for (k, v) in &tags_map {
+        filter_map.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+
+    PoolTagOptions {
+        pools: pools_map.into_values().collect(),
+        tags: tags_map.into_values().collect(),
+        filter_items: filter_map.into_values().collect(),
+    }
+}
+
+/// Rendered `<select>` + `<input>` pairs for the dashboard Add/Edit proxy forms.
+pub(super) struct DashboardQuickSelects {
+    pub edit_pool: String,
+    pub edit_tags: String,
+    pub add_pool: String,
+    pub add_tag: String,
+}
+
+/// Renders presets + escaped dynamic `<option>` tags + `Custom...` (`__custom__`).
+pub(super) fn render_quick_select(spec: &QuickSelectSpec<'_>, extra_items: &[String]) -> String {
+    let mut options_html = String::with_capacity(256);
+    for preset in PRESET_POOL_TAG_OPTIONS {
+        options_html.push_str("<option value=\"");
+        options_html.push_str(preset);
+        options_html.push_str("\">");
+        options_html.push_str(preset);
+        options_html.push_str("</option>");
+    }
+    for item in extra_items {
+        let escaped = html_escape(item);
+        options_html.push_str("<option value=\"");
+        options_html.push_str(&escaped);
+        options_html.push_str("\">");
+        options_html.push_str(&escaped);
+        options_html.push_str("</option>");
+    }
+
+    let onchange_attr = match spec.callback_js {
+        Some(cb) => format!(
+            "onQuickSelectChange('{}', '{}', {cb})",
+            spec.select_id, spec.input_id
+        ),
+        None => format!(
+            "onQuickSelectChange('{}', '{}')",
+            spec.select_id, spec.input_id
+        ),
+    };
+    let oninput_attr = match spec.callback_js {
+        Some(cb) => format!(" oninput=\"{cb}()\""),
+        None => String::new(),
+    };
+
+    format!(
+        r#"<select id="{}" aria-label="{}" onchange="{onchange_attr}" style="{}"><option value="">{}</option>{options_html}<option value="__custom__">Custom...</option></select><input type="text" id="{}" placeholder="{}"{oninput_attr} style="display:none;{}">"#,
+        spec.select_id,
+        html_escape(spec.aria_label),
+        spec.select_style,
+        html_escape(spec.empty_label),
+        spec.input_id,
+        html_escape(spec.input_placeholder),
+        spec.input_style,
+    )
+}
+
+/// Renders the `#editProxyModal` block with quick-select pool and tag dropdowns.
+pub(super) fn render_edit_proxy_modal(edit_pool_select: &str, edit_tag_select: &str) -> String {
+    format!(
+        r##"    <div id="editProxyModal" style="display:none;padding:16px;border-top:1px solid var(--border);background:var(--surface-2);">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
+        <strong style="font-size:14px;color:var(--title);">✏️ Edit Proxy Record</strong>
+        <span id="editProxyTargetLabel" class="muted" style="font-size:12px;font-family:monospace;"></span>
+      </div>
+      <input type="hidden" id="editProxyId">
+      <div class="row-flex" style="margin-bottom:8px;">
+        <input type="text" id="editProxyName" placeholder="Display name" style="flex:2;min-width:180px;">
+        {edit_pool_select}
+        <select id="editProxyProtocol" aria-label="Edit proxy protocol" style="max-width:110px;">
+          <option value="http">http</option>
+          <option value="https">https</option>
+          <option value="socks5">socks5</option>
+        </select>
+        <input type="text" id="editProxyCountry" placeholder="Country (e.g. US)" style="max-width:130px;">
+      </div>
+      <div class="row-flex" style="margin-bottom:8px;">
+        <input type="text" id="editProxyHost" placeholder="Server address" style="flex:2;min-width:190px;">
+        <input type="number" id="editProxyPort" min="1" max="65535" placeholder="Port" style="max-width:120px;">
+        <input type="text" id="editProxyAccount" placeholder="Account (username)" style="flex:1;min-width:150px;">
+        <input type="password" id="editProxyPassword" placeholder="New password (blank keeps current)" style="flex:1;min-width:190px;">
+      </div>
+      <div class="row-flex" style="margin-bottom:8px;align-items:center;">
+        <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;">
+          <input type="checkbox" id="editProxyStickyEnabled" style="width:auto;margin:0;"> Sticky / Dynamic Template
+        </label>
+        <input type="text" id="editProxyStickyTemplate" placeholder="Optional template (e.g. {{base_user}}-country-{{country}}-session-{{session_id}}-ttl-{{ttl_secs}})" style="flex:3;min-width:260px;">
+        <input type="number" id="editProxyStickyTtl" min="60" max="86400" value="300" placeholder="TTL (s)" style="max-width:110px;">
+      </div>
+      <div class="row-flex" style="align-items:center;justify-content:space-between;">
+        <div class="row-flex" style="gap:12px;flex:1;">
+          {edit_tag_select}
+          <label class="muted" style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="editProxyEnabled" style="width:auto;margin:0;"> Enabled
+          </label>
+          <label class="muted" style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="editProxyResetHealth" style="width:auto;margin:0;"> Clear failure/quarantine
+          </label>
+        </div>
+        <div class="row-flex" style="gap:8px;">
+          <button class="btn btn-sm" type="button" onclick="submitEditProxy()">Save Changes</button>
+          <button class="btn btn-secondary btn-sm" type="button" onclick="closeEditProxyModal()">Cancel</button>
+        </div>
+      </div>
+    </div>"##
+    )
+}
+
+/// Renders all four quick-select pairs used by the Edit Proxy modal and Add Proxy form.
+pub(super) fn render_dashboard_quick_selects(opts: &PoolTagOptions) -> DashboardQuickSelects {
+    DashboardQuickSelects {
+        edit_pool: render_quick_select(
+            &QuickSelectSpec {
+                select_id: "editProxyPoolSelect",
+                aria_label: "Edit proxy pool",
+                empty_label: "Pool: Default (blank)",
+                select_style: "flex:1;min-width:150px;",
+                input_id: "editProxyPool",
+                input_placeholder: "Custom pool (blank = default)",
+                input_style: "flex:1;min-width:140px;",
+                callback_js: None,
+            },
+            &opts.pools,
+        ),
+        edit_tags: render_quick_select(
+            &QuickSelectSpec {
+                select_id: "editProxyTagSelect",
+                aria_label: "Edit proxy tag",
+                empty_label: "Tags: None",
+                select_style: "flex:1;min-width:160px;",
+                input_id: "editProxyTags",
+                input_placeholder: "Custom tags (comma-separated, e.g. surfshark, residential)",
+                input_style: "flex:1;min-width:220px;",
+                callback_js: None,
+            },
+            &opts.tags,
+        ),
+        add_pool: render_quick_select(
+            &QuickSelectSpec {
+                select_id: "proxyPoolSelect",
+                aria_label: "Add proxy pool",
+                empty_label: "Pool: Default",
+                select_style: "max-width:210px;",
+                input_id: "proxyPoolName",
+                input_placeholder: "Custom pool...",
+                input_style: "max-width:200px;",
+                callback_js: None,
+            },
+            &opts.pools,
+        ),
+        add_tag: render_quick_select(
+            &QuickSelectSpec {
+                select_id: "proxyTagSelect",
+                aria_label: "Add proxy tag",
+                empty_label: "Tag: None",
+                select_style: "max-width:190px;",
+                input_id: "proxyTag",
+                input_placeholder: "Custom tag...",
+                input_style: "max-width:180px;",
+                callback_js: None,
+            },
+            &opts.tags,
+        ),
+    }
+}

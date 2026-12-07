@@ -2,26 +2,37 @@
 //!
 //! Clean Architecture: Presentation / Interface Adapters Layer.
 
+use super::options::{render_quick_select, QuickSelectSpec};
+
+/// View model passed to [`render_module_proxy_section`].
+pub(super) struct ModuleProxyView<'a> {
+    pub mp_host: &'a str,
+    pub mp_port: u16,
+    pub listener_port: u16,
+    pub mp_server: &'a str,
+    pub mp_status_badge: &'a str,
+    pub behind_cloudflare: bool,
+    pub password_required: bool,
+    pub filter_items: &'a [String],
+}
+
 /// Renders the `#module-proxy` dashboard section with copyable 4-field credentials
-/// (`Server address`, `Port`, `Account`, `Password`), live probe button, and
+/// (`Protocol`, `Server address`, `Port`, `Account`, `Password`), live probe button, and
 /// 1-click connection setup tabs for browser/scraper/4-field proxy tools.
-pub(super) fn render_module_proxy_section(
-    mp_host: &str,
-    mp_port: u16,
-    listener_port: u16,
-    mp_server: &str,
-    mp_status_badge: &str,
-    behind_cloudflare: bool,
-    password_required: bool,
-) -> String {
-    let cf_notice = if behind_cloudflare {
+pub(super) fn render_module_proxy_section(view: &ModuleProxyView<'_>) -> String {
+    let mp_host = view.mp_host;
+    let mp_port = view.mp_port;
+    let listener_port = view.listener_port;
+    let mp_server = view.mp_server;
+    let mp_status_badge = view.mp_status_badge;
+    let cf_notice = if view.behind_cloudflare {
         format!(
             r#"<div style="padding:8px 12px;border-radius:6px;margin-bottom:10px;font-size:12px;background:rgba(210,153,34,0.12);border:1px solid rgba(210,153,34,0.4);color:#e3b341;">⚠️ Cloudflare CDN blocks raw TCP proxy port <code>{mp_port}</code> on proxied domains. Use <strong>Direct Origin IP</strong> (<code>{mp_host}:{mp_port}</code> with TCP/{mp_port} open in firewall), <strong>127.0.0.1:{mp_port}</strong> on the same server, or an <strong>SSH Tunnel</strong>.</div>"#
         )
     } else {
         String::new()
     };
-    let (auth_badge, pw_preview) = if password_required {
+    let (auth_badge, pw_preview) = if view.password_required {
         (
             "<span class='badge ok'>🔒 Password Protected</span>",
             "<PROXY_PASSWORD>",
@@ -29,12 +40,25 @@ pub(super) fn render_module_proxy_section(
     } else {
         ("<span class='badge warn'>⚠️ Open (No Password)</span>", "x")
     };
+    let filter_pool_html = render_quick_select(
+        &QuickSelectSpec {
+            select_id: "mpFilterPoolSelect",
+            aria_label: "Module proxy pool or tag filter",
+            empty_label: "Pool / Tag: All (Auto)",
+            select_style: "flex:1;min-width:170px;",
+            input_id: "mpFilterPool",
+            input_placeholder: "Custom pool / tag...",
+            input_style: "flex:1;min-width:140px;",
+            callback_js: Some("onModuleFilterInput"),
+        },
+        view.filter_items,
+    );
     format!(
         r##"  <section id="module-proxy" class="form-box">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:10px;">
       <div>
         <h3 style="margin:0;">🔌 Module Proxy Connection &amp; Tool Setup</h3>
-        <div class="muted" style="font-size:12px;">Click a tool below to generate &amp; copy ready-to-paste setup config using <code>http://</code> (avoids <code>https://</code> proxy client errors).</div>
+        <div class="muted" style="font-size:12px;">Select <code>http</code> or <code>socks5</code> and click a tool below to generate &amp; copy ready-to-paste setup config on port <code>{mp_port}</code>.</div>
       </div>
       <div class="row-flex" style="gap:8px;">
         <select id="mpTestScheme" aria-label="Module proxy test scheme" style="width:auto;padding:4px 8px;font-size:12px;">
@@ -55,6 +79,13 @@ pub(super) fn render_module_proxy_section(
     </div>
     <div id="moduleProxyTestResult" style="display:none;padding:8px 12px;border-radius:6px;margin-bottom:10px;font-size:12px;border:1px solid var(--border);"></div>
     <div class="row-flex" style="margin-bottom:10px;align-items:flex-end;">
+      <div style="flex:0 0 115px;min-width:105px;">
+        <label class="muted" style="font-size:12px;display:block;margin-bottom:4px;">Protocol</label>
+        <select id="mpProtocol" aria-label="Module proxy protocol" onchange="updateModuleProxyPreview()" style="font-family:monospace;">
+          <option value="http" selected>http</option>
+          <option value="socks5">socks5</option>
+        </select>
+      </div>
       <div style="flex:2;min-width:190px;">
         <label class="muted" style="font-size:12px;display:block;margin-bottom:4px;">Server address</label>
         <div class="row-flex" style="gap:6px;">
@@ -86,7 +117,7 @@ pub(super) fn render_module_proxy_section(
       </div>
     </div>
     <div class="row-flex" style="align-items:center;margin-bottom:10px;">
-      <input type="text" id="mpFilterPool" placeholder="Optional pool (e.g. surfshark)" oninput="onModuleFilterInput()" style="flex:1;min-width:140px;">
+      {filter_pool_html}
       <input type="text" id="mpFilterCountry" placeholder="Country (e.g. US)" oninput="onModuleFilterInput()" style="max-width:120px;">
       <input type="text" id="mpFilterSession" placeholder="Session ID (e.g. worker1)" oninput="onModuleFilterInput()" style="flex:1;min-width:140px;">
       <input type="password" id="mpNewPassword" placeholder="Set public proxy password" style="flex:1;min-width:170px;">

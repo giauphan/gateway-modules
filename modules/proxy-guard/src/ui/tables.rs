@@ -76,11 +76,23 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
             html_escape(p.auth.as_ref().map(|a| a.username.as_str()).unwrap_or(""));
         let escaped_tags = html_escape(&p.tags.join(", "));
         let enabled_str = if p.enabled { "true" } else { "false" };
+        let sticky_enabled_str = if p.sticky_session.as_ref().is_some_and(|s| s.enabled) {
+            "true"
+        } else {
+            "false"
+        };
+        let sticky_ttl = p.sticky_session.as_ref().map(|s| s.ttl_secs).unwrap_or(300);
+        let escaped_sticky_tmpl = html_escape(
+            p.sticky_session
+                .as_ref()
+                .and_then(|s| s.username_template.as_deref())
+                .unwrap_or(""),
+        );
         let use_module_btn = format!(
             "<button class='btn-sm btn-secondary' data-proxy-id='{escaped_id}' data-pool='{escaped_pool}' data-country='{escaped_cc}' onclick='connectProxyToModule(this.dataset.proxyId, this.dataset.pool, this.dataset.country)' title='Pin Module Proxy to this upstream proxy &amp; copy tool setup'>Use Module</button> "
         );
         let edit_btn = format!(
-            "<button class='btn-sm btn-secondary' data-proxy-id='{escaped_id}' data-name='{escaped_name}' data-pool='{escaped_pool_raw}' data-protocol='{}' data-host='{escaped_host}' data-port='{}' data-account='{escaped_account}' data-country='{escaped_cc_raw}' data-tags='{escaped_tags}' data-enabled='{enabled_str}' onclick='openEditProxyModal(this)' title='Edit this proxy record'>Edit</button> ",
+            "<button class='btn-sm btn-secondary' data-proxy-id='{escaped_id}' data-name='{escaped_name}' data-pool='{escaped_pool_raw}' data-protocol='{}' data-host='{escaped_host}' data-port='{}' data-account='{escaped_account}' data-country='{escaped_cc_raw}' data-tags='{escaped_tags}' data-enabled='{enabled_str}' data-sticky-enabled='{sticky_enabled_str}' data-sticky-ttl='{sticky_ttl}' data-sticky-template='{escaped_sticky_tmpl}' onclick='openEditProxyModal(this)' title='Edit this proxy record'>Edit</button> ",
             p.protocol.scheme(),
             p.port,
         );

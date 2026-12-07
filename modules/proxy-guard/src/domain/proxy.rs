@@ -679,6 +679,8 @@ impl UpstreamProxy {
                     .replace("{COUNTRY}", &country_upper)
                     .replace("{ttl_mins}", &ttl_mins.to_string())
                     .replace("{ttl_secs}", &ttl_secs.to_string())
+            } else if let Some(replaced) = replace_inline_session_segment(&a.username, &token) {
+                replaced
             } else {
                 let user_lower = a.username.to_ascii_lowercase();
                 let base_username = if let Some(idx) = user_lower.find("-sessid-") {
@@ -695,16 +697,21 @@ impl UpstreamProxy {
             let is_residential = host_lower.starts_with("pr.")
                 || user_lower.starts_with("customer-")
                 || user_lower.contains("resi")
-                || user_lower.contains("-sessid-");
+                || user_lower.contains("-sessid-")
+                || user_lower.contains("-session-");
             if !is_residential {
                 return self.clone();
             }
-            let base_username = if let Some(idx) = user_lower.find("-sessid-") {
-                &a.username[..idx]
+            if let Some(replaced) = replace_inline_session_segment(&a.username, &token) {
+                replaced
             } else {
-                a.username.as_str()
-            };
-            format!("{base_username}-sessid-{token}-sesstime-10")
+                let base_username = if let Some(idx) = user_lower.find("-sessid-") {
+                    &a.username[..idx]
+                } else {
+                    a.username.as_str()
+                };
+                format!("{base_username}-sessid-{token}-sesstime-10")
+            }
         };
 
         let mut updated = self.clone();
@@ -725,12 +732,27 @@ impl UpstreamProxy {
     }
 
     /// Dynamically adapts a residential proxy to target another country if supported by its auth scheme.
-    /// E.g., for Oxylabs/BrightData residential pools (`-cc-vn` -> `-cc-us`).
+    /// E.g., for Oxylabs/BrightData/Bifrost residential pools (`-cc-vn` -> `-cc-us`, `-country-us` -> `-country-jp`),
+    /// or when a `sticky_session.username_template` contains `{country}` / `{COUNTRY}`.
     pub fn adapt_country(&self, target_country: &str) -> Option<Self> {
         let a = self.auth.as_ref()?;
+        let target_upper = target_country.trim().to_ascii_uppercase();
+        if target_upper.len() != 2 || !target_upper.chars().all(|c| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        if let Some(ref cfg) = self.sticky_session {
+            if cfg.enabled {
+                if let Some(ref tmpl) = cfg.username_template {
+                    if tmpl.contains("{country}") || tmpl.contains("{COUNTRY}") {
+                        let mut adapted = self.clone();
+                        adapted.country = Some(target_upper);
+                        return Some(adapted);
+                    }
+                }
+            }
+        }
         let new_username = replace_country_in_username(&a.username, target_country)?;
         let mut adapted = self.clone();
-        let target_upper = target_country.trim().to_ascii_uppercase();
         adapted.country = Some(target_upper);
         let new_id = format!("{}:{}:{}", adapted.host, adapted.port, new_username);
         adapted.id = new_id.clone();
@@ -750,4 +772,24 @@ impl UpstreamProxy {
         adapted.auth = Some(new_auth);
         Some(adapted)
     }
+}
+
+/// Replaces an inline `-session-<id>` or `_session_<id>` segment in place while preserving
+/// any trailing parameters such as `-ttl-300` (e.g. Bifrost residential proxies).
+fn replace_inline_session_segment(username: &str, token: &str) -> Option<String> {
+    let lower = username.to_ascii_lowercase();
+    for marker in ["-session-", "_session_"] {
+        if let Some(pos) = lower.find(marker) {
+            let prefix = &username[..pos + marker.len()];
+            let after = &username[pos + marker.len()..];
+            let end = after.find(['-', '_']).unwrap_or(after.len());
+            let suffix = &after[end..];
+            let mut out = String::with_capacity(prefix.len() + token.len() + suffix.len());
+            out.push_str(prefix);
+            out.push_str(token);
+            out.push_str(suffix);
+            return Some(out);
+        }
+    }
+    None
 }

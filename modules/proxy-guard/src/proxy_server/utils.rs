@@ -154,65 +154,27 @@ struct ProxyAuthRouting {
     preferred_id: Option<String>,
 }
 
-/// Parses `Basic <base64>` from a client `Proxy-Authorization` header into
-/// structured pool / country / session / preferred-id routing fields.
-/// Supported username conventions:
-/// - `<pool>:<session_id>` (e.g. `residential:sheerid-01`)
-/// - `<pool>~<COUNTRY>~<session_id>` (e.g. `surfshark~US~s1`, or `~US~` for country only)
-/// - `cc-<COUNTRY>` or `country-<COUNTRY>`
-/// - `id-<proxy_id>` (pins to exact registered proxy ID)
-/// - `session-<id>` (e.g. `session-abc123`)
-/// - `<session_id>` (any non-empty username except `auto`/`default`)
-fn parse_proxy_auth_routing(header_val: &str) -> Option<ProxyAuthRouting> {
-    let mut parts = header_val.split_whitespace();
-    let scheme = parts.next()?;
-    if !scheme.eq_ignore_ascii_case("basic") {
+fn unescape_proxy_id(raw_id: &str) -> String {
+    if raw_id.contains("%3A") || raw_id.contains("%3a") {
+        raw_id.replace("%3A", ":").replace("%3a", ":")
+    } else {
+        raw_id.to_string()
+    }
+}
+
+fn parse_username_routing(username: &str) -> Option<ProxyAuthRouting> {
+    let username = username.trim();
+    if username.is_empty() {
         return None;
     }
-    let encoded = parts.next()?;
-    let decoded_bytes = base64_decode(encoded)?;
-    let decoded = std::str::from_utf8(&decoded_bytes).ok()?;
-    let trimmed_decoded = decoded.trim();
-    if let Some(after_id) = trimmed_decoded.strip_prefix("id-") {
-        let raw_id = after_id
-            .rsplit_once(':')
-            .map(|(id_part, _pass)| id_part)
-            .unwrap_or(after_id)
-            .trim();
-        let unescaped = if raw_id.contains("%3A") || raw_id.contains("%3a") {
-            raw_id.replace("%3A", ":").replace("%3a", ":")
-        } else {
-            raw_id.to_string()
-        };
+
+    if let Some(after_id) = username.strip_prefix("id-") {
+        let unescaped = unescape_proxy_id(after_id.trim());
         if !unescaped.is_empty() {
             return Some(ProxyAuthRouting {
                 preferred_id: Some(unescaped),
                 ..Default::default()
             });
-        }
-    }
-
-    let username = trimmed_decoded
-        .split(':')
-        .next()
-        .unwrap_or(trimmed_decoded)
-        .trim();
-    if username.is_empty() {
-        return None;
-    }
-
-    // Check `<pool>:<session_id>:<password>` first for backward compatibility
-    if let Some((first, rest)) = trimmed_decoded.split_once(':') {
-        if let Some((second, _third)) = rest.split_once(':') {
-            let p = first.trim();
-            let s = second.trim();
-            if !p.is_empty() && !s.is_empty() {
-                return Some(ProxyAuthRouting {
-                    pool: Some(p.to_string()),
-                    session_id: Some(s.to_string()),
-                    ..Default::default()
-                });
-            }
         }
     }
 
@@ -245,9 +207,10 @@ fn parse_proxy_auth_routing(header_val: &str) -> Option<ProxyAuthRouting> {
     }
 
     if let Some(rest) = username.strip_prefix("session-") {
-        if !rest.trim().is_empty() {
+        let trimmed_rest = rest.trim();
+        if !trimmed_rest.is_empty() {
             return Some(ProxyAuthRouting {
-                session_id: Some(rest.trim().to_string()),
+                session_id: Some(trimmed_rest.to_string()),
                 ..Default::default()
             });
         }
@@ -271,7 +234,83 @@ fn parse_proxy_auth_routing(header_val: &str) -> Option<ProxyAuthRouting> {
     })
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+/// Parses an inbound SOCKS5 RFC 1929 username into a `ProxySelectionQuery`.
+/// Preserves colons inside `id-<proxy_id>` (e.g. `id-host:443:user1`) while unescaping `%3A`.
+pub fn extract_proxy_query_from_socks5_username(username: &str) -> ProxySelectionQuery {
+    let Some(routing) = parse_username_routing(username) else {
+        return ProxySelectionQuery::default();
+    };
+    ProxySelectionQuery {
+        pool: routing.pool,
+        country: routing.country,
+        session_id: routing.session_id,
+        preferred_id: routing.preferred_id,
+        ..Default::default()
+    }
+}
+
+/// Parses `Basic <base64>` from a client `Proxy-Authorization` header into
+/// structured pool / country / session / preferred-id routing fields.
+/// Supported username conventions:
+/// - `<pool>:<session_id>` (e.g. `residential:sheerid-01`)
+/// - `<pool>~<COUNTRY>~<session_id>` (e.g. `surfshark~US~s1`, or `~US~` for country only)
+/// - `cc-<COUNTRY>` or `country-<COUNTRY>`
+/// - `id-<proxy_id>` (pins to exact registered proxy ID)
+/// - `session-<id>` (e.g. `session-abc123`)
+/// - `<session_id>` (any non-empty username except `auto`/`default`)
+fn parse_proxy_auth_routing(header_val: &str) -> Option<ProxyAuthRouting> {
+    let mut parts = header_val.split_whitespace();
+    let scheme = parts.next()?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let encoded = parts.next()?;
+    let decoded_bytes = base64_decode(encoded)?;
+    let decoded = std::str::from_utf8(&decoded_bytes).ok()?;
+    let trimmed_decoded = decoded.trim();
+    if let Some(after_id) = trimmed_decoded.strip_prefix("id-") {
+        let raw_id = after_id
+            .rsplit_once(':')
+            .map(|(id_part, _pass)| id_part)
+            .unwrap_or(after_id)
+            .trim();
+        let unescaped = unescape_proxy_id(raw_id);
+        if !unescaped.is_empty() {
+            return Some(ProxyAuthRouting {
+                preferred_id: Some(unescaped),
+                ..Default::default()
+            });
+        }
+    }
+
+    let username = trimmed_decoded
+        .split(':')
+        .next()
+        .unwrap_or(trimmed_decoded)
+        .trim();
+    if username.is_empty() {
+        return None;
+    }
+
+    // Check `<pool>:<session_id>:<password>` first for backward compatibility
+    if let Some((first, rest)) = trimmed_decoded.split_once(':') {
+        if let Some((second, _third)) = rest.split_once(':') {
+            let p = first.trim();
+            let s = second.trim();
+            if !p.is_empty() && !s.is_empty() {
+                return Some(ProxyAuthRouting {
+                    pool: Some(p.to_string()),
+                    session_id: Some(s.to_string()),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    parse_username_routing(username)
+}
+
+pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

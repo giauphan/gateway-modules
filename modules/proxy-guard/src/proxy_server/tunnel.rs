@@ -17,46 +17,70 @@ use std::net::{Shutdown, TcpStream};
 use std::thread;
 use std::time::Duration;
 
-pub fn handle_https_connect(
-    client: &mut TcpStream,
+pub(super) struct EstablishedTunnel {
+    pub upstream: UpstreamStream,
+    pub leftover: Vec<u8>,
+    pub pool_label: String,
+}
+
+pub(super) enum TunnelOpenError {
+    Blocked,
+    UpstreamFailed,
+}
+
+fn log_connect_error(
+    service: &ProxyGuardService,
+    id: String,
+    url: String,
+    host: &str,
+    reason: String,
+    client_ip: Option<&str>,
+) {
+    service.log_request(RequestLogEntry {
+        id,
+        timestamp: current_utc_time_str(),
+        method: "CONNECT".to_string(),
+        url,
+        host: host.to_string(),
+        action: "Upstream Failed (502)".to_string(),
+        category: "ProxyError".to_string(),
+        reason,
+        bytes_saved: 0,
+        client_ip: client_ip.map(str::to_string),
+        upstream_proxy: None,
+    });
+}
+
+/// Evaluates Proxy Guard rules and establishes an upstream (or SSRF-protected direct) tunnel.
+pub(super) fn open_connect_tunnel(
+    client_ip: Option<&str>,
     host_port: &str,
-    client_prefix: &[u8],
     service: &ProxyGuardService,
     query: &ProxySelectionQuery,
-    fallback_upstream: Option<String>,
-) {
+    fallback_upstream: Option<&str>,
+) -> Result<EstablishedTunnel, TunnelOpenError> {
     let fake_url = format!("https://{host_port}/");
-    let client_ip = client.peer_addr().ok().map(|a| a.ip().to_string());
-    let decision =
-        service.evaluate_url_with_client(&fake_url, "CONNECT", None, client_ip.as_deref());
+    let decision = service.evaluate_url_with_client(&fake_url, "CONNECT", None, client_ip);
 
     if decision.is_blocked() {
         // Drop connection immediately! Zero bytes to upstream paid proxy.
-        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 26\r\nConnection: close\r\n\r\nBlocked by Proxy Guard\n");
-        return;
+        return Err(TunnelOpenError::Blocked);
     }
 
-    let (mut upstream, leftover, pool_label): (UpstreamStream, Vec<u8>, String) = match &decision
-        .action
+    let (upstream, leftover, pool_label): (UpstreamStream, Vec<u8>, String) = match &decision.action
     {
         RuleAction::BypassDirect => match try_connect_target_socket(host_port) {
             Some(s) => (UpstreamStream::Plain(s), Vec::new(), "direct".to_string()),
             None => {
-                service.log_request(RequestLogEntry {
-                    id: format!("err_connect_{host_port}"),
-                    timestamp: current_utc_time_str(),
-                    method: "CONNECT".to_string(),
-                    url: fake_url,
-                    host: host_port.to_string(),
-                    action: "Upstream Failed (502)".to_string(),
-                    category: "ProxyError".to_string(),
-                    reason: format!("Direct CONNECT failed to {host_port}"),
-                    bytes_saved: 0,
+                log_connect_error(
+                    service,
+                    format!("err_connect_{host_port}"),
+                    fake_url,
+                    host_port,
+                    format!("Direct CONNECT failed to {host_port}"),
                     client_ip,
-                    upstream_proxy: None,
-                });
-                let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
-                return;
+                );
+                return Err(TunnelOpenError::UpstreamFailed);
             }
         },
         RuleAction::RoutePool(pool_name) => {
@@ -65,81 +89,71 @@ pub fn handle_https_connect(
             match dial_named_pool_connect_tunnel(service, &pool_query, host_port) {
                 Some((s, l)) => (s, l, pool_name.clone()),
                 None => {
-                    service.log_request(RequestLogEntry {
-                            id: format!("err_connect_{pool_name}"),
-                            timestamp: current_utc_time_str(),
-                            method: "CONNECT".to_string(),
-                            url: fake_url,
-                            host: host_port.to_string(),
-                            action: "Upstream Failed (502)".to_string(),
-                            category: "ProxyError".to_string(),
-                            reason: format!(
-                                "All CONNECT upstream proxies in pool '{pool_name}' failed or quarantined"
-                            ),
-                            bytes_saved: 0,
-                            client_ip,
-                            upstream_proxy: None,
-                        });
-                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
-                    return;
+                    log_connect_error(
+                        service,
+                        format!("err_connect_{pool_name}"),
+                        fake_url,
+                        host_port,
+                        format!(
+                            "All CONNECT upstream proxies in pool '{pool_name}' failed or quarantined"
+                        ),
+                        client_ip,
+                    );
+                    return Err(TunnelOpenError::UpstreamFailed);
                 }
             }
         }
         _ => {
             let label = query.pool.clone().unwrap_or_else(|| "default".to_string());
-            match dial_connect_tunnel(service, query, fallback_upstream.as_deref(), host_port) {
+            match dial_connect_tunnel(service, query, fallback_upstream, host_port) {
                 Some((s, l)) => (s, l, label),
                 None => {
-                    service.log_request(RequestLogEntry {
-                        id: format!("err_connect_{host_port}"),
-                        timestamp: current_utc_time_str(),
-                        method: "CONNECT".to_string(),
-                        url: fake_url,
-                        host: host_port.to_string(),
-                        action: "Upstream Failed (502)".to_string(),
-                        category: "ProxyError".to_string(),
-                        reason: format!(
-                            "Upstream CONNECT tunnel failed for {host_port} (pool={label})"
-                        ),
-                        bytes_saved: 0,
+                    log_connect_error(
+                        service,
+                        format!("err_connect_{host_port}"),
+                        fake_url,
+                        host_port,
+                        format!("Upstream CONNECT tunnel failed for {host_port} (pool={label})"),
                         client_ip,
-                        upstream_proxy: None,
-                    });
-                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
-                    return;
+                    );
+                    return Err(TunnelOpenError::UpstreamFailed);
                 }
             }
         }
     };
 
-    // Disable Nagle's algorithm to avoid 40ms delayed-ACK stalls during TLS handshakes
-    let _ = client.set_nodelay(true);
-    upstream.set_nodelay(true);
+    Ok(EstablishedTunnel {
+        upstream,
+        leftover,
+        pool_label,
+    })
+}
 
-    // RFC 9110: Write complete success response to client FIRST
-    if client
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .is_err()
-    {
-        return;
-    }
-
+/// Forwards any buffered leftover/prefix bytes, splices client <-> upstream bidirectionally,
+/// and records metered wire transfer bytes on completion.
+pub(super) fn splice_established_tunnel(
+    client: &mut TcpStream,
+    mut tunnel: EstablishedTunnel,
+    client_prefix: &[u8],
+    service: &ProxyGuardService,
+) {
     let mut total_tx = 0u64;
     let mut total_rx = 0u64;
 
     // Forward buffered leftover bytes from upstream handshake if any
-    if !leftover.is_empty() {
-        if client.write_all(&leftover).is_err() {
+    if !tunnel.leftover.is_empty() {
+        if client.write_all(&tunnel.leftover).is_err() {
             return;
         }
-        total_rx = total_rx.saturating_add(leftover.len() as u64);
+        total_rx = total_rx.saturating_add(tunnel.leftover.len() as u64);
     }
 
     // Forward pipelined client data (e.g. TLS ClientHello) to upstream
     if !client_prefix.is_empty() {
-        if upstream
+        if tunnel
+            .upstream
             .write_all(client_prefix)
-            .and_then(|()| upstream.flush())
+            .and_then(|()| tunnel.upstream.flush())
             .is_err()
         {
             return;
@@ -151,16 +165,58 @@ pub fn handle_https_connect(
     let idle_timeout = Some(Duration::from_secs(120));
     let _ = client.set_read_timeout(idle_timeout);
     let _ = client.set_write_timeout(idle_timeout);
-    upstream.set_read_timeout(idle_timeout);
-    upstream.set_write_timeout(idle_timeout);
+    tunnel.upstream.set_read_timeout(idle_timeout);
+    tunnel.upstream.set_write_timeout(idle_timeout);
 
-    let (spliced_tx, spliced_rx) = match &mut upstream {
+    let (spliced_tx, spliced_rx) = match &mut tunnel.upstream {
         UpstreamStream::Plain(tcp) => bidirectional_splice(client, tcp),
         UpstreamStream::Tls(tls) => bidirectional_splice_tls(client, tls),
     };
     total_tx = total_tx.saturating_add(spliced_tx);
     total_rx = total_rx.saturating_add(spliced_rx);
-    service.record_upstream_transfer(&pool_label, total_tx, total_rx);
+    service.record_upstream_transfer(&tunnel.pool_label, total_tx, total_rx);
+}
+
+pub fn handle_https_connect(
+    client: &mut TcpStream,
+    host_port: &str,
+    client_prefix: &[u8],
+    service: &ProxyGuardService,
+    query: &ProxySelectionQuery,
+    fallback_upstream: Option<String>,
+) {
+    let client_ip = client.peer_addr().ok().map(|a| a.ip().to_string());
+    let tunnel = match open_connect_tunnel(
+        client_ip.as_deref(),
+        host_port,
+        service,
+        query,
+        fallback_upstream.as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(TunnelOpenError::Blocked) => {
+            let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 26\r\nConnection: close\r\n\r\nBlocked by Proxy Guard\n");
+            return;
+        }
+        Err(TunnelOpenError::UpstreamFailed) => {
+            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+            return;
+        }
+    };
+
+    // Disable Nagle's algorithm to avoid 40ms delayed-ACK stalls during TLS handshakes
+    let _ = client.set_nodelay(true);
+    tunnel.upstream.set_nodelay(true);
+
+    // RFC 9110: Write complete success response to client FIRST
+    if client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .is_err()
+    {
+        return;
+    }
+
+    splice_established_tunnel(client, tunnel, client_prefix, service);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

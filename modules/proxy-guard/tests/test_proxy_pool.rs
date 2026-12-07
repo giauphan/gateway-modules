@@ -4,7 +4,7 @@ use proxy_guard::domain::{
     ProxyProtocol, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
 };
 use proxy_guard::handlers::handle_request;
-use proxy_guard::ports::ProxyPoolManagementPort;
+use proxy_guard::ports::{ProxyPoolManagementPort, RuleManagementPort};
 use proxy_guard::proxy_pool::ProxyPool;
 use proxy_guard::service::ProxyGuardService;
 use proxy_guard::storage::FileStorageAdapter;
@@ -2370,6 +2370,236 @@ fn test_v1_36_1_zero_padded_asymmetric_range_and_group_test_all_hosts() {
     let ui_resp = handle_request(json!({ "method": "GET", "path": "/ui" }), &svc);
     let html = ui_resp["body"].as_str().unwrap_or("");
     assert!(html.contains("renderGroupTestBanner"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_ui_module_proxy_protocol_and_pool_tag_quick_selects() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pg_ui_quick_selects_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let svc = make_service_with_pool(&temp_dir);
+
+    let mut p1 = UpstreamProxy::parse(
+        "http://u1:p1@198.51.100.10:8080",
+        Some("p1"),
+        Some("US"),
+        Some(vec![
+            "surfshark".to_string(),
+            "residential".to_string(),
+            "tag<\"xss&1'>".to_string(),
+        ]),
+    )
+    .unwrap();
+    p1.pool_name = Some("custom_pool_alpha".to_string());
+    svc.add_proxy(p1).unwrap();
+
+    let mut p2 = UpstreamProxy::parse(
+        "socks5://u2:p2@198.51.100.11:1080",
+        Some("p2"),
+        Some("JP"),
+        Some(vec!["Mobile".to_string(), "zeta_tag".to_string()]),
+    )
+    .unwrap();
+    p2.pool_name = Some("Residential".to_string());
+    svc.add_proxy(p2).unwrap();
+
+    let mut p3 = UpstreamProxy::parse(
+        "http://u3:p3@198.51.100.12:8080",
+        Some("p3"),
+        Some("SG"),
+        None,
+    )
+    .unwrap();
+    p3.pool_name = Some("pool<\"esc&2'>".to_string());
+    svc.add_proxy(p3).unwrap();
+
+    let mut p4 = UpstreamProxy::parse(
+        "http://u4:p4@198.51.100.13:8080",
+        Some("p4"),
+        Some("DE"),
+        None,
+    )
+    .unwrap();
+    p4.pool_name = Some("default".to_string());
+    svc.add_proxy(p4).unwrap();
+
+    svc.add_pool_route_domain("example.com", "rule_routed_pool", None)
+        .unwrap();
+
+    let ui_resp = handle_request(json!({ "method": "GET", "path": "/ui" }), &svc);
+    assert_eq!(ui_resp["status"], 200);
+    let html = ui_resp["body"].as_str().unwrap_or("");
+
+    // 1. Module Proxy protocol <select> and SOCKS5 client script helpers
+    assert!(html.contains(r#"id="mpProtocol""#));
+    assert!(html.contains(r#"aria-label="Module proxy protocol""#));
+    assert!(html.contains(r#"<option value="http" selected>http</option>"#));
+    assert!(html.contains(r#"<option value="socks5">socks5</option>"#));
+    assert!(html.contains("s.protocol.toUpperCase()"));
+    assert!(html.contains("export ALL_PROXY="));
+    assert!(html.contains("socks5_proxy"));
+    assert!(html.contains("encodeProxyUserinfo(s.password)"));
+
+    // 2. All 5 pool/tag quick-selects and Custom... option + JS sync helpers
+    for select_id in [
+        "mpFilterPoolSelect",
+        "proxyPoolSelect",
+        "proxyTagSelect",
+        "editProxyPoolSelect",
+        "editProxyTagSelect",
+    ] {
+        assert!(
+            html.contains(&format!(r#"id="{select_id}""#)),
+            "missing select {select_id}"
+        );
+    }
+    assert!(html.contains(r#"<option value="__custom__">Custom...</option>"#));
+    assert!(html.contains("function onQuickSelectChange("));
+    assert!(html.contains("function syncQuickSelect("));
+
+    // 3. Exact preset order in every quick-select
+    let preset_seq = concat!(
+        r#"<option value="residential">residential</option>"#,
+        r#"<option value="datacenter">datacenter</option>"#,
+        r#"<option value="mobile">mobile</option>"#,
+        r#"<option value="static_isp">static_isp</option>"#,
+    );
+    assert_eq!(html.matches(preset_seq).count(), 5);
+
+    // 4. Dynamic pool/tag options, deduplication, default exclusion, and HTML escaping
+    assert!(html.contains(r#"<option value="custom_pool_alpha">custom_pool_alpha</option>"#));
+    assert!(html.contains(r#"<option value="rule_routed_pool">rule_routed_pool</option>"#));
+    assert!(html.contains(r#"<option value="surfshark">surfshark</option>"#));
+    assert!(html.contains(r#"<option value="zeta_tag">zeta_tag</option>"#));
+    assert!(!html.contains(r#"<option value="default">"#));
+    assert!(!html.contains(r#"<option value="Residential">"#));
+    assert!(!html.contains(r#"<option value="Mobile">"#));
+
+    let escaped_pool = "pool&lt;&quot;esc&amp;2&#39;&gt;";
+    let escaped_tag = "tag&lt;&quot;xss&amp;1&#39;&gt;";
+    assert!(html.contains(&format!(
+        r#"<option value="{escaped_pool}">{escaped_pool}</option>"#
+    )));
+    assert!(html.contains(&format!(
+        r#"<option value="{escaped_tag}">{escaped_tag}</option>"#
+    )));
+    assert!(!html.contains("pool<\"esc&2'>"));
+    assert!(!html.contains("tag<\"xss&1'>"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_bifrost_dynamic_country_session_and_sticky_template_ui() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_bifrost_dynamic_country_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    // 1. Plain Bifrost URL added without sticky_session preserves lowercase `-country-xx`
+    // and replaces `-session-<id>` in place while keeping `-ttl-300`.
+    let add_plain = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/add",
+            "body": {
+                "url": "socks5://resi.eco_ca66225ff0-country-us-session-852dd026-ttl-300:secret123@gw-us.bifrostnetwork.cc:9521",
+                "pool_name": "residential"
+            }
+        }),
+        &service,
+    );
+    assert_eq!(add_plain["status"], 200);
+    let plain_id = serde_json::from_str::<serde_json::Value>(add_plain["body"].as_str().unwrap())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let sel_jp = service
+        .select_proxy(&ProxySelectionQuery {
+            pool: Some("residential".to_string()),
+            country: Some("JP".to_string()),
+            session_id: Some("worker1".to_string()),
+            ..Default::default()
+        })
+        .expect("should select adapted bifrost proxy for JP");
+    let jp_user = sel_jp.auth.as_ref().unwrap().username.as_str();
+    assert!(
+        jp_user.starts_with("resi.eco_ca66225ff0-country-jp-session-")
+            && jp_user.ends_with("-ttl-300")
+            && !jp_user.contains("-sessid-")
+            && !jp_user.contains("852dd026"),
+        "unexpected adapted username: {jp_user}"
+    );
+
+    // 2. Updating proxy via POST /proxies/update attaches sticky_session.username_template
+    // and preserves `{base_user}` without injecting `-cc-` on dynamic country selection.
+    let upd_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/update",
+            "body": {
+                "id": plain_id,
+                "account": "resi.eco_ca66225ff0",
+                "sticky_session": {
+                    "enabled": true,
+                    "ttl_secs": 300,
+                    "username_template": "{base_user}-country-{country}-session-{session_id}-ttl-{ttl_secs}"
+                }
+            }
+        }),
+        &service,
+    );
+    assert_eq!(upd_resp["status"], 200, "update failed: {upd_resp}");
+
+    let sel_de = service
+        .select_proxy(&ProxySelectionQuery {
+            pool: Some("residential".to_string()),
+            country: Some("DE".to_string()),
+            session_id: Some("worker2".to_string()),
+            ..Default::default()
+        })
+        .expect("should select template-adapted bifrost proxy for DE");
+    let de_user = sel_de.auth.as_ref().unwrap().username.as_str();
+    assert!(
+        de_user.starts_with("resi.eco_ca66225ff0-country-de-session-")
+            && de_user.ends_with("-ttl-300")
+            && !de_user.contains("-cc-"),
+        "unexpected template username: {de_user}"
+    );
+
+    // 3. Dashboard UI exposes Add & Edit Sticky/Dynamic Template controls and row dataset attributes
+    let html = proxy_guard::ui::render_dashboard_html(&service);
+    assert!(html.contains(r#"id="proxyStickyEnabled""#));
+    assert!(html.contains(r#"id="proxyStickyTemplate""#));
+    assert!(html.contains(r#"id="proxyStickyTtl""#));
+    assert!(html.contains(r#"id="editProxyStickyEnabled""#));
+    assert!(html.contains(r#"id="editProxyStickyTemplate""#));
+    assert!(html.contains(r#"id="editProxyStickyTtl""#));
+    assert!(html.contains("data-sticky-enabled='true'"));
+    assert!(html.contains("data-sticky-ttl='300'"));
+    assert!(html.contains(
+        "data-sticky-template='{base_user}-country-{country}-session-{session_id}-ttl-{ttl_secs}'"
+    ));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
