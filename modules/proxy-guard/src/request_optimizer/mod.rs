@@ -45,24 +45,24 @@ pub fn optimize_request_headers_for_target(raw_headers: &[u8], via_http_proxy: b
     output.extend_from_slice(rewritten_request_line.as_bytes());
     output.extend_from_slice(b"\r\n");
 
-    // Pass 1: Collect connection options named by original Connection headers
-    let mut connection_options = Vec::new();
-    let mut header_lines = Vec::new();
+    // Pass 1: Collect connection options named by original Connection headers (zero-copy slices)
+    let mut connection_options: Vec<&str> = Vec::new();
+    let mut header_lines: Vec<&str> = Vec::new();
 
     for line in lines {
         if line.is_empty() || line == "\r" {
             break;
         }
-        let lower = line.to_ascii_lowercase();
-        if let Some(val) = lower.strip_prefix("connection:") {
+        let line_trimmed = line.trim_end_matches('\r');
+        if let Some(val) = strip_prefix_ignore_ascii_case(line_trimmed, "connection:") {
             for token in val.split(',') {
                 let trimmed = token.trim();
                 if !trimmed.is_empty() {
-                    connection_options.push(trimmed.to_string());
+                    connection_options.push(trimmed);
                 }
             }
         }
-        header_lines.push(line);
+        header_lines.push(line_trimmed);
     }
 
     // Pass 2: Emit filtered and optimized headers
@@ -70,25 +70,27 @@ pub fn optimize_request_headers_for_target(raw_headers: &[u8], via_http_proxy: b
     let mut has_host = false;
 
     for line in header_lines {
-        let lower_line = line.to_ascii_lowercase();
-        let header_name = get_header_name(&lower_line);
+        let header_name = get_header_name(line);
 
-        if header_name == "host" {
+        if header_name.eq_ignore_ascii_case("host") {
             has_host = true;
         }
 
         // Strip headers named by client Connection options
-        if connection_options.iter().any(|opt| opt == header_name) {
+        if connection_options
+            .iter()
+            .any(|opt| opt.eq_ignore_ascii_case(header_name))
+        {
             continue;
         }
 
         // Connection header will be emitted as "Connection: close" at the end
-        if header_name == "connection" {
+        if header_name.eq_ignore_ascii_case("connection") {
             continue;
         }
 
         // Detect and handle Accept-Encoding
-        if let Some(val) = lower_line.strip_prefix("accept-encoding:") {
+        if let Some(val) = strip_prefix_ignore_ascii_case(line, "accept-encoding:") {
             has_accept_encoding = true;
             if let Some(optimized) = compute_optimized_accept_encoding(val) {
                 output.extend_from_slice(optimized.as_bytes());
@@ -101,7 +103,7 @@ pub fn optimize_request_headers_for_target(raw_headers: &[u8], via_http_proxy: b
         }
 
         // Skip stripped headers
-        if should_strip_header(&lower_line) {
+        if should_strip_header(header_name) {
             continue;
         }
 
@@ -165,19 +167,27 @@ fn to_origin_form_request_line(request_line: &str) -> (String, Option<String>) {
     (format!("{method} {origin_path} {version}"), derived)
 }
 
-fn get_header_name(lower_line: &str) -> &str {
-    lower_line.split(':').next().unwrap_or("").trim()
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix_lower: &str) -> Option<&'a str> {
+    if s.len() < prefix_lower.len() {
+        return None;
+    }
+    let prefix_bytes = prefix_lower.as_bytes();
+    let head = s.as_bytes().get(..prefix_bytes.len())?;
+    if head.eq_ignore_ascii_case(prefix_bytes) && s.is_char_boundary(prefix_bytes.len()) {
+        Some(&s[prefix_bytes.len()..])
+    } else {
+        None
+    }
 }
 
-fn should_strip_header(lower_line: &str) -> bool {
-    for &header in STRIPPED_REQUEST_HEADERS {
-        if let Some(rest) = lower_line.strip_prefix(header) {
-            if rest.starts_with(':') || rest.starts_with(' ') {
-                return true;
-            }
-        }
-    }
-    false
+fn get_header_name(line: &str) -> &str {
+    line.split(':').next().unwrap_or("").trim()
+}
+
+fn should_strip_header(header_name: &str) -> bool {
+    STRIPPED_REQUEST_HEADERS
+        .iter()
+        .any(|&h| h.eq_ignore_ascii_case(header_name))
 }
 
 struct AcceptCoding {
@@ -275,10 +285,9 @@ pub fn strip_tracking_params_from_url(url: &str) -> String {
         .split('&')
         .filter(|param| {
             let key = param.split('=').next().unwrap_or(*param);
-            let lower_key = key.to_ascii_lowercase();
             !STRIPPED_QUERY_PARAMS
                 .iter()
-                .any(|&s| s.eq_ignore_ascii_case(&lower_key))
+                .any(|&s| s.eq_ignore_ascii_case(key))
         })
         .collect();
 
@@ -301,10 +310,9 @@ pub fn count_stripped_params(url: &str) -> usize {
         .split('&')
         .filter(|param| {
             let key = param.split('=').next().unwrap_or(*param);
-            let lower_key = key.to_ascii_lowercase();
             STRIPPED_QUERY_PARAMS
                 .iter()
-                .any(|&s| s.eq_ignore_ascii_case(&lower_key))
+                .any(|&s| s.eq_ignore_ascii_case(key))
         })
         .count()
 }

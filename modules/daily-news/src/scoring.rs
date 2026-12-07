@@ -95,6 +95,23 @@ pub const INTEREST_KEYWORDS: &[&str] = &[
     "agents",
 ];
 
+/// Zero-allocation case-insensitive ASCII substring search.
+/// Safe for UTF-8 haystacks because `needle_lower` is pure ASCII and ASCII bytes
+/// never appear inside multi-byte UTF-8 sequences.
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    if hay.len() < needle.len() {
+        return false;
+    }
+    hay.windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 #[derive(Default)]
 pub struct CandidateScorer {
     pub reference_time_epoch: Option<u64>,
@@ -167,8 +184,7 @@ impl CandidateScorer {
     }
 
     pub fn score_fact_density(&self, title: &str, body: &str) -> f64 {
-        let text = format!("{title} {body}");
-        let word_count = text.split_whitespace().count();
+        let word_count = title.split_whitespace().count() + body.split_whitespace().count();
         let base: f64 = if word_count > 400 {
             1.0
         } else if word_count > 200 {
@@ -179,19 +195,19 @@ impl CandidateScorer {
             0.3
         };
 
-        let has_quotes = text.contains('"') || text.contains('\'');
-        let has_numbers = text.chars().any(|c| c.is_ascii_digit());
+        let has_quotes = title.contains(['"', '\'']) || body.contains(['"', '\'']);
+        let has_numbers =
+            title.bytes().any(|b| b.is_ascii_digit()) || body.bytes().any(|b| b.is_ascii_digit());
         let bonus: f64 =
             (if has_quotes { 0.1 } else { 0.0 }) + (if has_numbers { 0.1 } else { 0.0 });
         (base + bonus).min(1.0)
     }
 
     pub fn score_visualizability(&self, title: &str, body: &str, has_image: bool) -> f64 {
-        let text = format!("{title} {body}").to_lowercase();
         let mut score: f64 = 0.3 + if has_image { 0.3 } else { 0.0 };
         let matches = VISUAL_KEYWORDS
             .iter()
-            .filter(|&&kw| text.contains(kw))
+            .filter(|&&kw| contains_ascii_ci(title, kw) || contains_ascii_ci(body, kw))
             .count();
         if matches >= 2 {
             score += 0.4;
@@ -202,10 +218,9 @@ impl CandidateScorer {
     }
 
     pub fn score_audience_interest(&self, title: &str, body: &str) -> f64 {
-        let text = format!("{title} {body}").to_lowercase();
         let matches = INTEREST_KEYWORDS
             .iter()
-            .filter(|&&kw| text.contains(kw))
+            .filter(|&&kw| contains_ascii_ci(title, kw) || contains_ascii_ci(body, kw))
             .count();
         if matches == 0 {
             0.1

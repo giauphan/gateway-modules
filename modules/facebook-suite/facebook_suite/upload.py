@@ -340,7 +340,11 @@ def upload_and_publish_video(
         return {"status": "error", "step": "validation", "details": {"error": "No target_id or actor_id configured."}}
 
     token = cfg.get("access_token") or (fetch_page_access_token(cfg, transport=transport) if cfg.get("cookie") else None)
-    if token:
+    use_graph_fastpath = bool(token) and (
+        not cfg.get("fb_dtsg")
+        or (publish_type.upper() in ("FEED", "POST", "NEWS_FEED") and not translated_languages)
+    )
+    if use_graph_fastpath and token:
         graph_res = upload_video_graph(
             cfg, video_bytes, file_name=file_name, title=title, description=description,
             target_id=tid, page_token=token, scheduled_publish_time=scheduled_publish_time,

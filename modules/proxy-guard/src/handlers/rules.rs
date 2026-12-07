@@ -10,7 +10,18 @@ use serde_json::{json, Value};
 
 pub fn handle_get_rules(service: &ProxyGuardService) -> Value {
     let rules = service.get_rules();
-    make_json_resp(200, json!({ "rules": rules }))
+    let whitelist = service.get_whitelist();
+    let default_route = service.get_default_route();
+    let cache = service.http_cache().config();
+    make_json_resp(
+        200,
+        json!({
+            "rules": rules,
+            "whitelist": whitelist,
+            "default_route": default_route,
+            "cache": cache
+        }),
+    )
 }
 
 pub fn handle_update_rules(body: &Value, service: &ProxyGuardService) -> Value {
@@ -96,8 +107,44 @@ pub fn handle_update_rules(body: &Value, service: &ProxyGuardService) -> Value {
             return make_error_resp(400, &e);
         }
     }
+    if let Some(arr) = body.get("remove_rule_ids").and_then(|v| v.as_array()) {
+        for id in arr.iter().filter_map(|v| v.as_str()) {
+            if let Err(e) = service.remove_rule(id) {
+                return make_error_resp(500, &e);
+            }
+        }
+    }
+    if let Some(arr) = body
+        .get("remove_whitelist_domains")
+        .and_then(|v| v.as_array())
+    {
+        for d in arr.iter().filter_map(|v| v.as_str()) {
+            if let Err(e) = service.remove_whitelist_domain(d) {
+                return make_error_resp(500, &e);
+            }
+        }
+    }
+    if let Some(arr) = body.get("toggle_rules").and_then(|v| v.as_array()) {
+        for item in arr {
+            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let enabled = item.get("enabled").and_then(|v| v.as_bool());
+            if let (false, Some(en)) = (id.is_empty(), enabled) {
+                if let Err(e) = service.toggle_rule(id, en) {
+                    return make_error_resp(500, &e);
+                }
+            }
+        }
+    }
 
     make_json_resp(200, json!({ "status": "ok", "message": "Rules updated" }))
+}
+
+pub fn handle_clear_cache(service: &ProxyGuardService) -> Value {
+    service.http_cache().clear();
+    make_json_resp(
+        200,
+        json!({ "status": "ok", "cleared": true, "message": "HTTP response cache cleared" }),
+    )
 }
 
 pub fn handle_get_script(target: &str, service: &ProxyGuardService) -> Value {

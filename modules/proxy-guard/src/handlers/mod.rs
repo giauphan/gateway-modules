@@ -6,6 +6,7 @@ pub mod chat;
 pub mod config;
 pub mod evaluate;
 pub mod proxy_edit;
+pub mod proxy_lease;
 pub mod proxy_pool;
 pub mod proxy_range;
 pub mod proxy_test;
@@ -17,6 +18,7 @@ pub use chat::*;
 pub use config::*;
 pub use evaluate::*;
 pub use proxy_edit::*;
+pub use proxy_lease::*;
 pub use proxy_pool::*;
 pub use proxy_range::*;
 pub use proxy_test::*;
@@ -239,6 +241,10 @@ fn handle_custom_route(
         return Some(handle_get_rules(service));
     }
 
+    if clean_path.ends_with("/cache/clear") {
+        return Some(handle_clear_cache(service));
+    }
+
     if clean_path.ends_with("/metrics/reset") {
         return Some(handle_reset_metrics(service));
     }
@@ -337,6 +343,15 @@ fn handle_proxy_subroutes(
         };
         attach_client_ip(&mut body, req);
         return Some(handle_report_proxy(&body, service));
+    }
+
+    if clean_path.ends_with("/proxies/test-all") {
+        let body = extract_body_with_query(req, query_str);
+        return Some(handle_test_all_proxies(&body, service));
+    }
+
+    if clean_path.ends_with("/proxies/restore-all") {
+        return Some(handle_restore_all_proxies(service));
     }
 
     if clean_path.ends_with("/proxies/test") {

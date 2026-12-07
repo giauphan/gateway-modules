@@ -1,0 +1,132 @@
+//! `ProxyPoolManagementPort` delegation for `ProxyGuardService`.
+//!
+//! Clean Architecture: Application Layer (Submodule of `service`).
+
+use super::ProxyGuardService;
+use crate::domain::{
+    ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy, UpstreamProxyUpdate,
+};
+use crate::ports::ProxyPoolManagementPort;
+
+impl ProxyPoolManagementPort for ProxyGuardService {
+    fn add_proxy(&self, proxy: UpstreamProxy) -> Result<String, String> {
+        self.proxy_pool.add_proxy(proxy)
+    }
+
+    fn add_proxies_batch(&self, proxies: Vec<UpstreamProxy>) -> Result<Vec<String>, String> {
+        self.proxy_pool.add_proxies_batch(proxies)
+    }
+
+    fn replace_proxies(&self, proxies: Vec<UpstreamProxy>) -> Result<(), String> {
+        self.proxy_pool.replace_proxies(proxies)
+    }
+
+    fn remove_proxy(&self, id: &str) -> Result<(), String> {
+        self.proxy_pool.remove_proxy(id)
+    }
+
+    fn remove_proxies_batch(&self, ids: &[String]) -> Result<Vec<String>, String> {
+        self.proxy_pool.remove_proxies_batch(ids)
+    }
+
+    fn update_proxy(&self, patch: UpstreamProxyUpdate) -> Result<UpstreamProxy, String> {
+        self.proxy_pool.update_proxy(patch)
+    }
+
+    fn restore_unhealthy_proxies(&self) -> Result<usize, String> {
+        self.proxy_pool.restore_unhealthy_proxies()
+    }
+
+    fn list_proxies(&self) -> Vec<UpstreamProxy> {
+        self.proxy_pool.list_proxies()
+    }
+
+    fn has_proxies(&self) -> bool {
+        self.proxy_pool.has_proxies()
+    }
+
+    fn find_proxy_pool(&self, id: &str) -> Option<String> {
+        self.proxy_pool.find_proxy_pool(id)
+    }
+
+    fn select_proxy(&self, query: &ProxySelectionQuery) -> Option<UpstreamProxy> {
+        self.proxy_pool.select_proxy(query)
+    }
+
+    fn select_fallback(
+        &self,
+        failed_id: &str,
+        query: &ProxySelectionQuery,
+    ) -> Option<UpstreamProxy> {
+        self.proxy_pool.select_fallback(failed_id, query)
+    }
+
+    fn record_proxy_result(&self, id: &str, success: bool) {
+        self.proxy_pool.record_proxy_result(id, success);
+    }
+
+    fn record_proxy_failure_with_reason(&self, id: &str, reason: Option<&str>) {
+        self.proxy_pool.record_proxy_failure_with_reason(id, reason);
+    }
+
+    fn record_proxy_auth_failure(&self, id: &str) {
+        self.proxy_pool.record_proxy_auth_failure(id);
+    }
+
+    fn record_proxy_auth_failure_with_reason(&self, id: &str, reason: Option<&str>) {
+        self.proxy_pool
+            .record_proxy_auth_failure_with_reason(id, reason);
+    }
+
+    fn set_strategy(&self, strategy: ProxyRotationStrategy) -> Result<(), String> {
+        self.proxy_pool.set_strategy(strategy)
+    }
+
+    fn get_strategy(&self) -> ProxyRotationStrategy {
+        self.proxy_pool.get_strategy()
+    }
+
+    fn enable_daemon_batching(&self) {
+        self.proxy_pool.enable_daemon_batching();
+    }
+
+    fn reload_from_storage(&self) {
+        self.proxy_pool.reload_from_storage();
+    }
+
+    fn sync_from_storage_if_due(&self) {
+        self.proxy_pool.sync_from_storage_if_due();
+    }
+
+    fn get_proxy_listener_port(&self) -> u16 {
+        self.proxy_pool.get_proxy_listener_port()
+    }
+
+    fn set_proxy_listener_port(&self, port: u16) -> Result<(), String> {
+        self.proxy_pool.set_proxy_listener_port(port)
+    }
+
+    fn set_runtime_proxy_listener_port(&self, port: u16) {
+        self.proxy_pool.set_runtime_proxy_listener_port(port);
+    }
+
+    fn get_detected_public_ip(&self) -> Option<String> {
+        self.proxy_pool.get_detected_public_ip()
+    }
+
+    fn set_detected_public_ip(&self, ip: String) {
+        self.proxy_pool.set_detected_public_ip(ip);
+    }
+
+    fn get_proxy_auth_password(&self) -> Option<String> {
+        self.proxy_pool.get_proxy_auth_password()
+    }
+
+    fn set_proxy_auth_password(&self, password: Option<String>) -> Result<(), String> {
+        self.proxy_pool.set_proxy_auth_password(password)
+    }
+
+    fn set_runtime_proxy_auth_password(&self, password: Option<String>) {
+        self.proxy_pool.set_runtime_proxy_auth_password(password);
+    }
+}

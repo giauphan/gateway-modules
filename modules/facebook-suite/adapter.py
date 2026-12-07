@@ -24,6 +24,8 @@ from facebook_suite import (
     fetch_page_access_token,
     fetch_profile_or_scopes,
     finish_video_upload,
+    get_mcp_tools_list,
+    handle_mcp_tool_call,
     init_video_upload,
     load_module_config,
     publish_feed_status,
@@ -34,6 +36,8 @@ from facebook_suite import (
     upload_and_publish_video,
     upload_video_chunk,
 )
+
+MODULE_VERSION = "1.1.0"
 
 
 def json_resp(status: int, payload: dict) -> dict:
@@ -126,6 +130,30 @@ def handle_request(req: dict) -> dict:
     elif sub.startswith("facebook/"):
         sub = sub[len("facebook/"):].strip("/")
 
+    # 0. MCP Tool Discovery & Execution (keep tools/list & get_status accessible when disabled)
+    if sub in ("tools/list", "v1/tools/list") and method in ("GET", "POST"):
+        return json_resp(200, {"tools": get_mcp_tools_list()})
+
+    header_tool = headers.get("x-mcp-tool", "").strip()
+    if header_tool or (sub in ("tools/call", "mcp", "v1/mcp") and method == "POST"):
+        try:
+            b = json.loads(raw_body) if raw_body else {}
+        except Exception as exc:
+            return json_resp(400, {"error": {"code": 400, "message": f"Invalid JSON: {exc}"}})
+        if not isinstance(b, dict):
+            return json_resp(400, {"error": {"code": 400, "message": "MCP request body must be a JSON object"}})
+        t_name = header_tool or str(b.get("name") or "")
+        normalized_tool = t_name.strip()
+        if normalized_tool.startswith("facebook-suite__"):
+            normalized_tool = normalized_tool[len("facebook-suite__"):]
+        elif normalized_tool.startswith("facebook-suite_"):
+            normalized_tool = normalized_tool[len("facebook-suite_"):]
+        if not cfg.get("enabled", True) and normalized_tool != "get_status":
+            return json_resp(403, {"error": {"code": 403, "message": "Meta Business Suite module is currently disabled."}})
+        t_args = b.get("arguments") if isinstance(b.get("arguments"), dict) else b
+        res = handle_mcp_tool_call(cfg, t_name, t_args)
+        return json_resp(400 if res.get("isError") else 200, res)
+
     # Enforce enabled flag on active upstream operational endpoints
     if not cfg.get("enabled", True) and sub not in (
         "", "ui", "settings", "config-page", "v1/config-page", "studio/ui",
@@ -149,6 +177,7 @@ def handle_request(req: dict) -> dict:
             "ok": True,
             "healthy": True,
             "module": module_id,
+            "version": MODULE_VERSION,
             "enabled": cfg.get("enabled", True),
             "configured": masked.get("configured", False),
             "namespace": namespace,
@@ -160,6 +189,7 @@ def handle_request(req: dict) -> dict:
         masked = build_masked_config_view(cfg)
         return json_resp(200, {
             "module": module_id,
+            "version": MODULE_VERSION,
             "status": "enabled" if cfg.get("enabled", True) else "disabled",
             "ok": True,
             "healthy": cfg.get("enabled", True),

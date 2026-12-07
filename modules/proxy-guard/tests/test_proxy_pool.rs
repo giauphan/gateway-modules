@@ -2479,9 +2479,30 @@ fn test_ui_module_proxy_protocol_and_pool_tag_quick_selects() {
     assert!(html.contains(r#"<option value="rule_routed_pool">rule_routed_pool</option>"#));
     assert!(html.contains(r#"<option value="surfshark">surfshark</option>"#));
     assert!(html.contains(r#"<option value="zeta_tag">zeta_tag</option>"#));
-    assert!(!html.contains(r#"<option value="default">"#));
-    assert!(!html.contains(r#"<option value="Residential">"#));
-    assert!(!html.contains(r#"<option value="Mobile">"#));
+    for select_id in [
+        "mpFilterPoolSelect",
+        "editProxyPoolSelect",
+        "editProxyTagSelect",
+        "proxyPoolSelect",
+        "proxyTagSelect",
+    ] {
+        let marker = format!(r#"<select id="{select_id}""#);
+        let start = html.find(&marker).expect("quick-select must exist");
+        let end = html[start..].find("</select>").expect("select closing tag") + start;
+        let snippet = &html[start..end];
+        assert!(
+            !snippet.contains(r#"<option value="default">"#),
+            "{select_id} should not include 'default' option"
+        );
+        assert!(
+            !snippet.contains(r#"<option value="Residential">"#),
+            "{select_id} should deduplicate case-insensitively against 'residential'"
+        );
+        assert!(
+            !snippet.contains(r#"<option value="Mobile">"#),
+            "{select_id} should deduplicate case-insensitively against 'mobile'"
+        );
+    }
 
     let escaped_pool = "pool&lt;&quot;esc&amp;2&#39;&gt;";
     let escaped_tag = "tag&lt;&quot;xss&amp;1&#39;&gt;";

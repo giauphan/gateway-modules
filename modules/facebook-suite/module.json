@@ -4,7 +4,7 @@
   "short_name": "Meta Business Suite",
   "icon": "ⓕ",
   "source": "https://github.com/giauphan/gateway-modules/tree/main/modules/facebook-suite",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "namespace": "/custom/facebook",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -17,7 +17,44 @@
     "stories",
     "auto_translate",
     "chat_completions",
-    "models"
+    "models",
+    "mcp"
+  ],
+  "tools": [
+    {
+      "name": "get_status",
+      "description": "Retrieve masked Meta Business Suite configuration, readiness, and active Page/Actor IDs.",
+      "inputSchema": { "type": "object", "properties": {} }
+    },
+    {
+      "name": "get_scopes",
+      "description": "List connected Facebook Pages, scopes, and publishing capabilities.",
+      "inputSchema": { "type": "object", "properties": {} }
+    },
+    {
+      "name": "publish_status",
+      "description": "Publish or schedule a text feed post on the configured Facebook Page.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "message": { "type": "string", "description": "Post text content" },
+          "target_id": { "type": "string", "description": "Optional Page ID override" },
+          "scheduled_publish_time": { "type": "integer", "description": "Optional Unix epoch seconds" }
+        },
+        "required": ["message"]
+      }
+    },
+    {
+      "name": "delete_object",
+      "description": "Delete a Facebook post or video object by ID.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "object_id": { "type": "string", "description": "Facebook post or video ID" }
+        },
+        "required": ["object_id"]
+      }
+    }
   ],
   "config_schema": {
     "title": "Meta Business Suite Config & HAR Import",

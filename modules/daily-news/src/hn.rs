@@ -109,7 +109,11 @@ pub fn fetch_hackernews_top(limit: usize) -> Vec<RawNewsItem> {
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     items.sort_by_key(|(pos, _)| *pos);
-    items.into_iter().take(limit).map(|(_, item)| item).collect()
+    items
+        .into_iter()
+        .take(limit)
+        .map(|(_, item)| item)
+        .collect()
 }
 
 pub fn parse_hn_item_json(val: &Value, id: u64, top_comments: &[String]) -> Option<RawNewsItem> {

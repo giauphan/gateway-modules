@@ -284,6 +284,71 @@ class TestFacebookAdapter(unittest.TestCase):
         body = json.loads(resp["body"])
         self.assertTrue(body["success"])
 
+    def test_ui_renders_publish_studio_and_escapes_xss(self):
+        client.save_module_config({"user_id": "100012345", "actor_id": "999888777", "enabled": True})
+        req = {"method": "GET", "path": "/custom/facebook/ui", "headers": {}, "body": ""}
+        resp = handle_request(req)
+        self.assertEqual(resp["status"], 200)
+        body = resp["body"]
+        self.assertIn("Creator Publish Studio", body)
+        self.assertIn("pubVideoType", body)
+        self.assertIn("dub-lang-chk", body)
+        self.assertIn("discoverPageToken", body)
+        self.assertIn("v1.1.0", body)
+
+        from facebook_suite.ui import render_module_ui_html
+        xss_html = render_module_ui_html('/custom/facebook"></script><script>alert(1)</script>')
+        self.assertNotIn('<script>alert(1)</script>', xss_html)
+        self.assertNotIn('</script><script>', xss_html)
+
+    def test_mcp_tools_list_and_call(self):
+        list_resp = handle_request({"method": "GET", "path": "/tools/list", "headers": {}, "body": ""})
+        self.assertEqual(list_resp["status"], 200)
+        tools = json.loads(list_resp["body"])["tools"]
+        names = {t["name"] for t in tools}
+        self.assertIn("get_status", names)
+        self.assertIn("publish_status", names)
+
+        call_resp = handle_request({
+            "method": "POST",
+            "path": "/tools/call",
+            "headers": {"content-type": "application/json"},
+            "body": json.dumps({"name": "facebook-suite__get_status", "arguments": {}}),
+        })
+        self.assertEqual(call_resp["status"], 200)
+        payload = json.loads(call_resp["body"])
+        self.assertFalse(payload["isError"])
+        inner = json.loads(payload["content"][0]["text"])
+        self.assertEqual(inner["version"], "1.1.0")
+
+        # Non-object JSON body must return HTTP 400 cleanly
+        arr_resp = handle_request({
+            "method": "POST",
+            "path": "/tools/call",
+            "headers": {"content-type": "application/json"},
+            "body": "[1, 2, 3]",
+        })
+        self.assertEqual(arr_resp["status"], 400)
+
+        # Disabled module still allows tools/list and get_status, blocks operational tools
+        client.save_module_config({"enabled": False})
+        disabled_list = handle_request({"method": "GET", "path": "/tools/list", "headers": {}, "body": ""})
+        self.assertEqual(disabled_list["status"], 200)
+        disabled_status = handle_request({
+            "method": "POST",
+            "path": "/mcp",
+            "headers": {"content-type": "application/json"},
+            "body": json.dumps({"name": "get_status", "arguments": {}}),
+        })
+        self.assertEqual(disabled_status["status"], 200)
+        disabled_op = handle_request({
+            "method": "POST",
+            "path": "/tools/call",
+            "headers": {"content-type": "application/json"},
+            "body": json.dumps({"name": "get_scopes", "arguments": {}}),
+        })
+        self.assertEqual(disabled_op["status"], 403)
+
 
 if __name__ == "__main__":
     unittest.main()

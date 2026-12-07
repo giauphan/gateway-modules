@@ -144,6 +144,11 @@ def extract_facebook_config_from_har(raw_har: Any) -> Dict[str, Any]:
     }
 
     for entry in entries:
+        if all(
+            config[k]
+            for k in ("user_id", "actor_id", "target_id", "business_id", "fb_dtsg", "jazoest", "lsd", "cookie", "user_agent")
+        ):
+            break
         req = entry.get("request", {})
         url = req.get("url", "")
         parsed_url = urllib.parse.urlparse(url)

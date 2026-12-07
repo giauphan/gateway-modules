@@ -143,9 +143,10 @@ impl DailyNewsService {
             &cfg, from_epoch, to_epoch, topics,
         );
 
-        let mut seen_content_hashes = HashSet::new();
-        let mut seen_title_hashes = HashSet::new();
-        let mut unconsumed = Vec::new();
+        let cap = raw_items.len();
+        let mut seen_content_hashes = HashSet::with_capacity(cap);
+        let mut seen_title_hashes = HashSet::with_capacity(cap);
+        let mut unconsumed = Vec::with_capacity(cap);
 
         for r in raw_items {
             let cand = match self.normalize_item(r) {
@@ -262,8 +263,8 @@ impl DailyNewsService {
         );
 
         let cached = self.storage.get_cached_candidates();
-        let mut seen_content_hashes = HashSet::new();
-        let mut seen_title_hashes = HashSet::new();
+        let mut seen_content_hashes = HashSet::with_capacity(cached.len());
+        let mut seen_title_hashes = HashSet::with_capacity(cached.len());
 
         let eligible: Vec<NormalizedCandidate> = cached
             .into_iter()

@@ -38,6 +38,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     const menu = document.getElementById('actionMenu');
     if (menu) menu.classList.remove('open');
+    closeEditProxyModal();
   }
 });
 
@@ -131,6 +132,173 @@ async function submitQuickRule() {
       setTimeout(() => location.reload(), 450);
     } else {
       showToast('Rule error: ' + (data.error || JSON.stringify(data)), true);
+    }
+  } catch (err) {
+    showToast('Request failed: ' + err, true);
+  }
+}
+
+async function toggleSingleRule(id, nextEnabled) {
+  try {
+    const data = await postJson('/rules', { toggle_rules: [{ id, enabled: nextEnabled }] });
+    if (data.status === 'ok') {
+      showToast((nextEnabled ? 'Enabled ' : 'Paused ') + id, false);
+      setTimeout(() => location.reload(), 350);
+    } else {
+      showToast('Rule update failed: ' + (data.error || JSON.stringify(data)), true);
+    }
+  } catch (err) {
+    showToast('Request failed: ' + err, true);
+  }
+}
+
+async function removeSingleRule(id) {
+  if (!id || !confirm('Remove custom rule ' + id + '?')) return;
+  try {
+    const data = await postJson('/rules', { remove_rule_ids: [id] });
+    if (data.status === 'ok') {
+      showToast('Removed rule ' + id, false);
+      setTimeout(() => location.reload(), 350);
+    } else {
+      showToast('Remove failed: ' + (data.error || JSON.stringify(data)), true);
+    }
+  } catch (err) {
+    showToast('Request failed: ' + err, true);
+  }
+}
+
+async function removeWhitelistDomain(domain) {
+  if (!domain || !confirm('Remove whitelisted domain ' + domain + '?')) return;
+  try {
+    const data = await postJson('/rules', { remove_whitelist_domains: [domain] });
+    if (data.status === 'ok') {
+      showToast('Removed whitelist domain ' + domain, false);
+      setTimeout(() => location.reload(), 350);
+    } else {
+      showToast('Remove failed: ' + (data.error || JSON.stringify(data)), true);
+    }
+  } catch (err) {
+    showToast('Request failed: ' + err, true);
+  }
+}
+
+async function saveCostRate() {
+  const rate = parseFloat(document.getElementById('costPerGbInput')?.value || '3.5');
+  if (!Number.isFinite(rate) || rate < 0) { showToast('Enter a valid non-negative rate', true); return; }
+  try {
+    const data = await postJson('/rules', { cost_per_gb_usd: rate });
+    showToast(data.status === 'ok' ? ('Saved rate: $' + rate.toFixed(2) + ' / GB') : ('Error: ' + data.error), data.status !== 'ok');
+    if (data.status === 'ok') setTimeout(() => location.reload(), 400);
+  } catch (err) {
+    showToast('Request failed: ' + err, true);
+  }
+}
+
+async function saveCacheSettings() {
+  const ttl = parseInt(document.getElementById('cacheTtlInput')?.value || '900', 10);
+  const max = parseInt(document.getElementById('cacheMaxInput')?.value || '1024', 10);
+  if (!Number.isInteger(ttl) || ttl < 1 || !Number.isInteger(max) || max < 1) {
+    showToast('Enter valid cache TTL and max entries', true);
+    return;
+  }
+  try {
+    const data = await postJson('/rules', { cache: { default_ttl_secs: ttl, max_entries: max } });
+    showToast(data.status === 'ok' ? 'HTTP cache settings saved' : ('Error: ' + data.error), data.status !== 'ok');
+  } catch (err) {
+    showToast('Request failed: ' + err, true);
+  }
+}
+
+async function clearHttpCache() {
+  try {
+    const data = await postJson('/cache/clear', {});
+    showToast(data.status === 'ok' ? 'HTTP response cache cleared' : ('Error: ' + data.error), data.status !== 'ok');
+  } catch (err) {
+    showToast('Request failed: ' + err, true);
+  }
+}
+
+function filterRules() {
+  const q = (document.getElementById('ruleSearch')?.value || '').toLowerCase();
+  document.querySelectorAll('#customRulesTable tbody tr[data-rule-row]').forEach((tr) => {
+    tr.style.display = !q || tr.textContent.toLowerCase().includes(q) ? '' : 'none';
+  });
+}
+
+function saveProxyFilterState() {
+  try {
+    sessionStorage.setItem('pg_proxy_search', document.getElementById('proxySearch')?.value || '');
+    sessionStorage.setItem('pg_proxy_pool', document.getElementById('proxyPoolFilter')?.value || 'all');
+    sessionStorage.setItem('pg_proxy_status', window.__proxyStatusFilter || 'all');
+  } catch (_) {}
+}
+
+window.__proxyStatusFilter = 'all';
+function setProxyStatusFilter(status, btn) {
+  window.__proxyStatusFilter = status || 'all';
+  document.querySelectorAll('.proxy-status-chip').forEach((b) => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  filterProxies();
+}
+
+function filterProxies() {
+  saveProxyFilterState();
+  const q = (document.getElementById('proxySearch')?.value || '').trim().toLowerCase();
+  const pool = (document.getElementById('proxyPoolFilter')?.value || 'all').toLowerCase();
+  const statusFilter = window.__proxyStatusFilter || 'all';
+  let visible = 0;
+  document.querySelectorAll('#proxies tbody tr[data-proxy-row]').forEach((tr) => {
+    const rowPool = (tr.dataset.pool || '').toLowerCase();
+    const rowStatus = tr.dataset.status || '';
+    const textOk = !q || tr.textContent.toLowerCase().includes(q);
+    const poolOk = pool === 'all' || rowPool === pool;
+    const statusOk = statusFilter === 'all'
+      || (statusFilter === 'healthy' && rowStatus === 'healthy')
+      || (statusFilter === 'issues' && rowStatus !== 'healthy');
+    const show = textOk && poolOk && statusOk;
+    tr.style.display = show ? '' : 'none';
+    if (show) visible += 1;
+  });
+  const label = document.getElementById('proxyFilterCount');
+  if (label) label.textContent = visible + ' shown';
+}
+
+async function testAllProxies(btn) {
+  const target_url = (document.getElementById('testTargetUrl')?.value || '').trim();
+  const banner = document.getElementById('proxyTestResult');
+  const orig = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Testing All...'; }
+  try {
+    const payload = target_url ? { target_url } : {};
+    const data = await postJson('/proxies/test-all', payload);
+    if (data.status === 'ok') {
+      const msg = 'Batch Probe: ' + data.healthy_count + ' / ' + data.total_tested + ' enabled proxies healthy';
+      if (banner) {
+        banner.style.display = 'block';
+        banner.style.background = data.healthy_count > 0 ? 'rgba(63,185,80,0.12)' : 'rgba(248,81,73,0.12)';
+        banner.style.color = data.healthy_count > 0 ? '#3fb950' : '#f85149';
+        banner.textContent = msg;
+      }
+      showToast(msg, data.healthy_count === 0 && data.total_tested > 0);
+      if (data.total_tested > 0) setTimeout(() => location.reload(), 900);
+    } else {
+      showToast('Batch probe failed: ' + (data.error || JSON.stringify(data)), true);
+    }
+  } catch (err) {
+    showToast('Batch probe error: ' + err, true);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig || '🧪 Test All'; }
+  }
+}
+
+async function restoreAllProxies() {
+  try {
+    const data = await postJson('/proxies/restore-all', {});
+    if (data.status === 'ok') {
+      showToast(data.message || 'Restored proxies', false);
+      if ((data.restored_count || 0) > 0) setTimeout(() => location.reload(), 450);
+    } else {
+      showToast('Restore failed: ' + (data.error || JSON.stringify(data)), true);
     }
   } catch (err) {
     showToast('Request failed: ' + err, true);
@@ -300,301 +468,68 @@ async function exportMetricsJson() {
   }
 }
 
-function encodeProxyUserinfo(s) {
-  return String(s || '').replace(/:/g, '%3A');
-}
-
-function onQuickSelectChange(selectId, inputId, onChangeCb) {
-  const sel = document.getElementById(selectId);
-  const inp = document.getElementById(inputId);
-  if (!sel || !inp) return;
-  if (sel.value === '__custom__') {
-    if (inp.dataset.fromPreset === '1') {
-      inp.value = '';
-    }
-    inp.dataset.fromPreset = '0';
-    inp.style.display = 'inline-block';
-    inp.focus();
-  } else {
-    inp.value = sel.value;
-    inp.style.display = 'none';
-    inp.dataset.fromPreset = sel.value ? '1' : '0';
-  }
-  if (typeof onChangeCb === 'function') onChangeCb();
-}
-
-function syncQuickSelect(selectId, inputId, rawVal) {
-  const sel = document.getElementById(selectId);
-  const inp = document.getElementById(inputId);
-  const val = String(rawVal || '').trim();
-  if (!sel || !inp) {
-    if (inp) inp.value = val;
-    return;
-  }
-  const opts = Array.from(sel.options);
-  const matchOpt = opts.find((opt) => opt.value !== '__custom__' && opt.value === val)
-    || opts.find((opt) => opt.value !== '__custom__' && opt.value.toLowerCase() === val.toLowerCase());
-  if (val === '') {
-    sel.value = '';
-    inp.value = '';
-    inp.style.display = 'none';
-    inp.dataset.fromPreset = '0';
-  } else if (matchOpt) {
-    sel.value = matchOpt.value;
-    inp.value = matchOpt.value;
-    inp.style.display = 'none';
-    inp.dataset.fromPreset = '1';
-  } else {
-    sel.value = '__custom__';
-    inp.value = val;
-    inp.style.display = 'inline-block';
-    inp.dataset.fromPreset = '0';
-  }
-}
-
-function getModuleProxyState() {
-  const protoRaw = (document.getElementById('mpProtocol')?.value || 'http').trim().toLowerCase();
-  const protocol = protoRaw === 'socks5' ? 'socks5' : 'http';
-  const host = (document.getElementById('mpServerHost')?.value || '127.0.0.1').trim();
-  const portRaw = (document.getElementById('mpPort')?.value || '3128').trim();
-  const portNum = parseInt(portRaw, 10);
-  const port = (Number.isInteger(portNum) && portNum > 0 && portNum <= 65535) ? portNum : 3128;
-  const pool = (document.getElementById('mpFilterPool')?.value || '').trim();
-  const cc = (document.getElementById('mpFilterCountry')?.value || '').trim().toUpperCase();
-  const sess = (document.getElementById('mpFilterSession')?.value || '').trim();
-  const pass = document.getElementById('mpPassword')?.value || 'x';
-  const account = window.__mpPinnedId
-    ? ('id-' + window.__mpPinnedId)
-    : ((pool || cc || sess) ? (pool + '~' + cc + '~' + sess) : 'auto');
-  const url = protocol + '://' + encodeProxyUserinfo(account) + ':' + encodeProxyUserinfo(pass) + '@' + host + ':' + port;
-  const server = protocol + '://' + host + ':' + port;
-  return { protocol, host, port, account, password: pass, url, server };
-}
-
-function renderToolSnippet(tool) {
-  const s = getModuleProxyState();
-  if (tool === 'playwright_ts') {
-    return "const browser = await chromium.launch({\n  proxy: { server: '" + s.server + "', username: '" + s.account + "', password: '" + s.password + "' }\n});";
-  }
-  if (tool === 'playwright_py') {
-    return 'browser = p.chromium.launch(\n  proxy={"server": "' + s.server + '", "username": "' + s.account + '", "password": "' + s.password + '"}\n)';
-  }
-  if (tool === 'puppeteer') {
-    return "const browser = await puppeteer.launch({ args: ['--proxy-server=" + s.server + "'] });\nconst page = await browser.newPage();\nawait page.authenticate({ username: '" + s.account + "', password: '" + s.password + "' });";
-  }
-  if (tool === 'camoufox') {
-    return 'with Camoufox(\n  proxy={"server": "' + s.server + '", "username": "' + s.account + '", "password": "' + s.password + '"},\n  firefox_user_prefs={"media.gmp-provider.enabled": False, "media.gmp-gmpopenh264.enabled": False, "app.update.auto": False}\n) as browser:\n  page = browser.new_page()';
-  }
-  if (tool === 'python_http') {
-    return 'import httpx\nproxies = {"http://": "' + s.url + '", "https://": "' + s.url + '"}\nresp = httpx.get("https://api.ipify.org?format=json", proxies=proxies, timeout=15)';
-  }
-  if (tool === 'curl') {
-    if (s.protocol === 'socks5') {
-      return 'export ALL_PROXY="' + s.url + '"\ncurl -x "' + s.url + '" https://api.ipify.org?format=json';
-    }
-    return 'export HTTP_PROXY="' + s.url + '"\nexport HTTPS_PROXY="' + s.url + '"\ncurl -x "' + s.url + '" https://api.ipify.org?format=json';
-  }
-  return 'Type: ' + s.protocol.toUpperCase() + '\nServer address: ' + s.host + '\nPort: ' + s.port + '\nAccount: ' + s.account + '\nPassword: ' + s.password;
-}
-
-function selectToolSetup(tool, copyNow) {
-  window.__mpTool = tool || window.__mpTool || '4field';
-  document.querySelectorAll('.tool-tab').forEach((btn) => {
-    const isActive = btn.dataset.tool === window.__mpTool;
-    btn.classList.toggle('active', isActive);
-    btn.classList.toggle('btn-secondary', !isActive);
-  });
-  const box = document.getElementById('mpToolSnippet');
-  if (box) box.value = renderToolSnippet(window.__mpTool);
-  if (copyNow) copyField('mpToolSnippet', 'Tool Setup (' + window.__mpTool + ')');
-}
-
-function onModuleFilterInput() {
-  window.__mpPinnedId = null;
-  updateModuleProxyPreview();
-}
-
-function resetModuleProxyAccount() {
-  window.__mpPinnedId = null;
-  syncQuickSelect('mpFilterPoolSelect', 'mpFilterPool', '');
-  ['mpFilterCountry', 'mpFilterSession'].forEach((id) => {
-    const el = document.getElementById(id);
-    if (el) el.value = '';
-  });
-  updateModuleProxyPreview();
-  showToast('Module Proxy reset to auto-rotation', false);
-}
-
-function connectProxyToModule(id, pool, country) {
-  if (!id) return;
-  window.__mpPinnedId = id;
-  syncQuickSelect('mpFilterPoolSelect', 'mpFilterPool', (pool && pool !== 'default') ? pool : '');
-  const ccEl = document.getElementById('mpFilterCountry');
-  const sessEl = document.getElementById('mpFilterSession');
-  if (ccEl) ccEl.value = (country && country !== '-') ? country : '';
-  if (sessEl) sessEl.value = '';
-  updateModuleProxyPreview();
-  document.getElementById('module-proxy')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  showToast('Module Proxy connected to ' + id, false);
-}
-
-function copyModuleProxyJson() {
-  const s = getModuleProxyState();
-  const data = {
-    protocol: s.protocol,
-    server_address: s.host,
-    port: s.port,
-    account: s.account,
-    password: s.password,
-    server: s.server,
-    http_proxy: s.url,
-    https_proxy: s.url,
-    playwright_config: { server: s.server, username: s.account, password: s.password }
-  };
-  if (s.protocol === 'socks5') {
-    data.socks5_proxy = s.url;
-  }
-  const payload = JSON.stringify(data, null, 2);
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(payload).then(() => showToast('Copied Module Proxy JSON', false));
-  }
-}
-
-async function testModuleProxyConnection(btn) {
-  const s = getModuleProxyState();
-  const scheme = document.getElementById('mpTestScheme')?.value || 'https';
-  const target_url = scheme + '://api.ipify.org?format=json';
-  const localTestUrl = s.protocol + '://' + encodeProxyUserinfo(s.account) + ':' + encodeProxyUserinfo(s.password) + '@127.0.0.1:' + s.port;
-  const banner = document.getElementById('moduleProxyTestResult');
-  const orig = btn ? btn.textContent : '';
-  if (btn) { btn.disabled = true; btn.textContent = 'Testing...'; }
+function saveLogFilterState() {
   try {
-    const data = await postJson('/proxies/test', { url: localTestUrl, target_url, record_health: false, timeout_secs: 10 });
-    const r = data.result;
-    if (r) {
-      const msg = (r.ok ? '✅ Module Proxy Connected (' + scheme.toUpperCase() + ')' : '❌ Module Proxy Test Failed (' + scheme.toUpperCase() + ')')
-        + ' | ' + s.server + (r.exit_ip ? (' | Exit IP: ' + r.exit_ip) : '')
-        + (r.http_status ? (' | HTTP ' + r.http_status) : '')
-        + ' (' + r.latency_ms + 'ms)' + (r.error ? (' — ' + r.error) : '');
-      if (banner) {
-        banner.style.display = 'block';
-        banner.style.background = r.ok ? 'rgba(63,185,80,0.12)' : 'rgba(248,81,73,0.12)';
-        banner.style.color = r.ok ? '#3fb950' : '#f85149';
-        banner.textContent = msg;
-      }
-      showToast(msg, !r.ok);
-    } else {
-      const errMsg = data.error || JSON.stringify(data);
-      if (banner) {
-        banner.style.display = 'block';
-        banner.style.background = 'rgba(248,81,73,0.12)';
-        banner.style.color = '#f85149';
-        banner.textContent = '❌ Module Proxy test error: ' + errMsg;
-      }
-      showToast('Test failed: ' + errMsg, true);
-    }
-  } catch (err) {
-    showToast('Request failed: ' + err, true);
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = orig || '🧪 Test Module Proxy'; }
-  }
+    sessionStorage.setItem('pg_log_search', document.getElementById('logSearch')?.value || '');
+    sessionStorage.setItem('pg_log_action', window.__logActionFilter || 'all');
+  } catch (_) {}
 }
 
-function setModuleHostMode(mode) {
-  const hostInput = document.getElementById('mpServerHost');
-  if (!hostInput) return;
-  const originHost = hostInput.dataset.originHost || hostInput.value || '127.0.0.1';
-  hostInput.value = mode === 'local' ? '127.0.0.1' : originHost;
-  document.querySelectorAll('.host-mode-btn').forEach((btn) => {
-    const active = btn.dataset.hostMode === mode;
-    btn.classList.toggle('active', active);
-    btn.classList.toggle('btn-secondary', !active);
-  });
-  updateModuleProxyPreview();
-}
-
-function copySshTunnel() {
-  const hostInput = document.getElementById('mpServerHost');
-  const originHost = hostInput?.dataset.originHost || hostInput?.value || 'YOUR_SERVER_IP';
-  const s = getModuleProxyState();
-  const cmd = 'ssh -N -L ' + s.port + ':127.0.0.1:' + s.port + ' ubuntu@' + originHost;
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(cmd).then(() => showToast('Copied SSH tunnel! Next switch Target to 127.0.0.1', false));
-  }
-  setModuleHostMode('local');
-}
-
-function updateModuleProxyPreview() {
-  const s = getModuleProxyState();
-  const accEl = document.getElementById('mpAccount');
-  if (accEl) accEl.value = s.account;
-  const urlEl = document.getElementById('mpFullUrl');
-  if (urlEl) urlEl.value = s.url;
-  const box = document.getElementById('mpToolSnippet');
-  if (box) box.value = renderToolSnippet(window.__mpTool || '4field');
-}
-
-async function saveModuleProxyPassword(clearPw) {
-  const raw = clearPw ? '' : (document.getElementById('mpNewPassword')?.value || '').trim();
-  if (!clearPw && !raw) {
-    showToast('Please enter a public proxy password', true);
-    return;
-  }
-  try {
-    const data = await postJson('/config', { proxy_password: raw });
-    if (data.status === 'success' || data.status === 'ok') {
-      const pwEl = document.getElementById('mpPassword');
-      if (pwEl) pwEl.value = clearPw ? 'x' : raw;
-      const inputEl = document.getElementById('mpNewPassword');
-      if (inputEl) inputEl.value = '';
-      updateModuleProxyPreview();
-      showToast(clearPw ? 'Module proxy password cleared' : 'Public proxy password updated', false);
-    } else {
-      showToast('Failed to update password: ' + (data.error || JSON.stringify(data)), true);
-    }
-  } catch (err) {
-    showToast('Request failed: ' + err, true);
-  }
-}
-
-async function saveModuleProxyPort() {
-  const raw = (document.getElementById('mpPort')?.value || '').trim();
-  const port = Number(raw);
-  if (raw === '' || !Number.isInteger(port) || port < 0 || port > 65535) {
-    showToast('Please enter a valid port value (0-65535)', true);
-    return;
-  }
-  try {
-    const data = await postJson('/config', { proxy_listener_port: port });
-    if (data.status === 'success' || data.status === 'ok') {
-      showToast('Module proxy port saved (' + port + '). Restart module to rebind listener.', false);
-      updateModuleProxyPreview();
-    } else {
-      showToast('Save failed: ' + (data.error || JSON.stringify(data)), true);
-    }
-  } catch (err) {
-    showToast('Request failed: ' + err, true);
-  }
-}
-
-function copyField(inputId, label) {
-  const el = document.getElementById(inputId);
-  if (!el) return;
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(el.value).then(() => showToast('Copied ' + label, false));
-  } else {
-    el.select();
-    document.execCommand('copy');
-    showToast('Copied ' + label, false);
-  }
+window.__logActionFilter = 'all';
+function setLogActionFilter(action, btn) {
+  window.__logActionFilter = action || 'all';
+  document.querySelectorAll('.log-action-chip').forEach((b) => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  filterLogs();
 }
 
 function filterLogs() {
+  saveLogFilterState();
   const q = (document.getElementById('logSearch')?.value || '').toLowerCase();
+  const act = window.__logActionFilter || 'all';
   const rows = document.querySelectorAll('#logsTable tbody tr[data-log-row]');
   rows.forEach((tr) => {
-    tr.style.display = tr.textContent.toLowerCase().includes(q) ? '' : 'none';
+    const textOk = !q || tr.textContent.toLowerCase().includes(q);
+    const actOk = act === 'all' || tr.dataset.logAction === act;
+    tr.style.display = (textOk && actOk) ? '' : 'none';
   });
+}
+
+function restoreFilterState() {
+  try {
+    const ps = sessionStorage.getItem('pg_proxy_search');
+    const pp = sessionStorage.getItem('pg_proxy_pool');
+    const pst = sessionStorage.getItem('pg_proxy_status');
+    const ls = sessionStorage.getItem('pg_log_search');
+    const la = sessionStorage.getItem('pg_log_action');
+
+    const proxySearchEl = document.getElementById('proxySearch');
+    if (proxySearchEl && ps !== null) proxySearchEl.value = ps;
+
+    const poolEl = document.getElementById('proxyPoolFilter');
+    if (poolEl && pp && Array.from(poolEl.options).some((o) => o.value === pp)) {
+      poolEl.value = pp;
+    }
+
+    if (pst) {
+      window.__proxyStatusFilter = pst;
+      document.querySelectorAll('.proxy-status-chip').forEach((b) => {
+        const match = (b.getAttribute('onclick') || '').includes("'" + pst + "'");
+        b.classList.toggle('active', match);
+      });
+    }
+
+    const logSearchEl = document.getElementById('logSearch');
+    if (logSearchEl && ls !== null) logSearchEl.value = ls;
+
+    if (la) {
+      window.__logActionFilter = la;
+      document.querySelectorAll('.log-action-chip').forEach((b) => {
+        const match = (b.getAttribute('onclick') || '').includes("'" + la + "'");
+        b.classList.toggle('active', match);
+      });
+    }
+  } catch (_) {}
 }
 
 function toggleRulePoolInput() {
@@ -612,7 +547,8 @@ function initAutoRefresh() {
   if (enabled) {
     window.__autoRefreshTimer = setInterval(() => {
       const activeTag = document.activeElement?.tagName;
-      if (activeTag !== 'INPUT' && activeTag !== 'TEXTAREA' && activeTag !== 'SELECT') {
+      const modalOpen = document.getElementById('editProxyModal')?.style.display === 'block';
+      if (!modalOpen && activeTag !== 'INPUT' && activeTag !== 'TEXTAREA' && activeTag !== 'SELECT') {
         location.reload();
       }
     }, 10000);
@@ -628,4 +564,7 @@ function toggleAutoRefresh() {
 
 initAutoRefresh();
 updateModuleProxyPreview();
+restoreFilterState();
+filterProxies();
+filterLogs();
 "#;

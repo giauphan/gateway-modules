@@ -167,6 +167,60 @@ impl RuleManagementPort for ProxyGuardService {
             .map(|r| r.clone())
             .unwrap_or_default()
     }
+
+    fn get_whitelist(&self) -> Vec<String> {
+        self.rule_repo.load_whitelist()
+    }
+
+    fn remove_whitelist_domain(&self, domain: &str) -> Result<bool, String> {
+        let clean = domain.trim().to_ascii_lowercase();
+        if clean.is_empty() {
+            return Ok(false);
+        }
+        let _guard = self.rule_edit_lock.lock().map_err(|e| e.to_string())?;
+        let mut wl = self.rule_repo.load_whitelist();
+        let before = wl.len();
+        wl.retain(|d| !d.eq_ignore_ascii_case(&clean));
+        if wl.len() == before {
+            return Ok(false);
+        }
+        self.rule_repo.save_whitelist(&wl)?;
+        self.rebuild_engine_locked();
+        Ok(true)
+    }
+
+    fn remove_rule(&self, id: &str) -> Result<bool, String> {
+        let clean_id = id.trim();
+        if clean_id.is_empty() {
+            return Ok(false);
+        }
+        let _guard = self.rule_edit_lock.lock().map_err(|e| e.to_string())?;
+        let mut rules = self.rule_repo.load_rules();
+        let before = rules.len();
+        rules.retain(|r| r.id != clean_id);
+        if rules.len() == before {
+            return Ok(false);
+        }
+        self.rule_repo.save_rules(&rules)?;
+        self.rebuild_engine_locked();
+        Ok(true)
+    }
+
+    fn toggle_rule(&self, id: &str, enabled: bool) -> Result<bool, String> {
+        let clean_id = id.trim();
+        if clean_id.is_empty() {
+            return Ok(false);
+        }
+        let _guard = self.rule_edit_lock.lock().map_err(|e| e.to_string())?;
+        let mut rules = self.rule_repo.load_rules();
+        let Some(rule) = rules.iter_mut().find(|r| r.id == clean_id) else {
+            return Ok(false);
+        };
+        rule.enabled = enabled;
+        self.rule_repo.save_rules(&rules)?;
+        self.rebuild_engine_locked();
+        Ok(true)
+    }
 }
 
 impl MetricsPort for ProxyGuardService {

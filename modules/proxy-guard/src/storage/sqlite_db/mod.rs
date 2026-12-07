@@ -420,4 +420,20 @@ impl ProxyPoolStoragePort for GatewaySqliteStorage {
         let normalized = password.map(str::trim).unwrap_or("");
         save_setting_conn(&conn, "proxy_auth_password", &normalized)
     }
+
+    fn load_health_reset_seq(&self) -> u64 {
+        match self.lock_conn() {
+            Ok(conn) => load_setting_conn(&conn, "health_reset_seq").unwrap_or(0),
+            Err(_) => 0,
+        }
+    }
+
+    fn bump_health_reset_seq(&self) -> Result<u64, String> {
+        let conn = self.lock_conn()?;
+        let next = load_setting_conn::<u64>(&conn, "health_reset_seq")
+            .unwrap_or(0)
+            .saturating_add(1);
+        save_setting_conn(&conn, "health_reset_seq", &next)?;
+        Ok(next)
+    }
 }
