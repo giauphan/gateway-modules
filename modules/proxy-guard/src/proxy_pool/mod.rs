@@ -445,7 +445,7 @@ impl ProxyPoolManagementPort for ProxyPool {
 
         let selected = if let Some(ref pref_id) = query.preferred_id {
             if let Some(found) = guard.iter().find(|p| {
-                p.id == *pref_id
+                (p.id == *pref_id || same_proxy_identity(p, pref_id))
                     && p.enabled
                     && !p.is_auth_quarantined(now_secs)
                     && !p.is_in_cooldown(now_secs)

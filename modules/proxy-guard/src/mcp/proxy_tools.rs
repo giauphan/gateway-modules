@@ -4,8 +4,11 @@
 
 use super::{make_mcp_error, make_mcp_success};
 use crate::domain::{
-    parse_proxy_input_with_mode, prefers_group_proxy, ProxyRotationStrategy, ProxySelectionQuery,
-    UpstreamProxyUpdate,
+    parse_proxy_input_with_mode, prefers_group_proxy, ProxyProtocol, ProxyRotationStrategy,
+    ProxySelectionQuery, UpstreamProxyUpdate,
+};
+use crate::handlers::proxy_lease::{
+    build_module_proxy_credentials, force_http_bridge_scheme, resolve_module_proxy_endpoint,
 };
 use crate::ports::ProxyPoolManagementPort;
 use crate::service::ProxyGuardService;
@@ -190,9 +193,33 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
             let output_proxy = if mask_credentials {
                 proxy.to_masked()
             } else {
-                proxy
+                proxy.clone()
             };
-            let playwright_cfg = output_proxy.to_playwright_config();
+            let mut playwright_cfg = output_proxy.to_playwright_config();
+            let listener_port = service.get_proxy_listener_port();
+            let auto_socks5_http_bridge = proxy.protocol == ProxyProtocol::Socks5
+                && proxy.auth.is_some()
+                && listener_port > 0;
+            if auto_socks5_http_bridge {
+                let detected_ip = service.get_detected_public_ip();
+                let (_, _, server) = resolve_module_proxy_endpoint(
+                    None,
+                    listener_port,
+                    detected_ip.as_deref(),
+                    false,
+                );
+                let (module_username, _) = build_module_proxy_credentials(&proxy, &query);
+                let bridge_password = if mask_credentials {
+                    "***".to_string()
+                } else {
+                    service
+                        .get_proxy_auth_password()
+                        .unwrap_or_else(|| "x".to_string())
+                };
+                playwright_cfg.server = force_http_bridge_scheme(&server);
+                playwright_cfg.username = Some(module_username);
+                playwright_cfg.password = Some(bridge_password);
+            }
             let applied_strategy = if query.dynamic_clean {
                 ProxyRotationStrategy::DynamicClean.as_str()
             } else {
@@ -203,6 +230,7 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
             make_mcp_success(&json!({
                 "status": "success",
                 "strategy_applied": applied_strategy,
+                "playwright_socks5_bridged": auto_socks5_http_bridge,
                 "proxy": output_proxy,
                 "playwright_config": playwright_cfg,
                 "curl_arg": format!("-x {}", output_proxy.url)
