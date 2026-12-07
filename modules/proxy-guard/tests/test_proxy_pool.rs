@@ -2903,3 +2903,129 @@ fn test_dynamic_clean_prioritizes_static_ip_then_round_robins_residential() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_client_ip_scoped_failure_isolates_only_reporting_client_ip() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pg_client_ip_failure_isolation_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    let p1 = UpstreamProxy::parse(
+        "http://u1:p1@198.51.100.10:8080",
+        Some("Proxy-1"),
+        Some("US"),
+        None,
+    )
+    .expect("parse p1");
+    let p2 = UpstreamProxy::parse(
+        "http://u2:p2@198.51.100.20:8080",
+        Some("Proxy-2"),
+        Some("US"),
+        None,
+    )
+    .expect("parse p2");
+    let p1_id = service.add_proxy(p1).expect("add p1");
+    let p2_id = service.add_proxy(p2).expect("add p2");
+
+    // 1. Client 132.226.92.23 reports failure on p1 (no error detail, no 407)
+    let rep_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/report",
+            "headers": { "X-Forwarded-For": "132.226.92.23" },
+            "body": { "id": p1_id, "success": false }
+        }),
+        &service,
+    );
+    assert_eq!(rep_resp["status"], 200);
+    let rep_body: serde_json::Value =
+        serde_json::from_str(rep_resp["body"].as_str().expect("body")).expect("json");
+    assert_eq!(rep_body["client_scoped"], true);
+
+    // 2. p1 MUST stay globally Healthy (failure_count == 0, last_error == None, no Recovering badge)
+    let p1_state = service
+        .list_proxies()
+        .into_iter()
+        .find(|p| p.id == p1_id)
+        .expect("p1 in pool");
+    assert_eq!(
+        p1_state.failure_count, 0,
+        "Client-IP-scoped failure must NOT increment global failure_count"
+    );
+    assert_eq!(p1_state.last_error, None);
+    let html = proxy_guard::ui::render_dashboard_html(&service);
+    assert!(
+        !html.contains("<span class='badge warn'>Recovering</span>"),
+        "Dashboard must NOT render a Recovering status badge for client-scoped failure"
+    );
+
+    // 3. Reporting client 132.226.92.23 skips p1 and only gets p2
+    for _ in 0..3 {
+        let next_same = handle_request(
+            json!({
+                "method": "POST",
+                "path": "/proxies/next",
+                "headers": { "X-Forwarded-For": "132.226.92.23" },
+                "body": { "country": "US" }
+            }),
+            &service,
+        );
+        assert_eq!(next_same["status"], 200);
+        let body_same: serde_json::Value =
+            serde_json::from_str(next_same["body"].as_str().expect("body")).expect("json");
+        assert_eq!(
+            body_same["proxy"]["id"], p2_id,
+            "Reporting client IP 132.226.92.23 must NOT receive blocked p1"
+        );
+    }
+
+    // 4. Different client IP 203.0.113.99 CAN still use p1 normally!
+    let mut other_picks = Vec::new();
+    for _ in 0..4 {
+        let next_other = handle_request(
+            json!({
+                "method": "POST",
+                "path": "/proxies/next",
+                "headers": { "X-Forwarded-For": "203.0.113.99" },
+                "body": { "country": "US" }
+            }),
+            &service,
+        );
+        assert_eq!(next_other["status"], 200);
+        let body_other: serde_json::Value =
+            serde_json::from_str(next_other["body"].as_str().expect("body")).expect("json");
+        other_picks.push(body_other["proxy"]["id"].as_str().expect("id").to_string());
+    }
+    assert!(
+        other_picks.contains(&p1_id),
+        "Different client IP 203.0.113.99 must still be able to use p1"
+    );
+
+    // 5. When 132.226.92.23 reports success=true on p1, its client block is cleared
+    let ok_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/report",
+            "headers": { "X-Forwarded-For": "132.226.92.23" },
+            "body": { "id": p1_id, "success": true }
+        }),
+        &service,
+    );
+    assert_eq!(ok_resp["status"], 200);
+    assert!(!service.is_proxy_blocked_for_client(&p1_id, "132.226.92.23"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

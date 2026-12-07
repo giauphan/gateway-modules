@@ -3014,9 +3014,9 @@ fn test_authenticated_socks5_auto_bridges_playwright_config_over_http() {
     );
 
     client.write_all(b"HELLO_CAMOUFOX").expect("write tunneled");
-    let mut echo_buf = [0u8; 128];
-    let en = client.read(&mut echo_buf).expect("read echoed");
-    let echo_str = String::from_utf8_lossy(&echo_buf[..en]);
+    let mut echo_buf = [0u8; 31];
+    client.read_exact(&mut echo_buf).expect("read echoed");
+    let echo_str = String::from_utf8_lossy(&echo_buf);
     assert_eq!(echo_str, "SOCKS5_BRIDGE_OK:HELLO_CAMOUFOX");
 
     let auth_seen = observed_auth.lock().expect("lock").clone();

@@ -991,10 +991,11 @@ fn test_v1_26_0_request_logs_capture_and_render_client_ip() {
     );
     let list_fb_body: Value =
         serde_json::from_str(list_with_fallback["body"].as_str().unwrap()).unwrap();
-    assert!(list_fb_body["proxies"][0]["last_error"]
-        .as_str()
-        .unwrap_or("")
-        .contains("198.51.100.88"));
+    // Client-IP-scoped failure isolates 198.51.100.88 without poisoning global last_error
+    assert!(list_fb_body["proxies"][0]["last_error"].is_null());
+    assert!(logs_arr.iter().any(|l| {
+        l["action"] == "Client Blocked (198.51.100.88)" && l["client_ip"] == "198.51.100.88"
+    }));
 
     let ui_fail_html = handle_request(
         json!({ "method": "GET", "path": "/custom/proxy-guard/ui" }),

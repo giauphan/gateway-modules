@@ -324,7 +324,8 @@ fn handle_proxy_subroutes(
     }
 
     if clean_path.ends_with("/proxies/next") {
-        let body = extract_body_with_query(req, query_str);
+        let mut body = extract_body_with_query(req, query_str);
+        attach_client_ip(&mut body, req);
         return Some(handle_get_next_proxy(&body, service));
     }
 
