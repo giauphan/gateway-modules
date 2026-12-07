@@ -19,7 +19,10 @@ use identity::{
     now_epoch_secs, same_proxy_identity, AUTH_407_QUARANTINE_TTL_SECS,
     RATE_LIMIT_COOLDOWN_TTL_SECS, UNHEALTHY_FAILURE_THRESHOLD,
 };
-use selection::{filter_candidates, is_proxy_saturated, select_fallback_candidate};
+use selection::{
+    filter_candidates, is_proxy_saturated, select_dynamic_clean_candidate,
+    select_fallback_candidate, FallbackContext,
+};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
@@ -34,6 +37,7 @@ pub struct ProxyPool {
     proxies: RwLock<Vec<UpstreamProxy>>,
     strategy: RwLock<ProxyRotationStrategy>,
     rr_counter: AtomicUsize,
+    resi_rr_counter: AtomicUsize,
     group_rr_counters: Mutex<HashMap<String, usize>>,
     session_epoch: AtomicU64,
     sticky_sessions: RwLock<HashMap<String, StickyAssignment>>,
@@ -84,6 +88,7 @@ impl ProxyPool {
             proxies: RwLock::new(loaded),
             strategy: RwLock::new(effective_strategy),
             rr_counter: AtomicUsize::new(initial_rr),
+            resi_rr_counter: AtomicUsize::new(0),
             group_rr_counters: Mutex::new(HashMap::new()),
             session_epoch: AtomicU64::new(1),
             sticky_sessions: RwLock::new(HashMap::new()),
@@ -106,8 +111,12 @@ impl ProxyPool {
         }
     }
 
-    fn active_slots_snapshot(&self, max_concurrent: usize) -> HashMap<String, usize> {
-        if max_concurrent == 0 {
+    fn active_slots_snapshot(
+        &self,
+        max_concurrent: usize,
+        include_load: bool,
+    ) -> HashMap<String, usize> {
+        if max_concurrent == 0 && !include_load {
             return HashMap::new();
         }
         self.active_slots
@@ -142,6 +151,7 @@ impl ProxyPool {
         strategy: ProxyRotationStrategy,
         candidates: &[Cow<'_, UpstreamProxy>],
         query: &ProxySelectionQuery,
+        active_slots: &HashMap<String, usize>,
     ) -> Option<UpstreamProxy> {
         if candidates.is_empty() {
             return None;
@@ -248,6 +258,12 @@ impl ProxyPool {
                 let idx = current % active.len();
                 Some(active[idx].clone())
             }
+            ProxyRotationStrategy::DynamicClean => select_dynamic_clean_candidate(
+                &active,
+                active_slots,
+                &self.rr_counter,
+                &self.resi_rr_counter,
+            ),
         }
     }
 
@@ -411,14 +427,21 @@ impl ProxyPoolManagementPort for ProxyPool {
         }
 
         let now_secs = now_epoch_secs();
+        let strategy = if query.dynamic_clean {
+            ProxyRotationStrategy::DynamicClean
+        } else {
+            query.strategy.unwrap_or_else(|| {
+                self.strategy
+                    .read()
+                    .map(|s| *s)
+                    .unwrap_or(ProxyRotationStrategy::RoundRobin)
+            })
+        };
         let max_concurrent = self.max_concurrent_per_proxy.load(Ordering::Relaxed);
-        let slots = self.active_slots_snapshot(max_concurrent);
-        let strategy = query.strategy.unwrap_or_else(|| {
-            self.strategy
-                .read()
-                .map(|s| *s)
-                .unwrap_or(ProxyRotationStrategy::RoundRobin)
-        });
+        let slots = self.active_slots_snapshot(
+            max_concurrent,
+            strategy == ProxyRotationStrategy::DynamicClean,
+        );
 
         let selected = if let Some(ref pref_id) = query.preferred_id {
             if let Some(found) = guard.iter().find(|p| {
@@ -440,7 +463,7 @@ impl ProxyPoolManagementPort for ProxyPool {
                 preferred
             } else {
                 let candidates = filter_candidates(&guard, query, strategy, &slots, max_concurrent);
-                let sel = self.apply_strategy(strategy, &candidates, query)?;
+                let sel = self.apply_strategy(strategy, &candidates, query, &slots)?;
                 drop(guard);
                 sel
             }
@@ -449,7 +472,7 @@ impl ProxyPoolManagementPort for ProxyPool {
             if candidates.is_empty() {
                 return None;
             }
-            let sel = self.apply_strategy(strategy, &candidates, query)?;
+            let sel = self.apply_strategy(strategy, &candidates, query, &slots)?;
             drop(guard);
             sel
         };
@@ -470,17 +493,29 @@ impl ProxyPoolManagementPort for ProxyPool {
         query: &ProxySelectionQuery,
     ) -> Option<UpstreamProxy> {
         let guard = self.proxies.read().ok()?;
+        let strategy = if query.dynamic_clean {
+            ProxyRotationStrategy::DynamicClean
+        } else {
+            query.strategy.unwrap_or_else(|| {
+                self.strategy
+                    .read()
+                    .map(|s| *s)
+                    .unwrap_or(ProxyRotationStrategy::RoundRobin)
+            })
+        };
         let max_concurrent = self.max_concurrent_per_proxy.load(Ordering::Relaxed);
-        let slots = self.active_slots_snapshot(max_concurrent);
-        let strategy = query.strategy.unwrap_or_else(|| {
-            self.strategy
-                .read()
-                .map(|s| *s)
-                .unwrap_or(ProxyRotationStrategy::RoundRobin)
-        });
-        if let Some(fallback) =
-            select_fallback_candidate(&guard, failed_id, query, &slots, max_concurrent)
-        {
+        let slots = self.active_slots_snapshot(
+            max_concurrent,
+            strategy == ProxyRotationStrategy::DynamicClean,
+        );
+        let fallback_ctx = FallbackContext {
+            active_slots: &slots,
+            max_concurrent,
+            strategy,
+            rr_counter: &self.rr_counter,
+            resi_rr_counter: &self.resi_rr_counter,
+        };
+        if let Some(fallback) = select_fallback_candidate(&guard, failed_id, query, &fallback_ctx) {
             drop(guard);
             return Some(self.materialize_selected_proxy(fallback, query, strategy));
         }

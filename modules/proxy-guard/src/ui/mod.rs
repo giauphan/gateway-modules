@@ -95,6 +95,7 @@ pub fn render_dashboard_html_with_context(
         ProxyRotationStrategy::StickySession => "Sticky 10m (Auto-Rotate)",
         ProxyRotationStrategy::LowestFailures => "Lowest Failures",
         ProxyRotationStrategy::Random => "Random",
+        ProxyRotationStrategy::DynamicClean => "Dynamic Clean (Static → Resi RR)",
     };
 
     let default_route_str = html_escape(&default_route_label(&default_route));
@@ -238,6 +239,7 @@ pub fn render_dashboard_html_with_context(
           <button class="menu-item" onclick="setStrategy('lowest_failures')"><span>Lowest Failures</span>{lf_chk}</button>
           <button class="menu-item" onclick="setStrategy('sticky_session')"><span>Sticky 10m (Auto-Rotate)</span>{ss_chk}</button>
           <button class="menu-item" onclick="setStrategy('random')"><span>Random</span>{rn_chk}</button>
+          <button class="menu-item" onclick="setStrategy('dynamic_clean')"><span>Dynamic Clean (Static → Resi RR)</span>{dc_chk}</button>
           <div class="menu-divider"></div>
           <div class="menu-section">Default Split Route</div>
           <button class="menu-item" onclick="setDefaultRoute('forward_upstream')"><span>Forward Upstream</span>{up_chk}</button>
@@ -319,6 +321,7 @@ pub fn render_dashboard_html_with_context(
           <option value="lowest_failures" {lf_sel}>Lowest Failures</option>
           <option value="sticky_session" {ss_sel}>Sticky 10m (Auto-Rotate)</option>
           <option value="random" {rn_sel}>Random</option>
+          <option value="dynamic_clean" {dc_sel}>Dynamic Clean (Static → Resi RR)</option>
         </select>
       </div>
     </div>
@@ -452,12 +455,14 @@ pub fn render_dashboard_html_with_context(
         lf_chk = check(strategy == ProxyRotationStrategy::LowestFailures),
         ss_chk = check(strategy == ProxyRotationStrategy::StickySession),
         rn_chk = check(strategy == ProxyRotationStrategy::Random),
+        dc_chk = check(strategy == ProxyRotationStrategy::DynamicClean),
         up_chk = check(is_upstream_default),
         dr_chk = check(is_direct_default),
         rr_sel = selected_attr(strategy == ProxyRotationStrategy::RoundRobin),
         lf_sel = selected_attr(strategy == ProxyRotationStrategy::LowestFailures),
         ss_sel = selected_attr(strategy == ProxyRotationStrategy::StickySession),
         rn_sel = selected_attr(strategy == ProxyRotationStrategy::Random),
+        dc_sel = selected_attr(strategy == ProxyRotationStrategy::DynamicClean),
         cache_hits = metrics.cache_hits,
     )
 }

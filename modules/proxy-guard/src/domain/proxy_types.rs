@@ -67,6 +67,10 @@ pub enum ProxyRotationStrategy {
     StickySession,
     /// Selects proxy with the lowest failure count.
     LowestFailures,
+    /// Dynamic cleanliness-first load balancer:
+    /// prefers clean `static_ip` / `surfshark` proxies (least-loaded + round-robin),
+    /// then overflows to `residential` proxies with dedicated round-robin to avoid hammering one Resi IP.
+    DynamicClean,
 }
 
 impl ProxyRotationStrategy {
@@ -76,6 +80,9 @@ impl ProxyRotationStrategy {
             "random" => Some(Self::Random),
             "sticky_session" | "sticky" | "sticky_10m" | "timed_10m" => Some(Self::StickySession),
             "lowest_failures" | "health" | "healthy" => Some(Self::LowestFailures),
+            "dynamic_clean" | "clean_balance" | "clean" | "static_then_resi" => {
+                Some(Self::DynamicClean)
+            }
             _ => None,
         }
     }
@@ -86,6 +93,7 @@ impl ProxyRotationStrategy {
             Self::Random => "random",
             Self::StickySession => "sticky_session",
             Self::LowestFailures => "lowest_failures",
+            Self::DynamicClean => "dynamic_clean",
         }
     }
 }
@@ -100,7 +108,112 @@ pub struct ProxySelectionQuery {
     pub pool: Option<String>,
     pub preferred_id: Option<String>,
     pub strategy: Option<ProxyRotationStrategy>,
+    /// When true, activates `dynamic_clean` tiered balancing (clean `static_ip` first -> `residential` round-robin).
+    #[serde(default)]
+    pub dynamic_clean: bool,
+    /// Optional client IP address for session-aware load balancing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<String>,
     /// Proxy IDs to exclude (e.g. proxies that just returned HTTP 407 or connection errors).
     #[serde(default)]
     pub exclude_ids: Vec<String>,
+}
+
+/// Product tier used by the `DynamicClean` load balancer:
+/// `StaticIp` (Surfshark, Static ISP, VPN) -> `Residential` (round-robin overflow) -> `Other`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyProductTier {
+    StaticIp,
+    Residential,
+    Other,
+}
+
+impl super::UpstreamProxy {
+    /// Returns `true` when this proxy belongs to a Residential product/pool
+    /// (e.g. tagged/pooled as `residential`/`resi`, sticky-session residential gateway, or known Resi host).
+    pub fn is_residential_product(&self) -> bool {
+        let pool_match = self.pool_name.as_deref().is_some_and(|p| {
+            let low = p.trim().to_ascii_lowercase();
+            low == "residential" || low == "resi" || low.contains("residential")
+        });
+        let tag_match = self.tags.iter().any(|t| {
+            let low = t.trim().to_ascii_lowercase();
+            low == "residential"
+                || low == "resi"
+                || low.contains("residential")
+                || low == "bifrost"
+                || low == "dataimpulse"
+        });
+        let host_low = self.host.to_ascii_lowercase();
+        let host_match = host_low.contains("pr.oxylabs")
+            || host_low.contains("bifrostnetwork")
+            || host_low.contains("dataimpulse")
+            || host_low.contains("evomi")
+            || host_low.contains("iproyal")
+            || host_low.contains("resi.");
+        let sticky_match = self.sticky_session.as_ref().is_some_and(|s| s.enabled);
+        pool_match || tag_match || host_match || sticky_match
+    }
+
+    /// Returns `true` when this proxy belongs to a clean Static IP / ISP / VPN product
+    /// (e.g. Surfshark, `static_ip`, `static_isp`, `vpn`, `isp`) and is not a residential proxy.
+    pub fn is_static_ip_product(&self) -> bool {
+        if self.is_residential_product() {
+            return false;
+        }
+        let pool_match = self.pool_name.as_deref().is_some_and(|p| {
+            let low = p.trim().to_ascii_lowercase();
+            low == "static_ip"
+                || low == "static_isp"
+                || low == "static"
+                || low == "surfshark"
+                || low == "vpn"
+                || low == "isp"
+                || low.contains("static")
+                || low.contains("surfshark")
+        });
+        let tag_match = self.tags.iter().any(|t| {
+            let low = t.trim().to_ascii_lowercase();
+            low == "static_ip"
+                || low == "static_isp"
+                || low == "static"
+                || low == "surfshark"
+                || low == "vpn"
+                || low == "isp"
+                || low.contains("static")
+                || low.contains("surfshark")
+        });
+        let host_low = self.host.to_ascii_lowercase();
+        let name_low = self.name.to_ascii_lowercase();
+        let host_or_name_match = host_low.contains("surfshark") || name_low.contains("surfshark");
+        pool_match || tag_match || host_or_name_match
+    }
+
+    /// Classifies this proxy into its `DynamicClean` load-balancing tier.
+    pub fn product_tier(&self) -> ProxyProductTier {
+        if self.is_static_ip_product() {
+            ProxyProductTier::StaticIp
+        } else if self.is_residential_product() {
+            ProxyProductTier::Residential
+        } else {
+            ProxyProductTier::Other
+        }
+    }
+
+    /// Deterministic success rate in basis points (`0..=10_000`, where `10_000` = 100.00%).
+    ///
+    /// - Proven 100% healthy proxies (`success_count > 0 && failure_count == 0`) score `10_000`.
+    /// - Brand-new untested proxies (`0 / 0`) score `9_500` (95%) so proven healthy proxies are
+    ///   preferred without starving untested ones, while untested proxies still beat degraded ones.
+    /// - Proxies with failures score `success_count * 10_000 / (success_count + failure_count)`.
+    pub fn success_rate_bps(&self) -> u32 {
+        let total = self
+            .success_count
+            .saturating_add(u64::from(self.failure_count));
+        if total == 0 {
+            return 9_500;
+        }
+        let bps = self.success_count.saturating_mul(10_000) / total;
+        u32::try_from(bps.min(10_000)).unwrap_or(10_000)
+    }
 }

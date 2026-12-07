@@ -166,6 +166,17 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
         strategy: strategy_override,
+        dynamic_clean: arguments
+            .get("dynamic_clean")
+            .or_else(|| arguments.get("clean_balance"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        client_ip: arguments
+            .get("client_ip")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         exclude_ids,
     };
 
@@ -182,9 +193,13 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
                 proxy
             };
             let playwright_cfg = output_proxy.to_playwright_config();
-            let applied_strategy = strategy_override
-                .unwrap_or_else(|| service.get_strategy())
-                .as_str();
+            let applied_strategy = if query.dynamic_clean {
+                ProxyRotationStrategy::DynamicClean.as_str()
+            } else {
+                strategy_override
+                    .unwrap_or_else(|| service.get_strategy())
+                    .as_str()
+            };
             make_mcp_success(&json!({
                 "status": "success",
                 "strategy_applied": applied_strategy,

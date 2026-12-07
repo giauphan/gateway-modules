@@ -220,7 +220,8 @@ pub fn handle_socks5_client(
     service.sync_proxy_daemon_state_if_due();
 
     let expected_pw = service.get_proxy_auth_password().filter(|p| !p.is_empty());
-    let Some(proxy_query) = negotiate_socks5_auth(client, &methods, expected_pw.as_deref()) else {
+    let Some(mut proxy_query) = negotiate_socks5_auth(client, &methods, expected_pw.as_deref())
+    else {
         return;
     };
 
@@ -229,6 +230,7 @@ pub fn handle_socks5_client(
     };
 
     let client_ip = client.peer_addr().ok().map(|a| a.ip().to_string());
+    proxy_query.client_ip = client_ip.clone();
     let tunnel = match open_connect_tunnel(
         client_ip.as_deref(),
         &host_port,

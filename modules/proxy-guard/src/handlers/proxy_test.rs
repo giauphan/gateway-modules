@@ -341,6 +341,10 @@ pub fn execute_proxy_test_report(
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
             strategy,
+            dynamic_clean: body
+                .get("dynamic_clean")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             ..Default::default()
         };
         let selected = service.select_proxy(&query).ok_or_else(|| {
