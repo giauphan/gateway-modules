@@ -4,11 +4,14 @@
 //! Manages multiple upstream proxies (residential, datacenter, mobile), health status,
 //! rotation strategies (Round-Robin, Sticky Session, Lowest Failures), and automatic failover.
 
+mod client_blocks;
 mod group;
 mod identity;
 mod mutations;
 mod selection;
 mod sticky;
+
+use client_blocks::{is_proxy_blocked_for_client_ids, ClientIpBlockStore};
 
 use crate::domain::{
     PlaywrightProxyConfig, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
@@ -57,6 +60,7 @@ pub struct ProxyPool {
     max_concurrent_env_override: AtomicBool,
     client_ip_allowlist: RwLock<Vec<String>>,
     allowlist_env_override: AtomicBool,
+    client_ip_blocks: ClientIpBlockStore,
 }
 
 fn normalize_allowlist(entries: Vec<String>) -> Vec<String> {
@@ -108,6 +112,7 @@ impl ProxyPool {
             max_concurrent_env_override: AtomicBool::new(false),
             client_ip_allowlist: RwLock::new(initial_allowlist),
             allowlist_env_override: AtomicBool::new(false),
+            client_ip_blocks: ClientIpBlockStore::new(),
         }
     }
 
@@ -401,6 +406,7 @@ impl ProxyPoolManagementPort for ProxyPool {
     }
 
     fn restore_unhealthy_proxies(&self) -> Result<usize, String> {
+        self.client_ip_blocks.clear_all();
         self.restore_unhealthy_proxies_impl()
     }
 
@@ -442,6 +448,9 @@ impl ProxyPoolManagementPort for ProxyPool {
             max_concurrent,
             strategy == ProxyRotationStrategy::DynamicClean,
         );
+        let blocked_for_client = self
+            .client_ip_blocks
+            .blocked_ids_for_client(query.client_ip.as_deref());
 
         let selected = if let Some(ref pref_id) = query.preferred_id {
             if let Some(found) = guard.iter().find(|p| {
@@ -450,6 +459,7 @@ impl ProxyPoolManagementPort for ProxyPool {
                     && !p.is_auth_quarantined(now_secs)
                     && !p.is_in_cooldown(now_secs)
                     && !is_proxy_saturated(&p.id, &slots, max_concurrent)
+                    && !is_proxy_blocked_for_client_ids(p, &blocked_for_client)
                     && !query
                         .exclude_ids
                         .iter()
@@ -462,13 +472,27 @@ impl ProxyPoolManagementPort for ProxyPool {
                 }
                 preferred
             } else {
-                let candidates = filter_candidates(&guard, query, strategy, &slots, max_concurrent);
+                let candidates = filter_candidates(
+                    &guard,
+                    query,
+                    strategy,
+                    &slots,
+                    max_concurrent,
+                    &blocked_for_client,
+                );
                 let sel = self.apply_strategy(strategy, &candidates, query, &slots)?;
                 drop(guard);
                 sel
             }
         } else {
-            let candidates = filter_candidates(&guard, query, strategy, &slots, max_concurrent);
+            let candidates = filter_candidates(
+                &guard,
+                query,
+                strategy,
+                &slots,
+                max_concurrent,
+                &blocked_for_client,
+            );
             if candidates.is_empty() {
                 return None;
             }
@@ -508,12 +532,16 @@ impl ProxyPoolManagementPort for ProxyPool {
             max_concurrent,
             strategy == ProxyRotationStrategy::DynamicClean,
         );
+        let blocked_for_client = self
+            .client_ip_blocks
+            .blocked_ids_for_client(query.client_ip.as_deref());
         let fallback_ctx = FallbackContext {
             active_slots: &slots,
             max_concurrent,
             strategy,
             rr_counter: &self.rr_counter,
             resi_rr_counter: &self.resi_rr_counter,
+            blocked_for_client: &blocked_for_client,
         };
         if let Some(fallback) = select_fallback_candidate(&guard, failed_id, query, &fallback_ctx) {
             drop(guard);
@@ -529,6 +557,7 @@ impl ProxyPoolManagementPort for ProxyPool {
                     && !p.is_auth_quarantined(now_secs)
                     && !p.is_in_cooldown(now_secs)
                     && !is_proxy_saturated(&p.id, &slots, max_concurrent)
+                    && !is_proxy_blocked_for_client_ids(p, &blocked_for_client)
                     && p.group_size() > 1
             })
             .cloned()?;
@@ -593,6 +622,18 @@ impl ProxyPoolManagementPort for ProxyPool {
             Some(RATE_LIMIT_COOLDOWN_TTL_SECS),
             Some(effective_reason),
         );
+    }
+
+    fn record_proxy_client_failure(&self, id: &str, client_ip: &str, _reason: Option<&str>) {
+        self.client_ip_blocks.record_block(client_ip, id);
+    }
+
+    fn clear_proxy_client_failure(&self, id: &str, client_ip: &str) {
+        self.client_ip_blocks.clear_block(client_ip, id);
+    }
+
+    fn is_proxy_blocked_for_client(&self, id: &str, client_ip: &str) -> bool {
+        self.client_ip_blocks.is_blocked(client_ip, id)
     }
 
     fn get_client_ip_allowlist(&self) -> Vec<String> {

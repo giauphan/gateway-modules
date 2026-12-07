@@ -116,13 +116,27 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         }
     });
 
+    let force_global = body
+        .get("global")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let is_client_scoped_failure =
+        !success && !is_auth_error && !is_rate_limited && !force_global && client_ip.is_some();
+
     if !success && is_auth_error {
         service.record_proxy_auth_failure_with_reason(id, failure_reason.as_deref());
     } else if !success && is_rate_limited {
         service.record_proxy_rate_limit_cooldown(id, cooldown_code, failure_reason.as_deref());
+    } else if is_client_scoped_failure {
+        if let Some(ref cip) = client_ip {
+            service.record_proxy_client_failure(id, cip, failure_reason.as_deref());
+        }
     } else if !success {
         service.record_proxy_failure_with_reason(id, failure_reason.as_deref());
     } else {
+        if let Some(ref cip) = client_ip {
+            service.clear_proxy_client_failure(id, cip);
+        }
         service.record_proxy_result(id, true);
     }
     let report_action = if success {
@@ -131,6 +145,8 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         "Quarantined (407)".to_string()
     } else if is_rate_limited {
         format!("Cooldown ({cooldown_code})")
+    } else if let Some(cip) = client_ip.as_deref().filter(|_| is_client_scoped_failure) {
+        format!("Client Blocked ({cip})")
     } else {
         "Report Fail".to_string()
     };
@@ -206,6 +222,7 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             "success": success,
             "quarantined": !success && is_auth_error,
             "cooldown": !success && !is_auth_error && is_rate_limited,
+            "client_scoped": is_client_scoped_failure,
             "metrics_recorded": true,
             "message": "Proxy health result recorded"
         }),

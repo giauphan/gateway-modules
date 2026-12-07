@@ -83,6 +83,19 @@ impl ProxyPoolManagementPort for ProxyGuardService {
             .record_proxy_rate_limit_cooldown(id, status_code, reason);
     }
 
+    fn record_proxy_client_failure(&self, id: &str, client_ip: &str, reason: Option<&str>) {
+        self.proxy_pool
+            .record_proxy_client_failure(id, client_ip, reason);
+    }
+
+    fn clear_proxy_client_failure(&self, id: &str, client_ip: &str) {
+        self.proxy_pool.clear_proxy_client_failure(id, client_ip);
+    }
+
+    fn is_proxy_blocked_for_client(&self, id: &str, client_ip: &str) -> bool {
+        self.proxy_pool.is_proxy_blocked_for_client(id, client_ip)
+    }
+
     fn get_client_ip_allowlist(&self) -> Vec<String> {
         self.proxy_pool.get_client_ip_allowlist()
     }

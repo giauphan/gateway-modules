@@ -2,6 +2,7 @@
 //!
 //! Clean Architecture: Application Layer Submodule (`proxy_pool`).
 
+use super::client_blocks::is_proxy_blocked_for_client_ids;
 use super::identity::{now_epoch_secs, same_proxy_identity, UNHEALTHY_FAILURE_THRESHOLD};
 use crate::domain::{ProxyProductTier, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy};
 use std::borrow::Cow;
@@ -22,6 +23,7 @@ pub(super) fn filter_candidates<'a>(
     strategy: ProxyRotationStrategy,
     active_slots: &HashMap<String, usize>,
     max_concurrent: usize,
+    blocked_for_client: &[String],
 ) -> Vec<Cow<'a, UpstreamProxy>> {
     let now_secs = now_epoch_secs();
     let strict_base: Vec<Cow<'a, UpstreamProxy>> = all_proxies
@@ -31,6 +33,7 @@ pub(super) fn filter_candidates<'a>(
                 && !p.is_auth_quarantined(now_secs)
                 && !p.is_in_cooldown(now_secs)
                 && !is_proxy_saturated(&p.id, active_slots, max_concurrent)
+                && !is_proxy_blocked_for_client_ids(p, blocked_for_client)
                 && !query
                     .exclude_ids
                     .iter()
@@ -51,10 +54,11 @@ pub(super) fn filter_candidates<'a>(
     }
 
     // Single-IP / 1-proxy Round-Robin allowance: only when the entire enabled pool matching
-    // this query consists of 1 healthy, non-quarantined, non-cooldown, non-saturated proxy.
+    // this query consists of 1 healthy, non-quarantined, non-cooldown, non-saturated proxy
+    // (still honoring per-client-IP failure isolation).
     let single_pool_base: Vec<Cow<'a, UpstreamProxy>> = all_proxies
         .iter()
-        .filter(|p| p.enabled)
+        .filter(|p| p.enabled && !is_proxy_blocked_for_client_ids(p, blocked_for_client))
         .map(Cow::Borrowed)
         .collect();
     let eligible = apply_pool_country_tag_filters(single_pool_base, query);
@@ -158,6 +162,7 @@ pub(super) struct FallbackContext<'a> {
     pub strategy: ProxyRotationStrategy,
     pub rr_counter: &'a AtomicUsize,
     pub resi_rr_counter: &'a AtomicUsize,
+    pub blocked_for_client: &'a [String],
 }
 
 /// Cleanliness-first tiered load balancer:
@@ -242,6 +247,7 @@ pub(super) fn select_fallback_candidate(
                 && !p.is_auth_quarantined(now_secs)
                 && !p.is_in_cooldown(now_secs)
                 && !is_proxy_saturated(&p.id, ctx.active_slots, ctx.max_concurrent)
+                && !is_proxy_blocked_for_client_ids(p, ctx.blocked_for_client)
                 && !same_proxy_identity(p, failed_id)
                 && !query
                     .exclude_ids
