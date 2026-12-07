@@ -135,3 +135,22 @@ pub fn extract_client_ip(req: &Value) -> Option<String> {
     }
     None
 }
+
+/// Extracts an optional target provider/service identifier from request headers
+/// (`x-proxy-provider`, `x-target-provider`, `x-service-provider`, `x-service-name`).
+pub fn extract_provider_header(req: &Value) -> Option<String> {
+    for hdr in [
+        "x-proxy-provider",
+        "x-target-provider",
+        "x-service-provider",
+        "x-service-name",
+    ] {
+        if let Some(raw) = extract_header_value(req, hdr) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}

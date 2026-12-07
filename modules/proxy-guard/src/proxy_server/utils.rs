@@ -224,6 +224,11 @@ pub fn extract_proxy_query_from_headers(header_str: &str) -> ProxySelectionQuery
                 "x-proxy-country" => query.country = Some(val_trimmed.to_string()),
                 "x-proxy-tag" => query.tag = Some(val_trimmed.to_string()),
                 "x-proxy-id" => query.preferred_id = Some(val_trimmed.to_string()),
+                "x-proxy-provider" | "x-target-provider" | "x-service-provider" => {
+                    if !val_trimmed.is_empty() {
+                        query.provider = Some(val_trimmed.to_ascii_lowercase());
+                    }
+                }
                 "x-proxy-dynamic-clean" | "x-proxy-clean" => {
                     if matches!(
                         val_trimmed.to_ascii_lowercase().as_str(),

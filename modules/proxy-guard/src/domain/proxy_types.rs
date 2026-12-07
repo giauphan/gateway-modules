@@ -114,6 +114,9 @@ pub struct ProxySelectionQuery {
     /// Optional client IP address for session-aware load balancing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_ip: Option<String>,
+    /// Optional target provider/service scope (e.g. `"muse"`, `"sheerid"`, `"meta"`) for per-`(client_ip, provider)` failure isolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     /// Proxy IDs to exclude (e.g. proxies that just returned HTTP 407 or connection errors).
     #[serde(default)]
     pub exclude_ids: Vec<String>,

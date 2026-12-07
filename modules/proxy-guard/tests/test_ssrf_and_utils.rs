@@ -531,10 +531,11 @@ fn test_ip_allowlist_parsing_and_cidr_matching() {
 #[test]
 fn test_dynamic_clean_header_and_username_routing() {
     let q_hdr = extract_proxy_query_from_headers(
-        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nX-Proxy-Dynamic-Clean: true\r\nX-Proxy-Country: US\r\n\r\n",
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nX-Proxy-Dynamic-Clean: true\r\nX-Proxy-Country: US\r\nX-Proxy-Provider: SheerID\r\n\r\n",
     );
     assert!(q_hdr.dynamic_clean);
     assert_eq!(q_hdr.country.as_deref(), Some("US"));
+    assert_eq!(q_hdr.provider.as_deref(), Some("sheerid"));
 
     let b64_clean = proxy_guard::proxy_server::utils::base64_encode(b"~JP~worker1~clean:secret");
     let q_auth = extract_proxy_query_from_headers(&format!(

@@ -269,15 +269,27 @@ pub trait ProxyPoolManagementPort: Send + Sync {
         self.record_proxy_failure_with_reason(id, reason);
     }
 
-    /// Isolates a client-reported failure to the reporting `client_ip` so other client IPs
-    /// can continue using this proxy without triggering global `Recovering` / `Failing` status.
-    fn record_proxy_client_failure(&self, _id: &str, _client_ip: &str, _reason: Option<&str>) {}
+    /// Isolates a client-reported failure to `(client_ip, provider)` so other client IPs—and even
+    /// the same client IP requesting for a different provider—can still round-robin this proxy.
+    fn record_proxy_client_failure(
+        &self,
+        _id: &str,
+        _client_ip: &str,
+        _provider: Option<&str>,
+        _reason: Option<&str>,
+    ) {
+    }
 
-    /// Clears any per-client-IP block for the given `(client_ip, proxy_id)` pair.
-    fn clear_proxy_client_failure(&self, _id: &str, _client_ip: &str) {}
+    /// Clears any per-`(client_ip, provider)` block for the given proxy ID.
+    fn clear_proxy_client_failure(&self, _id: &str, _client_ip: &str, _provider: Option<&str>) {}
 
-    /// Returns `true` if the proxy is currently isolated/blocked for `client_ip`.
-    fn is_proxy_blocked_for_client(&self, _id: &str, _client_ip: &str) -> bool {
+    /// Returns `true` if the proxy is currently isolated/blocked for `(client_ip, provider)`.
+    fn is_proxy_blocked_for_client(
+        &self,
+        _id: &str,
+        _client_ip: &str,
+        _provider: Option<&str>,
+    ) -> bool {
         false
     }
 

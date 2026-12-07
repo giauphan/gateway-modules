@@ -27,7 +27,10 @@ pub use stats::*;
 use tools_schema::get_mcp_tools_list;
 
 use crate::mcp::handle_mcp_tool_request;
-use crate::rpc::{extract_client_ip, extract_request_body, make_error_resp, make_json_resp};
+use crate::rpc::{
+    extract_client_ip, extract_provider_header, extract_request_body, make_error_resp,
+    make_json_resp,
+};
 use crate::service::ProxyGuardService;
 use serde_json::{json, Value};
 
@@ -36,6 +39,12 @@ fn attach_client_ip(body: &mut Value, req: &Value) {
         if let Some(obj) = body.as_object_mut() {
             obj.entry("client_ip".to_string())
                 .or_insert_with(|| Value::String(ip));
+        }
+    }
+    if let Some(prov) = extract_provider_header(req) {
+        if let Some(obj) = body.as_object_mut() {
+            obj.entry("provider".to_string())
+                .or_insert_with(|| Value::String(prov));
         }
     }
 }
