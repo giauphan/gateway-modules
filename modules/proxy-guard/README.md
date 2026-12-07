@@ -87,35 +87,54 @@ modules/proxy-guard/
 
 ## 3. Deployment Modes
 
-### Mode A: Standalone / Gateway Module HTTP & HTTPS Proxy (`:3128`)
-Inside Toolcase Gateway, the local intercepting proxy listener auto-starts on port `3128` (configurable via `proxy_listener_port`, CLI `--proxy-port`, or `PROXY_GUARD_PROXY_PORT`; set `0` to disable), or run standalone chained to your upstream paid proxy:
+### Mode A: Standalone / Gateway Module HTTP, HTTPS & SOCKS5 Proxy (`:3128`)
+Inside Toolcase Gateway, the local intercepting proxy listener auto-starts on port `3128` (configurable via `proxy_listener_port`, CLI `--proxy-port`, or `PROXY_GUARD_PROXY_PORT`; set `0` to disable) and transparently auto-detects both **HTTP/HTTPS CONNECT** and **inbound SOCKS5 (RFC 1928 + RFC 1929 auth)** on the same port:
 ```bash
 ./proxy-guard --proxy-port 3128 --upstream "http://user:pass@pr.oxylabs.io:7777"
 ```
 
-Configure HTTP or HTTPS tools (`curl`, `httpx`, `requests`, Playwright, Puppeteer, Camoufox, or 4-field `Server address` / `Port` / `Account` / `Password` apps) to route via `http://127.0.0.1:3128` (or a direct DNS-only hostname / origin IP with TCP `3128` open, since Cloudflare-proxied hostnames drop non-HTTP raw proxy ports):
+Configure HTTP, HTTPS, or SOCKS5 tools (`curl`, `httpx`, `requests`, Playwright, Puppeteer, Camoufox, or 4-field `Server address` / `Port` / `Account` / `Password` apps) to route via `http://127.0.0.1:3128` or `socks5://127.0.0.1:3128` (or a direct DNS-only hostname / origin IP with TCP `3128` open, since Cloudflare-proxied hostnames drop non-HTTP raw proxy ports):
 ```bash
 # Unauthenticated (when public proxy password is not set; auto-rotates pool)
 curl -x http://auto:x@127.0.0.1:3128 https://example.com
 
+# Inbound SOCKS5 with country + sticky session routing
+curl -x "socks5h://~US~worker1:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
+
 # Bare 2-letter ISO country routing (selects US / JP / VN proxies; password required if configured)
 curl -x "http://us:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
+
+# Dynamic Clean load balancing (prefers high-success-rate static_ip -> overflows to Resi RR)
+curl -x "http://~US~worker1~clean:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
+curl -x "http://clean-US:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
+curl -x "http://auto:<PROXY_PASSWORD>@127.0.0.1:3128" -H "X-Proxy-Dynamic-Clean: true" https://api.ipify.org
 
 # Pool / country / sticky session routing via Proxy-Authorization (<pool>~<CC>~<session> or id-<proxy_id>)
 curl -x "http://surfshark~US~worker1:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
 ```
-Set a public proxy password via Dashboard (`🔒 Set Password`), `POST /config` (`{"proxy_password": "..."}`), or `PROXY_GUARD_PROXY_PASSWORD` so unauthenticated/wrong-password requests fail closed with `407 Proxy Authentication Required`. Pass `country`, `pool`, `session_id`, or `preferred_id` to `GET /module-proxy` for ready-to-use 4-field JSON (`server_address`, `port`, `account`, `password`) plus `local_url` and `ssh_tunnel`.
+**Load Balancer & Access Control Hardening on `:3128`**:
+- **Public Proxy Password**: Set via Dashboard (`🔒 Set Password`), `POST /config` (`{"proxy_password": "..."}`), or `PROXY_GUARD_PROXY_PASSWORD` so unauthenticated/wrong-password requests fail closed with `407 Proxy Authentication Required`.
+- **Client IP Allowlist (`client_ip_allowlist` / `PROXY_GUARD_CLIENT_IP_ALLOWLIST`)**: Fail-closed exact IPv4/IPv6 & CIDR (`/0..=32`, `/0..=128`, including IPv4-mapped IPv6) enforcement right at TCP `accept()` to keep unauthorized actors out. Empty list allows all clients.
+- **Max Concurrent Connections per Upstream Proxy (`max_concurrent_per_proxy` / `PROXY_GUARD_MAX_CONCURRENT_PER_PROXY`)**: Enforces a per-proxy concurrency cap (`0` = unlimited) with RAII slot guards, automatically skipping saturated proxies during selection and failover so no single IP gets hammered.
+- **Auto-Cooldown on HTTP `429` / `403`**: Rate-limited or anti-bot rejected upstream proxies automatically enter a **60-second cooldown** with transparent failover to the next healthy proxy (also triggerable via `POST /proxies/report` with `status_code: 429 | 403` or `rate_limited: true`).
 
-### Mode B: Upstream Multi-Proxy Pool with Dynamic Rotation
-Proxy Guard manages a pool of paid upstream proxies with automatic rotation:
+Pass `protocol` (`http` / `socks5`), `country`, `pool`, `session_id`, `dynamic_clean=true`, or `preferred_id` to `GET /module-proxy` for ready-to-use 4-field JSON (`server_address`, `port`, `account`, `password`) plus `socks5_proxy`, `local_url`, and `ssh_tunnel`.
+
+### Mode B: Upstream Multi-Proxy Pool & `Dynamic Clean` Load Balancer
+Proxy Guard manages a pool of paid upstream proxies with automatic rotation and cleanliness-first load balancing:
+- **Dynamic Clean (`dynamic_clean` — Static IP → Resi RR + High Success Rate)**:
+  1. **Tier 1 (`StaticIp`: Surfshark, `static_ip`, `static_isp`, `vpn`, `isp`)**: Prioritizes clean, non-saturated, non-cooldown static proxies ranked by **highest success rate (`success_rate_bps`)**, **lowest failure count**, and **lowest active connections** (tie-broken via round-robin).
+  2. **Tier 2 (`Residential`: Bifrost, Oxylabs Resi, DataImpulse, Evomi, IPRoyal, `residential`/`resi`)**: When Tier 1 has no eligible clean/available proxy (none for that country, saturated at `max_concurrent_per_proxy`, in 429/403 cooldown, or unhealthy), automatically overflows to residential proxies within the top **5% (500 bps) success-rate band** using a dedicated **strict Round-Robin** cursor so no single residential IP is hammered while degraded proxies are skipped.
+  3. **Tier 3 (`Other`)**: Graceful fallback to remaining high-success-rate proxies via round-robin.
+  - Activate globally via `POST /proxies/strategy` (`{"strategy": "dynamic_clean"}`), per-request via `"dynamic_clean": true` on `POST /proxies/next` & MCP `get_next_proxy`, via `X-Proxy-Dynamic-Clean: true`, or via `:3128` username routing (`clean`, `clean-US`, `~US~s1~clean`).
 - **Round-Robin**: Distributes load equally across proxies.
 - **Sticky 10m (Auto-Rotate)** (`sticky_session` / `sticky_10m` / `timed_10m`): Pins traffic (per `session_id` or per pool/country slot when `session_id` is omitted) to 1 proxy IP for a **10-minute (600s) window**, then automatically switches to a different proxy IP when the 10-minute TTL expires (or immediately on failure/407).
 - **Lowest Failures**: Dynamically routes through the healthiest proxy in the pool.
 - **Random**: Randomly selects a proxy from the pool.
-- **Sticky Residential Sessions (`-sessid-<hex>-sesstime-10`)**: Passing `session_id` to `POST /proxies/next` automatically injects a provider-safe alphanumeric sticky session token into residential proxy usernames so all requests in a session keep one clean exit IP.
-- **Automatic Tier Tagging (`residential` / `datacenter`)**: Residential (`pr.*`, `customer-*`, `*resi*`) and Datacenter (`dc.*`, `user-dc*`) proxies are auto-tagged; filter with `"tag": "residential"` to avoid mixing datacenter IPs.
-- **Health Reporting (`POST /proxies/report`)**: Clients can report `{"id": "...", "success": false}` to increment `failure_count` and guide `lowest_failures` failover.
-- **Per-Request Strategy Setting**: Override strategy per request via `X-Proxy-Strategy` header or `GET /proxies/next?strategy=lowest_failures`.
+- **Dynamic Country & Sticky Residential Templates**: Supports Oxylabs (`-cc-us`, `-sessid-<hex>-sesstime-10`), Bifrost (`-country-us-session-<id>-ttl-300`, preserving lowercase `-country-xx` and replacing `-session-<id>` in place), and custom `sticky_session.username_template` (`{base_user}`, `{country}`, `{COUNTRY}`, `{session_id}`, `{ttl_secs}`, `{ttl_mins}`) configurable right in the Dashboard UI.
+- **Automatic Tier Tagging (`static_ip` / `residential` / `datacenter`)**: Residential (`pr.*`, `customer-*`, `*resi*`, Bifrost) and Datacenter (`dc.*`, `user-dc*`) proxies are auto-tagged; filter with `"tag": "residential"` or `"pool": "static_ip"` as needed.
+- **Health Reporting (`POST /proxies/report`)**: Clients can report `{"id": "...", "success": false, "status_code": 429}` (60s cooldown), `status_code: 407` (300s quarantine), or `success: true` (immediate recovery).
+- **Per-Request Strategy Setting**: Override strategy per request via `X-Proxy-Strategy` header, `X-Proxy-Dynamic-Clean: true`, or `GET /proxies/next?strategy=dynamic_clean`.
 
 Manage proxies via API, Gateway Settings UI (`/modules/proxy-guard/config`), or Interactive Dashboard (`/custom/proxy-guard/ui`):
 ```bash
@@ -147,11 +166,11 @@ Integrated out of the box with Toolcase Gateway via `stdio-stream`:
 
 ### Interactive Dashboard UI (`/custom/proxy-guard/ui`)
 `proxy-guard` serves a self-contained, zero-CDN HTML dashboard at `/custom/proxy-guard` and `/custom/proxy-guard/ui` (and `/ui` or `/`):
-- **`🔌 Module Proxy Connection & Tool Setup` Card**: Copyable 4-field credentials (`Server address`, `Port`, `Account`, `Password`), public password controls (`🔒 Set Password` / `Clear`, displaying `<PROXY_PASSWORD>` without leaking secrets), Target switcher (`🎯 Direct Origin`, `🏠 127.0.0.1`, `🔐 Copy SSH Tunnel`, with Cloudflare CDN warning when proxied), `🧪 Test Module Proxy` HTTP/HTTPS live probe, and 1-click setup tabs (`4-Field Apps`, `Playwright TS`, `Playwright Py`, `Puppeteer`, `Camoufox`, `requests / httpx`, `cURL & Env`).
-- **4-Field Upstream Registration, Group Proxy Range & Multi-Select Row Actions**: Quick-Add accepts single proxies or host/IP ranges (`jp-tok-v150-159.prod.surfshark.com:443`, `us-nyc-v{050-059}.prod.surfshark.com`, `node[1-10].example.com`, `150..159`) stored by default as **1 compact Group Proxy record** (`Group · N IPs` badge) that automatically round-robins across every concrete host at request time (with `🔍 Check Range`, `⚡ Check & Add Group`, and optional list expansion via `"expand_mode": "list"`); every registered row includes multi-select checkboxes (`Select All` + `🗑️ Delete Selected (N)` calling `POST /proxies/remove` with `{"ids": [...]}`), **Edit** (`POST /proxies/update`), and 1-click **Use Module** (`id-<proxy_id>`).
-- **Sticky Navigation & `⚡ Actions ▾` Menu**: Switch rotation strategy (`round_robin`, `lowest_failures`, `sticky_session`, `random`), switch default split route (`forward_upstream` / `direct`), toggle 10s auto-refresh, export `/metrics` JSON, reset cumulative metrics, or clear request logs.
-- **4 Inline SVG Charts**: Request Disposition Donut (Blocked / Direct / Upstream / Cached), Bandwidth Saved vs. Upstream TX/RX, Per-Pool Traffic Breakdown, and Proxy Pool Health & HTTP 407 Quarantine summary.
-- **407 Quarantine Controls, Client IP Audit & Split-Routing Panel**: Shows remaining quarantine TTL per proxy with one-click **Restore** (`POST /proxies/report`), live **Client IP** tracking per request in the Live Intercepted Request Logs table (searchable by host, IP, or action), live category toggles, and quick domain rule creation (`Route to Pool`, `Direct Bypass`, `Block`, `Whitelist`).
+- **`🔌 Module Proxy Connection & Tool Setup` Card**: Protocol selector (`http` / `socks5`), **✨ Dynamic Clean** toggle (`~<CC>~<session>~clean`), copyable 4-field credentials (`Server address`, `Port`, `Account`, `Password`), public password controls (`🔒 Set Password` / `Clear`), **🛡️ Client IP Allowlist** & **⚖️ Max / Proxy** load balancer controls, Target switcher (`🎯 Direct Origin`, `🏠 127.0.0.1`, `🔐 Copy SSH Tunnel`), `🧪 Test Module Proxy` HTTP/HTTPS live probe, and 1-click setup tabs (`4-Field Apps`, `Playwright TS`, `Playwright Py`, `Puppeteer`, `Camoufox`, `requests / httpx`, `cURL & Env`).
+- **Group Proxies by Country (Enabled by Default)**: Collapsible country group headers (`🌍 US`, `🌍 JP`, `🌍 Unspecified`) with healthy counts, per-country **Select All** checkboxes, **🧪 Test Group** concurrent health probe, quick **"Use `<CC>` in Module Proxy"** action, country filter dropdown, and `sessionStorage` state persistence.
+- **4-Field Upstream Registration, Quick-Select Pools/Tags, Sticky Templates & Group Proxy Range**: Quick-Add & Edit modals include Pool/Tag `<select>` presets (`residential`, `datacenter`, `mobile`, `static_isp`, `static_ip`, `Custom...`), **Sticky / Dynamic Template** + **TTL (s)** controls (Bifrost, Oxylabs, DataImpulse), and host/IP range support stored as compact Group Proxy records (`Group · N IPs` badge) with multi-select bulk delete (`🗑️ Delete Selected (N)`).
+- **Sticky Navigation & `⚡ Actions ▾` Menu**: Switch rotation strategy (`round_robin`, `lowest_failures`, `sticky_session`, `random`, `dynamic_clean`), switch default split route (`forward_upstream` / `direct`), toggle 10s auto-refresh, export `/metrics` JSON, reset cumulative metrics, or clear request logs.
+- **4 Inline SVG Charts & Cooldown/Quarantine Controls**: Request Disposition Donut, Bandwidth Saved vs. Upstream TX/RX, Per-Pool Traffic Breakdown, and Proxy Pool Health with live **Cooldown (XXs)** (HTTP 429/403) and **407 Quarantine** badges, one-click **Restore**, and live **Client IP** audit logs.
 
 ### Playwright & Headless Browser Integration
 For full integration recipes (TypeScript, Python, CI `playwright.config.ts`, route interception, and proxy rotation), refer to the dedicated guide:
