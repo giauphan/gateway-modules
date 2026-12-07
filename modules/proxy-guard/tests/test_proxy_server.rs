@@ -1775,3 +1775,653 @@ fn test_daemon_syncs_strategy_and_pool_changes_across_shared_sqlite() {
     shutdown.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+type MockUpstreamHandle = (
+    u16,
+    Arc<AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    thread::JoinHandle<()>,
+);
+
+fn spawn_mock_http_connect_tunnel_upstream(
+    banner: &'static str,
+    stop: Arc<AtomicBool>,
+) -> MockUpstreamHandle {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http connect upstream");
+    let port = listener.local_addr().expect("addr").port();
+    let _ = listener.set_nonblocking(true);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hits_c = Arc::clone(&hits);
+    let targets_c = Arc::clone(&targets);
+
+    let handle = thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
+                hits_c.fetch_add(1, Ordering::Relaxed);
+                let mut req_buf = [0u8; 2048];
+                let n = s.read(&mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                if let Some(first_line) = req_str.lines().next() {
+                    if let Ok(mut guard) = targets_c.lock() {
+                        guard.push(first_line.to_string());
+                    }
+                }
+                let _ = s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                let _ = s.flush();
+
+                let mut data_buf = [0u8; 512];
+                if let Ok(dn) = s.read(&mut data_buf) {
+                    let echo = format!("{banner}:{}", String::from_utf8_lossy(&data_buf[..dn]));
+                    let _ = s.write_all(echo.as_bytes());
+                    let _ = s.flush();
+                }
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    (port, hits, targets, handle)
+}
+
+fn spawn_mock_socks5_tunnel_upstream(
+    banner: &'static str,
+    stop: Arc<AtomicBool>,
+) -> MockUpstreamHandle {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock socks5 upstream");
+    let port = listener.local_addr().expect("addr").port();
+    let _ = listener.set_nonblocking(true);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hits_c = Arc::clone(&hits);
+    let targets_c = Arc::clone(&targets);
+
+    let handle = thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
+                hits_c.fetch_add(1, Ordering::Relaxed);
+
+                let mut greeting = [0u8; 2];
+                if s.read_exact(&mut greeting).is_err() || greeting[0] != 0x05 {
+                    continue;
+                }
+                let mut methods = vec![0u8; usize::from(greeting[1])];
+                if s.read_exact(&mut methods).is_err() {
+                    continue;
+                }
+                let _ = s.write_all(&[0x05, 0x00]);
+                let _ = s.flush();
+
+                let mut req_hdr = [0u8; 4];
+                if s.read_exact(&mut req_hdr).is_err() || req_hdr[1] != 0x01 || req_hdr[3] != 0x03 {
+                    continue;
+                }
+                let mut dlen = [0u8; 1];
+                if s.read_exact(&mut dlen).is_err() {
+                    continue;
+                }
+                let mut addr_port = vec![0u8; usize::from(dlen[0]) + 2];
+                if s.read_exact(&mut addr_port).is_err() {
+                    continue;
+                }
+                let host = String::from_utf8_lossy(&addr_port[..usize::from(dlen[0])]).to_string();
+                let target_port = u16::from_be_bytes([
+                    addr_port[usize::from(dlen[0])],
+                    addr_port[usize::from(dlen[0]) + 1],
+                ]);
+                if let Ok(mut guard) = targets_c.lock() {
+                    guard.push(format!("{host}:{target_port}"));
+                }
+
+                let _ = s.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                let _ = s.flush();
+
+                let mut data_buf = [0u8; 512];
+                if let Ok(dn) = s.read(&mut data_buf) {
+                    let echo = format!("{banner}:{}", String::from_utf8_lossy(&data_buf[..dn]));
+                    let _ = s.write_all(echo.as_bytes());
+                    let _ = s.flush();
+                }
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    (port, hits, targets, handle)
+}
+
+fn socks5_send_rfc1929_auth(stream: &mut TcpStream, user: &str, pass: &str) -> [u8; 2] {
+    let u = user.as_bytes();
+    let p = pass.as_bytes();
+    let mut pkt = Vec::with_capacity(3 + u.len() + p.len());
+    pkt.push(0x01);
+    pkt.push(u.len() as u8);
+    pkt.extend_from_slice(u);
+    pkt.push(p.len() as u8);
+    pkt.extend_from_slice(p);
+    stream.write_all(&pkt).expect("write rfc1929 auth");
+    stream.flush().expect("flush rfc1929 auth");
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).expect("read rfc1929 reply");
+    resp
+}
+
+fn socks5_connect_domain(stream: &mut TcpStream, domain: &str, port: u16) -> [u8; 10] {
+    let d = domain.as_bytes();
+    let mut pkt = Vec::with_capacity(7 + d.len());
+    pkt.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, d.len() as u8]);
+    pkt.extend_from_slice(d);
+    pkt.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&pkt).expect("write socks5 domain connect");
+    stream.flush().expect("flush socks5 domain connect");
+    let mut rep = [0u8; 10];
+    stream.read_exact(&mut rep).expect("read socks5 reply");
+    rep
+}
+
+#[test]
+fn test_inbound_socks5_no_auth_block_and_protocol_validation() {
+    let workspace = TestWorkspace::new("pg_socks5_no_auth");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (up_port, up_hits, up_targets, up_thread) =
+        spawn_mock_http_connect_tunnel_upstream("up-ok", Arc::clone(&stop_flag));
+
+    service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://127.0.0.1:{up_port}"),
+                Some("mock-http"),
+                Some("US"),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (handle, port) = server.start_background().expect("start proxy server");
+    thread::sleep(Duration::from_millis(40));
+
+    // 1. Blocked domain via inbound SOCKS5 -> REP = 0x02 (not allowed by ruleset) & 0 upstream dials
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut method_rep = [0u8; 2];
+        c.read_exact(&mut method_rep).unwrap();
+        assert_eq!(method_rep, [0x05, 0x00]);
+
+        let rep = socks5_connect_domain(&mut c, "connect.facebook.net", 443);
+        assert_eq!(rep, [0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(up_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(service.get_metrics().blocked_requests, 1);
+    }
+
+    // 2. Allowed domain via inbound SOCKS5 no-auth -> tunnels bidirectionally to upstream
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut method_rep = [0u8; 2];
+        c.read_exact(&mut method_rep).unwrap();
+        assert_eq!(method_rep, [0x05, 0x00]);
+
+        let rep = socks5_connect_domain(&mut c, "example.com", 443);
+        assert_eq!(rep, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+
+        c.write_all(b"ping").unwrap();
+        c.flush().unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "up-ok:ping");
+        assert_eq!(up_hits.load(Ordering::Relaxed), 1);
+    }
+
+    // 3. ATYP=0x01 (IPv4) and ATYP=0x04 (IPv6) succeed and format properly
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect ipv4");
+        c.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut method_rep = [0u8; 2];
+        c.read_exact(&mut method_rep).unwrap();
+        assert_eq!(method_rep, [0x05, 0x00]);
+
+        let mut req = vec![0x05, 0x01, 0x00, 0x01];
+        req.extend_from_slice(&[93, 184, 216, 34]);
+        req.extend_from_slice(&443u16.to_be_bytes());
+        c.write_all(&req).unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(rep[1], 0x00);
+        c.write_all(b"v4").unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "up-ok:v4");
+    }
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect ipv6");
+        c.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut method_rep = [0u8; 2];
+        c.read_exact(&mut method_rep).unwrap();
+        assert_eq!(method_rep, [0x05, 0x00]);
+
+        let ipv6: std::net::Ipv6Addr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
+        let mut req = vec![0x05, 0x01, 0x00, 0x04];
+        req.extend_from_slice(&ipv6.octets());
+        req.extend_from_slice(&443u16.to_be_bytes());
+        c.write_all(&req).unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(rep[1], 0x00);
+        c.write_all(b"v6").unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "up-ok:v6");
+    }
+
+    let targets = up_targets.lock().unwrap().clone();
+    assert!(targets.iter().any(|t| t.contains("example.com:443")));
+    assert!(targets.iter().any(|t| t.contains("93.184.216.34:443")));
+    assert!(targets
+        .iter()
+        .any(|t| t.contains("[2606:2800:220:1:248:1893:25c8:1946]:443")));
+
+    // 4. Unsupported CMD (0x03 UDP ASSOCIATE) -> REP 0x07, unsupported ATYP (0x09) -> REP 0x08, port 0 -> REP 0x01
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect cmd");
+        c.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut method_rep = [0u8; 2];
+        c.read_exact(&mut method_rep).unwrap();
+        c.write_all(&[0x05, 0x03, 0x00, 0x01, 1, 1, 1, 1, 0, 80])
+            .unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(rep, [0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+    }
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect atyp");
+        c.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut method_rep = [0u8; 2];
+        c.read_exact(&mut method_rep).unwrap();
+        c.write_all(&[0x05, 0x01, 0x00, 0x09]).unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(rep, [0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+    }
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect port0");
+        c.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut method_rep = [0u8; 2];
+        c.read_exact(&mut method_rep).unwrap();
+        let rep = socks5_connect_domain(&mut c, "example.com", 0);
+        assert_eq!(rep, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+    }
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = up_thread.join();
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_inbound_socks5_password_auth_fail_closed_and_success() {
+    let workspace = TestWorkspace::new("pg_socks5_pw_auth");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (up_port, up_hits, _targets, up_thread) =
+        spawn_mock_http_connect_tunnel_upstream("auth-ok", Arc::clone(&stop_flag));
+
+    service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://127.0.0.1:{up_port}"),
+                Some("up1"),
+                Some("US"),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let cfg_set = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/config",
+            "body": { "proxy_password": "TopSecretSocks5!" }
+        }),
+        &service,
+    );
+    assert_eq!(cfg_set["status"], 200);
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (handle, port) = server.start_background().expect("start proxy server");
+    thread::sleep(Duration::from_millis(40));
+
+    // 1. Client offering only 0x00 (No Auth) must receive [0x05, 0xFF]
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut rep = [0u8; 2];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(rep, [0x05, 0xFF]);
+        assert_eq!(up_hits.load(Ordering::Relaxed), 0);
+    }
+
+    // 2. Wrong password -> [0x01, 0x01] and 0 upstream dials
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        c.write_all(&[0x05, 0x02, 0x00, 0x02]).unwrap();
+        let mut mrep = [0u8; 2];
+        c.read_exact(&mut mrep).unwrap();
+        assert_eq!(mrep, [0x05, 0x02]);
+        assert_eq!(
+            socks5_send_rfc1929_auth(&mut c, "auto", "WrongPass"),
+            [0x01, 0x01]
+        );
+        assert_eq!(up_hits.load(Ordering::Relaxed), 0);
+    }
+
+    // 3. Empty/whitespace username -> [0x01, 0x01] and 0 upstream dials
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        c.write_all(&[0x05, 0x01, 0x02]).unwrap();
+        let mut mrep = [0u8; 2];
+        c.read_exact(&mut mrep).unwrap();
+        assert_eq!(mrep, [0x05, 0x02]);
+        assert_eq!(
+            socks5_send_rfc1929_auth(&mut c, "   ", "TopSecretSocks5!"),
+            [0x01, 0x01]
+        );
+        assert_eq!(up_hits.load(Ordering::Relaxed), 0);
+    }
+
+    // 4. Valid password -> [0x01, 0x00] and tunnel succeeds
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        c.write_all(&[0x05, 0x02, 0x00, 0x02]).unwrap();
+        let mut mrep = [0u8; 2];
+        c.read_exact(&mut mrep).unwrap();
+        assert_eq!(mrep, [0x05, 0x02]);
+        assert_eq!(
+            socks5_send_rfc1929_auth(&mut c, "auto", "TopSecretSocks5!"),
+            [0x01, 0x00]
+        );
+        let rep = socks5_connect_domain(&mut c, "example.com", 443);
+        assert_eq!(rep[1], 0x00);
+        c.write_all(b"secret").unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "auth-ok:secret");
+        assert_eq!(up_hits.load(Ordering::Relaxed), 1);
+    }
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = up_thread.join();
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_inbound_socks5_routing_credentials_to_http_and_socks5_upstreams() {
+    let workspace = TestWorkspace::new("pg_socks5_routing");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (http_port, http_hits, _http_targets, http_thread) =
+        spawn_mock_http_connect_tunnel_upstream("http-us", Arc::clone(&stop_flag));
+    let (s5_port, s5_hits, s5_targets, s5_thread) =
+        spawn_mock_socks5_tunnel_upstream("socks5-jp", Arc::clone(&stop_flag));
+
+    service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://u1:p1@127.0.0.1:{http_port}"),
+                Some("us-http"),
+                Some("US"),
+                None,
+            )
+            .unwrap()
+            .with_pool_and_sticky(Some("surfshark".to_string()), None),
+        )
+        .unwrap();
+
+    let s5_id = service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("socks5://127.0.0.1:{s5_port}"),
+                Some("jp-socks5"),
+                Some("JP"),
+                None,
+            )
+            .unwrap()
+            .with_pool_and_sticky(Some("residential".to_string()), None),
+        )
+        .unwrap();
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (handle, port) = server.start_background().expect("start proxy server");
+    thread::sleep(Duration::from_millis(40));
+
+    // 1. Open mode: client offers 0x02 with `surfshark~US~sess1` -> routes to US HTTP upstream
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        c.write_all(&[0x05, 0x02, 0x00, 0x02]).unwrap();
+        let mut mrep = [0u8; 2];
+        c.read_exact(&mut mrep).unwrap();
+        assert_eq!(mrep, [0x05, 0x02]);
+        assert_eq!(
+            socks5_send_rfc1929_auth(&mut c, "surfshark~US~sess1", "x"),
+            [0x01, 0x00]
+        );
+        let rep = socks5_connect_domain(&mut c, "api.ipify.org", 443);
+        assert_eq!(rep[1], 0x00);
+        c.write_all(b"hi-us").unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "http-us:hi-us");
+    }
+
+    // 2. Open mode: client offers 0x02 with `id-<s5_id>` -> routes directly to JP SOCKS5 upstream
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        c.write_all(&[0x05, 0x01, 0x02]).unwrap();
+        let mut mrep = [0u8; 2];
+        c.read_exact(&mut mrep).unwrap();
+        assert_eq!(mrep, [0x05, 0x02]);
+        assert_eq!(
+            socks5_send_rfc1929_auth(&mut c, &format!("id-{s5_id}"), "x"),
+            [0x01, 0x00]
+        );
+        let rep = socks5_connect_domain(&mut c, "services.sheerid.com", 443);
+        assert_eq!(rep[1], 0x00);
+        c.write_all(b"hi-jp").unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "socks5-jp:hi-jp");
+    }
+
+    assert_eq!(http_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(s5_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        s5_targets.lock().unwrap().as_slice(),
+        &["services.sheerid.com:443".to_string()]
+    );
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = http_thread.join();
+    let _ = s5_thread.join();
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_module_proxy_and_next_proxy_socks5_protocol_support() {
+    let workspace = TestWorkspace::new("pg_module_proxy_socks5");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    service
+        .add_proxy(
+            UpstreamProxy::parse(
+                "http://u1:p1@198.51.100.10:8080",
+                Some("us-1"),
+                Some("US"),
+                None,
+            )
+            .unwrap()
+            .with_pool_and_sticky(Some("surfshark".to_string()), None),
+        )
+        .unwrap();
+
+    // 1. GET /module-proxy?protocol=socks5 returns socks5:// server, url, local_url, socks5_proxy, playwright_config.server
+    let mp_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "GET",
+            "path": "/module-proxy?pool=surfshark&country=US&session_id=s1&protocol=socks5",
+            "headers": { "host": "192.168.10.5:8090" }
+        }),
+        &service,
+    );
+    assert_eq!(mp_resp["status"], 200);
+    let mp_json: serde_json::Value =
+        serde_json::from_str(mp_resp["body"].as_str().unwrap_or("{}")).unwrap();
+    assert_eq!(
+        mp_json["interceptor_server"].as_str(),
+        Some("socks5://192.168.10.5:3128")
+    );
+    assert_eq!(mp_json["module_proxy"]["protocol"].as_str(), Some("socks5"));
+    assert_eq!(
+        mp_json["module_proxy"]["server"].as_str(),
+        Some("socks5://192.168.10.5:3128")
+    );
+    assert_eq!(
+        mp_json["module_proxy"]["url"].as_str(),
+        Some("socks5://surfshark~US~s1:x@192.168.10.5:3128")
+    );
+    assert_eq!(
+        mp_json["module_proxy"]["local_url"].as_str(),
+        Some("socks5://surfshark~US~s1:x@127.0.0.1:3128")
+    );
+    assert_eq!(
+        mp_json["module_proxy"]["socks5_proxy"].as_str(),
+        Some("socks5://surfshark~US~s1:x@192.168.10.5:3128")
+    );
+    assert_eq!(
+        mp_json["module_proxy"]["playwright_config"]["server"].as_str(),
+        Some("socks5://192.168.10.5:3128")
+    );
+
+    // 2. GET /proxies/next?mode=intercept&protocol=socks5h reflects socks5:// in interceptor & module_proxy
+    let next_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "GET",
+            "path": "/proxies/next?mode=intercept&protocol=socks5h&session_id=sess9",
+            "headers": { "host": "mygateway.local:8090" }
+        }),
+        &service,
+    );
+    assert_eq!(next_resp["status"], 200);
+    let next_json: serde_json::Value =
+        serde_json::from_str(next_resp["body"].as_str().unwrap_or("{}")).unwrap();
+    assert_eq!(
+        next_json["interceptor_server"].as_str(),
+        Some("socks5://mygateway.local:3128")
+    );
+    assert_eq!(
+        next_json["playwright_config"]["server"].as_str(),
+        Some("socks5://mygateway.local:3128")
+    );
+    assert_eq!(
+        next_json["module_proxy"]["protocol"].as_str(),
+        Some("socks5")
+    );
+    assert_eq!(
+        next_json["module_proxy"]["socks5_proxy"].as_str(),
+        Some("socks5://surfshark~US~sess9:x@mygateway.local:3128")
+    );
+    assert_eq!(
+        next_json["module_proxy"]["local_url"].as_str(),
+        Some("socks5://surfshark~US~sess9:x@127.0.0.1:3128")
+    );
+
+    // 3. Default without `protocol` remains `http`
+    let default_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "GET",
+            "path": "/module-proxy",
+            "headers": { "host": "192.168.10.5:8090" }
+        }),
+        &service,
+    );
+    let default_json: serde_json::Value =
+        serde_json::from_str(default_resp["body"].as_str().unwrap_or("{}")).unwrap();
+    assert_eq!(
+        default_json["module_proxy"]["protocol"].as_str(),
+        Some("http")
+    );
+    assert_eq!(
+        default_json["module_proxy"]["server"].as_str(),
+        Some("http://192.168.10.5:3128")
+    );
+}

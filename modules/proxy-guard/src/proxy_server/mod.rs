@@ -7,6 +7,7 @@
 pub mod http;
 mod http_stream;
 pub mod probe;
+pub mod socks5;
 pub mod tunnel;
 pub mod upstream_stream;
 pub mod utils;
@@ -143,8 +144,18 @@ fn handle_client_connection(
     let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(15)));
 
+    let mut first_byte = [0u8; 1];
+    if client.read_exact(&mut first_byte).is_err() {
+        return;
+    }
+    if first_byte[0] == 0x05 {
+        socks5::handle_socks5_client(&mut client, &service, fallback_upstream);
+        return;
+    }
+
     // Accumulate header bytes until \r\n\r\n or \n\n with size limit
     let mut header_buf = Vec::with_capacity(4096);
+    header_buf.push(first_byte[0]);
     let mut chunk = [0u8; 1024];
     let mut header_end = None;
 

@@ -4,6 +4,7 @@
 
 use super::proxy::{parse_country_input, ProxyAuth, ProxyProtocol, UpstreamProxy};
 use super::proxy_parser::{parse_structured_port, url_encode_userinfo};
+use super::proxy_types::StickySessionConfig;
 use serde_json::Value;
 
 /// Partial update patch for an existing registered [`UpstreamProxy`] record.
@@ -21,6 +22,7 @@ pub struct UpstreamProxyUpdate {
     pub country: Option<Option<String>>,
     pub pool_name: Option<Option<String>>,
     pub tags: Option<Vec<String>>,
+    pub sticky_session: Option<Option<StickySessionConfig>>,
     pub enabled: Option<bool>,
     pub weight: Option<u32>,
     pub reset_health: bool,
@@ -188,6 +190,12 @@ impl UpstreamProxyUpdate {
             _ => None,
         };
 
+        let sticky_session = if obj.contains_key("sticky_session") {
+            Some(StickySessionConfig::parse_optional_from_json(body)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             id,
             url: opt_trimmed_str(obj, &["url"]).filter(|s| !s.is_empty()),
@@ -204,6 +212,7 @@ impl UpstreamProxyUpdate {
             country: parse_country_patch(obj)?,
             pool_name: parse_pool_patch(obj)?,
             tags: parse_tags_patch(obj)?,
+            sticky_session,
             enabled,
             weight,
             reset_health: obj
@@ -326,6 +335,9 @@ impl UpstreamProxyUpdate {
         }
         if let Some(ref tags) = self.tags {
             updated.tags.clone_from(tags);
+        }
+        if let Some(ref sticky) = self.sticky_session {
+            updated.sticky_session.clone_from(sticky);
         }
         if let Some(enabled) = self.enabled {
             updated.enabled = enabled;

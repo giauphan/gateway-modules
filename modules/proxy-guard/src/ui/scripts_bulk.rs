@@ -113,16 +113,22 @@ function openEditProxyModal(btn) {
   document.getElementById('editProxyId').value = ds.proxyId || '';
   document.getElementById('editProxyTargetLabel').textContent = ds.proxyId || '';
   document.getElementById('editProxyName').value = ds.name || '';
-  document.getElementById('editProxyPool').value = ds.pool || '';
+  syncQuickSelect('editProxyPoolSelect', 'editProxyPool', ds.pool || '');
   document.getElementById('editProxyProtocol').value = ds.protocol || 'http';
   document.getElementById('editProxyHost').value = ds.host || '';
   document.getElementById('editProxyPort').value = ds.port || '';
   document.getElementById('editProxyAccount').value = ds.account || '';
   document.getElementById('editProxyPassword').value = '';
   document.getElementById('editProxyCountry').value = ds.country || '';
-  document.getElementById('editProxyTags').value = ds.tags || '';
+  syncQuickSelect('editProxyTagSelect', 'editProxyTags', ds.tags || '');
   document.getElementById('editProxyEnabled').checked = ds.enabled !== 'false';
   document.getElementById('editProxyResetHealth').checked = false;
+  const stickyChk = document.getElementById('editProxyStickyEnabled');
+  const stickyTmpl = document.getElementById('editProxyStickyTemplate');
+  const stickyTtl = document.getElementById('editProxyStickyTtl');
+  if (stickyChk) stickyChk.checked = ds.stickyEnabled === 'true';
+  if (stickyTmpl) stickyTmpl.value = ds.stickyTemplate || '';
+  if (stickyTtl) stickyTtl.value = ds.stickyTtl || '300';
   modal.style.display = 'block';
   modal.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
@@ -143,6 +149,13 @@ async function submitEditProxy() {
     showToast('Please enter a valid port (1-65535)', true);
     return;
   }
+  const stickyEnabled = !!document.getElementById('editProxyStickyEnabled')?.checked;
+  const stickyTemplate = (document.getElementById('editProxyStickyTemplate')?.value || '').trim();
+  const stickyTtlRaw = parseInt((document.getElementById('editProxyStickyTtl')?.value || '300').trim(), 10);
+  const stickyTtl = (Number.isInteger(stickyTtlRaw) && stickyTtlRaw >= 60) ? stickyTtlRaw : 300;
+  const sticky_session = (stickyEnabled || stickyTemplate)
+    ? { enabled: true, ttl_secs: stickyTtl, username_template: stickyTemplate || null }
+    : null;
   const payload = {
     id,
     name: (document.getElementById('editProxyName')?.value || '').trim() || undefined,
@@ -153,6 +166,7 @@ async function submitEditProxy() {
     account: (document.getElementById('editProxyAccount')?.value || '').trim(),
     country: (document.getElementById('editProxyCountry')?.value || '').trim(),
     tags: (document.getElementById('editProxyTags')?.value || '').trim(),
+    sticky_session,
     enabled: !!document.getElementById('editProxyEnabled')?.checked,
     reset_health: !!document.getElementById('editProxyResetHealth')?.checked
   };
@@ -169,6 +183,15 @@ async function submitEditProxy() {
   } catch (err) {
     showToast('Request failed: ' + err, true);
   }
+}
+
+function readAddStickySessionConfig() {
+  const enabled = !!document.getElementById('proxyStickyEnabled')?.checked;
+  const tmpl = (document.getElementById('proxyStickyTemplate')?.value || '').trim();
+  if (!enabled && !tmpl) return undefined;
+  const ttlRaw = parseInt((document.getElementById('proxyStickyTtl')?.value || '300').trim(), 10);
+  const ttl_secs = (Number.isInteger(ttlRaw) && ttlRaw >= 60) ? ttlRaw : 300;
+  return { enabled: true, ttl_secs, username_template: tmpl || null };
 }
 
 function buildStructuredProxyPayload(forceGroupMode) {
@@ -205,8 +228,10 @@ function buildStructuredProxyPayload(forceGroupMode) {
     ? !!forceGroupMode
     : !!document.getElementById('groupProxyChk')?.checked;
   const round_robin = !!document.getElementById('autoRoundRobinChk')?.checked;
+  const sticky_session = readAddStickySessionConfig();
 
   const payload = { protocol, server_address, country, pool_name, tags, group_proxy, round_robin };
+  if (sticky_session) payload.sticky_session = sticky_session;
   if (port !== undefined) payload.port = port;
   if (account) payload.account = account;
   if (password) payload.password = password;
@@ -319,7 +344,8 @@ async function submitMultiProxy() {
 
   const group_proxy = !!document.getElementById('groupProxyChk')?.checked;
   const round_robin = !!document.getElementById('autoRoundRobinChk')?.checked;
-  const proxies = lines.map(url => ({ url, country, tags, pool_name, group_proxy }));
+  const sticky_session = readAddStickySessionConfig();
+  const proxies = lines.map(url => ({ url, country, tags, pool_name, group_proxy, sticky_session }));
   try {
     const data = await postJson('/proxies/add', { proxies, group_proxy, round_robin });
     if (data.status === 'ok' && data.added_count > 0) {
