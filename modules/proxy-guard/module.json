@@ -308,20 +308,22 @@
     },
     {
       "name": "get_next_proxy",
-      "description": "Selects the next upstream proxy from the pool according to rotation strategy (round-robin, sticky, country). Returns Playwright/Puppeteer ready configs.",
+      "description": "Selects the next upstream proxy from the pool according to rotation strategy (round_robin, sticky_session, lowest_failures, random, or dynamic_clean [Static IP -> Resi RR + high success rate]). Returns Playwright/Puppeteer ready configs.",
       "inputSchema": {
         "type": "object",
         "properties": {
-          "strategy": { "type": "string", "description": "Optional rotation strategy override: round_robin, sticky_session (10m auto-rotate), sticky_10m, lowest_failures, or random" },
+          "strategy": { "type": "string", "description": "Optional rotation strategy override: round_robin, sticky_session (10m auto-rotate), sticky_10m, lowest_failures, random, or dynamic_clean" },
+          "dynamic_clean": { "type": "boolean", "description": "When true, activates dynamic_clean tiered load balancing: prefers high-success-rate clean static_ip/Surfshark proxies first, then overflows to high-success-rate residential proxies with strict round-robin" },
+          "client_ip": { "type": "string", "description": "Optional client IP address for session-aware load balancing and audit logging" },
           "session_id": { "type": "string", "description": "Optional session key for sticky routing" },
           "country": { "type": "string", "description": "Optional country filter (e.g. US)" },
-          "pool": { "type": "string", "description": "Optional named pool filter (e.g. residential, static_isp_us)" },
+          "pool": { "type": "string", "description": "Optional named pool filter (e.g. static_ip, residential, static_isp)" },
           "tag": { "type": "string", "description": "Optional tag filter" },
           "preferred_id": { "type": "string", "description": "Optional preferred proxy ID" },
           "exclude_ids": {
             "type": "array",
             "items": { "type": "string" },
-            "description": "Optional proxy IDs to exclude (e.g. proxies that returned HTTP 407 or failed)"
+            "description": "Optional proxy IDs to exclude (e.g. proxies that returned HTTP 407, 429/403, or failed)"
           },
           "mask_credentials": { "type": "boolean", "description": "When true, masks upstream passwords in the returned proxy payload (default: false for client execution)" }
         }
@@ -355,22 +357,23 @@
           "country": { "type": "string", "description": "Updated 2-letter ISO country code (empty clears)" },
           "pool_name": { "type": "string", "description": "Updated pool name (empty or 'default' clears)" },
           "tags": { "type": "array", "items": { "type": "string" }, "description": "Updated tags list" },
+          "sticky_session": { "type": "object", "description": "Optional sticky/dynamic username template config (enabled, ttl_secs, username_template)" },
           "enabled": { "type": "boolean", "description": "Enable or disable proxy without removing it" },
-          "reset_health": { "type": "boolean", "description": "Reset failure_count and clear 407 quarantine" }
+          "reset_health": { "type": "boolean", "description": "Reset failure_count and clear 407 quarantine & 429/403 cooldown" }
         },
         "required": ["id"]
       }
     },
     {
       "name": "set_rotation_strategy",
-      "description": "Configures proxy rotation strategy (round_robin, random, sticky_session [10m auto-rotate], lowest_failures).",
+      "description": "Configures proxy rotation strategy (round_robin, random, sticky_session [10m auto-rotate], lowest_failures, dynamic_clean [Static IP -> Resi RR + high success rate]).",
       "inputSchema": {
         "type": "object",
         "properties": {
           "strategy": {
             "type": "string",
-            "enum": ["round_robin", "random", "sticky_session", "sticky_10m", "lowest_failures"],
-            "description": "Rotation strategy (sticky_session / sticky_10m holds 1 IP per 10m window then switches IP)"
+            "enum": ["round_robin", "random", "sticky_session", "sticky_10m", "lowest_failures", "dynamic_clean"],
+            "description": "Rotation strategy (sticky_session / sticky_10m holds 1 IP per 10m window then switches IP; dynamic_clean prioritizes high-success-rate static_ip proxies then round-robins residential)"
           }
         },
         "required": ["strategy"]
