@@ -7,7 +7,57 @@ function encodeProxyUserinfo(s) {
   return String(s || '').replace(/:/g, '%3A');
 }
 
+function onQuickSelectChange(selectId, inputId, onChangeCb) {
+  const sel = document.getElementById(selectId);
+  const inp = document.getElementById(inputId);
+  if (!sel || !inp) return;
+  if (sel.value === '__custom__') {
+    if (inp.dataset.fromPreset === '1') {
+      inp.value = '';
+    }
+    inp.dataset.fromPreset = '0';
+    inp.style.display = 'inline-block';
+    inp.focus();
+  } else {
+    inp.value = sel.value;
+    inp.style.display = 'none';
+    inp.dataset.fromPreset = sel.value ? '1' : '0';
+  }
+  if (typeof onChangeCb === 'function') onChangeCb();
+}
+
+function syncQuickSelect(selectId, inputId, rawVal) {
+  const sel = document.getElementById(selectId);
+  const inp = document.getElementById(inputId);
+  const val = String(rawVal || '').trim();
+  if (!sel || !inp) {
+    if (inp) inp.value = val;
+    return;
+  }
+  const opts = Array.from(sel.options);
+  const matchOpt = opts.find((opt) => opt.value !== '__custom__' && opt.value === val)
+    || opts.find((opt) => opt.value !== '__custom__' && opt.value.toLowerCase() === val.toLowerCase());
+  if (val === '') {
+    sel.value = '';
+    inp.value = '';
+    inp.style.display = 'none';
+    inp.dataset.fromPreset = '0';
+  } else if (matchOpt) {
+    sel.value = matchOpt.value;
+    inp.value = matchOpt.value;
+    inp.style.display = 'none';
+    inp.dataset.fromPreset = '1';
+  } else {
+    sel.value = '__custom__';
+    inp.value = val;
+    inp.style.display = 'inline-block';
+    inp.dataset.fromPreset = '0';
+  }
+}
+
 function getModuleProxyState() {
+  const protoRaw = (document.getElementById('mpProtocol')?.value || 'http').trim().toLowerCase();
+  const protocol = protoRaw === 'socks5' ? 'socks5' : 'http';
   const host = (document.getElementById('mpServerHost')?.value || '127.0.0.1').trim();
   const portRaw = (document.getElementById('mpPort')?.value || '3128').trim();
   const portNum = parseInt(portRaw, 10);
@@ -19,9 +69,9 @@ function getModuleProxyState() {
   const account = window.__mpPinnedId
     ? ('id-' + window.__mpPinnedId)
     : ((pool || cc || sess) ? (pool + '~' + cc + '~' + sess) : 'auto');
-  const url = 'http://' + encodeProxyUserinfo(account) + ':' + pass + '@' + host + ':' + port;
-  const server = 'http://' + host + ':' + port;
-  return { host, port, account, password: pass, url, server };
+  const url = protocol + '://' + encodeProxyUserinfo(account) + ':' + encodeProxyUserinfo(pass) + '@' + host + ':' + port;
+  const server = protocol + '://' + host + ':' + port;
+  return { protocol, host, port, account, password: pass, url, server };
 }
 
 function renderToolSnippet(tool) {
@@ -42,9 +92,12 @@ function renderToolSnippet(tool) {
     return 'import httpx\nproxies = {"http://": "' + s.url + '", "https://": "' + s.url + '"}\nresp = httpx.get("https://api.ipify.org?format=json", proxies=proxies, timeout=15)';
   }
   if (tool === 'curl') {
+    if (s.protocol === 'socks5') {
+      return 'export ALL_PROXY="' + s.url + '"\ncurl -x "' + s.url + '" https://api.ipify.org?format=json';
+    }
     return 'export HTTP_PROXY="' + s.url + '"\nexport HTTPS_PROXY="' + s.url + '"\ncurl -x "' + s.url + '" https://api.ipify.org?format=json';
   }
-  return 'Type: HTTP\nServer address: ' + s.host + '\nPort: ' + s.port + '\nAccount: ' + s.account + '\nPassword: ' + s.password;
+  return 'Type: ' + s.protocol.toUpperCase() + '\nServer address: ' + s.host + '\nPort: ' + s.port + '\nAccount: ' + s.account + '\nPassword: ' + s.password;
 }
 
 function selectToolSetup(tool, copyNow) {
@@ -66,7 +119,8 @@ function onModuleFilterInput() {
 
 function resetModuleProxyAccount() {
   window.__mpPinnedId = null;
-  ['mpFilterPool', 'mpFilterCountry', 'mpFilterSession'].forEach((id) => {
+  syncQuickSelect('mpFilterPoolSelect', 'mpFilterPool', '');
+  ['mpFilterCountry', 'mpFilterSession'].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.value = '';
   });
@@ -77,10 +131,9 @@ function resetModuleProxyAccount() {
 function connectProxyToModule(id, pool, country) {
   if (!id) return;
   window.__mpPinnedId = id;
-  const poolEl = document.getElementById('mpFilterPool');
+  syncQuickSelect('mpFilterPoolSelect', 'mpFilterPool', (pool && pool !== 'default') ? pool : '');
   const ccEl = document.getElementById('mpFilterCountry');
   const sessEl = document.getElementById('mpFilterSession');
-  if (poolEl) poolEl.value = (pool && pool !== 'default') ? pool : '';
   if (ccEl) ccEl.value = (country && country !== '-') ? country : '';
   if (sessEl) sessEl.value = '';
   updateModuleProxyPreview();
@@ -90,8 +143,8 @@ function connectProxyToModule(id, pool, country) {
 
 function copyModuleProxyJson() {
   const s = getModuleProxyState();
-  const payload = JSON.stringify({
-    protocol: 'http',
+  const data = {
+    protocol: s.protocol,
     server_address: s.host,
     port: s.port,
     account: s.account,
@@ -100,7 +153,11 @@ function copyModuleProxyJson() {
     http_proxy: s.url,
     https_proxy: s.url,
     playwright_config: { server: s.server, username: s.account, password: s.password }
-  }, null, 2);
+  };
+  if (s.protocol === 'socks5') {
+    data.socks5_proxy = s.url;
+  }
+  const payload = JSON.stringify(data, null, 2);
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(payload).then(() => showToast('Copied Module Proxy JSON', false));
   }
@@ -110,7 +167,7 @@ async function testModuleProxyConnection(btn) {
   const s = getModuleProxyState();
   const scheme = document.getElementById('mpTestScheme')?.value || 'https';
   const target_url = scheme + '://api.ipify.org?format=json';
-  const localTestUrl = 'http://' + encodeProxyUserinfo(s.account) + ':' + s.password + '@127.0.0.1:' + s.port;
+  const localTestUrl = s.protocol + '://' + encodeProxyUserinfo(s.account) + ':' + encodeProxyUserinfo(s.password) + '@127.0.0.1:' + s.port;
   const banner = document.getElementById('moduleProxyTestResult');
   const orig = btn ? btn.textContent : '';
   if (btn) { btn.disabled = true; btn.textContent = 'Testing...'; }

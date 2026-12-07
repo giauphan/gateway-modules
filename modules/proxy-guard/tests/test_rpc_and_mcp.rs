@@ -1067,11 +1067,15 @@ fn test_v1_37_0_rule_crud_cache_clear_restore_all_and_ui_controls() {
         }),
         &svc,
     );
-    let eval_paused_body: Value = serde_json::from_str(eval_paused["body"].as_str().unwrap()).unwrap();
+    let eval_paused_body: Value =
+        serde_json::from_str(eval_paused["body"].as_str().unwrap()).unwrap();
     assert_eq!(eval_paused_body["action"], "forward_upstream");
 
     // 4. UI renders new filter/routing/cache/batch controls
-    let ui_resp = handle_request(json!({ "method": "GET", "path": "/custom/proxy-guard/ui" }), &svc);
+    let ui_resp = handle_request(
+        json!({ "method": "GET", "path": "/custom/proxy-guard/ui" }),
+        &svc,
+    );
     let ui_html = ui_resp["body"].as_str().unwrap();
     assert!(ui_html.contains("proxySearch"));
     assert!(ui_html.contains("proxyPoolFilter"));

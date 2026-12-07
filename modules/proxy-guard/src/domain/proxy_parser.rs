@@ -490,8 +490,13 @@ pub(crate) fn replace_country_in_username(username: &str, target_country: &str) 
                 .take_while(|c| c.is_ascii_alphabetic())
                 .count();
             if code_len == 2 {
+                let existing_code = &remainder[..code_len];
                 let suffix = &remainder[code_len..];
-                let formatted = if *pattern == "-country-" || *pattern == "_country-" {
+                let formatted = if existing_code.chars().all(|c| c.is_ascii_uppercase()) {
+                    target.to_ascii_uppercase()
+                } else if existing_code.chars().all(|c| c.is_ascii_lowercase()) {
+                    target.clone()
+                } else if *pattern == "-country-" || *pattern == "_country-" {
                     target.to_ascii_uppercase()
                 } else {
                     target.clone()

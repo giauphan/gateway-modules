@@ -52,7 +52,10 @@ pub(super) fn render_routing_section(
         .iter()
         .filter(|r| {
             r.category == RuleCategory::Custom
-                || matches!(r.action, RuleAction::RoutePool(_) | RuleAction::BypassDirect)
+                || matches!(
+                    r.action,
+                    RuleAction::RoutePool(_) | RuleAction::BypassDirect
+                )
         })
         .collect();
 

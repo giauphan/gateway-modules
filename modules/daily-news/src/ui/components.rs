@@ -6,7 +6,9 @@ use super::{html_escape, sanitize_url};
 use crate::domain::{ModuleConfig, NormalizedCandidate, ReadinessStatus};
 use std::collections::BTreeMap;
 
-pub(super) fn readiness_label_and_class(cand: &NormalizedCandidate) -> (&'static str, &'static str) {
+pub(super) fn readiness_label_and_class(
+    cand: &NormalizedCandidate,
+) -> (&'static str, &'static str) {
     match cand.research.research_readiness.as_ref().map(|r| r.status) {
         Some(ReadinessStatus::VideoReady) => ("VIDEO_READY", "badge-ready"),
         Some(ReadinessStatus::MockVerified) => ("MOCK_VERIFIED", "badge-warn"),
@@ -161,11 +163,7 @@ pub(super) fn render_config_section(config: &ModuleConfig) -> String {
     } else {
         ""
     };
-    let reddit_chk = if config.reddit_enabled {
-        "checked"
-    } else {
-        ""
-    };
+    let reddit_chk = if config.reddit_enabled { "checked" } else { "" };
     let redis_chk = if config.redis_enabled { "checked" } else { "" };
     let stream_sel = if config.redis_type != "list" {
         "selected"

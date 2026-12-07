@@ -252,6 +252,24 @@ pub(crate) fn resolve_module_proxy_endpoint(
     (host, fallback_port, server)
 }
 
+fn apply_server_protocol(query_val: &Value, raw_server: String) -> String {
+    let is_socks5 = query_val
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .is_some_and(|p| {
+            let t = p.trim();
+            t.eq_ignore_ascii_case("socks5") || t.eq_ignore_ascii_case("socks5h")
+        });
+    if is_socks5 {
+        let rest = raw_server
+            .split_once("://")
+            .map_or(raw_server.as_str(), |(_, r)| r);
+        format!("socks5://{rest}")
+    } else {
+        raw_server
+    }
+}
+
 pub(super) fn resolve_interceptor_server(
     query_val: &Value,
     listener_port: u16,
@@ -262,7 +280,9 @@ pub(super) fn resolve_interceptor_server(
         .get("behind_cloudflare")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    resolve_module_proxy_endpoint(req_host, listener_port, detected_public_ip, behind_cf).2
+    let raw =
+        resolve_module_proxy_endpoint(req_host, listener_port, detected_public_ip, behind_cf).2;
+    apply_server_protocol(query_val, raw)
 }
 
 fn parse_server_host_port_parts(server: &str, fallback_port: u16) -> (String, u16, bool) {
@@ -378,13 +398,17 @@ pub fn build_module_proxy_json(
         3128
     };
     let (host, port) = parse_server_host_port(server, fallback_port);
+    let is_socks5 = server.starts_with("socks5://") || server.starts_with("socks5h://");
+    let protocol = if is_socks5 { "socks5" } else { "http" };
     let authed_url = build_authenticated_proxy_url(server, account, password);
     let local_url =
-        build_authenticated_proxy_url(&format!("http://127.0.0.1:{port}"), account, password);
+        build_authenticated_proxy_url(&format!("{protocol}://127.0.0.1:{port}"), account, password);
+    let socks5_url =
+        build_authenticated_proxy_url(&format!("socks5://{host}:{port}"), account, password);
     let ssh_tunnel = format!("ssh -N -L {port}:127.0.0.1:{port} ubuntu@{host}");
     json!({
         "enabled": listener_port > 0,
-        "protocol": "http",
+        "protocol": protocol,
         "server_address": host,
         "host": host,
         "port": port,
@@ -395,6 +419,7 @@ pub fn build_module_proxy_json(
         "server": server,
         "http_proxy": authed_url,
         "https_proxy": authed_url,
+        "socks5_proxy": socks5_url,
         "url": authed_url,
         "local_url": local_url,
         "ssh_tunnel": ssh_tunnel,
@@ -410,14 +435,12 @@ pub fn build_module_proxy_json(
 pub fn handle_get_module_proxy(query_val: &Value, service: &ProxyGuardService) -> Value {
     service.reload_live_state();
     let listener_port = service.get_proxy_listener_port();
-    let req_host = query_val.get("request_host").and_then(|v| v.as_str());
     let behind_cf = query_val
         .get("behind_cloudflare")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let detected_ip = service.get_detected_public_ip();
-    let (_host, _port, server) =
-        resolve_module_proxy_endpoint(req_host, listener_port, detected_ip.as_deref(), behind_cf);
+    let server = resolve_interceptor_server(query_val, listener_port, detected_ip.as_deref());
 
     let pool = query_val
         .get("pool")
@@ -507,11 +530,8 @@ mod tests {
 
     #[test]
     fn test_build_authenticated_proxy_url_encodes_userinfo() {
-        let url = build_authenticated_proxy_url(
-            "http://127.0.0.1:3128",
-            "pool~US:a@b",
-            "p@ss:w/rd#1",
-        );
+        let url =
+            build_authenticated_proxy_url("http://127.0.0.1:3128", "pool~US:a@b", "p@ss:w/rd#1");
         assert_eq!(
             url,
             "http://pool~US%3Aa%40b:p%40ss%3Aw%2Frd%231@127.0.0.1:3128"

@@ -4,6 +4,7 @@
 
 mod charts;
 mod module_proxy;
+mod options;
 mod routing;
 mod scripts;
 mod scripts_bulk;
@@ -14,6 +15,8 @@ mod tables;
 use crate::domain::{DefaultRoute, ProxyRotationStrategy};
 use crate::ports::{MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use crate::service::ProxyGuardService;
+use module_proxy::ModuleProxyView;
+use options::{collect_pool_tag_options, render_dashboard_quick_selects, render_edit_proxy_modal};
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tables::{render_log_rows, render_proxy_rows};
@@ -130,16 +133,19 @@ pub fn render_dashboard_html_with_context(
     let pool_total_ok: u64 = proxies.iter().map(|p| p.success_count).sum();
     let pool_total_fail: u64 = proxies.iter().map(|p| u64::from(p.failure_count)).sum();
 
+    let pool_tag_opts = collect_pool_tag_options(&proxies, &rules);
+    let quick_selects = render_dashboard_quick_selects(&pool_tag_opts);
     let charts_html = charts::render_charts_section(&metrics, &proxies, now_secs);
-    let module_proxy_html = module_proxy::render_module_proxy_section(
-        &mp_host,
+    let module_proxy_html = module_proxy::render_module_proxy_section(&ModuleProxyView {
+        mp_host: &mp_host,
         mp_port,
         listener_port,
-        &mp_server,
+        mp_server: &mp_server,
         mp_status_badge,
         behind_cloudflare,
         password_required,
-    );
+        filter_items: &pool_tag_opts.filter_items,
+    });
     let proxy_rows = render_proxy_rows(&proxies, now_secs);
     let (logs_count, log_rows) = render_log_rows(service);
 
@@ -150,8 +156,14 @@ pub fn render_dashboard_html_with_context(
             ""
         }
     };
+    let selected_attr = |cond: bool| if cond { "selected" } else { "" };
+    let edit_proxy_modal_html =
+        render_edit_proxy_modal(&quick_selects.edit_pool, &quick_selects.edit_tags);
+    let add_pool_select = quick_selects.add_pool;
+    let add_tag_select = quick_selects.add_tag;
 
-    let routing_html = routing::render_routing_section(service, &rules, &default_route, cost_per_gb);
+    let routing_html =
+        routing::render_routing_section(service, &rules, &default_route, cost_per_gb);
     let mut pool_options = String::from("<option value=\"all\">All Pools</option>");
     let unique_pools: BTreeSet<&str> = proxies
         .iter()
@@ -319,44 +331,7 @@ pub fn render_dashboard_html_with_context(
       </thead>
       <tbody>{proxy_rows}</tbody>
     </table>
-    <div id="editProxyModal" style="display:none;padding:16px;border-top:1px solid var(--border);background:var(--surface-2);">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
-        <strong style="font-size:14px;color:var(--title);">✏️ Edit Proxy Record</strong>
-        <span id="editProxyTargetLabel" class="muted" style="font-size:12px;font-family:monospace;"></span>
-      </div>
-      <input type="hidden" id="editProxyId">
-      <div class="row-flex" style="margin-bottom:8px;">
-        <input type="text" id="editProxyName" placeholder="Display name" style="flex:2;min-width:180px;">
-        <input type="text" id="editProxyPool" placeholder="Pool (blank = default)" style="flex:1;min-width:140px;">
-        <select id="editProxyProtocol" aria-label="Edit proxy protocol" style="max-width:110px;">
-          <option value="http">http</option>
-          <option value="https">https</option>
-          <option value="socks5">socks5</option>
-        </select>
-        <input type="text" id="editProxyCountry" placeholder="Country (e.g. US)" style="max-width:130px;">
-      </div>
-      <div class="row-flex" style="margin-bottom:8px;">
-        <input type="text" id="editProxyHost" placeholder="Server address" style="flex:2;min-width:190px;">
-        <input type="number" id="editProxyPort" min="1" max="65535" placeholder="Port" style="max-width:120px;">
-        <input type="text" id="editProxyAccount" placeholder="Account (username)" style="flex:1;min-width:150px;">
-        <input type="password" id="editProxyPassword" placeholder="New password (blank keeps current)" style="flex:1;min-width:190px;">
-      </div>
-      <div class="row-flex" style="align-items:center;justify-content:space-between;">
-        <div class="row-flex" style="gap:12px;flex:1;">
-          <input type="text" id="editProxyTags" placeholder="Tags (comma-separated, e.g. surfshark, residential)" style="flex:1;min-width:220px;">
-          <label class="muted" style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">
-            <input type="checkbox" id="editProxyEnabled" style="width:auto;margin:0;"> Enabled
-          </label>
-          <label class="muted" style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">
-            <input type="checkbox" id="editProxyResetHealth" style="width:auto;margin:0;"> Clear failure/quarantine
-          </label>
-        </div>
-        <div class="row-flex" style="gap:8px;">
-          <button class="btn btn-sm" type="button" onclick="submitEditProxy()">Save Changes</button>
-          <button class="btn btn-secondary btn-sm" type="button" onclick="closeEditProxyModal()">Cancel</button>
-        </div>
-      </div>
-    </div>
+{edit_proxy_modal_html}
   </section>
 
 {routing_html}
@@ -430,13 +405,20 @@ pub fn render_dashboard_html_with_context(
     </div>
     <p class="muted" style="font-size:13px;margin-top:0;">Or bulk import multiple proxies / ranges (1 per line): <code>1.2.3.4</code>, <code>192.0.2.150-159</code>, <code>https://user:pass@jp-tok-v150-159.prod.surfshark.com:443</code>, or <code>socks5://user:pass@host:port</code> (also accepts pasted <code>curl -x ...</code>).</p>
     <textarea id="proxyLines" placeholder="1.2.3.4 (defaults to port 8080)&#10;https://user:pass@host:443&#10;http://username:password@host:port&#10;socks5://username:password@host:port"></textarea>
-    <div class="row-flex" style="margin-bottom:12px;">
+    <div class="row-flex" style="margin-bottom:10px;">
       <input type="text" id="countryCode" value="" placeholder="Country (optional, e.g. US, VN)" style="max-width:210px;">
-      <input type="text" id="proxyPoolName" placeholder="Pool (e.g. residential, static_isp_us)" style="max-width:230px;">
-      <input type="text" id="proxyTag" placeholder="Tag (e.g. residential, mobile)" style="max-width:200px;">
+      {add_pool_select}
+      {add_tag_select}
       <label class="muted" style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">
         <input type="checkbox" id="appendCc" style="width:auto;margin:0;"> Append <code>-cc-&lt;country&gt;</code>
       </label>
+    </div>
+    <div class="row-flex" style="margin-bottom:12px;align-items:center;">
+      <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;">
+        <input type="checkbox" id="proxyStickyEnabled" style="width:auto;margin:0;"> Sticky / Dynamic Template
+      </label>
+      <input type="text" id="proxyStickyTemplate" placeholder="Optional template (e.g. {{base_user}}-country-{{country}}-session-{{session_id}}-ttl-{{ttl_secs}})" style="flex:3;min-width:260px;">
+      <input type="number" id="proxyStickyTtl" min="60" max="86400" value="300" placeholder="TTL (s)" style="max-width:110px;">
     </div>
     <button class="btn" onclick="submitMultiProxy()">Add Bulk Proxies to Pool</button>
   </section>
@@ -452,26 +434,10 @@ pub fn render_dashboard_html_with_context(
         rn_chk = check(strategy == ProxyRotationStrategy::Random),
         up_chk = check(is_upstream_default),
         dr_chk = check(is_direct_default),
-        rr_sel = if strategy == ProxyRotationStrategy::RoundRobin {
-            "selected"
-        } else {
-            ""
-        },
-        lf_sel = if strategy == ProxyRotationStrategy::LowestFailures {
-            "selected"
-        } else {
-            ""
-        },
-        ss_sel = if strategy == ProxyRotationStrategy::StickySession {
-            "selected"
-        } else {
-            ""
-        },
-        rn_sel = if strategy == ProxyRotationStrategy::Random {
-            "selected"
-        } else {
-            ""
-        },
+        rr_sel = selected_attr(strategy == ProxyRotationStrategy::RoundRobin),
+        lf_sel = selected_attr(strategy == ProxyRotationStrategy::LowestFailures),
+        ss_sel = selected_attr(strategy == ProxyRotationStrategy::StickySession),
+        rn_sel = selected_attr(strategy == ProxyRotationStrategy::Random),
         cache_hits = metrics.cache_hits,
     )
 }

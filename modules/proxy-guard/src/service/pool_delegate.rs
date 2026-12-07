@@ -3,7 +3,9 @@
 //! Clean Architecture: Application Layer (Submodule of `service`).
 
 use super::ProxyGuardService;
-use crate::domain::{ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy, UpstreamProxyUpdate};
+use crate::domain::{
+    ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy, UpstreamProxyUpdate,
+};
 use crate::ports::ProxyPoolManagementPort;
 
 impl ProxyPoolManagementPort for ProxyGuardService {

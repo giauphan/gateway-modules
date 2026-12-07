@@ -524,7 +524,10 @@ pub fn handle_test_all_proxies(body: &Value, service: &ProxyGuardService) -> Val
     if total_tasks > 0 && worker_errors.len() == total_tasks {
         return make_error_resp(
             500,
-            &format!("All proxy probe workers failed: {}", worker_errors.join("; ")),
+            &format!(
+                "All proxy probe workers failed: {}",
+                worker_errors.join("; ")
+            ),
         );
     }
 
