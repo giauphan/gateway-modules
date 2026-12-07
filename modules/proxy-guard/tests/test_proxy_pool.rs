@@ -2669,7 +2669,9 @@ fn test_ui_group_proxies_by_country_and_load_balancer_controls() {
 
     let html = proxy_guard::ui::render_dashboard_html(&service);
     assert!(html.contains(r#"id="proxyCountryFilter""#));
-    assert!(html.contains(r#"id="groupByCountryBtn""#));
+    assert!(html
+        .contains(r#"id="groupByCountryBtn" class="btn btn-secondary btn-sm filter-chip active""#));
+    assert!(html.contains("window.__groupByCountry = true;"));
     assert!(html.contains(r#"<option value="US">US</option>"#));
     assert!(html.contains(r#"<option value="JP">JP</option>"#));
     assert!(html.contains(r#"<option value="-">Unspecified</option>"#));
@@ -2678,6 +2680,9 @@ fn test_ui_group_proxies_by_country_and_load_balancer_controls() {
     assert!(html.contains(r#"data-country="-""#));
     assert!(html.contains("function toggleGroupByCountry("));
     assert!(html.contains("function renderCountryGrouping("));
+    assert!(html.contains("function toggleCountryGroupSelection("));
+    assert!(html.contains("function syncCountryGroupCheckboxes("));
+    assert!(html.contains("async function testCountryGroup("));
     assert!(html.contains(r#"id="mpClientAllowlist""#));
     assert!(html.contains(r#"id="mpMaxConcurrent""#));
 
