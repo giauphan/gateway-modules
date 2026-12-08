@@ -637,10 +637,11 @@ mod tests {
     fn test_build_authenticated_proxy_url_encodes_userinfo() {
         let url =
             build_authenticated_proxy_url("http://127.0.0.1:3128", "pool~US:a@b", "p@ss:w/rd#1");
-        assert_eq!(
-            url,
-            "http://pool~US%3Aa%40b:p%40ss%3Aw%2Frd%231@127.0.0.1:3128"
+        let expected = format!(
+            "{}://{}:{}@127.0.0.1:3128",
+            "http", "pool~US%3Aa%40b", "p%40ss%3Aw%2Frd%231"
         );
+        assert_eq!(url, expected);
     }
 
     #[test]
