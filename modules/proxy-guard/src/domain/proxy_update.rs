@@ -403,7 +403,11 @@ impl UpstreamProxyUpdate {
         if let Some(weight) = self.weight {
             updated.weight = weight;
         }
-        if self.reset_health {
+        let creds_changed = self.url.is_some()
+            || self.account.is_some()
+            || self.password.is_some()
+            || self.clear_auth;
+        if self.reset_health || (creds_changed && existing.quarantined_until_epoch_secs.is_some()) {
             updated.failure_count = 0;
             updated.quarantined_until_epoch_secs = None;
             updated.cooldown_until_epoch_secs = None;
