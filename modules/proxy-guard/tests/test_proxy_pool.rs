@@ -3626,3 +3626,73 @@ fn test_v1_47_0_per_record_updates_array_changes_many_passwords_and_fields() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_v1_47_1_group_lease_returns_concrete_id_so_502_failure_rotates_next_host() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_v1_47_1_concrete_id_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let svc = make_service_with_pool(&temp_dir);
+
+    let group = UpstreamProxy::parse(
+        "https://user_uk:pass_uk@uk-gla-v071-110.prod.surfshark.com:443",
+        Some("Surfshark GB Group"),
+        Some("GB"),
+        None,
+    )
+    .expect("valid group");
+    svc.add_proxy(group).expect("add group");
+
+    // 1. Lease first host via POST /proxies/next -> must return concrete host ID, NOT group range ID
+    let r1 = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/next",
+            "body": { "country": "GB", "client_ip": "1.2.3.4", "provider": "muse" }
+        }),
+        &svc,
+    );
+    assert_eq!(r1["status"], 200, "r1: {r1:?}");
+    let b1: serde_json::Value = serde_json::from_str(r1["body"].as_str().unwrap_or("{}")).unwrap();
+    let id1 = b1["proxy"]["id"].as_str().unwrap().to_string();
+    let host1 = b1["proxy"]["host"].as_str().unwrap().to_string();
+    assert!(
+        !id1.contains("v071-110"),
+        "leased id must be concrete host id, got '{id1}'"
+    );
+    assert!(id1.starts_with(&host1));
+
+    // 2. Client reports 502 handshake timeout on id1
+    let rep = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/report",
+            "body": {
+                "id": id1,
+                "success": false,
+                "status_code": 502,
+                "client_ip": "1.2.3.4",
+                "provider": "muse",
+                "error": "_ssl.c:990: The handshake operation timed out"
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(rep["status"], 200);
+
+    // 3. Second lease for same (client_ip, provider) MUST NOT fail with empty pool; must rotate to next concrete host
+    let r2 = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/next",
+            "body": { "country": "GB", "client_ip": "1.2.3.4", "provider": "muse" }
+        }),
+        &svc,
+    );
+    assert_eq!(r2["status"], 200, "r2 must succeed with next host: {r2:?}");
+    let b2: serde_json::Value = serde_json::from_str(r2["body"].as_str().unwrap_or("{}")).unwrap();
+    let host2 = b2["proxy"]["host"].as_str().unwrap().to_string();
+    assert_ne!(host2, host1, "must rotate away from failed host {host1}");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

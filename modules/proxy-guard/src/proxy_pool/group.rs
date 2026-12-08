@@ -64,29 +64,46 @@ impl ProxyPool {
     }
 
     /// Returns the concrete hosts for `group`, filtering out any hosts currently quarantined
-    /// (falling back to all hosts only if every host in the group is quarantined).
-    pub(super) fn healthy_hosts_for_group(&self, group: &UpstreamProxy) -> Vec<String> {
+    /// or blocked for `(client_ip, provider)` (falling back to all hosts only if every host is excluded).
+    pub(super) fn healthy_hosts_for_group(
+        &self,
+        group: &UpstreamProxy,
+        query: &ProxySelectionQuery,
+    ) -> Vec<String> {
         let all_hosts = group.concrete_hosts();
         if all_hosts.len() <= 1 {
             return all_hosts;
         }
         let now = now_epoch_secs();
-        let healthy: Vec<String> = if let Ok(map) = self.group_unhealthy_hosts.read() {
-            if let Some(blocked) = map.get(&group.id) {
-                all_hosts
-                    .iter()
-                    .filter(|h| {
-                        let key = h.trim().to_ascii_lowercase();
-                        blocked.get(&key).is_none_or(|&until| until <= now)
-                    })
-                    .cloned()
-                    .collect()
-            } else {
-                return all_hosts;
-            }
-        } else {
-            return all_hosts;
-        };
+        let client_ip = query
+            .client_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let provider = query.provider.as_deref();
+        let blocked_guard = self.group_unhealthy_hosts.read().ok();
+        let blocked_map = blocked_guard.as_ref().and_then(|m| m.get(&group.id));
+
+        let healthy: Vec<String> = all_hosts
+            .iter()
+            .filter(|h| {
+                let key = h.trim().to_ascii_lowercase();
+                let is_quarantined = blocked_map
+                    .and_then(|b| b.get(&key))
+                    .is_some_and(|&until| until > now);
+                if is_quarantined {
+                    return false;
+                }
+                if let Some(ip) = client_ip {
+                    let cid = group.materialize_host(h).concrete_id();
+                    if self.client_ip_blocks.is_blocked(ip, provider, &cid) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
         if healthy.is_empty() {
             all_hosts
         } else {
@@ -179,7 +196,7 @@ impl ProxyPool {
         query: &ProxySelectionQuery,
         strategy: ProxyRotationStrategy,
     ) -> UpstreamProxy {
-        let hosts = self.healthy_hosts_for_group(&selected);
+        let hosts = self.healthy_hosts_for_group(&selected, query);
         if hosts.len() <= 1 {
             if let Some(only) = hosts.first() {
                 if selected.group_size() > 1 {

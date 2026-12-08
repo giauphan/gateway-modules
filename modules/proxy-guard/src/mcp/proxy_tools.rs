@@ -198,6 +198,7 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
 
     match service.select_proxy(&query) {
         Some(proxy) => {
+            let proxy = proxy.with_concrete_lease_id();
             let output_proxy = if mask_credentials {
                 proxy.to_masked()
             } else {
