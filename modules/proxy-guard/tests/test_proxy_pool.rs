@@ -3526,3 +3526,45 @@ fn test_v1_46_0_batch_update_password_and_fields_http_mcp_and_ui() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_v1_46_1_credential_update_clears_407_quarantine_automatically() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_v1_46_1_407_clear_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let svc = make_service_with_pool(&temp_dir);
+
+    let p = UpstreamProxy::parse(
+        "http://user1:badpass@198.51.100.20:8080",
+        None,
+        Some("US"),
+        None,
+    )
+    .expect("parse");
+    let id = svc.add_proxy(p).expect("add");
+    svc.record_proxy_auth_failure_with_reason(&id, Some("HTTP 407 Proxy Authentication Required"));
+
+    let quarantined = svc.list_proxies().into_iter().next().expect("proxy");
+    assert!(quarantined.quarantined_until_epoch_secs.is_some());
+    assert!(quarantined.failure_count > 0);
+
+    // Updating password without reset_health=true must automatically clear 407 quarantine
+    let resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/batch-update",
+            "body": {
+                "ids": [id],
+                "password": "good_password_123"
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(resp["status"], 200);
+    let updated = svc.list_proxies().into_iter().next().expect("updated");
+    assert!(updated.quarantined_until_epoch_secs.is_none());
+    assert_eq!(updated.failure_count, 0);
+    assert!(updated.last_error.is_none());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
