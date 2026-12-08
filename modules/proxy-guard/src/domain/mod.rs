@@ -7,6 +7,7 @@ mod metrics;
 pub mod proxy;
 mod proxy_parser;
 mod proxy_range;
+mod proxy_sticky;
 mod proxy_types;
 mod proxy_update;
 pub mod rules;

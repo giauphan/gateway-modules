@@ -106,13 +106,15 @@ impl ProxyPool {
         let proxy_id = proxy.id.clone();
 
         let mut list = self.storage.load_proxies();
-        if let Some(pos) = list.iter().position(|p| p.id == proxy_id) {
+        let idx = if let Some(pos) = list.iter().position(|p| p.id == proxy_id) {
             list[pos] = proxy;
+            pos
         } else {
             list.push(proxy);
-        }
+            list.len() - 1
+        };
 
-        self.storage.save_proxies(&list)?;
+        self.storage.upsert_proxy(&list[idx], &list)?;
         if let Ok(mut write_lock) = self.proxies.write() {
             *write_lock = list;
         }
@@ -199,7 +201,11 @@ impl ProxyPool {
             return Err("No matching proxy IDs found in pool".to_string());
         }
 
-        self.storage.save_proxies(&list)?;
+        if removed.len() == 1 {
+            self.storage.delete_proxy(&removed[0], &list)?;
+        } else {
+            self.storage.save_proxies(&list)?;
+        }
         if let Ok(mut write_lock) = self.proxies.write() {
             *write_lock = list;
         }
@@ -241,7 +247,11 @@ impl ProxyPool {
 
         let reset_requested = patch.reset_health;
         list[pos] = updated.clone();
-        self.storage.save_proxies(&list)?;
+        if updated.id == patch.id {
+            self.storage.upsert_proxy(&updated, &list)?;
+        } else {
+            self.storage.save_proxies(&list)?;
+        }
         if reset_requested {
             if let Ok(seq) = self.storage.bump_health_reset_seq() {
                 self.last_health_reset_seq.store(seq, Ordering::Relaxed);

@@ -1,0 +1,91 @@
+//! Health & Quarantine State Updates for `ProxyPool`.
+//!
+//! Clean Architecture: Application Layer Submodule (`proxy_pool`).
+
+use super::identity::{now_epoch_secs, same_proxy_identity};
+use super::{ProxyPool, DAEMON_HEALTH_PERSIST_BATCH};
+use std::sync::atomic::Ordering;
+
+impl ProxyPool {
+    pub(super) fn apply_health_update(
+        &self,
+        id: &str,
+        success: bool,
+        failure_weight: u32,
+        quarantine_ttl_secs: Option<u64>,
+        cooldown_ttl_secs: Option<u64>,
+        error_reason: Option<&str>,
+    ) {
+        let mut flush_now = !success
+            || quarantine_ttl_secs.is_some()
+            || cooldown_ttl_secs.is_some()
+            || !self.batch_daemon_mode.load(Ordering::Relaxed);
+
+        let updated_snapshot = if let Ok(mut list) = self.proxies.write() {
+            let target_pos = list
+                .iter()
+                .position(|p| p.id == id)
+                .or_else(|| list.iter().position(|p| same_proxy_identity(p, id)))
+                .or_else(|| {
+                    let mut parts = id.splitn(3, ':');
+                    let host = parts.next()?;
+                    let port = parts.next()?.parse::<u16>().ok()?;
+                    list.iter().position(|p| p.host == host && p.port == port)
+                });
+
+            if let Some(pos) = target_pos {
+                let p = &mut list[pos];
+                if success {
+                    if p.failure_count > 0
+                        || p.quarantined_until_epoch_secs.is_some()
+                        || p.cooldown_until_epoch_secs.is_some()
+                        || p.last_error.is_some()
+                    {
+                        flush_now = true;
+                    }
+                    p.success_count = p.success_count.saturating_add(1);
+                    p.failure_count = 0;
+                    p.quarantined_until_epoch_secs = None;
+                    p.cooldown_until_epoch_secs = None;
+                    p.last_error = None;
+                    p.last_error_at = None;
+                } else {
+                    p.failure_count = p.failure_count.saturating_add(failure_weight);
+                    if let Some(ttl) = quarantine_ttl_secs {
+                        p.quarantined_until_epoch_secs = Some(now_epoch_secs().saturating_add(ttl));
+                    }
+                    if let Some(ttl) = cooldown_ttl_secs {
+                        p.cooldown_until_epoch_secs = Some(now_epoch_secs().saturating_add(ttl));
+                    }
+                    if let Some(reason) = error_reason.map(str::trim).filter(|s| !s.is_empty()) {
+                        let truncated: String = reason.chars().take(240).collect();
+                        p.last_error = Some(truncated);
+                        p.last_error_at = Some(crate::service::current_utc_time_str());
+                    }
+                }
+                if !flush_now {
+                    let dirty = self.dirty_health_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    if dirty >= DAEMON_HEALTH_PERSIST_BATCH {
+                        flush_now = true;
+                    }
+                }
+                if flush_now {
+                    self.dirty_health_count.store(0, Ordering::Relaxed);
+                    Some(list.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(snapshot) = updated_snapshot {
+            if let Err(e) = self.storage.save_proxy_health(&snapshot) {
+                eprintln!("[proxy-guard] Warning: Failed to persist proxy health result: {e}");
+            }
+        }
+    }
+}

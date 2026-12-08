@@ -436,6 +436,59 @@ pub(super) fn save_proxies_conn(
     tx.commit().map_err(|e| e.to_string())
 }
 
+pub(super) fn upsert_proxy_conn(conn: &Connection, proxy: &UpstreamProxy) -> Result<(), String> {
+    if proxy.id.trim().is_empty() || proxy.host.trim().is_empty() || proxy.port == 0 {
+        return Err(format!(
+            "Refusing to persist malformed proxy record (id='{}', host='{}', port={})",
+            proxy.id, proxy.host, proxy.port
+        ));
+    }
+    let now = now_epoch_secs();
+    let proxy_json = serde_json::to_string(proxy).map_err(|e| e.to_string())?;
+    conn.execute(
+        &format!(
+            "INSERT INTO \"{TBL_PROXIES}\"
+             (id, name, host, port, country, weight, enabled, failure_count, success_count, proxy_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                host = excluded.host,
+                port = excluded.port,
+                country = excluded.country,
+                weight = excluded.weight,
+                enabled = excluded.enabled,
+                failure_count = excluded.failure_count,
+                success_count = excluded.success_count,
+                proxy_json = excluded.proxy_json,
+                updated_at = excluded.updated_at"
+        ),
+        params![
+            proxy.id,
+            proxy.name,
+            proxy.host,
+            i64::from(proxy.port),
+            proxy.country,
+            i64::from(proxy.weight),
+            i64::from(u8::from(proxy.enabled)),
+            i64::from(proxy.failure_count),
+            i64::try_from(proxy.success_count).unwrap_or(i64::MAX),
+            proxy_json,
+            now,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(super) fn delete_proxy_conn(conn: &Connection, id: &str) -> Result<(), String> {
+    conn.execute(
+        &format!("DELETE FROM \"{TBL_PROXIES}\" WHERE id = ?1"),
+        params![id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub(super) fn save_proxy_health_conn(
     conn: &mut Connection,
     proxies: &[UpstreamProxy],
