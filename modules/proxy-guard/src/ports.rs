@@ -293,6 +293,12 @@ pub trait ProxyPoolManagementPort: Send + Sync {
         false
     }
 
+    /// Records a per-provider success/failure outcome for clean-proxy distribution scoring.
+    fn record_provider_proxy_outcome(&self, _id: &str, _provider: &str, _success: bool) {}
+
+    /// Places a proxy into a 60s cooldown scoped strictly to `provider` (other providers unaffected).
+    fn record_provider_rate_limit_cooldown(&self, _id: &str, _provider: &str) {}
+
     /// Returns the configured client IP/CIDR allowlist for the inbound proxy listener.
     fn get_client_ip_allowlist(&self) -> Vec<String> {
         Vec::new()

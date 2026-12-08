@@ -109,6 +109,16 @@ impl ProxyPoolManagementPort for ProxyGuardService {
             .is_proxy_blocked_for_client(id, client_ip, provider)
     }
 
+    fn record_provider_proxy_outcome(&self, id: &str, provider: &str, success: bool) {
+        self.proxy_pool
+            .record_provider_proxy_outcome(id, provider, success);
+    }
+
+    fn record_provider_rate_limit_cooldown(&self, id: &str, provider: &str) {
+        self.proxy_pool
+            .record_provider_rate_limit_cooldown(id, provider);
+    }
+
     fn get_client_ip_allowlist(&self) -> Vec<String> {
         self.proxy_pool.get_client_ip_allowlist()
     }
