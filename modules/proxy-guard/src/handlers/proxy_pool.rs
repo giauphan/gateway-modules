@@ -231,6 +231,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
 
     match service.select_proxy(&query) {
         Some(proxy) => {
+            let proxy = proxy.with_concrete_lease_id();
             let mut playwright_cfg = proxy.to_playwright_config();
             let applied_strategy = if query.dynamic_clean {
                 ProxyRotationStrategy::DynamicClean.as_str()

@@ -265,6 +265,26 @@ impl UpstreamProxy {
         out
     }
 
+    /// Returns the concrete `host:port[:username]` identifier for the materialized host.
+    pub fn concrete_id(&self) -> String {
+        match &self.auth {
+            Some(a) => format!("{}:{}:{}", self.host, self.port, a.username),
+            None => format!("{}:{}", self.host, self.port),
+        }
+    }
+
+    /// Returns a copy whose `id` is set to the concrete materialized `host:port[:username]`
+    /// so client failure reports isolate only the failing node rather than the whole group.
+    pub fn with_concrete_lease_id(&self) -> Self {
+        let cid = self.concrete_id();
+        if self.id == cid {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        out.id = cid;
+        out
+    }
+
     /// Validates all domain invariants before persisting this proxy into storage/database.
     /// Fails closed on missing required fields, control characters, incomplete credentials,
     /// invalid country codes, or missing auth on known auth-required commercial/VPN hosts.
