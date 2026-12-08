@@ -2,7 +2,7 @@
   "id": "proxy-guard",
   "name": "Proxy Guard",
   "short_name": "Proxy Guard",
-  "version": "1.45.1",
+  "version": "1.46.0",
   "namespace": "/custom/proxy-guard",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -363,6 +363,24 @@
           "reset_health": { "type": "boolean", "description": "Reset failure_count and clear 407 quarantine & 429/403 cooldown" }
         },
         "required": ["id"]
+      }
+    },
+    {
+      "name": "batch_update_proxies",
+      "description": "Batch-updates shared fields (e.g. password, account, country, pool_name, enabled, reset_health) across multiple registered upstream proxy records atomically.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ids": { "type": "array", "items": { "type": "string" }, "description": "List of registered proxy IDs to update" },
+          "password": { "type": "string", "description": "New password to apply to all selected proxies" },
+          "account": { "type": "string", "description": "New account/username to apply to all selected proxies" },
+          "country": { "type": "string", "description": "Updated 2-letter ISO country code" },
+          "pool_name": { "type": "string", "description": "Updated pool name" },
+          "tags": { "type": "array", "items": { "type": "string" }, "description": "Updated tags list" },
+          "enabled": { "type": "boolean", "description": "Enable or disable all selected proxies" },
+          "reset_health": { "type": "boolean", "description": "Reset failure_count and clear 407 quarantine & cooldowns" }
+        },
+        "required": ["ids"]
       }
     },
     {

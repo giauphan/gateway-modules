@@ -9,9 +9,9 @@ use crate::domain::{DefaultRoute, FlowRequestDto, RuleCategory};
 use crate::ports::{FlowOptimizerPort, MetricsPort, RuleManagementPort};
 use crate::service::ProxyGuardService;
 use proxy_tools::{
-    tool_add_upstream_proxy, tool_chat, tool_get_next_proxy, tool_list_upstream_proxies,
-    tool_range_check_proxies, tool_remove_upstream_proxy, tool_set_rotation_strategy,
-    tool_test_proxy, tool_update_upstream_proxy,
+    tool_add_upstream_proxy, tool_batch_update_proxies, tool_chat, tool_get_next_proxy,
+    tool_list_upstream_proxies, tool_range_check_proxies, tool_remove_upstream_proxy,
+    tool_set_rotation_strategy, tool_test_proxy, tool_update_upstream_proxy,
 };
 use serde_json::{json, Value};
 
@@ -34,6 +34,7 @@ pub fn handle_mcp_tool_request(
         "get_next_proxy" => tool_get_next_proxy(arguments, service),
         "remove_upstream_proxy" => tool_remove_upstream_proxy(arguments, service),
         "update_upstream_proxy" => tool_update_upstream_proxy(arguments, service),
+        "batch_update_proxies" => tool_batch_update_proxies(arguments, service),
         "range_check_proxies" => tool_range_check_proxies(arguments, service),
         "set_rotation_strategy" => tool_set_rotation_strategy(arguments, service),
         "test_proxy" => tool_test_proxy(arguments, service),

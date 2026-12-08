@@ -9,9 +9,12 @@ use crate::service::ProxyGuardService;
 use serde_json::{json, Value};
 
 /// POST /proxies/update (alias: POST /proxies/edit)
-/// Edits an existing registered upstream proxy record while preserving health history
-/// unless `reset_health` is explicitly set.
+/// Edits an existing registered upstream proxy record (or batch-updates when `"ids"` is provided)
+/// while preserving health history unless `reset_health` is explicitly set.
 pub fn handle_update_proxy(body: &Value, service: &ProxyGuardService) -> Value {
+    if body.get("ids").is_some() {
+        return handle_batch_update_proxies(body, service);
+    }
     let patch = match UpstreamProxyUpdate::from_json(body) {
         Ok(p) => p,
         Err(e) => return make_error_resp(400, &e),
@@ -31,6 +34,36 @@ pub fn handle_update_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         ),
         Err(e) => {
             let status = if e.contains("not found") { 404 } else { 400 };
+            make_error_resp(status, &e)
+        }
+    }
+}
+
+/// POST /proxies/batch-update (alias: POST /proxies/update-batch)
+/// Applies shared field updates (e.g. `password`, `account`, `country`, `pool_name`, `enabled`,
+/// `reset_health`) across multiple selected proxy records atomically.
+pub fn handle_batch_update_proxies(body: &Value, service: &ProxyGuardService) -> Value {
+    let (ids, patch) = match UpstreamProxyUpdate::from_batch_json(body) {
+        Ok(parsed) => parsed,
+        Err(e) => return make_error_resp(400, &e),
+    };
+    match service.update_proxies_batch(&ids, &patch) {
+        Ok(updated) => {
+            let updated_ids: Vec<String> = updated.iter().map(|p| p.id.clone()).collect();
+            let masked: Vec<_> = updated.iter().map(|p| p.to_masked()).collect();
+            make_json_resp(
+                200,
+                json!({
+                    "status": "ok",
+                    "message": format!("Updated {} proxy record(s)", updated.len()),
+                    "updated_count": updated.len(),
+                    "updated_ids": updated_ids,
+                    "proxies": masked
+                }),
+            )
+        }
+        Err(e) => {
+            let status = if e.contains("No matching") { 404 } else { 400 };
             make_error_resp(status, &e)
         }
     }

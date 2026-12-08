@@ -191,6 +191,34 @@ pub(super) fn render_edit_proxy_modal(edit_pool_select: &str, edit_tag_select: &
           <button class="btn btn-secondary btn-sm" type="button" onclick="closeEditProxyModal()">Cancel</button>
         </div>
       </div>
+    </div>
+    <div id="batchEditProxyModal" style="display:none;margin-top:14px;border:1px solid var(--border);border-radius:8px;padding:12px;background:var(--surface-2);">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <strong style="font-size:13px;color:var(--title);">🔑 Batch Update Selected Proxies: <span id="batchEditCountLabel">0</span> selected</strong>
+        <button class="btn btn-secondary btn-sm" type="button" onclick="closeBatchEditProxyModal()">✕ Close</button>
+      </div>
+      <div class="row-flex" style="margin-bottom:8px;">
+        <input type="password" id="batchEditProxyPassword" placeholder="New Password (leave blank to keep existing)" style="flex:1;min-width:200px;">
+        <input type="text" id="batchEditProxyAccount" placeholder="New Account / Username (blank = keep)" style="flex:1;min-width:180px;">
+        <input type="text" id="batchEditProxyCountry" placeholder="Country ISO (e.g. GB, US; blank = keep)" style="max-width:200px;">
+        <input type="text" id="batchEditProxyPool" placeholder="Pool Name (blank = keep)" style="max-width:180px;">
+      </div>
+      <div class="row-flex" style="align-items:center;justify-content:space-between;">
+        <div class="row-flex" style="gap:12px;flex:1;">
+          <select id="batchEditProxyEnabled" aria-label="Batch enabled state" style="max-width:190px;">
+            <option value="">Enabled: Keep unchanged</option>
+            <option value="true">Enabled: True</option>
+            <option value="false">Enabled: False</option>
+          </select>
+          <label class="muted" style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="batchEditProxyResetHealth" style="width:auto;margin:0;"> Clear failure/quarantine
+          </label>
+        </div>
+        <div class="row-flex" style="gap:8px;">
+          <button class="btn btn-sm" type="button" onclick="submitBatchEditProxies()">Apply to Selected</button>
+          <button class="btn btn-secondary btn-sm" type="button" onclick="closeBatchEditProxyModal()">Cancel</button>
+        </div>
+      </div>
     </div>"##
     )
 }

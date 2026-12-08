@@ -307,6 +307,27 @@ pub(super) fn tool_update_upstream_proxy(arguments: &Value, service: &ProxyGuard
     }
 }
 
+pub(super) fn tool_batch_update_proxies(arguments: &Value, service: &ProxyGuardService) -> Value {
+    let (ids, patch) = match UpstreamProxyUpdate::from_batch_json(arguments) {
+        Ok(parsed) => parsed,
+        Err(e) => return make_mcp_error(&e),
+    };
+    match service.update_proxies_batch(&ids, &patch) {
+        Ok(updated) => {
+            let updated_ids: Vec<String> = updated.iter().map(|p| p.id.clone()).collect();
+            let masked: Vec<_> = updated.iter().map(|p| p.to_masked()).collect();
+            make_mcp_success(&json!({
+                "status": "success",
+                "message": format!("Updated {} proxy record(s)", updated.len()),
+                "updated_count": updated.len(),
+                "updated_ids": updated_ids,
+                "proxies": masked
+            }))
+        }
+        Err(e) => make_mcp_error(&e),
+    }
+}
+
 pub(super) fn tool_set_rotation_strategy(arguments: &Value, service: &ProxyGuardService) -> Value {
     let strat_str = match arguments.get("strategy").and_then(|v| v.as_str()) {
         Some(s) => s,
