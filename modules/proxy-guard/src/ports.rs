@@ -401,6 +401,20 @@ pub trait ProxyPoolStoragePort: Send + Sync {
     /// Persists upstream proxies to storage (durable config update).
     fn save_proxies(&self, proxies: &[UpstreamProxy]) -> Result<(), String>;
 
+    /// Persists a single new or updated proxy record without rewriting the entire pool.
+    fn upsert_proxy(
+        &self,
+        _proxy: &UpstreamProxy,
+        all_proxies: &[UpstreamProxy],
+    ) -> Result<(), String> {
+        self.save_proxies(all_proxies)
+    }
+
+    /// Deletes a single proxy record by ID without rewriting the entire pool.
+    fn delete_proxy(&self, _id: &str, remaining_proxies: &[UpstreamProxy]) -> Result<(), String> {
+        self.save_proxies(remaining_proxies)
+    }
+
     /// Persists high-frequency proxy health counters without forced `fsync` stalls.
     fn save_proxy_health(&self, proxies: &[UpstreamProxy]) -> Result<(), String> {
         self.save_proxies(proxies)

@@ -15,11 +15,12 @@ use crate::http_cache::HttpCacheConfig;
 use crate::ports::{MetricsStoragePort, ProxyPoolStoragePort, RuleRepositoryPort};
 use crate::rules_engine::RulesEngine;
 use queries::{
-    bump_setting_epoch, configure_connection_pragmas, init_gateway_tables,
+    bump_setting_epoch, configure_connection_pragmas, delete_proxy_conn, init_gateway_tables,
     load_cache_config_setting, load_default_route_setting, load_logs_conn, load_metrics_conn,
     load_proxies_conn, load_rules_conn, load_setting_conn, load_state_epochs_conn, save_logs_conn,
     save_metrics_conn, save_proxies_conn, save_proxy_health_conn, save_rules_conn,
-    save_setting_conn, table_is_empty, TBL_LOGS, TBL_METRICS, TBL_PROXIES, TBL_RULES, TBL_SETTINGS,
+    save_setting_conn, table_is_empty, upsert_proxy_conn, TBL_LOGS, TBL_METRICS, TBL_PROXIES,
+    TBL_RULES, TBL_SETTINGS,
 };
 use rusqlite::Connection;
 use serde::de::DeserializeOwned;
@@ -379,6 +380,20 @@ impl ProxyPoolStoragePort for GatewaySqliteStorage {
     fn save_proxies(&self, proxies: &[UpstreamProxy]) -> Result<(), String> {
         let mut conn = self.lock_conn()?;
         save_proxies_conn(&mut conn, proxies)
+    }
+
+    fn upsert_proxy(
+        &self,
+        proxy: &UpstreamProxy,
+        _all_proxies: &[UpstreamProxy],
+    ) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        upsert_proxy_conn(&conn, proxy)
+    }
+
+    fn delete_proxy(&self, id: &str, _remaining_proxies: &[UpstreamProxy]) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        delete_proxy_conn(&conn, id)
     }
 
     fn save_proxy_health(&self, proxies: &[UpstreamProxy]) -> Result<(), String> {
