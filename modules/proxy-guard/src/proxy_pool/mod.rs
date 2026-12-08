@@ -16,8 +16,8 @@ use client_blocks::{is_proxy_blocked_for_client_ids, ClientIpBlockStore};
 use provider_distribution::{ProviderDistributionSnapshot, ProviderDistributionStore};
 
 use crate::domain::{
-    PlaywrightProxyConfig, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
-    UpstreamProxyUpdate,
+    countries_match, PlaywrightProxyConfig, ProxyRotationStrategy, ProxySelectionQuery,
+    UpstreamProxy, UpstreamProxyUpdate,
 };
 use crate::ports::{ProxyPoolManagementPort, ProxyPoolStoragePort};
 use identity::{
@@ -486,6 +486,11 @@ impl ProxyPoolManagementPort for ProxyPool {
         let selected = if let Some(ref pref_id) = query.preferred_id {
             if let Some(found) = guard.iter().find(|p| {
                 (p.id == *pref_id || same_proxy_identity(p, pref_id))
+                    && query.country.as_deref().is_none_or(|c| {
+                        p.country
+                            .as_deref()
+                            .is_some_and(|pc| countries_match(pc, c))
+                    })
                     && p.enabled
                     && !p.is_auth_quarantined(now_secs)
                     && !p.is_in_cooldown(now_secs)
