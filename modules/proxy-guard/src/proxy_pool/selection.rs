@@ -6,8 +6,8 @@ use super::client_blocks::is_proxy_blocked_for_client_ids;
 use super::identity::{now_epoch_secs, same_proxy_identity, UNHEALTHY_FAILURE_THRESHOLD};
 use super::provider_distribution::ProviderDistributionSnapshot;
 use crate::domain::{
-    countries_match, normalize_iso_country, ProxyProductTier, ProxyRotationStrategy,
-    ProxySelectionQuery, UpstreamProxy,
+    countries_match, extract_country_from_username, normalize_iso_country, ProxyProductTier,
+    ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -107,6 +107,17 @@ fn apply_pool_country_tag_filters<'a>(
                 .as_ref()
                 .is_some_and(|pc| countries_match(pc, &target_country))
             {
+                let username_mismatch = p
+                    .auth
+                    .as_ref()
+                    .and_then(|a| extract_country_from_username(&a.username))
+                    .is_some_and(|u_cc| !countries_match(&u_cc, &target_country));
+                if username_mismatch {
+                    if let Some(adapted) = p.adapt_country(&target_country) {
+                        matched.push(Cow::Owned(adapted));
+                        continue;
+                    }
+                }
                 matched.push(p.clone());
             } else if p.country.is_none() {
                 if let Some(adapted) = p.adapt_country(&target_country) {

@@ -3323,3 +3323,54 @@ fn test_strict_gb_country_matching_uk_alias_preferred_id_and_fallback_fail_close
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_v1_44_3_bifrost_country_us_rewrites_to_gb_even_when_tagged_or_templated() {
+    let temp_dir = std::env::temp_dir().join(format!("pg_v1443_gb_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    let mut p = UpstreamProxy::parse(
+        "socks5://resi.eco_ca66225ff0-country-us-session-852dd026-ttl-300:secret@gw-us.bifrostnetwork.cc:9521",
+        Some("Bifrost Resi"),
+        Some("GB"),
+        None,
+    )
+    .expect("valid bifrost proxy");
+    p.sticky_session = Some(proxy_guard::StickySessionConfig {
+        enabled: true,
+        ttl_secs: 300,
+        username_template: Some(
+            "{base_user}-country-{country}-session-{session_id}-ttl-{ttl_secs}".to_string(),
+        ),
+    });
+    service.add_proxy(p).expect("add proxy");
+
+    let sel = service
+        .select_proxy(&ProxySelectionQuery {
+            country: Some("GB".to_string()),
+            ..Default::default()
+        })
+        .expect("GB query should adapt -country-us- to -country-gb-");
+    let username = sel.auth.as_ref().map(|a| a.username.as_str()).unwrap_or("");
+    assert!(
+        username.contains("-country-gb-"),
+        "expected username to rewrite -country-us- -> -country-gb-, got '{username}'"
+    );
+    assert!(
+        !username.contains("-country-us-"),
+        "username must not retain -country-us-, got '{username}'"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
