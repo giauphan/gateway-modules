@@ -2,7 +2,7 @@
   "id": "proxy-guard",
   "name": "Proxy Guard",
   "short_name": "Proxy Guard",
-  "version": "1.46.1",
+  "version": "1.47.0",
   "namespace": "/custom/proxy-guard",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -367,20 +367,23 @@
     },
     {
       "name": "batch_update_proxies",
-      "description": "Batch-updates shared fields (e.g. password, account, country, pool_name, enabled, reset_health) across multiple registered upstream proxy records atomically.",
+      "description": "Batch-updates shared fields (ids + fields) or per-record updates (updates array with per-ID password/account/fields) across multiple registered upstream proxy records atomically.",
       "inputSchema": {
         "type": "object",
         "properties": {
-          "ids": { "type": "array", "items": { "type": "string" }, "description": "List of registered proxy IDs to update" },
+          "ids": { "type": "array", "items": { "type": "string" }, "description": "List of registered proxy IDs to update with shared fields" },
+          "updates": { "type": "array", "items": { "type": "object" }, "description": "Optional per-record update objects (each with id and its own password, account, protocol, port, country, pool_name, tags, weight, enabled, reset_health)" },
+          "protocol": { "type": "string", "description": "Updated protocol (http, https, socks5)" },
+          "port": { "type": "integer", "description": "Updated port (1-65535)" },
           "password": { "type": "string", "description": "New password to apply to all selected proxies" },
           "account": { "type": "string", "description": "New account/username to apply to all selected proxies" },
           "country": { "type": "string", "description": "Updated 2-letter ISO country code" },
           "pool_name": { "type": "string", "description": "Updated pool name" },
           "tags": { "type": "array", "items": { "type": "string" }, "description": "Updated tags list" },
+          "weight": { "type": "integer", "description": "Updated load-balancer weight" },
           "enabled": { "type": "boolean", "description": "Enable or disable all selected proxies" },
           "reset_health": { "type": "boolean", "description": "Reset failure_count and clear 407 quarantine & cooldowns" }
-        },
-        "required": ["ids"]
+        }
       }
     },
     {

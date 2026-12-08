@@ -40,14 +40,26 @@ pub fn handle_update_proxy(body: &Value, service: &ProxyGuardService) -> Value {
 }
 
 /// POST /proxies/batch-update (alias: POST /proxies/update-batch)
-/// Applies shared field updates (e.g. `password`, `account`, `country`, `pool_name`, `enabled`,
-/// `reset_health`) across multiple selected proxy records atomically.
+/// Applies shared field updates (`ids` + fields) OR heterogeneous per-record updates (`updates` array)
+/// across multiple proxy records atomically.
 pub fn handle_batch_update_proxies(body: &Value, service: &ProxyGuardService) -> Value {
-    let (ids, patch) = match UpstreamProxyUpdate::from_batch_json(body) {
-        Ok(parsed) => parsed,
-        Err(e) => return make_error_resp(400, &e),
+    let result = if let Some(arr) = body.get("updates").and_then(|v| v.as_array()) {
+        let mut patches = Vec::with_capacity(arr.len());
+        for item in arr {
+            match UpstreamProxyUpdate::from_json(item) {
+                Ok(p) => patches.push(p),
+                Err(e) => return make_error_resp(400, &e),
+            }
+        }
+        service.apply_proxy_updates_batch(&patches)
+    } else {
+        let (ids, patch) = match UpstreamProxyUpdate::from_batch_json(body) {
+            Ok(parsed) => parsed,
+            Err(e) => return make_error_resp(400, &e),
+        };
+        service.update_proxies_batch(&ids, &patch)
     };
-    match service.update_proxies_batch(&ids, &patch) {
+    match result {
         Ok(updated) => {
             let updated_ids: Vec<String> = updated.iter().map(|p| p.id.clone()).collect();
             let masked: Vec<_> = updated.iter().map(|p| p.to_masked()).collect();

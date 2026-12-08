@@ -225,6 +225,15 @@ pub trait ProxyPoolManagementPort: Send + Sync {
         Err("Batch proxy editing is not implemented for this pool adapter".to_string())
     }
 
+    /// Applies heterogeneous per-record updates (e.g. different passwords/fields per ID) in one atomic batch.
+    fn apply_proxy_updates_batch(
+        &self,
+        patches: &[UpstreamProxyUpdate],
+    ) -> Result<Vec<UpstreamProxy>, String> {
+        let _ = patches;
+        Err("Per-record batch proxy editing is not implemented for this pool adapter".to_string())
+    }
+
     /// Lists all registered upstream proxies with their health status.
     fn list_proxies(&self) -> Vec<UpstreamProxy>;
 

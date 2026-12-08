@@ -308,11 +308,23 @@ pub(super) fn tool_update_upstream_proxy(arguments: &Value, service: &ProxyGuard
 }
 
 pub(super) fn tool_batch_update_proxies(arguments: &Value, service: &ProxyGuardService) -> Value {
-    let (ids, patch) = match UpstreamProxyUpdate::from_batch_json(arguments) {
-        Ok(parsed) => parsed,
-        Err(e) => return make_mcp_error(&e),
+    let result = if let Some(arr) = arguments.get("updates").and_then(|v| v.as_array()) {
+        let mut patches = Vec::with_capacity(arr.len());
+        for item in arr {
+            match UpstreamProxyUpdate::from_json(item) {
+                Ok(p) => patches.push(p),
+                Err(e) => return make_mcp_error(&e),
+            }
+        }
+        service.apply_proxy_updates_batch(&patches)
+    } else {
+        let (ids, patch) = match UpstreamProxyUpdate::from_batch_json(arguments) {
+            Ok(parsed) => parsed,
+            Err(e) => return make_mcp_error(&e),
+        };
+        service.update_proxies_batch(&ids, &patch)
     };
-    match service.update_proxies_batch(&ids, &patch) {
+    match result {
         Ok(updated) => {
             let updated_ids: Vec<String> = updated.iter().map(|p| p.id.clone()).collect();
             let masked: Vec<_> = updated.iter().map(|p| p.to_masked()).collect();
