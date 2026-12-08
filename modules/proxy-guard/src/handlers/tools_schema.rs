@@ -126,15 +126,25 @@ pub(super) fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "proxy-guard__get_next_proxy",
-            "description": "Selects the next upstream proxy from the pool according to rotation strategy (round-robin, sticky, country). Returns Playwright/Puppeteer ready configs.",
+            "description": "Selects the next upstream proxy from the pool according to rotation strategy (round_robin, sticky_session, lowest_failures, random, or dynamic_clean [Static IP -> Resi RR + high success rate]). Returns Playwright/Puppeteer ready configs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "strategy": { "type": "string", "description": "Optional rotation strategy override: round_robin, sticky_session (10m auto-rotate), sticky_10m, lowest_failures, or random" },
+                    "strategy": { "type": "string", "description": "Optional rotation strategy override: round_robin, sticky_session (10m auto-rotate), sticky_10m, lowest_failures, random, or dynamic_clean" },
+                    "dynamic_clean": { "type": "boolean", "description": "When true, activates dynamic_clean tiered load balancing: prefers high-success-rate clean static_ip/Surfshark proxies first, then overflows to high-success-rate residential proxies with strict round-robin" },
+                    "client_ip": { "type": "string", "description": "Optional client IP address for session-aware load balancing and audit logging" },
+                    "provider": { "type": "string", "description": "Optional target provider/service scope (e.g. 'muse', 'sheerid', 'meta') for per-(client_ip, provider) failure isolation" },
                     "session_id": { "type": "string", "description": "Optional session key for sticky routing" },
                     "country": { "type": "string", "description": "Optional country filter (e.g. US)" },
+                    "pool": { "type": "string", "description": "Optional named pool filter (e.g. static_ip, residential, static_isp)" },
                     "tag": { "type": "string", "description": "Optional tag filter" },
-                    "preferred_id": { "type": "string", "description": "Optional preferred proxy ID" }
+                    "preferred_id": { "type": "string", "description": "Optional preferred proxy ID" },
+                    "exclude_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional proxy IDs to exclude (e.g. proxies that returned HTTP 407, 429/403, or failed)"
+                    },
+                    "mask_credentials": { "type": "boolean", "description": "When true, masks upstream passwords in the returned proxy payload (default: false for client execution)" }
                 }
             }
         },

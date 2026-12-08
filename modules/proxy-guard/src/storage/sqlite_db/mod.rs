@@ -16,7 +16,9 @@ use crate::domain::{
 use crate::http_cache::HttpCacheConfig;
 use crate::ports::{MetricsStoragePort, ProxyPoolStoragePort, RuleRepositoryPort};
 use crate::rules_engine::RulesEngine;
-use provider_health::{load_provider_health_conn, save_provider_health_conn};
+use provider_health::{
+    clear_provider_cooldowns_conn, load_provider_health_conn, save_provider_health_conn,
+};
 use queries::{
     bump_setting_epoch, configure_connection_pragmas, delete_proxy_conn, init_gateway_tables,
     load_cache_config_setting, load_default_route_setting, load_logs_conn, load_metrics_conn,
@@ -497,5 +499,10 @@ impl ProxyPoolStoragePort for GatewaySqliteStorage {
     fn save_provider_health(&self, records: &[ProviderHealthRecord]) -> Result<(), String> {
         let mut conn = self.lock_conn()?;
         save_provider_health_conn(&mut conn, records)
+    }
+
+    fn clear_provider_cooldowns(&self) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        clear_provider_cooldowns_conn(&conn)
     }
 }

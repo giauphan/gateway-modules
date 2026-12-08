@@ -81,3 +81,14 @@ pub(super) fn save_provider_health_conn(
     tx.commit()
         .map_err(|e| format!("Failed to commit provider_health tx: {e}"))
 }
+
+pub(super) fn clear_provider_cooldowns_conn(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        &format!(
+            "UPDATE \"{TBL_PROVIDER_HEALTH}\" SET cooldown_until = NULL, failure_count = 0, updated_at = ?1"
+        ),
+        params![super::queries::now_epoch_secs()],
+    )
+    .map_err(|e| format!("Failed to clear provider_health cooldowns: {e}"))?;
+    Ok(())
+}

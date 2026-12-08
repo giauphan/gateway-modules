@@ -792,4 +792,21 @@ fn test_provider_health_persists_and_syncs_across_sqlite_instances() {
         })
         .expect("select sheerid");
     assert_eq!(sel_sheerid.id, id1, "p1 must remain healthy for sheerid");
+
+    // Restoring unhealthy proxies must clear SQLite provider_health cooldowns (no zombie cooldown)
+    pool_a.restore_unhealthy_proxies().expect("restore");
+    pool_b.reload_from_storage();
+    let sel_muse_after_restore = pool_b
+        .select_proxy(&proxy_guard::domain::ProxySelectionQuery {
+            country: Some("US".to_string()),
+            provider: Some("muse".to_string()),
+            preferred_id: Some(id1.clone()),
+            dynamic_clean: true,
+            ..Default::default()
+        })
+        .expect("select muse after restore");
+    assert_eq!(
+        sel_muse_after_restore.id, id1,
+        "p1 must stay restored for muse after reload_from_storage"
+    );
 }

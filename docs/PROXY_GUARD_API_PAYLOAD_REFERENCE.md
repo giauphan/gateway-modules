@@ -42,7 +42,7 @@ All endpoints are reachable under either direct paths (e.g. `http://127.0.0.1:31
 
 | Method | Endpoint Path | Purpose | Request Body |
 | :--- | :--- | :--- | :--- |
-| **POST** / **GET** | `/module-proxy` | Get 4-field module proxy connection info (`protocol`, `server_address`, `port`, `account`, `password`, `socks5_proxy`), `password_required`, `local_url`, `ssh_tunnel`, & Cloudflare note | Query `?protocol=http\|socks5&pool=&country=&session_id=&dynamic_clean=true&preferred_id=` |
+| **POST** / **GET** | `/module-proxy` | Get 4-field module proxy connection info (`protocol`, `server_address`, `port`, `account`, `password`, `socks5_proxy`), `password_required`, `local_url`, `ssh_tunnel`, & Cloudflare note | Query `?protocol=http\|socks5&pool=&country=&session_id=&provider=&dynamic_clean=true&preferred_id=` |
 | **GET** / **POST** | `/config` | Read or update module config (`upstream_proxy_pool`, 4-field proxy, `proxy_listener_port`, `proxy_password`, `client_ip_allowlist`, `max_concurrent_per_proxy`, rules, cache) | JSON config fields (`proxy_password: null` clears auth) |
 | **POST** / **GET** | `/proxies/next` | Select next upstream proxy with strategy & country filtering | JSON or Query Params |
 | **POST** | `/proxies/add` | Register a single proxy (`url` or `server_address`+`port`+`account`+`password`) or batch | JSON (`url`, 4-field object, or `proxies`) |
@@ -539,7 +539,7 @@ Reports proxy health feedback (`success: true | false`) from clients so routing 
 
 ### 4.5 `GET /module-proxy` & Local `:3128` Routing Auth (HTTP + Inbound SOCKS5)
 
-Returns 4-field module proxy connection info (`protocol`, `server_address`, `port`, `account`, `password`, `socks5_proxy`) plus Cloudflare awareness (`behind_cloudflare`, `cloudflare_note`), `local_url`, and `ssh_tunnel`. Supports query parameters `?protocol=http|socks5&pool=&country=&session_id=&dynamic_clean=true&preferred_id=`.
+Returns 4-field module proxy connection info (`protocol`, `server_address`, `port`, `account`, `password`, `socks5_proxy`) plus Cloudflare awareness (`behind_cloudflare`, `cloudflare_note`), `local_url`, and `ssh_tunnel`. Supports query parameters `?protocol=http|socks5&pool=&country=&session_id=&provider=&dynamic_clean=true&preferred_id=`.
 
 Port `:3128` auto-detects both **HTTP/HTTPS CONNECT** and **inbound SOCKS5 (RFC 1928 + RFC 1929 username/password)** on the same listener. When a public password is configured (via Dashboard `🔒 Set Password`, `POST /config` `{"proxy_password": "..."}`, or `PROXY_GUARD_PROXY_PASSWORD`), API responses set `password_required: true` and return `"<PROXY_PASSWORD>"` without leaking secrets; invalid credentials fail closed (`HTTP 407` or SOCKS5 auth failure `0x01`).
 
@@ -548,10 +548,10 @@ Port `:3128` auto-detects both **HTTP/HTTPS CONNECT** and **inbound SOCKS5 (RFC 
 | Account Pattern | Example | Behavior |
 | :--- | :--- | :--- |
 | `auto` (or empty when auth disabled) | `http://auto:<pw>@host:3128` | Uses configured pool & rotation strategy across all healthy upstream proxies. |
-| **`clean` / `clean-<CC>`** | `http://clean:<pw>@host:3128`, `socks5h://clean-US:<pw>@host:3128` | Activates `dynamic_clean` tiered load balancing (high-success-rate `static_ip` → `residential` RR), optionally filtered to `<CC>`. |
-| **`<pool>~<CC>~<session>~clean`** | `http://~US~w1~clean:<pw>@host:3128`, `socks5h://residential~US~worker~east~clean:<pw>@host:3128` | Activates `dynamic_clean` with optional pool, country, and session (preserves `~` inside `<session>`, and keeps literal pool names like `clean` distinct when `~clean` is omitted). |
+| **`clean` / `clean-<CC>` / `clean-<CC>-<provider>`** | `http://clean:<pw>@host:3128`, `socks5h://clean-US-muse:<pw>@host:3128` | Activates `dynamic_clean` tiered load balancing (high-success-rate `static_ip` → `residential` RR), optionally filtered to `<CC>` and scoped to `<provider>`. |
+| **`<pool>~<CC>~<session>[~<provider>]~clean`** | `http://~US~w1~sheerid~clean:<pw>@host:3128`, `socks5h://residential~US~worker~east~sheerid~clean:<pw>@host:3128` | Activates `dynamic_clean` with optional pool, country, session, and provider scope (preserves `~` inside `<session>` when trailing `~<provider>~clean` is used; keeps literal pool names like `clean` distinct when `~clean` is omitted). |
 | **Bare 2-letter ISO code** (`CC`) | `http://us:<pw>@host:3128`, `http://jp:<pw>@host:3128` | Filters to proxies matching country `US` / `JP` and applies the active rotation strategy (`round_robin` cycles all matching proxies for that country automatically; does **not** treat 2-letter codes as `session_id`; fails closed if none match). |
-| `<pool>~<CC>~<session>` | `http://surfshark~US~w1:<pw>@host:3128` | Selects named pool, ISO country, and sticky session key together (any segment may be omitted, e.g. `~VN~s1` or `~~s1`). |
+| `<pool>~<CC>~<session>[~<provider>]` | `http://surfshark~US~w1:<pw>@host:3128`, `http://static_ip~GB~w1~muse:<pw>@host:3128` | Selects named pool, ISO country, sticky session key, and optional provider scope together (any segment may be omitted, e.g. `~VN~s1` or `~~s1~sheerid`). |
 | `id-<proxy_id>` | `http://id-proxy.example.com:8080:<pw>@host:3128` | Pins traffic directly to the specific upstream proxy ID (available in 1 click via **Use Module** in the dashboard). |
 | `<session_id>` (length != 2) | `http://worker1:<pw>@host:3128` | Treats custom token as sticky `session_id`. |
 

@@ -532,6 +532,19 @@
           { "name": "value_json", "type": "TEXT", "not_null": true },
           { "name": "updated_at", "type": "INTEGER", "not_null": true }
         ]
+      },
+      {
+        "name": "provider_health",
+        "columns": [
+          { "name": "proxy_id", "type": "TEXT", "primary_key": true, "not_null": true },
+          { "name": "provider", "type": "TEXT", "primary_key": true, "not_null": true },
+          { "name": "success_count", "type": "INTEGER", "not_null": true },
+          { "name": "failure_count", "type": "INTEGER", "not_null": true },
+          { "name": "cooldown_until", "type": "INTEGER" },
+          { "name": "last_leased_seq", "type": "INTEGER", "not_null": true },
+          { "name": "lease_count", "type": "INTEGER", "not_null": true },
+          { "name": "updated_at", "type": "INTEGER", "not_null": true }
+        ]
       }
     ]
   }

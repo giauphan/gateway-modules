@@ -43,6 +43,8 @@ impl ProxyPool {
                 self.last_health_reset_seq
                     .store(disk_reset_seq, Ordering::Relaxed);
                 self.dirty_health_count.store(0, Ordering::Relaxed);
+                self.dirty_provider_health.store(0, Ordering::Relaxed);
+                self.provider_dist.clear_cooldowns();
             }
         } else if let Ok(mut lock) = self.proxies.write() {
             if proxies_config_changed(&lock, &loaded) {

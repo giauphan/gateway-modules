@@ -105,11 +105,11 @@ curl -x "socks5h://~US~worker1:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipif
 curl -x "http://us:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
 
 # Dynamic Clean load balancing (prefers high-success-rate static_ip -> overflows to Resi RR)
-curl -x "http://~US~worker1~clean:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
-curl -x "http://clean-US:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
+curl -x "http://~US~worker1~sheerid~clean:<PROXY_PASSWORD>@127.0.0.1:3128" https://services.sheerid.com
+curl -x "http://clean-US-muse:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.muse.ai
 curl -x "http://auto:<PROXY_PASSWORD>@127.0.0.1:3128" -H "X-Proxy-Dynamic-Clean: true" https://api.ipify.org
 
-# Pool / country / sticky session routing via Proxy-Authorization (<pool>~<CC>~<session> or id-<proxy_id>)
+# Pool / country / sticky session / provider routing via Proxy-Authorization (<pool>~<CC>~<session>[~<provider>] or id-<proxy_id>)
 curl -x "http://surfshark~US~worker1:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
 ```
 **Load Balancer & Access Control Hardening on `:3128`**:
@@ -118,7 +118,7 @@ curl -x "http://surfshark~US~worker1:<PROXY_PASSWORD>@127.0.0.1:3128" https://ap
 - **Max Concurrent Connections per Upstream Proxy (`max_concurrent_per_proxy` / `PROXY_GUARD_MAX_CONCURRENT_PER_PROXY`)**: Enforces a per-proxy concurrency cap (`0` = unlimited) with RAII slot guards, automatically skipping saturated proxies during selection and failover so no single IP gets hammered.
 - **Auto-Cooldown on HTTP `429` / `403`**: Rate-limited or anti-bot rejected upstream proxies automatically enter a **60-second cooldown** with transparent failover to the next healthy proxy (also triggerable via `POST /proxies/report` with `status_code: 429 | 403` or `rate_limited: true`).
 
-Pass `protocol` (`http` / `socks5`), `country`, `pool`, `session_id`, `dynamic_clean=true`, or `preferred_id` to `GET /module-proxy` for ready-to-use 4-field JSON (`server_address`, `port`, `account`, `password`) plus `socks5_proxy`, `local_url`, and `ssh_tunnel`.
+Pass `protocol` (`http` / `socks5`), `country`, `pool`, `session_id`, `provider`, `dynamic_clean=true`, or `preferred_id` to `GET /module-proxy` for ready-to-use 4-field JSON (`server_address`, `port`, `account`, `password`) plus `socks5_proxy`, `local_url`, and `ssh_tunnel`.
 
 ### Mode B: Upstream Multi-Proxy Pool & `Dynamic Clean` Load Balancer
 Proxy Guard manages a pool of paid upstream proxies with automatic rotation and cleanliness-first load balancing:

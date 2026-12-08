@@ -434,7 +434,18 @@ pub(crate) fn build_module_proxy_credentials(
             .as_deref()
             .or(query.country.as_deref())
             .unwrap_or("");
-        return (format!("{pool_part}~{cc_part}~{session}"), "x");
+        let provider_part = query
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let user = match (provider_part, query.dynamic_clean) {
+            (Some(prov), true) => format!("{pool_part}~{cc_part}~{session}~{prov}~clean"),
+            (Some(prov), false) => format!("{pool_part}~{cc_part}~{session}~{prov}"),
+            (None, true) => format!("{pool_part}~{cc_part}~{session}~clean"),
+            (None, false) => format!("{pool_part}~{cc_part}~{session}"),
+        };
+        return (user, "x");
     }
     (format!("id-{}", proxy.id), "x")
 }

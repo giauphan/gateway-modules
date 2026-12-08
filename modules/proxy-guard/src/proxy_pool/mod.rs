@@ -238,10 +238,18 @@ impl ProxyPoolManagementPort for ProxyPool {
     fn restore_unhealthy_proxies(&self) -> Result<usize, String> {
         self.client_ip_blocks.clear_all();
         self.provider_dist.clear_cooldowns();
+        self.dirty_provider_health.store(0, Ordering::Relaxed);
+        self.storage.clear_provider_cooldowns()?;
         if let Ok(mut map) = self.group_unhealthy_hosts.write() {
             map.clear();
         }
-        self.restore_unhealthy_proxies_impl()
+        let restored = self.restore_unhealthy_proxies_impl()?;
+        if restored == 0 {
+            if let Ok(seq) = self.storage.bump_health_reset_seq() {
+                self.last_health_reset_seq.store(seq, Ordering::Relaxed);
+            }
+        }
+        Ok(restored)
     }
 
     fn list_proxies(&self) -> Vec<UpstreamProxy> {

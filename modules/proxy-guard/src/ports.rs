@@ -543,6 +543,11 @@ pub trait ProxyPoolStoragePort: Send + Sync {
     fn save_provider_health(&self, _records: &[ProviderHealthRecord]) -> Result<(), String> {
         Ok(())
     }
+
+    /// Clears all persisted per-provider cooldowns and failure counts (used by restore-all).
+    fn clear_provider_cooldowns(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Outward Port: Bounded HTTP response cache abstraction (DIP boundary).
