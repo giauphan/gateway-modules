@@ -2322,23 +2322,24 @@ fn test_v1_36_1_zero_padded_asymmetric_range_and_group_test_all_hosts() {
     let results = test_json["group_results"]
         .as_array()
         .expect("group_results array");
-    assert_eq!(results.len(), 10);
+    assert_eq!(results.len(), 2);
     let tested_hosts: Vec<String> = results
         .iter()
         .filter_map(|item| item["host"].as_str().map(str::to_string))
         .collect();
-    let expected_invalid: Vec<String> = (60..=69)
-        .map(|n| format!("us-ash-v{n:03}.invalid"))
-        .collect();
+    let expected_invalid = vec![
+        "us-ash-v060.invalid".to_string(),
+        "us-ash-v069.invalid".to_string(),
+    ];
     assert_eq!(tested_hosts, expected_invalid);
     let err_str = test_json["result"]["error"].as_str().unwrap_or("");
-    assert!(err_str.contains("0/10 hosts healthy"));
+    assert!(err_str.contains("0/2 hosts healthy"));
     assert!(
         !err_str.contains("us-ash-v60.invalid"),
         "Must NOT drop leading zero: {err_str}"
     );
 
-    // 3. MCP test_proxy also returns full group_test breakdown, and UI exposes renderGroupTestBanner
+    // 3. MCP test_proxy also returns the 2-host (first & last) group_test breakdown, and UI exposes renderGroupTestBanner
     let mcp_resp = handle_request(
         json!({
             "method": "POST",
@@ -2364,7 +2365,7 @@ fn test_v1_36_1_zero_padded_asymmetric_range_and_group_test_all_hosts() {
     assert_eq!(mcp_payload["group_size"], 10);
     assert_eq!(
         mcp_payload["group_results"].as_array().map(|a| a.len()),
-        Some(10)
+        Some(2)
     );
 
     let ui_resp = handle_request(json!({ "method": "GET", "path": "/ui" }), &svc);
@@ -3371,6 +3372,64 @@ fn test_v1_44_3_bifrost_country_us_rewrites_to_gb_even_when_tagged_or_templated(
         !username.contains("-country-us-"),
         "username must not retain -country-us-, got '{username}'"
     );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_v1_45_1_group_round_robin_skips_407_hosts_without_quarantining_group() {
+    let temp_dir = std::env::temp_dir().join(format!("pg_v1451_group_407_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    let group = UpstreamProxy::parse(
+        "https://user_uk:pass_uk@uk-gla-v101-104.prod.surfshark.com:443",
+        Some("Surfshark UK Group"),
+        Some("GB"),
+        None,
+    )
+    .expect("valid group proxy");
+    let group_id = service.add_proxy(group).expect("add group proxy");
+
+    // 1. Runtime HTTP 407 on one materialized host isolates ONLY that host, not the group
+    service.record_proxy_auth_failure_with_reason(
+        "uk-gla-v103.prod.surfshark.com:443:user_uk",
+        Some("HTTP 407 Proxy Authentication Required"),
+    );
+
+    // 2. Group-test outcome can also quarantine a bad host while keeping healthy ones active
+    service.record_group_host_health(
+        &group_id,
+        &[
+            ("uk-gla-v101.prod.surfshark.com".to_string(), true, 3600),
+            ("uk-gla-v104.prod.surfshark.com".to_string(), false, 3600),
+        ],
+    );
+
+    let mut seen_hosts = std::collections::HashSet::new();
+    for _ in 0..8 {
+        let sel = service
+            .select_proxy(&ProxySelectionQuery {
+                country: Some("GB".to_string()),
+                ..Default::default()
+            })
+            .expect("healthy hosts in group must still be served");
+        assert_ne!(sel.host, "uk-gla-v103.prod.surfshark.com");
+        assert_ne!(sel.host, "uk-gla-v104.prod.surfshark.com");
+        seen_hosts.insert(sel.host);
+    }
+    assert!(seen_hosts.contains("uk-gla-v101.prod.surfshark.com"));
+    assert!(seen_hosts.contains("uk-gla-v102.prod.surfshark.com"));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

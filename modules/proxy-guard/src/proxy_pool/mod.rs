@@ -63,6 +63,7 @@ pub struct ProxyPool {
     allowlist_env_override: AtomicBool,
     client_ip_blocks: ClientIpBlockStore,
     provider_dist: ProviderDistributionStore,
+    group_unhealthy_hosts: RwLock<HashMap<String, HashMap<String, u64>>>,
 }
 
 fn normalize_allowlist(entries: Vec<String>) -> Vec<String> {
@@ -116,6 +117,7 @@ impl ProxyPool {
             allowlist_env_override: AtomicBool::new(false),
             client_ip_blocks: ClientIpBlockStore::new(),
             provider_dist: ProviderDistributionStore::new(),
+            group_unhealthy_hosts: RwLock::new(HashMap::new()),
         }
     }
 
@@ -195,6 +197,9 @@ impl ProxyPoolManagementPort for ProxyPool {
     fn restore_unhealthy_proxies(&self) -> Result<usize, String> {
         self.client_ip_blocks.clear_all();
         self.provider_dist.clear_cooldowns();
+        if let Ok(mut map) = self.group_unhealthy_hosts.write() {
+            map.clear();
+        }
         self.restore_unhealthy_proxies_impl()
     }
 
@@ -470,6 +475,10 @@ impl ProxyPoolManagementPort for ProxyPool {
 
     fn clear_proxy_client_failure(&self, id: &str, client_ip: &str, provider: Option<&str>) {
         self.client_ip_blocks.clear_block(client_ip, provider, id);
+    }
+
+    fn record_group_host_health(&self, group_id: &str, outcomes: &[(String, bool, u64)]) {
+        self.record_group_host_health_impl(group_id, outcomes);
     }
 
     fn is_proxy_blocked_for_client(

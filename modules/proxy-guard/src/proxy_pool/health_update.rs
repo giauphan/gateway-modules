@@ -30,11 +30,37 @@ impl ProxyPool {
                     let mut parts = id.splitn(3, ':');
                     let host = parts.next()?;
                     let port = parts.next()?.parse::<u16>().ok()?;
-                    list.iter().position(|p| p.host == host && p.port == port)
+                    list.iter()
+                        .position(|p| p.host == host && p.port == port)
+                        .or_else(|| {
+                            list.iter().position(|p| {
+                                p.port == port
+                                    && p.group_size() > 1
+                                    && p.concrete_hosts()
+                                        .iter()
+                                        .any(|h| h.eq_ignore_ascii_case(host))
+                            })
+                        })
                 });
 
             if let Some(pos) = target_pos {
                 let p = &mut list[pos];
+                // If this update targets a single materialized host within a multi-host group
+                // (e.g. `uk-gla-v103.prod.surfshark.com:443:user` != group id), isolate only that
+                // host instead of quarantining or failing the entire healthy group.
+                if p.group_size() > 1 && id != p.id {
+                    if let Some(host_part) = id.split(':').next().filter(|h| !h.trim().is_empty()) {
+                        let ttl = quarantine_ttl_secs.or(cooldown_ttl_secs).unwrap_or(900);
+                        self.record_group_host_health_impl(
+                            &p.id,
+                            &[(host_part.to_string(), success, ttl)],
+                        );
+                        if success {
+                            p.success_count = p.success_count.saturating_add(1);
+                        }
+                        return;
+                    }
+                }
                 if success {
                     if p.failure_count > 0
                         || p.quarantined_until_epoch_secs.is_some()
