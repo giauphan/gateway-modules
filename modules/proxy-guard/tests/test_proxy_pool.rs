@@ -3118,3 +3118,138 @@ fn test_client_ip_scoped_failure_isolates_only_reporting_client_ip() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_provider_clean_proxy_distribution_anti_collision_and_scoped_cooldown() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_provider_clean_dist_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::DynamicClean,
+    ));
+    let service = ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    let mut p1 = UpstreamProxy::parse(
+        "https://u1:p1@us-nyc.prod.surfshark.com:443",
+        Some("Surfshark 1"),
+        Some("US"),
+        Some(vec!["static_ip".to_string()]),
+    )
+    .expect("parse p1");
+    p1.pool_name = Some("static_ip".to_string());
+    let mut p2 = UpstreamProxy::parse(
+        "https://u2:p2@us-lax.prod.surfshark.com:443",
+        Some("Surfshark 2"),
+        Some("US"),
+        Some(vec!["static_ip".to_string()]),
+    )
+    .expect("parse p2");
+    p2.pool_name = Some("static_ip".to_string());
+    let p1_id = service.add_proxy(p1).expect("add p1");
+    let p2_id = service.add_proxy(p2).expect("add p2");
+
+    // 1. Anti-collision LRU spread across distinct client IPs for the same provider "muse"
+    let r_c1 = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/next",
+            "headers": { "X-Forwarded-For": "10.10.1.1", "X-Proxy-Provider": "muse" },
+            "body": { "country": "US", "dynamic_clean": true }
+        }),
+        &service,
+    );
+    let r_c2 = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/next",
+            "headers": { "X-Forwarded-For": "10.10.1.2", "X-Proxy-Provider": "muse" },
+            "body": { "country": "US", "dynamic_clean": true }
+        }),
+        &service,
+    );
+    let id_c1 = serde_json::from_str::<serde_json::Value>(r_c1["body"].as_str().expect("b1"))
+        .expect("j1")["proxy"]["id"]
+        .as_str()
+        .expect("id1")
+        .to_string();
+    let id_c2 = serde_json::from_str::<serde_json::Value>(r_c2["body"].as_str().expect("b2"))
+        .expect("j2")["proxy"]["id"]
+        .as_str()
+        .expect("id2")
+        .to_string();
+    assert_ne!(
+        id_c1, id_c2,
+        "Distinct client IPs for the same provider must spread across different clean proxies"
+    );
+
+    // 2. Provider-scoped HTTP 429 cooldown on p1 for "muse" skips p1 ONLY for "muse",
+    //    while "sheerid" can still use p1 normally and p1 stays globally healthy!
+    let rep_429 = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/report",
+            "headers": { "X-Forwarded-For": "10.10.1.1", "X-Proxy-Provider": "muse" },
+            "body": { "id": p1_id, "success": false, "status_code": 429 }
+        }),
+        &service,
+    );
+    assert_eq!(rep_429["status"], 200);
+    let rep_429_body: serde_json::Value =
+        serde_json::from_str(rep_429["body"].as_str().expect("b")).expect("j");
+    assert_eq!(rep_429_body["cooldown"], true);
+    assert_eq!(rep_429_body["provider_scoped"], true);
+
+    for _ in 0..3 {
+        let muse_next = handle_request(
+            json!({
+                "method": "POST",
+                "path": "/proxies/next",
+                "headers": { "X-Forwarded-For": "10.10.1.9", "X-Proxy-Provider": "muse" },
+                "body": { "country": "US", "dynamic_clean": true }
+            }),
+            &service,
+        );
+        let muse_id =
+            serde_json::from_str::<serde_json::Value>(muse_next["body"].as_str().expect("b"))
+                .expect("j")["proxy"]["id"]
+                .as_str()
+                .expect("id")
+                .to_string();
+        assert_eq!(
+            muse_id, p2_id,
+            "Provider 'muse' must avoid p1 during its provider-scoped 429 cooldown"
+        );
+    }
+
+    let mut sheerid_ids = Vec::new();
+    for _ in 0..4 {
+        let sh_next = handle_request(
+            json!({
+                "method": "POST",
+                "path": "/proxies/next",
+                "headers": { "X-Forwarded-For": "10.10.1.9", "X-Proxy-Provider": "sheerid" },
+                "body": { "country": "US", "dynamic_clean": true }
+            }),
+            &service,
+        );
+        let sh_id = serde_json::from_str::<serde_json::Value>(sh_next["body"].as_str().expect("b"))
+            .expect("j")["proxy"]["id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        sheerid_ids.push(sh_id);
+    }
+    assert!(
+        sheerid_ids.contains(&p1_id) && sheerid_ids.contains(&p2_id),
+        "Provider 'sheerid' must still round-robin both p1 and p2 despite 'muse' 429 cooldown on p1, got: {sheerid_ids:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

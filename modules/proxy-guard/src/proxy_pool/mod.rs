@@ -8,10 +8,12 @@ mod client_blocks;
 mod group;
 mod identity;
 mod mutations;
+mod provider_distribution;
 mod selection;
 mod sticky;
 
 use client_blocks::{is_proxy_blocked_for_client_ids, ClientIpBlockStore};
+use provider_distribution::{ProviderDistributionSnapshot, ProviderDistributionStore};
 
 use crate::domain::{
     PlaywrightProxyConfig, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
@@ -23,8 +25,8 @@ use identity::{
     RATE_LIMIT_COOLDOWN_TTL_SECS, UNHEALTHY_FAILURE_THRESHOLD,
 };
 use selection::{
-    filter_candidates, is_proxy_saturated, select_dynamic_clean_candidate,
-    select_fallback_candidate, FallbackContext,
+    filter_candidates, is_proxy_saturated, pick_least_recently_used_with_cursor,
+    select_dynamic_clean_candidate, select_fallback_candidate, FallbackContext,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -61,6 +63,7 @@ pub struct ProxyPool {
     client_ip_allowlist: RwLock<Vec<String>>,
     allowlist_env_override: AtomicBool,
     client_ip_blocks: ClientIpBlockStore,
+    provider_dist: ProviderDistributionStore,
 }
 
 fn normalize_allowlist(entries: Vec<String>) -> Vec<String> {
@@ -113,6 +116,7 @@ impl ProxyPool {
             client_ip_allowlist: RwLock::new(initial_allowlist),
             allowlist_env_override: AtomicBool::new(false),
             client_ip_blocks: ClientIpBlockStore::new(),
+            provider_dist: ProviderDistributionStore::new(),
         }
     }
 
@@ -157,6 +161,8 @@ impl ProxyPool {
         candidates: &[Cow<'_, UpstreamProxy>],
         query: &ProxySelectionQuery,
         active_slots: &HashMap<String, usize>,
+        provider_snap: &ProviderDistributionSnapshot,
+        client_cursor: Option<usize>,
     ) -> Option<UpstreamProxy> {
         if candidates.is_empty() {
             return None;
@@ -237,6 +243,14 @@ impl ProxyPool {
                 if tied.len() == 1 {
                     return Some(tied[0].clone());
                 }
+                if let Some(cursor) = client_cursor {
+                    return pick_least_recently_used_with_cursor(
+                        tied,
+                        active_slots,
+                        provider_snap,
+                        cursor,
+                    );
+                }
                 let current = self.rr_counter.fetch_add(1, Ordering::Relaxed);
                 let next = current.wrapping_add(1);
                 self.persist_rr_counter_if_due(next);
@@ -257,6 +271,14 @@ impl ProxyPool {
                 Some(active[idx].clone())
             }
             ProxyRotationStrategy::RoundRobin => {
+                if let Some(cursor) = client_cursor {
+                    return pick_least_recently_used_with_cursor(
+                        active,
+                        active_slots,
+                        provider_snap,
+                        cursor,
+                    );
+                }
                 let current = self.rr_counter.fetch_add(1, Ordering::Relaxed);
                 let next = current.wrapping_add(1);
                 self.persist_rr_counter_if_due(next);
@@ -268,6 +290,8 @@ impl ProxyPool {
                 active_slots,
                 &self.rr_counter,
                 &self.resi_rr_counter,
+                provider_snap,
+                client_cursor,
             ),
         }
     }
@@ -407,6 +431,7 @@ impl ProxyPoolManagementPort for ProxyPool {
 
     fn restore_unhealthy_proxies(&self) -> Result<usize, String> {
         self.client_ip_blocks.clear_all();
+        self.provider_dist.clear_cooldowns();
         self.restore_unhealthy_proxies_impl()
     }
 
@@ -444,13 +469,19 @@ impl ProxyPoolManagementPort for ProxyPool {
             })
         };
         let max_concurrent = self.max_concurrent_per_proxy.load(Ordering::Relaxed);
+        let client_cursor = self
+            .provider_dist
+            .next_cursor(query.client_ip.as_deref(), query.provider.as_deref());
         let slots = self.active_slots_snapshot(
             max_concurrent,
-            strategy == ProxyRotationStrategy::DynamicClean,
+            strategy == ProxyRotationStrategy::DynamicClean || client_cursor.is_some(),
         );
         let blocked_for_client = self
             .client_ip_blocks
             .blocked_ids_for_client(query.client_ip.as_deref(), query.provider.as_deref());
+        let provider_snap = self
+            .provider_dist
+            .snapshot_for_provider(query.provider.as_deref());
 
         let selected = if let Some(ref pref_id) = query.preferred_id {
             if let Some(found) = guard.iter().find(|p| {
@@ -458,6 +489,7 @@ impl ProxyPoolManagementPort for ProxyPool {
                     && p.enabled
                     && !p.is_auth_quarantined(now_secs)
                     && !p.is_in_cooldown(now_secs)
+                    && !provider_snap.is_in_provider_cooldown(p)
                     && !is_proxy_saturated(&p.id, &slots, max_concurrent)
                     && !is_proxy_blocked_for_client_ids(p, &blocked_for_client)
                     && !query
@@ -479,8 +511,16 @@ impl ProxyPoolManagementPort for ProxyPool {
                     &slots,
                     max_concurrent,
                     &blocked_for_client,
+                    &provider_snap,
                 );
-                let sel = self.apply_strategy(strategy, &candidates, query, &slots)?;
+                let sel = self.apply_strategy(
+                    strategy,
+                    &candidates,
+                    query,
+                    &slots,
+                    &provider_snap,
+                    client_cursor,
+                )?;
                 drop(guard);
                 sel
             }
@@ -492,16 +532,26 @@ impl ProxyPoolManagementPort for ProxyPool {
                 &slots,
                 max_concurrent,
                 &blocked_for_client,
+                &provider_snap,
             );
             if candidates.is_empty() {
                 return None;
             }
-            let sel = self.apply_strategy(strategy, &candidates, query, &slots)?;
+            let sel = self.apply_strategy(
+                strategy,
+                &candidates,
+                query,
+                &slots,
+                &provider_snap,
+                client_cursor,
+            )?;
             drop(guard);
             sel
         };
 
         let materialized = self.materialize_selected_proxy(selected, query, strategy);
+        self.provider_dist
+            .record_lease(&materialized.id, query.provider.as_deref());
         let effective_session =
             self.resolve_effective_session_token(&materialized, query, strategy);
         if let Some(token) = effective_session {
@@ -528,13 +578,19 @@ impl ProxyPoolManagementPort for ProxyPool {
             })
         };
         let max_concurrent = self.max_concurrent_per_proxy.load(Ordering::Relaxed);
+        let client_cursor = self
+            .provider_dist
+            .next_cursor(query.client_ip.as_deref(), query.provider.as_deref());
         let slots = self.active_slots_snapshot(
             max_concurrent,
-            strategy == ProxyRotationStrategy::DynamicClean,
+            strategy == ProxyRotationStrategy::DynamicClean || client_cursor.is_some(),
         );
         let blocked_for_client = self
             .client_ip_blocks
             .blocked_ids_for_client(query.client_ip.as_deref(), query.provider.as_deref());
+        let provider_snap = self
+            .provider_dist
+            .snapshot_for_provider(query.provider.as_deref());
         let fallback_ctx = FallbackContext {
             active_slots: &slots,
             max_concurrent,
@@ -542,10 +598,15 @@ impl ProxyPoolManagementPort for ProxyPool {
             rr_counter: &self.rr_counter,
             resi_rr_counter: &self.resi_rr_counter,
             blocked_for_client: &blocked_for_client,
+            provider_snap: &provider_snap,
+            client_cursor,
         };
         if let Some(fallback) = select_fallback_candidate(&guard, failed_id, query, &fallback_ctx) {
             drop(guard);
-            return Some(self.materialize_selected_proxy(fallback, query, strategy));
+            let mat = self.materialize_selected_proxy(fallback, query, strategy);
+            self.provider_dist
+                .record_lease(&mat.id, query.provider.as_deref());
+            return Some(mat);
         }
         // If no distinct proxy is available, rotate to another concrete host inside the same Group Proxy.
         let now_secs = now_epoch_secs();
@@ -556,13 +617,18 @@ impl ProxyPoolManagementPort for ProxyPool {
                     && p.enabled
                     && !p.is_auth_quarantined(now_secs)
                     && !p.is_in_cooldown(now_secs)
+                    && !provider_snap.is_in_provider_cooldown(p)
                     && !is_proxy_saturated(&p.id, &slots, max_concurrent)
                     && !is_proxy_blocked_for_client_ids(p, &blocked_for_client)
                     && p.group_size() > 1
             })
             .cloned()?;
         drop(guard);
-        Some(self.materialize_selected_proxy(group_match, query, ProxyRotationStrategy::RoundRobin))
+        let mat =
+            self.materialize_selected_proxy(group_match, query, ProxyRotationStrategy::RoundRobin);
+        self.provider_dist
+            .record_lease(&mat.id, query.provider.as_deref());
+        Some(mat)
     }
 
     fn record_proxy_result(&self, id: &str, success: bool) {
@@ -645,6 +711,16 @@ impl ProxyPoolManagementPort for ProxyPool {
         provider: Option<&str>,
     ) -> bool {
         self.client_ip_blocks.is_blocked(client_ip, provider, id)
+    }
+
+    fn record_provider_proxy_outcome(&self, id: &str, provider: &str, success: bool) {
+        self.provider_dist
+            .record_outcome(id, Some(provider), success, None);
+    }
+
+    fn record_provider_rate_limit_cooldown(&self, id: &str, provider: &str) {
+        self.provider_dist
+            .record_rate_limit_cooldown(id, Some(provider));
     }
 
     fn get_client_ip_allowlist(&self) -> Vec<String> {

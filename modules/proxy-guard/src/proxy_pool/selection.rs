@@ -4,6 +4,7 @@
 
 use super::client_blocks::is_proxy_blocked_for_client_ids;
 use super::identity::{now_epoch_secs, same_proxy_identity, UNHEALTHY_FAILURE_THRESHOLD};
+use super::provider_distribution::ProviderDistributionSnapshot;
 use crate::domain::{ProxyProductTier, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -24,6 +25,7 @@ pub(super) fn filter_candidates<'a>(
     active_slots: &HashMap<String, usize>,
     max_concurrent: usize,
     blocked_for_client: &[String],
+    provider_snap: &ProviderDistributionSnapshot,
 ) -> Vec<Cow<'a, UpstreamProxy>> {
     let now_secs = now_epoch_secs();
     let strict_base: Vec<Cow<'a, UpstreamProxy>> = all_proxies
@@ -32,6 +34,7 @@ pub(super) fn filter_candidates<'a>(
             p.enabled
                 && !p.is_auth_quarantined(now_secs)
                 && !p.is_in_cooldown(now_secs)
+                && !provider_snap.is_in_provider_cooldown(p)
                 && !is_proxy_saturated(&p.id, active_slots, max_concurrent)
                 && !is_proxy_blocked_for_client_ids(p, blocked_for_client)
                 && !query
@@ -55,10 +58,14 @@ pub(super) fn filter_candidates<'a>(
 
     // Single-IP / 1-proxy Round-Robin allowance: only when the entire enabled pool matching
     // this query consists of 1 healthy, non-quarantined, non-cooldown, non-saturated proxy
-    // (still honoring per-client-IP failure isolation).
+    // (still honoring per-(client_ip, provider) failure isolation and provider cooldowns).
     let single_pool_base: Vec<Cow<'a, UpstreamProxy>> = all_proxies
         .iter()
-        .filter(|p| p.enabled && !is_proxy_blocked_for_client_ids(p, blocked_for_client))
+        .filter(|p| {
+            p.enabled
+                && !is_proxy_blocked_for_client_ids(p, blocked_for_client)
+                && !provider_snap.is_in_provider_cooldown(p)
+        })
         .map(Cow::Borrowed)
         .collect();
     let eligible = apply_pool_country_tag_filters(single_pool_base, query);
@@ -146,14 +153,48 @@ fn apply_pool_country_tag_filters<'a>(
 /// degraded low-success-rate proxies are automatically deprioritized.
 const HIGH_SUCCESS_RATE_BAND_BPS: u32 = 500;
 
-fn filter_high_success_rate_band(tier: Vec<&UpstreamProxy>) -> Vec<&UpstreamProxy> {
-    let Some(best_rate) = tier.iter().map(|p| p.success_rate_bps()).max() else {
+fn filter_high_success_rate_band<'a>(
+    tier: Vec<&'a UpstreamProxy>,
+    provider_snap: &ProviderDistributionSnapshot,
+) -> Vec<&'a UpstreamProxy> {
+    let Some(best_rate) = tier
+        .iter()
+        .map(|p| provider_snap.effective_success_rate_bps(p))
+        .max()
+    else {
         return tier;
     };
     let floor = best_rate.saturating_sub(HIGH_SUCCESS_RATE_BAND_BPS);
     tier.into_iter()
-        .filter(|p| p.success_rate_bps() >= floor)
+        .filter(|p| provider_snap.effective_success_rate_bps(p) >= floor)
         .collect()
+}
+
+pub(super) fn pick_least_recently_used_with_cursor(
+    candidates: Vec<&UpstreamProxy>,
+    active_slots: &HashMap<String, usize>,
+    provider_snap: &ProviderDistributionSnapshot,
+    cursor: usize,
+) -> Option<UpstreamProxy> {
+    let min_key = candidates
+        .iter()
+        .map(|p| {
+            (
+                active_slots.get(&p.id).copied().unwrap_or(0),
+                provider_snap.last_leased_seq(p),
+            )
+        })
+        .min()?;
+    let tied: Vec<&UpstreamProxy> = candidates
+        .into_iter()
+        .filter(|p| {
+            (
+                active_slots.get(&p.id).copied().unwrap_or(0),
+                provider_snap.last_leased_seq(p),
+            ) == min_key
+        })
+        .collect();
+    Some(tied[cursor % tied.len()].clone())
 }
 
 pub(super) struct FallbackContext<'a> {
@@ -163,21 +204,26 @@ pub(super) struct FallbackContext<'a> {
     pub rr_counter: &'a AtomicUsize,
     pub resi_rr_counter: &'a AtomicUsize,
     pub blocked_for_client: &'a [String],
+    pub provider_snap: &'a ProviderDistributionSnapshot,
+    pub client_cursor: Option<usize>,
 }
 
 /// Cleanliness-first tiered load balancer:
 /// 1. Prefer clean `StaticIp` proxies (Surfshark, static_ip, static_isp, vpn):
-///    prioritize highest `success_rate_bps()`, lowest `failure_count`, and lowest `active_connections`,
-///    breaking ties via `rr_counter`.
+///    prioritize highest provider/global `success_rate_bps()`, lowest `failure_count`,
+///    lowest `active_connections`, and least-recently-leased sequence for this provider,
+///    breaking ties via `(client_ip, provider)` cursor.
 /// 2. If no clean StaticIp proxy is available (none configured, all saturated, cooled-down, or failing),
-///    overflow to high-success-rate `Residential` proxies using dedicated `resi_rr_counter`
-///    (strict round-robin across top-performing Resi proxies to avoid hammering one IP).
-/// 3. Fallback to high-success-rate remaining proxies (`Other`) via `rr_counter`.
+///    overflow to high-success-rate `Residential` proxies using anti-collision LRU spread +
+///    dedicated `resi_rr_counter` / `(client_ip, provider)` cursor.
+/// 3. Fallback to high-success-rate remaining proxies (`Other`).
 pub(super) fn select_dynamic_clean_candidate(
     active: &[&UpstreamProxy],
     active_slots: &HashMap<String, usize>,
     rr_counter: &AtomicUsize,
     resi_rr_counter: &AtomicUsize,
+    provider_snap: &ProviderDistributionSnapshot,
+    client_cursor: Option<usize>,
 ) -> Option<UpstreamProxy> {
     if active.is_empty() {
         return None;
@@ -201,9 +247,10 @@ pub(super) fn select_dynamic_clean_candidate(
             .map(|p| {
                 let load = active_slots.get(&p.id).copied().unwrap_or(0);
                 (
-                    std::cmp::Reverse(p.success_rate_bps()),
+                    std::cmp::Reverse(provider_snap.effective_success_rate_bps(p)),
                     p.failure_count,
                     load,
+                    provider_snap.last_leased_seq(p),
                 )
             })
             .min()?;
@@ -212,25 +259,28 @@ pub(super) fn select_dynamic_clean_candidate(
             .filter(|p| {
                 let load = active_slots.get(&p.id).copied().unwrap_or(0);
                 (
-                    std::cmp::Reverse(p.success_rate_bps()),
+                    std::cmp::Reverse(provider_snap.effective_success_rate_bps(p)),
                     p.failure_count,
                     load,
+                    provider_snap.last_leased_seq(p),
                 ) == best_key
             })
             .collect();
-        let idx = rr_counter.fetch_add(1, Ordering::Relaxed) % tied.len();
+        let idx = client_cursor.unwrap_or_else(|| rr_counter.fetch_add(1, Ordering::Relaxed))
+            % tied.len();
         return Some(tied[idx].clone());
     }
 
     if !resi_tier.is_empty() {
-        let top_resi = filter_high_success_rate_band(resi_tier);
-        let idx = resi_rr_counter.fetch_add(1, Ordering::Relaxed) % top_resi.len();
-        return Some(top_resi[idx].clone());
+        let top_resi = filter_high_success_rate_band(resi_tier, provider_snap);
+        let cursor =
+            client_cursor.unwrap_or_else(|| resi_rr_counter.fetch_add(1, Ordering::Relaxed));
+        return pick_least_recently_used_with_cursor(top_resi, active_slots, provider_snap, cursor);
     }
 
-    let top_other = filter_high_success_rate_band(other_tier);
-    let idx = rr_counter.fetch_add(1, Ordering::Relaxed) % top_other.len();
-    Some(top_other[idx].clone())
+    let top_other = filter_high_success_rate_band(other_tier, provider_snap);
+    let cursor = client_cursor.unwrap_or_else(|| rr_counter.fetch_add(1, Ordering::Relaxed));
+    pick_least_recently_used_with_cursor(top_other, active_slots, provider_snap, cursor)
 }
 
 pub(super) fn select_fallback_candidate(
@@ -246,6 +296,7 @@ pub(super) fn select_fallback_candidate(
             p.enabled
                 && !p.is_auth_quarantined(now_secs)
                 && !p.is_in_cooldown(now_secs)
+                && !ctx.provider_snap.is_in_provider_cooldown(p)
                 && !is_proxy_saturated(&p.id, ctx.active_slots, ctx.max_concurrent)
                 && !is_proxy_blocked_for_client_ids(p, ctx.blocked_for_client)
                 && !same_proxy_identity(p, failed_id)
@@ -293,6 +344,8 @@ pub(super) fn select_fallback_candidate(
                     ctx.active_slots,
                     ctx.rr_counter,
                     ctx.resi_rr_counter,
+                    ctx.provider_snap,
+                    ctx.client_cursor,
                 );
             }
             return exact.into_iter().min_by_key(|p| p.failure_count).cloned();
@@ -309,6 +362,8 @@ pub(super) fn select_fallback_candidate(
                     ctx.active_slots,
                     ctx.rr_counter,
                     ctx.resi_rr_counter,
+                    ctx.provider_snap,
+                    ctx.client_cursor,
                 );
             }
             return adapted.into_iter().min_by_key(|p| p.failure_count);
@@ -321,6 +376,8 @@ pub(super) fn select_fallback_candidate(
             ctx.active_slots,
             ctx.rr_counter,
             ctx.resi_rr_counter,
+            ctx.provider_snap,
+            ctx.client_cursor,
         );
     }
 
