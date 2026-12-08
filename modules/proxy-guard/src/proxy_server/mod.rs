@@ -4,6 +4,7 @@
 //! Runs a local HTTP/CONNECT proxy that intercepts traffic before it reaches paid upstream proxies.
 //! Implements multi-proxy upstream pool selection, failover retry, and request optimization.
 
+pub mod auth_routing;
 pub mod http;
 mod http_stream;
 pub mod probe;

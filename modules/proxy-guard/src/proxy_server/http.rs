@@ -13,7 +13,8 @@ use super::utils::{
 };
 use super::ProxySlotGuard;
 use crate::domain::{
-    ProxyProtocol, ProxySelectionQuery, RequestLogEntry, RuleAction, UpstreamProxy,
+    infer_provider_from_host, is_shared_captcha_host, ProxyProtocol, ProxySelectionQuery,
+    RequestLogEntry, RuleAction, UpstreamProxy,
 };
 use crate::http_cache::{is_not_modified_response, CacheLookup, HttpResponseCache};
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
@@ -57,6 +58,49 @@ fn inject_header_before_end(mut headers: Vec<u8>, header_line: &str) -> Vec<u8> 
         headers = new_hdr;
     }
     headers
+}
+
+fn record_http_upstream_failure(
+    service: &ProxyGuardService,
+    proxy_id: &str,
+    query: &ProxySelectionQuery,
+    reason: &str,
+) {
+    if let Some(ref prov) = query.provider {
+        if let Some(ref cip) = query.client_ip {
+            service.record_proxy_client_failure(proxy_id, cip, Some(prov), Some(reason));
+        }
+        service.record_provider_proxy_outcome(proxy_id, prov, false);
+        service.invalidate_client_provider_lease(
+            query.client_ip.as_deref(),
+            query.session_id.as_deref(),
+            prov,
+        );
+    } else {
+        service.record_proxy_failure_with_reason(proxy_id, Some(reason));
+    }
+}
+
+fn record_http_rate_limit(
+    service: &ProxyGuardService,
+    proxy_id: &str,
+    code: u16,
+    query: &ProxySelectionQuery,
+) {
+    if let Some(ref prov) = query.provider {
+        service.record_provider_rate_limit_cooldown(proxy_id, prov);
+        service.invalidate_client_provider_lease(
+            query.client_ip.as_deref(),
+            query.session_id.as_deref(),
+            prov,
+        );
+    } else {
+        service.record_proxy_rate_limit_cooldown(
+            proxy_id,
+            code,
+            Some(&format!("HTTP {code} rate-limit / anti-bot block")),
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -114,6 +158,23 @@ pub fn handle_http_request(
     };
 
     let mut attempt_query = query.clone();
+    if attempt_query.client_ip.is_none() {
+        attempt_query.client_ip = client_ip.clone();
+    }
+    attempt_query.lease_affinity = true;
+    if attempt_query.provider.is_none() {
+        if is_shared_captcha_host(&target_host_port) {
+            attempt_query.provider = service.resolve_active_lease_provider(
+                attempt_query.client_ip.as_deref(),
+                attempt_query.session_id.as_deref(),
+            );
+        }
+        if attempt_query.provider.is_none() {
+            if let Some(inferred) = infer_provider_from_host(&target_host_port) {
+                attempt_query.provider = Some(inferred.into_owned());
+            }
+        }
+    }
     let mut last_retryable_chunk: Option<(Vec<u8>, u64)> = None;
 
     for attempt in 0..max_attempts {
@@ -234,9 +295,11 @@ pub fn handle_http_request(
         let mut bytes_tx = optimized_headers.len() as u64;
         if upstream.write_all(&optimized_headers).is_err() {
             if let Some(ref proxy) = proxy_opt {
-                service.record_proxy_failure_with_reason(
+                record_http_upstream_failure(
+                    service,
                     &proxy.id,
-                    Some("Failed to write HTTP request headers to upstream proxy"),
+                    &attempt_query,
+                    "Failed to write HTTP request headers to upstream proxy",
                 );
                 if attempt + 1 < max_attempts && !has_streaming_body {
                     attempt_query.exclude_ids.push(proxy.id.clone());
@@ -249,9 +312,11 @@ pub fn handle_http_request(
 
         if forward_request_body(client, &mut upstream, header_bytes, body_prefix).is_err() {
             if let Some(ref proxy) = proxy_opt {
-                service.record_proxy_failure_with_reason(
+                record_http_upstream_failure(
+                    service,
                     &proxy.id,
-                    Some("Failed to forward HTTP request body to upstream proxy"),
+                    &attempt_query,
+                    "Failed to forward HTTP request body to upstream proxy",
                 );
             }
             let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
@@ -276,6 +341,13 @@ pub fn handle_http_request(
                             &proxy.id,
                             Some("HTTP 407 Proxy Authentication Required"),
                         );
+                        if let Some(ref prov) = attempt_query.provider {
+                            service.invalidate_client_provider_lease(
+                                attempt_query.client_ip.as_deref(),
+                                attempt_query.session_id.as_deref(),
+                                prov,
+                            );
+                        }
                         if attempt + 1 < max_attempts && !has_streaming_body {
                             attempt_query.exclude_ids.push(proxy.id.clone());
                             last_retryable_chunk = Some((resp_bytes, bytes_tx));
@@ -284,11 +356,7 @@ pub fn handle_http_request(
                     }
                 } else if let Some(code) = detect_http_rate_limit_status(&resp_bytes) {
                     if let Some(ref proxy) = proxy_opt {
-                        service.record_proxy_rate_limit_cooldown(
-                            &proxy.id,
-                            code,
-                            Some(&format!("HTTP {code} rate-limit / anti-bot block")),
-                        );
+                        record_http_rate_limit(service, &proxy.id, code, &attempt_query);
                         if attempt + 1 < max_attempts && !has_streaming_body {
                             attempt_query.exclude_ids.push(proxy.id.clone());
                             last_retryable_chunk = Some((resp_bytes, bytes_tx));
@@ -297,6 +365,9 @@ pub fn handle_http_request(
                     }
                 } else if let Some(ref proxy) = proxy_opt {
                     service.record_proxy_result(&proxy.id, true);
+                    if let Some(ref prov) = attempt_query.provider {
+                        service.record_provider_proxy_outcome(&proxy.id, prov, true);
+                    }
                 }
                 service.record_upstream_transfer(&pool_label, bytes_tx, rx);
                 if is_not_modified_response(&resp_bytes) {
@@ -322,9 +393,11 @@ pub fn handle_http_request(
 
         if first_n == 0 {
             if let Some(ref proxy) = proxy_opt {
-                service.record_proxy_failure_with_reason(
+                record_http_upstream_failure(
+                    service,
                     &proxy.id,
-                    Some("Empty response from upstream proxy"),
+                    &attempt_query,
+                    "Empty response from upstream proxy",
                 );
                 if attempt + 1 < max_attempts && !has_streaming_body {
                     attempt_query.exclude_ids.push(proxy.id.clone());
@@ -341,6 +414,13 @@ pub fn handle_http_request(
                     &proxy.id,
                     Some("HTTP 407 Proxy Authentication Required"),
                 );
+                if let Some(ref prov) = attempt_query.provider {
+                    service.invalidate_client_provider_lease(
+                        attempt_query.client_ip.as_deref(),
+                        attempt_query.session_id.as_deref(),
+                        prov,
+                    );
+                }
                 if attempt + 1 < max_attempts && !has_streaming_body {
                     attempt_query.exclude_ids.push(proxy.id.clone());
                     last_retryable_chunk = Some((first_buf[..first_n].to_vec(), bytes_tx));
@@ -349,11 +429,7 @@ pub fn handle_http_request(
             }
         } else if let Some(code) = detect_http_rate_limit_status(&first_buf[..first_n]) {
             if let Some(ref proxy) = proxy_opt {
-                service.record_proxy_rate_limit_cooldown(
-                    &proxy.id,
-                    code,
-                    Some(&format!("HTTP {code} rate-limit / anti-bot block")),
-                );
+                record_http_rate_limit(service, &proxy.id, code, &attempt_query);
                 if attempt + 1 < max_attempts && !has_streaming_body {
                     attempt_query.exclude_ids.push(proxy.id.clone());
                     last_retryable_chunk = Some((first_buf[..first_n].to_vec(), bytes_tx));
@@ -362,6 +438,9 @@ pub fn handle_http_request(
             }
         } else if let Some(ref proxy) = proxy_opt {
             service.record_proxy_result(&proxy.id, true);
+            if let Some(ref prov) = attempt_query.provider {
+                service.record_provider_proxy_outcome(&proxy.id, prov, true);
+            }
         }
 
         let (bytes_rx, captured_opt, saw_407) =
@@ -393,7 +472,7 @@ fn dial_named_pool_upstream<'a>(
             Ok(stream) => return Some((stream, proxy, slot_guard)),
             Err(reason) => {
                 drop(slot_guard);
-                service.record_proxy_failure_with_reason(&proxy.id, Some(&reason));
+                record_http_upstream_failure(service, &proxy.id, &local_query, &reason);
                 local_query.exclude_ids.push(proxy.id.clone());
             }
         }
@@ -441,7 +520,7 @@ fn dial_upstream<'a>(
             Ok(stream) => return Some((stream, Some(proxy), Some(slot_guard))),
             Err(reason) => {
                 drop(slot_guard);
-                service.record_proxy_failure_with_reason(&proxy.id, Some(&reason));
+                record_http_upstream_failure(service, &proxy.id, &local_query, &reason);
                 local_query.exclude_ids.push(proxy.id.clone());
             }
         }

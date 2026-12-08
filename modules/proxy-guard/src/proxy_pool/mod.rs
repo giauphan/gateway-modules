@@ -8,6 +8,7 @@ mod client_blocks;
 mod group;
 mod health_update;
 mod identity;
+mod lease_affinity;
 mod mutations;
 mod provider_distribution;
 mod selection;
@@ -15,7 +16,7 @@ mod sticky;
 mod strategy;
 
 use client_blocks::{is_proxy_blocked_for_client_ids, ClientIpBlockStore};
-use provider_distribution::ProviderDistributionStore;
+use provider_distribution::{effective_client_key, ProviderDistributionStore};
 
 use crate::domain::{
     countries_match, PlaywrightProxyConfig, ProxyRotationStrategy, ProxySelectionQuery,
@@ -48,6 +49,7 @@ pub struct ProxyPool {
     mutation_lock: Mutex<()>,
     batch_daemon_mode: AtomicBool,
     dirty_health_count: AtomicUsize,
+    dirty_provider_health: AtomicUsize,
     dirty_rr_count: AtomicUsize,
     proxy_listener_port: AtomicU16,
     detected_public_ip: RwLock<Option<String>>,
@@ -90,6 +92,8 @@ impl ProxyPool {
         let initial_reset_seq = storage.load_health_reset_seq();
         let initial_allowlist = normalize_allowlist(storage.load_client_ip_allowlist());
         let initial_max_concurrent = storage.load_max_concurrent_per_proxy().unwrap_or(0);
+        let provider_dist = ProviderDistributionStore::new();
+        provider_dist.merge_health_records(&storage.load_provider_health());
         Self {
             storage,
             proxies: RwLock::new(loaded),
@@ -102,6 +106,7 @@ impl ProxyPool {
             mutation_lock: Mutex::new(()),
             batch_daemon_mode: AtomicBool::new(false),
             dirty_health_count: AtomicUsize::new(0),
+            dirty_provider_health: AtomicUsize::new(0),
             dirty_rr_count: AtomicUsize::new(0),
             proxy_listener_port: AtomicU16::new(initial_listener_port),
             detected_public_ip: RwLock::new(None),
@@ -116,7 +121,7 @@ impl ProxyPool {
             client_ip_allowlist: RwLock::new(initial_allowlist),
             allowlist_env_override: AtomicBool::new(false),
             client_ip_blocks: ClientIpBlockStore::new(),
-            provider_dist: ProviderDistributionStore::new(),
+            provider_dist,
             group_unhealthy_hosts: RwLock::new(HashMap::new()),
         }
     }
@@ -142,6 +147,21 @@ impl ProxyPool {
     ) -> Option<PlaywrightProxyConfig> {
         self.select_proxy(query).map(|p| p.to_playwright_config())
     }
+
+    pub(super) fn persist_provider_health_if_due(&self, urgent: bool) {
+        let dirty = self.dirty_provider_health.fetch_add(1, Ordering::Relaxed) + 1;
+        let flush_now = urgent
+            || !self.batch_daemon_mode.load(Ordering::Relaxed)
+            || dirty >= DAEMON_HEALTH_PERSIST_BATCH;
+        if flush_now {
+            let records = self.provider_dist.export_health_records();
+            if let Err(e) = self.storage.save_provider_health(&records) {
+                eprintln!("[proxy-guard] Warning: Failed to persist provider health: {e}");
+            } else {
+                self.dirty_provider_health.store(0, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 impl Drop for ProxyPool {
@@ -153,6 +173,12 @@ impl Drop for ProxyPool {
                 if let Err(e) = self.storage.save_proxy_health(&snapshot) {
                     eprintln!("[proxy-guard] Warning: Failed to flush proxy health on drop: {e}");
                 }
+            }
+        }
+        if self.dirty_provider_health.load(Ordering::Relaxed) > 0 {
+            let records = self.provider_dist.export_health_records();
+            if let Err(e) = self.storage.save_provider_health(&records) {
+                eprintln!("[proxy-guard] Warning: Failed to flush provider health on drop: {e}");
             }
         }
         if self.dirty_rr_count.load(Ordering::Relaxed) > 0 {
@@ -252,19 +278,42 @@ impl ProxyPoolManagementPort for ProxyPool {
             })
         };
         let max_concurrent = self.max_concurrent_per_proxy.load(Ordering::Relaxed);
-        let client_cursor = self
-            .provider_dist
-            .next_cursor(query.client_ip.as_deref(), query.provider.as_deref());
+        let caller_key =
+            effective_client_key(query.client_ip.as_deref(), query.session_id.as_deref());
         let slots = self.active_slots_snapshot(
             max_concurrent,
-            strategy == ProxyRotationStrategy::DynamicClean || client_cursor.is_some(),
+            strategy == ProxyRotationStrategy::DynamicClean || !caller_key.is_empty(),
         );
         let blocked_for_client = self
             .client_ip_blocks
             .blocked_ids_for_client(query.client_ip.as_deref(), query.provider.as_deref());
         let provider_snap = self
             .provider_dist
-            .snapshot_for_provider(query.provider.as_deref());
+            .snapshot_for_provider(query.provider.as_deref(), &caller_key);
+
+        if let Some(leased_proxy) = self.try_resolve_active_lease(
+            &guard,
+            query,
+            strategy,
+            &caller_key,
+            &slots,
+            max_concurrent,
+            &blocked_for_client,
+            &provider_snap,
+        ) {
+            drop(guard);
+            let effective_session =
+                self.resolve_effective_session_token(&leased_proxy, query, strategy);
+            return if let Some(token) = effective_session {
+                Some(leased_proxy.with_sticky_session_for(&token, query.country.as_deref()))
+            } else {
+                Some(leased_proxy)
+            };
+        }
+
+        let client_cursor = self
+            .provider_dist
+            .next_cursor(&caller_key, query.provider.as_deref());
 
         let selected = if let Some(ref pref_id) = query.preferred_id {
             if let Some(found) = guard.iter().find(|p| {
@@ -340,6 +389,7 @@ impl ProxyPoolManagementPort for ProxyPool {
         let materialized = self.materialize_selected_proxy(selected, query, strategy);
         self.provider_dist
             .record_lease(&materialized.id, query.provider.as_deref());
+        self.record_active_lease_for_proxy(&caller_key, query, &materialized);
         let effective_session =
             self.resolve_effective_session_token(&materialized, query, strategy);
         if let Some(token) = effective_session {
@@ -366,19 +416,22 @@ impl ProxyPoolManagementPort for ProxyPool {
             })
         };
         let max_concurrent = self.max_concurrent_per_proxy.load(Ordering::Relaxed);
-        let client_cursor = self
-            .provider_dist
-            .next_cursor(query.client_ip.as_deref(), query.provider.as_deref());
+        let caller_key =
+            effective_client_key(query.client_ip.as_deref(), query.session_id.as_deref());
         let slots = self.active_slots_snapshot(
             max_concurrent,
-            strategy == ProxyRotationStrategy::DynamicClean || client_cursor.is_some(),
+            strategy == ProxyRotationStrategy::DynamicClean || !caller_key.is_empty(),
         );
         let blocked_for_client = self
             .client_ip_blocks
             .blocked_ids_for_client(query.client_ip.as_deref(), query.provider.as_deref());
         let provider_snap = self
             .provider_dist
-            .snapshot_for_provider(query.provider.as_deref());
+            .snapshot_for_provider(query.provider.as_deref(), &caller_key);
+
+        let client_cursor = self
+            .provider_dist
+            .next_cursor(&caller_key, query.provider.as_deref());
         let fallback_ctx = FallbackContext {
             active_slots: &slots,
             max_concurrent,
@@ -394,6 +447,7 @@ impl ProxyPoolManagementPort for ProxyPool {
             let mat = self.materialize_selected_proxy(fallback, query, strategy);
             self.provider_dist
                 .record_lease(&mat.id, query.provider.as_deref());
+            self.record_active_lease_for_proxy(&caller_key, query, &mat);
             return Some(mat);
         }
         // If no distinct proxy is available, rotate to another concrete host inside the same Group Proxy.
@@ -508,11 +562,32 @@ impl ProxyPoolManagementPort for ProxyPool {
     fn record_provider_proxy_outcome(&self, id: &str, provider: &str, success: bool) {
         self.provider_dist
             .record_outcome(id, Some(provider), success, None);
+        self.persist_provider_health_if_due(!success);
     }
 
     fn record_provider_rate_limit_cooldown(&self, id: &str, provider: &str) {
         self.provider_dist
             .record_rate_limit_cooldown(id, Some(provider));
+        self.persist_provider_health_if_due(true);
+    }
+
+    fn resolve_active_lease_provider(
+        &self,
+        client_ip: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Option<String> {
+        self.provider_dist
+            .resolve_recent_lease_provider(client_ip, session_id)
+    }
+
+    fn invalidate_client_provider_lease(
+        &self,
+        client_ip: Option<&str>,
+        session_id: Option<&str>,
+        provider: &str,
+    ) {
+        self.provider_dist
+            .invalidate_client_provider_leases(client_ip, session_id, provider);
     }
 
     fn get_client_ip_allowlist(&self) -> Vec<String> {

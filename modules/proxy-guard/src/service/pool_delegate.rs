@@ -138,6 +138,25 @@ impl ProxyPoolManagementPort for ProxyGuardService {
             .record_provider_rate_limit_cooldown(id, provider);
     }
 
+    fn resolve_active_lease_provider(
+        &self,
+        client_ip: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Option<String> {
+        self.proxy_pool
+            .resolve_active_lease_provider(client_ip, session_id)
+    }
+
+    fn invalidate_client_provider_lease(
+        &self,
+        client_ip: Option<&str>,
+        session_id: Option<&str>,
+        provider: &str,
+    ) {
+        self.proxy_pool
+            .invalidate_client_provider_lease(client_ip, session_id, provider);
+    }
+
     fn get_client_ip_allowlist(&self) -> Vec<String> {
         self.proxy_pool.get_client_ip_allowlist()
     }

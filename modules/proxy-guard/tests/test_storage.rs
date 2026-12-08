@@ -355,7 +355,7 @@ fn test_gateway_sqlite_storage_registers_tables_and_persists_service_data() {
             |r| r.get(0),
         )
         .expect("query module_tables");
-    assert_eq!(reg_count, 5);
+    assert_eq!(reg_count, 6);
 
     let db_total: i64 = raw_conn
         .query_row(
@@ -722,4 +722,74 @@ fn test_v1_29_0_persistence_validation_rejects_missing_auth_and_invalid_fields()
     .expect("parse valid");
     pool.add_proxy(valid).expect("valid proxy saves cleanly");
     assert_eq!(sqlite.load_proxies().len(), 2);
+}
+
+#[test]
+fn test_provider_health_persists_and_syncs_across_sqlite_instances() {
+    use proxy_guard::domain::ProxyRotationStrategy;
+    use proxy_guard::ports::ProxyPoolManagementPort;
+    use proxy_guard::proxy_pool::ProxyPool;
+    use proxy_guard::storage::GatewaySqliteStorage;
+    use std::sync::Arc;
+
+    let temp = TempStorageDir::new("pg_sqlite_provider_health");
+    let db_path = temp.path.join("gateway.db");
+    let sqlite_a = Arc::new(GatewaySqliteStorage::open(&db_path, &temp.path).expect("open A"));
+    let pool_a = Arc::new(ProxyPool::new(
+        Arc::clone(&sqlite_a) as Arc<_>,
+        ProxyRotationStrategy::DynamicClean,
+    ));
+
+    let p1 = UpstreamProxy::parse(
+        "http://u1:p1@198.51.100.1:8080",
+        Some("P1"),
+        Some("US"),
+        None,
+    )
+    .expect("p1");
+    let p2 = UpstreamProxy::parse(
+        "http://u2:p2@198.51.100.2:8080",
+        Some("P2"),
+        Some("US"),
+        None,
+    )
+    .expect("p2");
+    let id1 = pool_a.add_proxy(p1).expect("add p1");
+    let id2 = pool_a.add_proxy(p2).expect("add p2");
+
+    // Instance A records a 429 provider cooldown for "muse" on p1
+    pool_a.record_provider_rate_limit_cooldown(&id1, "muse");
+
+    // Instance B opens the same gateway.db (simulating a separate :3128 daemon or restart)
+    let sqlite_b = Arc::new(GatewaySqliteStorage::open(&db_path, &temp.path).expect("open B"));
+    let pool_b = Arc::new(ProxyPool::new(
+        Arc::clone(&sqlite_b) as Arc<_>,
+        ProxyRotationStrategy::DynamicClean,
+    ));
+
+    // Instance B must skip p1 for "muse" and select p2
+    let sel_muse = pool_b
+        .select_proxy(&proxy_guard::domain::ProxySelectionQuery {
+            country: Some("US".to_string()),
+            provider: Some("muse".to_string()),
+            dynamic_clean: true,
+            ..Default::default()
+        })
+        .expect("select muse");
+    assert_eq!(
+        sel_muse.id, id2,
+        "p1 must be cooled down for muse in instance B"
+    );
+
+    // Meanwhile "sheerid" in Instance B can still use p1 or p2
+    let sel_sheerid = pool_b
+        .select_proxy(&proxy_guard::domain::ProxySelectionQuery {
+            country: Some("US".to_string()),
+            provider: Some("sheerid".to_string()),
+            preferred_id: Some(id1.clone()),
+            dynamic_clean: true,
+            ..Default::default()
+        })
+        .expect("select sheerid");
+    assert_eq!(sel_sheerid.id, id1, "p1 must remain healthy for sheerid");
 }

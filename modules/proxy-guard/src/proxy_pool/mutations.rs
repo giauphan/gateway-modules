@@ -57,6 +57,16 @@ impl ProxyPool {
             self.rr_counter.store(counter, Ordering::Relaxed);
         }
 
+        if self.dirty_provider_health.load(Ordering::Relaxed) > 0 {
+            let records = self.provider_dist.export_health_records();
+            if self.storage.save_provider_health(&records).is_ok() {
+                self.dirty_provider_health.store(0, Ordering::Relaxed);
+            }
+        }
+        let persisted_provider_health = self.storage.load_provider_health();
+        self.provider_dist
+            .merge_health_records(&persisted_provider_health);
+
         if let Some(persisted_strategy) = self.storage.load_strategy() {
             let mut changed = false;
             if let Ok(mut lock) = self.strategy.write() {

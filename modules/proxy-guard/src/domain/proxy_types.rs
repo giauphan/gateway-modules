@@ -98,6 +98,10 @@ impl ProxyRotationStrategy {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Query criteria when selecting an upstream proxy from the pool.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProxySelectionQuery {
@@ -117,6 +121,10 @@ pub struct ProxySelectionQuery {
     /// Optional target provider/service scope (e.g. `"muse"`, `"sheerid"`, `"meta"`) for per-`(client_ip, provider)` failure isolation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// Enables short-TTL lease affinity for data-plane connections (`:3128`) so parallel
+    /// connections for the same `(client, provider)` share the same clean Exit IP.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lease_affinity: bool,
     /// Proxy IDs to exclude (e.g. proxies that just returned HTTP 407 or connection errors).
     #[serde(default)]
     pub exclude_ids: Vec<String>,

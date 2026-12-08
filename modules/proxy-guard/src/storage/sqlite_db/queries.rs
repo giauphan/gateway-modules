@@ -16,6 +16,7 @@ pub(super) const TBL_LOGS: &str = "mod_proxy_guard__request_logs";
 pub(super) const TBL_PROXIES: &str = "mod_proxy_guard__proxies";
 pub(super) const TBL_RULES: &str = "mod_proxy_guard__rules";
 pub(super) const TBL_SETTINGS: &str = "mod_proxy_guard__settings";
+pub(super) const TBL_PROVIDER_HEALTH: &str = "mod_proxy_guard__provider_health";
 
 pub(super) fn now_epoch_secs() -> i64 {
     SystemTime::now()
@@ -72,17 +73,24 @@ fn ensure_logs_client_ip_column(conn: &Connection) -> Result<bool, String> {
 }
 
 pub(super) fn init_gateway_tables(conn: &Connection) -> Result<(), String> {
-    let tables_exist = [TBL_METRICS, TBL_LOGS, TBL_PROXIES, TBL_RULES, TBL_SETTINGS]
-        .iter()
-        .all(|tbl| {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-                params![tbl],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-                == 1
-        });
+    let tables_exist = [
+        TBL_METRICS,
+        TBL_LOGS,
+        TBL_PROXIES,
+        TBL_RULES,
+        TBL_SETTINGS,
+        TBL_PROVIDER_HEALTH,
+    ]
+    .iter()
+    .all(|tbl| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            params![tbl],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            == 1
+    });
     if tables_exist {
         let migrated = ensure_logs_client_ip_column(conn)?;
         let reg_count: i64 = conn
@@ -92,7 +100,7 @@ pub(super) fn init_gateway_tables(conn: &Connection) -> Result<(), String> {
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        if reg_count == 5 && !migrated {
+        if reg_count == 6 && !migrated {
             return Ok(());
         }
         if migrated {
@@ -158,10 +166,22 @@ pub(super) fn init_gateway_tables(conn: &Connection) -> Result<(), String> {
             key TEXT PRIMARY KEY NOT NULL,
             value_json TEXT NOT NULL,
             updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS \"{TBL_PROVIDER_HEALTH}\" (
+            proxy_id TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            success_count INTEGER NOT NULL,
+            failure_count INTEGER NOT NULL,
+            cooldown_until INTEGER,
+            last_leased_seq INTEGER NOT NULL,
+            lease_count INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (proxy_id, provider)
         );"
     ))
     .map_err(|e| format!("Failed to initialize proxy-guard tables in gateway.db: {e}"))?;
 
+    let _ = ensure_logs_client_ip_column(conn)?;
     register_schema_metadata(conn)
 }
 
@@ -233,6 +253,20 @@ fn register_schema_metadata(conn: &Connection) -> Result<(), String> {
             json!([
                 {"name": "key", "type": "TEXT", "primary_key": true, "not_null": true},
                 {"name": "value_json", "type": "TEXT", "primary_key": false, "not_null": true},
+                {"name": "updated_at", "type": "INTEGER", "primary_key": false, "not_null": true}
+            ]),
+        ),
+        (
+            "provider_health",
+            TBL_PROVIDER_HEALTH,
+            json!([
+                {"name": "proxy_id", "type": "TEXT", "primary_key": true, "not_null": true},
+                {"name": "provider", "type": "TEXT", "primary_key": true, "not_null": true},
+                {"name": "success_count", "type": "INTEGER", "primary_key": false, "not_null": true},
+                {"name": "failure_count", "type": "INTEGER", "primary_key": false, "not_null": true},
+                {"name": "cooldown_until", "type": "INTEGER", "primary_key": false, "not_null": false},
+                {"name": "last_leased_seq", "type": "INTEGER", "primary_key": false, "not_null": true},
+                {"name": "lease_count", "type": "INTEGER", "primary_key": false, "not_null": true},
                 {"name": "updated_at", "type": "INTEGER", "primary_key": false, "not_null": true}
             ]),
         ),

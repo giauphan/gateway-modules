@@ -9,7 +9,8 @@ use super::utils::{
 };
 use super::ProxySlotGuard;
 use crate::domain::{
-    ProxyProtocol, ProxySelectionQuery, RequestLogEntry, RuleAction, UpstreamProxy,
+    infer_provider_from_host, is_shared_captcha_host, ProxyProtocol, ProxySelectionQuery,
+    RequestLogEntry, RuleAction, UpstreamProxy,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::service::{current_utc_time_str, ProxyGuardService};
@@ -69,6 +70,25 @@ pub(super) fn open_connect_tunnel<'a>(
         return Err(TunnelOpenError::Blocked);
     }
 
+    let mut resolved_query = query.clone();
+    if resolved_query.client_ip.is_none() {
+        resolved_query.client_ip = client_ip.map(str::to_string);
+    }
+    resolved_query.lease_affinity = true;
+    if resolved_query.provider.is_none() {
+        if is_shared_captcha_host(host_port) {
+            resolved_query.provider = service.resolve_active_lease_provider(
+                resolved_query.client_ip.as_deref(),
+                resolved_query.session_id.as_deref(),
+            );
+        }
+        if resolved_query.provider.is_none() {
+            if let Some(inferred) = infer_provider_from_host(host_port) {
+                resolved_query.provider = Some(inferred.into_owned());
+            }
+        }
+    }
+
     let (upstream, leftover, pool_label, slot_guard): (
         UpstreamStream,
         Vec<u8>,
@@ -95,7 +115,7 @@ pub(super) fn open_connect_tunnel<'a>(
             }
         },
         RuleAction::RoutePool(pool_name) => {
-            let mut pool_query = query.clone();
+            let mut pool_query = resolved_query.clone();
             pool_query.pool = Some(pool_name.clone());
             match dial_named_pool_connect_tunnel(service, &pool_query, host_port) {
                 Some((s, l, guard)) => (s, l, pool_name.clone(), Some(guard)),
@@ -115,8 +135,11 @@ pub(super) fn open_connect_tunnel<'a>(
             }
         }
         _ => {
-            let label = query.pool.clone().unwrap_or_else(|| "default".to_string());
-            match dial_connect_tunnel(service, query, fallback_upstream, host_port) {
+            let label = resolved_query
+                .pool
+                .clone()
+                .unwrap_or_else(|| "default".to_string());
+            match dial_connect_tunnel(service, &resolved_query, fallback_upstream, host_port) {
                 Some((s, l, guard)) => (s, l, label, guard),
                 None => {
                     log_connect_error(
@@ -323,19 +346,57 @@ fn try_dial_connect_proxy(
     }
 }
 
-fn record_connect_failure(service: &ProxyGuardService, proxy_id: &str, err: ConnectError) {
+fn record_connect_failure(
+    service: &ProxyGuardService,
+    proxy_id: &str,
+    err: ConnectError,
+    query: &ProxySelectionQuery,
+) {
     match err {
-        ConnectError::Auth407 => service.record_proxy_auth_failure_with_reason(
-            proxy_id,
-            Some("HTTP 407 Proxy Authentication Required (CONNECT)"),
-        ),
-        ConnectError::TlsFailed(msg) => {
-            service.record_proxy_failure_with_reason(proxy_id, Some(&msg));
+        ConnectError::Auth407 => {
+            service.record_proxy_auth_failure_with_reason(
+                proxy_id,
+                Some("HTTP 407 Proxy Authentication Required (CONNECT)"),
+            );
+            if let Some(ref prov) = query.provider {
+                service.invalidate_client_provider_lease(
+                    query.client_ip.as_deref(),
+                    query.session_id.as_deref(),
+                    prov,
+                );
+            }
         }
-        ConnectError::Other => service.record_proxy_failure_with_reason(
-            proxy_id,
-            Some("Upstream CONNECT tunnel dial/handshake failed"),
-        ),
+        ConnectError::TlsFailed(msg) => {
+            if let Some(ref prov) = query.provider {
+                if let Some(ref cip) = query.client_ip {
+                    service.record_proxy_client_failure(proxy_id, cip, Some(prov), Some(&msg));
+                }
+                service.record_provider_proxy_outcome(proxy_id, prov, false);
+                service.invalidate_client_provider_lease(
+                    query.client_ip.as_deref(),
+                    query.session_id.as_deref(),
+                    prov,
+                );
+            } else {
+                service.record_proxy_failure_with_reason(proxy_id, Some(&msg));
+            }
+        }
+        ConnectError::Other => {
+            let reason = "Upstream CONNECT tunnel dial/handshake failed";
+            if let Some(ref prov) = query.provider {
+                if let Some(ref cip) = query.client_ip {
+                    service.record_proxy_client_failure(proxy_id, cip, Some(prov), Some(reason));
+                }
+                service.record_provider_proxy_outcome(proxy_id, prov, false);
+                service.invalidate_client_provider_lease(
+                    query.client_ip.as_deref(),
+                    query.session_id.as_deref(),
+                    prov,
+                );
+            } else {
+                service.record_proxy_failure_with_reason(proxy_id, Some(reason));
+            }
+        }
     }
 }
 
@@ -357,11 +418,14 @@ fn dial_named_pool_connect_tunnel<'a>(
         match try_dial_connect_proxy(&current, host_port) {
             Ok((stream, leftover)) => {
                 service.record_proxy_result(&current.id, true);
+                if let Some(ref prov) = attempt_query.provider {
+                    service.record_provider_proxy_outcome(&current.id, prov, true);
+                }
                 return Some((stream, leftover, slot_guard));
             }
             Err(err) => {
                 drop(slot_guard);
-                record_connect_failure(service, &current.id, err);
+                record_connect_failure(service, &current.id, err, &attempt_query);
                 attempt_query.exclude_ids.push(current.id.clone());
                 current = service.select_fallback(&current.id, &attempt_query)?;
             }
@@ -393,11 +457,14 @@ fn dial_connect_tunnel<'a>(
             match try_dial_connect_proxy(&current, host_port) {
                 Ok((stream, leftover)) => {
                     service.record_proxy_result(&current.id, true);
+                    if let Some(ref prov) = attempt_query.provider {
+                        service.record_provider_proxy_outcome(&current.id, prov, true);
+                    }
                     return Some((stream, leftover, Some(slot_guard)));
                 }
                 Err(err) => {
                     drop(slot_guard);
-                    record_connect_failure(service, &current.id, err);
+                    record_connect_failure(service, &current.id, err, &attempt_query);
                     attempt_query.exclude_ids.push(current.id.clone());
                     match service.select_fallback(&current.id, &attempt_query) {
                         Some(next_proxy) => current = next_proxy,

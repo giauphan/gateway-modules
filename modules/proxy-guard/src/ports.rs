@@ -5,8 +5,8 @@
 
 use crate::domain::{
     DefaultRoute, FilterDecision, FlowMetrics, FlowOptimizationResult, FlowRequestDto,
-    ProxyReportMetrics, ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, Rule,
-    RuleCategory, UpstreamProxy, UpstreamProxyUpdate,
+    ProviderHealthRecord, ProxyReportMetrics, ProxyRotationStrategy, ProxySelectionQuery,
+    RequestLogEntry, Rule, RuleCategory, UpstreamProxy, UpstreamProxyUpdate,
 };
 use crate::http_cache::{CacheLookup, CachedHttpResponse, HttpCacheConfig};
 
@@ -323,6 +323,26 @@ pub trait ProxyPoolManagementPort: Send + Sync {
     /// Places a proxy into a 60s cooldown scoped strictly to `provider` (other providers unaffected).
     fn record_provider_rate_limit_cooldown(&self, _id: &str, _provider: &str) {}
 
+    /// Resolves the most recently active provider for `(client_ip, session_id)` within
+    /// the short CAPTCHA inheritance window (30s) so shared CAPTCHA hosts keep the same Exit IP.
+    fn resolve_active_lease_provider(
+        &self,
+        _client_ip: Option<&str>,
+        _session_id: Option<&str>,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Invalidates any short-TTL active lease for `(client_ip, session_id, provider)` so the
+    /// next failover attempt immediately selects a fresh clean IP.
+    fn invalidate_client_provider_lease(
+        &self,
+        _client_ip: Option<&str>,
+        _session_id: Option<&str>,
+        _provider: &str,
+    ) {
+    }
+
     /// Returns the configured client IP/CIDR allowlist for the inbound proxy listener.
     fn get_client_ip_allowlist(&self) -> Vec<String> {
         Vec::new()
@@ -511,6 +531,16 @@ pub trait ProxyPoolStoragePort: Send + Sync {
 
     /// Persists max concurrent connections per upstream proxy (`0` = unlimited).
     fn save_max_concurrent_per_proxy(&self, _limit: usize) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Loads persisted per-`(proxy_id, provider)` health and LRU lease state.
+    fn load_provider_health(&self) -> Vec<ProviderHealthRecord> {
+        Vec::new()
+    }
+
+    /// Persists per-`(proxy_id, provider)` health and LRU lease state.
+    fn save_provider_health(&self, _records: &[ProviderHealthRecord]) -> Result<(), String> {
         Ok(())
     }
 }

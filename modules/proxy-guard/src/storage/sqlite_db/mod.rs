@@ -5,15 +5,18 @@
 //! and cache/routing settings directly inside Toolcase Gateway's SQLite database
 //! (`mod_proxy_guard__*` tables registered in `module_tables`).
 
+mod provider_health;
 mod queries;
 
 use super::config_sync::{apply_config_json, resolve_config_file};
 use crate::domain::{
-    DefaultRoute, FlowMetrics, ProxyRotationStrategy, RequestLogEntry, Rule, UpstreamProxy,
+    DefaultRoute, FlowMetrics, ProviderHealthRecord, ProxyRotationStrategy, RequestLogEntry, Rule,
+    UpstreamProxy,
 };
 use crate::http_cache::HttpCacheConfig;
 use crate::ports::{MetricsStoragePort, ProxyPoolStoragePort, RuleRepositoryPort};
 use crate::rules_engine::RulesEngine;
+use provider_health::{load_provider_health_conn, save_provider_health_conn};
 use queries::{
     bump_setting_epoch, configure_connection_pragmas, delete_proxy_conn, init_gateway_tables,
     load_cache_config_setting, load_default_route_setting, load_logs_conn, load_metrics_conn,
@@ -482,5 +485,17 @@ impl ProxyPoolStoragePort for GatewaySqliteStorage {
     fn save_max_concurrent_per_proxy(&self, limit: usize) -> Result<(), String> {
         let conn = self.lock_conn()?;
         save_setting_conn(&conn, "max_concurrent_per_proxy", &limit)
+    }
+
+    fn load_provider_health(&self) -> Vec<ProviderHealthRecord> {
+        match self.lock_conn() {
+            Ok(conn) => load_provider_health_conn(&conn),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn save_provider_health(&self, records: &[ProviderHealthRecord]) -> Result<(), String> {
+        let mut conn = self.lock_conn()?;
+        save_provider_health_conn(&mut conn, records)
     }
 }

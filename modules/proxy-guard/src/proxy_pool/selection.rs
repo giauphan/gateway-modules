@@ -190,23 +190,18 @@ pub(super) fn pick_least_recently_used_with_cursor(
     provider_snap: &ProviderDistributionSnapshot,
     cursor: usize,
 ) -> Option<UpstreamProxy> {
-    let min_key = candidates
-        .iter()
-        .map(|p| {
-            (
-                active_slots.get(&p.id).copied().unwrap_or(0),
-                provider_snap.last_leased_seq(p),
-            )
-        })
-        .min()?;
+    let key_for = |p: &UpstreamProxy| {
+        (
+            provider_snap.in_use_by_same_provider_other_client(p),
+            provider_snap.effective_failure_count(p),
+            active_slots.get(&p.id).copied().unwrap_or(0),
+            provider_snap.last_leased_seq(p),
+        )
+    };
+    let min_key = candidates.iter().map(|p| key_for(p)).min()?;
     let tied: Vec<&UpstreamProxy> = candidates
         .into_iter()
-        .filter(|p| {
-            (
-                active_slots.get(&p.id).copied().unwrap_or(0),
-                provider_snap.last_leased_seq(p),
-            ) == min_key
-        })
+        .filter(|p| key_for(p) == min_key)
         .collect();
     Some(tied[cursor % tied.len()].clone())
 }
@@ -256,29 +251,20 @@ pub(super) fn select_dynamic_clean_candidate(
     }
 
     if !static_tier.is_empty() {
-        let best_key = static_tier
-            .iter()
-            .map(|p| {
-                let load = active_slots.get(&p.id).copied().unwrap_or(0);
-                (
-                    std::cmp::Reverse(provider_snap.effective_success_rate_bps(p)),
-                    p.failure_count,
-                    load,
-                    provider_snap.last_leased_seq(p),
-                )
-            })
-            .min()?;
+        let key_for = |p: &UpstreamProxy| {
+            let load = active_slots.get(&p.id).copied().unwrap_or(0);
+            (
+                provider_snap.in_use_by_same_provider_other_client(p),
+                std::cmp::Reverse(provider_snap.effective_success_rate_bps(p)),
+                provider_snap.effective_failure_count(p),
+                load,
+                provider_snap.last_leased_seq(p),
+            )
+        };
+        let best_key = static_tier.iter().map(|p| key_for(p)).min()?;
         let tied: Vec<&UpstreamProxy> = static_tier
             .into_iter()
-            .filter(|p| {
-                let load = active_slots.get(&p.id).copied().unwrap_or(0);
-                (
-                    std::cmp::Reverse(provider_snap.effective_success_rate_bps(p)),
-                    p.failure_count,
-                    load,
-                    provider_snap.last_leased_seq(p),
-                ) == best_key
-            })
+            .filter(|p| key_for(p) == best_key)
             .collect();
         let idx = client_cursor.unwrap_or_else(|| rr_counter.fetch_add(1, Ordering::Relaxed))
             % tied.len();

@@ -539,6 +539,12 @@ pub fn handle_get_module_proxy(query_val: &Value, service: &ProxyGuardService) -
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let provider = query_val
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
     let preferred_id = query_val
         .get("preferred_id")
         .or_else(|| query_val.get("id"))
@@ -562,7 +568,15 @@ pub fn handle_get_module_proxy(query_val: &Value, service: &ProxyGuardService) -
         .unwrap_or(false);
 
     let account = if dynamic_clean {
-        if pool.is_some() || country.is_some() || session.is_some() {
+        if let Some(ref prov) = provider {
+            format!(
+                "{}~{}~{}~{}~clean",
+                pool.unwrap_or(""),
+                country.as_deref().unwrap_or(""),
+                session.unwrap_or(""),
+                prov
+            )
+        } else if pool.is_some() || country.is_some() || session.is_some() {
             format!(
                 "{}~{}~{}~clean",
                 pool.unwrap_or(""),
@@ -572,6 +586,14 @@ pub fn handle_get_module_proxy(query_val: &Value, service: &ProxyGuardService) -
         } else {
             "clean".to_string()
         }
+    } else if let Some(ref prov) = provider {
+        format!(
+            "{}~{}~{}~{}",
+            pool.unwrap_or(""),
+            country.as_deref().unwrap_or(""),
+            session.unwrap_or(""),
+            prov
+        )
     } else if pool.is_some() || country.is_some() || session.is_some() {
         format!(
             "{}~{}~{}",

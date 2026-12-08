@@ -215,6 +215,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase),
+        lease_affinity: false,
         exclude_ids,
     };
 

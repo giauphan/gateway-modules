@@ -2786,8 +2786,22 @@ fn test_auto_cooldown_on_429_failover_report_and_ui() {
         .find(|p| p.id == rl_id)
         .expect("rl proxy");
     assert!(
-        rl_proxy.is_in_cooldown(now_secs),
-        "429 proxy must be placed in cooldown"
+        !rl_proxy.is_in_cooldown(now_secs),
+        "429 on api.example.com must be provider-scoped, not global cooldown"
+    );
+    let mut client2 = TcpStream::connect(format!("127.0.0.1:{test_port}")).expect("connect2");
+    client2
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout2");
+    client2
+        .write_all(
+            b"GET http://api.example.com/v1/items2 HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+        )
+        .expect("write2");
+    let resp2 = read_full_response(&mut client2);
+    assert!(
+        resp2.contains("HTTP/1.1 200 OK") && resp2.contains("clean-backup"),
+        "Second request to api.example.com must skip cooled-down proxy for provider 'example', got: {resp2}"
     );
 
     // 2. POST /proxies/report with status_code 429 places backup proxy into cooldown
@@ -3052,4 +3066,136 @@ fn test_authenticated_socks5_auto_bridges_playwright_config_over_http() {
         remote_cf_json["playwright_config"]["server"].as_str(),
         Some(format!("socks5://127.0.0.1:{socks_port}").as_str())
     );
+}
+
+#[test]
+fn test_provider_scoped_429_failover_isolates_providers_on_data_plane() {
+    use proxy_guard::ports::ProxyPoolManagementPort;
+    use proxy_guard::proxy_pool::ProxyPool;
+    use proxy_guard::proxy_server::utils::base64_encode;
+    use proxy_guard::storage::FileStorageAdapter;
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_provider_429_isolation_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::DynamicClean,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    // Mock upstream 1: returns 429 for muse.ai, 200 OK ("ip1-sheerid") for services.sheerid.com
+    let up1 = TcpListener::bind("127.0.0.1:0").expect("bind up1");
+    let up1_port = up1.local_addr().expect("addr1").port();
+    up1.set_nonblocking(true).expect("nb1");
+    let stop1 = Arc::clone(&stop_flag);
+    let t1 = thread::spawn(move || {
+        while !stop1.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = up1.accept() {
+                s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("muse.ai") {
+                    let _ = s.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4\r\nConnection: close\r\n\r\nwait");
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nip1-sheerid");
+                }
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    // Mock upstream 2: returns 200 OK ("ip2-muse")
+    let up2 = TcpListener::bind("127.0.0.1:0").expect("bind up2");
+    let up2_port = up2.local_addr().expect("addr2").port();
+    up2.set_nonblocking(true).expect("nb2");
+    let stop2 = Arc::clone(&stop_flag);
+    let t2 = thread::spawn(move || {
+        while !stop2.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = up2.accept() {
+                s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nip2-muse",
+                );
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let p1 = UpstreamProxy::parse(
+        &format!("http://127.0.0.1:{up1_port}"),
+        Some("IP-1"),
+        Some("US"),
+        Some(vec!["static_ip".to_string()]),
+    )
+    .expect("p1");
+    let p2 = UpstreamProxy::parse(
+        &format!("http://127.0.0.1:{up2_port}"),
+        Some("IP-2"),
+        Some("US"),
+        Some(vec!["static_ip".to_string()]),
+    )
+    .expect("p2");
+    let id1 = service.add_proxy(p1).expect("add p1");
+    let _id2 = service.add_proxy(p2).expect("add p2");
+    // Give IP-1 an existing healthy baseline on sheerid (10_000 bps)
+    service.record_provider_proxy_outcome(&id1, "sheerid", true);
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (_handle, port) = server.start_background().expect("start proxy");
+    thread::sleep(Duration::from_millis(40));
+
+    // 1. Request to muse.ai hits IP-1 (429), cools down IP-1 ONLY for "muse", and fails over to IP-2
+    let muse_auth = base64_encode(b"~US~worker1~clean:x");
+    let mut c1 = TcpStream::connect(format!("127.0.0.1:{port}")).expect("c1");
+    c1.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    c1.write_all(
+        format!(
+            "GET http://api.muse.ai/v1/test HTTP/1.1\r\nHost: api.muse.ai\r\nProxy-Authorization: Basic {muse_auth}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .expect("w1");
+    let r1 = read_full_response(&mut c1);
+    assert!(
+        r1.contains("200 OK") && r1.contains("ip2-muse"),
+        "muse.ai 429 must fail over to ip2-muse, got: {r1}"
+    );
+
+    // 2. Request to services.sheerid.com from a caller MUST still be able to use IP-1!
+    let sheerid_auth = base64_encode(b"~US~worker2~sheerid~clean:x");
+    let mut c2 = TcpStream::connect(format!("127.0.0.1:{port}")).expect("c2");
+    c2.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    c2.write_all(
+        format!(
+            "GET http://services.sheerid.com/rest/v2 HTTP/1.1\r\nHost: services.sheerid.com\r\nProxy-Authorization: Basic {sheerid_auth}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .expect("w2");
+    let r2 = read_full_response(&mut c2);
+    assert!(
+        r2.contains("200 OK") && r2.contains("ip1-sheerid"),
+        "services.sheerid.com must still use IP-1 after muse.ai 429, got: {r2}"
+    );
+
+    shutdown.store(true, Ordering::Relaxed);
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = t1.join();
+    let _ = t2.join();
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }

@@ -4,6 +4,7 @@
 //! Pure business rules with zero transport, framework, or database dependencies.
 
 mod metrics;
+pub mod provider;
 pub mod proxy;
 mod proxy_parser;
 mod proxy_range;
@@ -15,6 +16,7 @@ pub mod rules;
 pub use metrics::{
     FlowMetrics, FlowOptimizationResult, PoolTrafficStats, ProxyReportMetrics, RequestLogEntry,
 };
+pub use provider::{infer_provider_from_host, is_shared_captcha_host, ProviderHealthRecord};
 pub use proxy::{
     parse_country_input, PlaywrightProxyConfig, ProxyAuth, ProxyProtocol, ProxyRotationStrategy,
     ProxySelectionQuery, StickySessionConfig, UpstreamProxy,

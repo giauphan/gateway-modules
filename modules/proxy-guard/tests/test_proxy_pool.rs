@@ -3696,3 +3696,89 @@ fn test_v1_47_1_group_lease_returns_concrete_id_so_502_failure_rotates_next_host
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_dynamic_clean_lease_affinity_and_anti_collision() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pg_lease_affinity_anticollision_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::DynamicClean,
+    ));
+    let svc = ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    let p1 = UpstreamProxy::parse(
+        "http://u1:p1@198.51.100.11:8080",
+        Some("Static-1"),
+        Some("US"),
+        Some(vec!["static_ip".to_string()]),
+    )
+    .expect("p1");
+    let p2 = UpstreamProxy::parse(
+        "http://u2:p2@198.51.100.12:8080",
+        Some("Static-2"),
+        Some("US"),
+        Some(vec!["static_ip".to_string()]),
+    )
+    .expect("p2");
+
+    let id1 = svc.add_proxy(p1).expect("add p1");
+    let id2 = svc.add_proxy(p2).expect("add p2");
+    assert_ne!(id1, id2);
+
+    // 1. Worker 1 on 127.0.0.1 with lease_affinity=true gets a clean proxy for "muse"
+    let q_w1 = ProxySelectionQuery {
+        country: Some("US".to_string()),
+        dynamic_clean: true,
+        client_ip: Some("127.0.0.1".to_string()),
+        session_id: Some("worker1".to_string()),
+        provider: Some("muse".to_string()),
+        lease_affinity: true,
+        ..Default::default()
+    };
+    let first_w1 = svc.select_proxy(&q_w1).expect("w1 first");
+    // Repeated CONNECTs within TTL keep exact same Exit IP for worker1+muse
+    for _ in 0..5 {
+        let again = svc.select_proxy(&q_w1).expect("w1 repeat");
+        assert_eq!(again.id, first_w1.id, "short-TTL affinity must pin Exit IP");
+    }
+
+    // 2. Worker 2 on same 127.0.0.1 (different session_id) requesting "muse" avoids worker1's active lease
+    let q_w2 = ProxySelectionQuery {
+        country: Some("US".to_string()),
+        dynamic_clean: true,
+        client_ip: Some("127.0.0.1".to_string()),
+        session_id: Some("worker2".to_string()),
+        provider: Some("muse".to_string()),
+        lease_affinity: true,
+        ..Default::default()
+    };
+    let first_w2 = svc.select_proxy(&q_w2).expect("w2 first");
+    assert_ne!(
+        first_w2.id, first_w1.id,
+        "anti-collision must give distinct clean IP to second caller on same provider"
+    );
+
+    // 3. Different provider ("sheerid") still has full pool access
+    let q_sheerid = ProxySelectionQuery {
+        country: Some("US".to_string()),
+        dynamic_clean: true,
+        client_ip: Some("127.0.0.1".to_string()),
+        session_id: Some("worker1".to_string()),
+        provider: Some("sheerid".to_string()),
+        lease_affinity: true,
+        ..Default::default()
+    };
+    assert!(svc.select_proxy(&q_sheerid).is_some());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

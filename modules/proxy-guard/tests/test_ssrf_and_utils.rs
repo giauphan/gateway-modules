@@ -554,12 +554,14 @@ fn test_dynamic_clean_header_and_username_routing() {
     assert!(q_socks_cc.dynamic_clean);
     assert_eq!(q_socks_cc.country.as_deref(), Some("DE"));
 
-    // Preserves `~` inside session_id when trailing `~clean` mode flag is present
-    let q_socks_flag = extract_proxy_query_from_socks5_username("residential~US~worker~east~clean");
+    // 4-segment + ~clean extracts trailing provider while preserving `~` inside session_id
+    let q_socks_flag =
+        extract_proxy_query_from_socks5_username("residential~US~worker~east~sheerid~clean");
     assert!(q_socks_flag.dynamic_clean);
     assert_eq!(q_socks_flag.pool.as_deref(), Some("residential"));
     assert_eq!(q_socks_flag.country.as_deref(), Some("US"));
     assert_eq!(q_socks_flag.session_id.as_deref(), Some("worker~east"));
+    assert_eq!(q_socks_flag.provider.as_deref(), Some("sheerid"));
 
     // Preserves literal pool name `clean` when Dynamic Clean suffix is not set
     let q_literal_pool = extract_proxy_query_from_socks5_username("clean~US~s1");
@@ -567,4 +569,74 @@ fn test_dynamic_clean_header_and_username_routing() {
     assert_eq!(q_literal_pool.pool.as_deref(), Some("clean"));
     assert_eq!(q_literal_pool.country.as_deref(), Some("US"));
     assert_eq!(q_literal_pool.session_id.as_deref(), Some("s1"));
+}
+
+#[test]
+fn test_provider_routing_and_domain_inference() {
+    use proxy_guard::domain::{infer_provider_from_host, is_shared_captcha_host};
+
+    // 4-segment without ~clean
+    let q_4seg = extract_proxy_query_from_socks5_username("~US~worker1~SheerID");
+    assert!(!q_4seg.dynamic_clean);
+    assert_eq!(q_4seg.pool, None);
+    assert_eq!(q_4seg.country.as_deref(), Some("US"));
+    assert_eq!(q_4seg.session_id.as_deref(), Some("worker1"));
+    assert_eq!(q_4seg.provider.as_deref(), Some("sheerid"));
+
+    // 5-segment with ~clean over HTTP Proxy-Authorization
+    let b64_5seg =
+        proxy_guard::proxy_server::utils::base64_encode(b"static_ip~GB~w1~muse~clean:pw");
+    let q_http_5seg = extract_proxy_query_from_headers(&format!(
+        "CONNECT api.muse.ai:443 HTTP/1.1\r\nProxy-Authorization: Basic {b64_5seg}\r\n\r\n"
+    ));
+    assert!(q_http_5seg.dynamic_clean);
+    assert_eq!(q_http_5seg.pool.as_deref(), Some("static_ip"));
+    assert_eq!(q_http_5seg.country.as_deref(), Some("GB"));
+    assert_eq!(q_http_5seg.session_id.as_deref(), Some("w1"));
+    assert_eq!(q_http_5seg.provider.as_deref(), Some("muse"));
+
+    // Short prefix clean-{CC}-{provider}
+    let q_short = extract_proxy_query_from_socks5_username("clean-US-muse");
+    assert!(q_short.dynamic_clean);
+    assert_eq!(q_short.country.as_deref(), Some("US"));
+    assert_eq!(q_short.provider.as_deref(), Some("muse"));
+
+    let q_short2 = extract_proxy_query_from_socks5_username("dynamic_clean-gb-sheerid");
+    assert!(q_short2.dynamic_clean);
+    assert_eq!(q_short2.country.as_deref(), Some("GB"));
+    assert_eq!(q_short2.provider.as_deref(), Some("sheerid"));
+
+    // Domain inference (zero-copy Cow::Borrowed for lowercase, owned for uppercase)
+    assert_eq!(
+        infer_provider_from_host("services.sheerid.com:443").as_deref(),
+        Some("sheerid")
+    );
+    assert_eq!(
+        infer_provider_from_host("API.MUSE.AI:443").as_deref(),
+        Some("muse")
+    );
+    assert_eq!(
+        infer_provider_from_host("graph.facebook.com:443").as_deref(),
+        Some("meta")
+    );
+    assert_eq!(
+        infer_provider_from_host("auth.meta.com:443").as_deref(),
+        Some("meta")
+    );
+    assert_eq!(
+        infer_provider_from_host("js.stripe.com:443").as_deref(),
+        Some("stripe")
+    );
+    assert_eq!(
+        infer_provider_from_host("shop.example.co.uk:443").as_deref(),
+        Some("example")
+    );
+    assert_eq!(infer_provider_from_host("127.0.0.1:8080"), None);
+    assert_eq!(infer_provider_from_host("[::1]:443"), None);
+
+    // Shared CAPTCHA host detection
+    assert!(is_shared_captcha_host("challenges.cloudflare.com:443"));
+    assert!(is_shared_captcha_host("newassets.hcaptcha.com:443"));
+    assert!(is_shared_captcha_host("www.recaptcha.net:443"));
+    assert!(!is_shared_captcha_host("services.sheerid.com:443"));
 }

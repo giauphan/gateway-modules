@@ -1,27 +1,53 @@
-//! Per-Provider Cleanliness Scoring, Provider-Scoped Cooldowns, and Anti-Collision Distribution.
+//! Per-Provider Cleanliness Scoring, Provider-Scoped Cooldowns, Short-TTL Lease Affinity,
+//! and Anti-Collision Distribution.
 //!
 //! Clean Architecture: Application Layer Submodule (`proxy_pool`).
-//! Tracks `(proxy_id, provider)` health, cooldowns, and monotonic lease sequences so:
+//! Tracks `(proxy_id, provider)` health, cooldowns, monotonic lease sequences, and
+//! short-TTL `(effective_client_key, provider, country, pool)` affinity leases so:
 //! - Rate-limits (HTTP 429/403) reported for one `provider` (e.g. `"muse"`) only cool down
 //!   that proxy for that `provider`, leaving other providers (e.g. `"sheerid"`) unaffected.
-//! - Distinct `(client_ip, provider)` callers use dedicated round-robin cursors + LRU
-//!   anti-collision spread so clean proxies are evenly distributed across client IPs and providers.
+//! - Distinct `(client_ip, session_id, provider)` callers avoid colliding on the same Exit IP.
+//! - Parallel `:3128` connections from the same browser session to the same provider keep a
+//!   consistent Exit IP for a short TTL (180s) so TLS/CAPTCHA flows do not break mid-page.
 
 use super::identity::{now_epoch_secs, same_proxy_identity};
-use crate::domain::UpstreamProxy;
-use std::collections::HashMap;
+use crate::domain::{ProviderHealthRecord, UpstreamProxy};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 const MAX_PROVIDER_STATS: usize = 8192;
 const MAX_CLIENT_CURSORS: usize = 4096;
+const MAX_ACTIVE_LEASES: usize = 4096;
 const PROVIDER_COOLDOWN_TTL_SECS: u64 = 60;
+const DEFAULT_LEASE_AFFINITY_TTL_SECS: u64 = 180;
+const CAPTCHA_INHERITANCE_WINDOW_SECS: u64 = 30;
 
 fn norm_opt(val: Option<&str>) -> String {
     val.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default()
+}
+
+fn norm_country_opt(val: Option<&str>) -> String {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_default()
+}
+
+/// Builds a caller identity key combining `client_ip` and `session_id` so multiple
+/// local workers on `127.0.0.1` (or behind an SSH tunnel) remain isolated by `session_id`.
+pub(super) fn effective_client_key(client_ip: Option<&str>, session_id: Option<&str>) -> String {
+    let cip = norm_opt(client_ip);
+    let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+    match (cip.is_empty(), sid) {
+        (false, Some(s)) => format!("{cip}#{s}"),
+        (false, None) => cip,
+        (true, Some(s)) => format!("#{s}"),
+        (true, None) => String::new(),
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -31,11 +57,22 @@ struct ProviderProxyStats {
     cooldown_until_epoch_secs: Option<u64>,
     last_leased_seq: u64,
     lease_count: u64,
+    updated_at_epoch_secs: u64,
 }
+
+#[derive(Clone)]
+struct ActiveLease {
+    proxy_id: String,
+    expires_at_epoch_secs: u64,
+    last_used_epoch_secs: u64,
+}
+
+type LeaseKey = (String, String, String, String);
 
 pub(super) struct ProviderDistributionStore {
     stats: RwLock<HashMap<(String, String), ProviderProxyStats>>,
     cursors: Mutex<HashMap<(String, String), usize>>,
+    active_leases: RwLock<HashMap<LeaseKey, ActiveLease>>,
     lease_seq: AtomicU64,
 }
 
@@ -44,6 +81,7 @@ impl ProviderDistributionStore {
         Self {
             stats: RwLock::new(HashMap::new()),
             cursors: Mutex::new(HashMap::new()),
+            active_leases: RwLock::new(HashMap::new()),
             lease_seq: AtomicU64::new(1),
         }
     }
@@ -83,6 +121,7 @@ impl ProviderDistributionStore {
                     entry.cooldown_until_epoch_secs = Some(now.saturating_add(ttl));
                 }
             }
+            entry.updated_at_epoch_secs = now;
         }
     }
 
@@ -97,6 +136,7 @@ impl ProviderDistributionStore {
         }
         let prov = norm_opt(provider);
         let seq = self.lease_seq.fetch_add(1, Ordering::Relaxed);
+        let now = now_epoch_secs();
         if let Ok(mut map) = self.stats.write() {
             if map.len() >= MAX_PROVIDER_STATS
                 && !map.contains_key(&(pid.to_string(), prov.clone()))
@@ -106,35 +146,172 @@ impl ProviderDistributionStore {
             let entry = map.entry((pid.to_string(), prov)).or_default();
             entry.last_leased_seq = seq;
             entry.lease_count = entry.lease_count.saturating_add(1);
+            entry.updated_at_epoch_secs = now;
         }
     }
 
     pub(super) fn clear_cooldowns(&self) {
+        let now = now_epoch_secs();
         if let Ok(mut map) = self.stats.write() {
             for entry in map.values_mut() {
                 entry.cooldown_until_epoch_secs = None;
                 entry.failure_count = 0;
+                entry.updated_at_epoch_secs = now;
             }
+        }
+        if let Ok(mut leases) = self.active_leases.write() {
+            leases.clear();
         }
     }
 
-    pub(super) fn next_cursor(
+    pub(super) fn get_active_lease(
+        &self,
+        client_key: &str,
+        provider: Option<&str>,
+        country: Option<&str>,
+        pool: Option<&str>,
+    ) -> Option<String> {
+        let prov = norm_opt(provider);
+        if client_key.is_empty() || prov.is_empty() {
+            return None;
+        }
+        let cc = norm_country_opt(country);
+        let pool_key = norm_opt(pool);
+        let now = now_epoch_secs();
+        let leases = self.active_leases.read().ok()?;
+        let entry = leases.get(&(client_key.to_string(), prov, cc, pool_key))?;
+        (entry.expires_at_epoch_secs > now).then(|| entry.proxy_id.clone())
+    }
+
+    pub(super) fn record_active_lease(
+        &self,
+        client_key: &str,
+        provider: Option<&str>,
+        country: Option<&str>,
+        pool: Option<&str>,
+        proxy_id: &str,
+        ttl_secs: Option<u64>,
+    ) {
+        let prov = norm_opt(provider);
+        let pid = proxy_id.trim();
+        if client_key.is_empty() || prov.is_empty() || pid.is_empty() {
+            return;
+        }
+        let cc = norm_country_opt(country);
+        let pool_key = norm_opt(pool);
+        let now = now_epoch_secs();
+        let ttl = ttl_secs.unwrap_or(DEFAULT_LEASE_AFFINITY_TTL_SECS).max(1);
+        let key = (client_key.to_string(), prov, cc, pool_key);
+        if let Ok(mut leases) = self.active_leases.write() {
+            if leases.len() >= MAX_ACTIVE_LEASES && !leases.contains_key(&key) {
+                leases.retain(|_, v| v.expires_at_epoch_secs > now);
+                if leases.len() >= MAX_ACTIVE_LEASES {
+                    leases.clear();
+                }
+            }
+            leases.insert(
+                key,
+                ActiveLease {
+                    proxy_id: pid.to_string(),
+                    expires_at_epoch_secs: now.saturating_add(ttl),
+                    last_used_epoch_secs: now,
+                },
+            );
+        }
+    }
+
+    pub(super) fn invalidate_active_lease(
+        &self,
+        client_key: &str,
+        provider: Option<&str>,
+        country: Option<&str>,
+        pool: Option<&str>,
+    ) {
+        let prov = norm_opt(provider);
+        if client_key.is_empty() || prov.is_empty() {
+            return;
+        }
+        let cc = norm_country_opt(country);
+        let pool_key = norm_opt(pool);
+        if let Ok(mut leases) = self.active_leases.write() {
+            leases.remove(&(client_key.to_string(), prov, cc, pool_key));
+        }
+    }
+
+    pub(super) fn invalidate_client_provider_leases(
         &self,
         client_ip: Option<&str>,
-        provider: Option<&str>,
-    ) -> Option<usize> {
+        session_id: Option<&str>,
+        provider: &str,
+    ) {
+        let prov = norm_opt(Some(provider));
+        if prov.is_empty() {
+            return;
+        }
+        let key = effective_client_key(client_ip, session_id);
         let cip = norm_opt(client_ip);
+        if let Ok(mut leases) = self.active_leases.write() {
+            leases.retain(|(ck, p, _, _), _| {
+                if *p != prov {
+                    return true;
+                }
+                if !key.is_empty() && *ck == key {
+                    return false;
+                }
+                if session_id.is_none()
+                    && !cip.is_empty()
+                    && (*ck == cip || ck.starts_with(&format!("{cip}#")))
+                {
+                    return false;
+                }
+                true
+            });
+        }
+    }
+
+    /// Resolves the most recently active provider for `effective_client_key` within the
+    /// short CAPTCHA inheritance window (30s), so shared CAPTCHA hosts keep the same Exit IP.
+    pub(super) fn resolve_recent_lease_provider(
+        &self,
+        client_ip: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Option<String> {
+        let key = effective_client_key(client_ip, session_id);
+        let cip = norm_opt(client_ip);
+        if key.is_empty() && cip.is_empty() {
+            return None;
+        }
+        let now = now_epoch_secs();
+        let leases = self.active_leases.read().ok()?;
+        leases
+            .iter()
+            .filter(|((ck, _, _, _), v)| {
+                let matches_caller = if !key.is_empty() {
+                    *ck == key
+                } else {
+                    !cip.is_empty() && (*ck == cip || ck.starts_with(&format!("{cip}#")))
+                };
+                matches_caller
+                    && v.expires_at_epoch_secs > now
+                    && now.saturating_sub(v.last_used_epoch_secs) <= CAPTCHA_INHERITANCE_WINDOW_SECS
+            })
+            .max_by_key(|(_, v)| v.last_used_epoch_secs)
+            .map(|((_, prov, _, _), _)| prov.clone())
+    }
+
+    pub(super) fn next_cursor(&self, client_key: &str, provider: Option<&str>) -> Option<usize> {
         let prov = norm_opt(provider);
-        if cip.is_empty() && prov.is_empty() {
+        if client_key.is_empty() && prov.is_empty() {
             return None;
         }
         let Ok(mut map) = self.cursors.lock() else {
             return None;
         };
-        if map.len() >= MAX_CLIENT_CURSORS && !map.contains_key(&(cip.clone(), prov.clone())) {
+        let key = (client_key.to_string(), prov);
+        if map.len() >= MAX_CLIENT_CURSORS && !map.contains_key(&key) {
             map.clear();
         }
-        let entry = map.entry((cip, prov)).or_insert(0);
+        let entry = map.entry(key).or_insert(0);
         let current = *entry;
         *entry = current.wrapping_add(1);
         Some(current)
@@ -143,30 +320,103 @@ impl ProviderDistributionStore {
     pub(super) fn snapshot_for_provider(
         &self,
         provider: Option<&str>,
+        caller_client_key: &str,
     ) -> ProviderDistributionSnapshot {
         let prov = norm_opt(provider);
         let now = now_epoch_secs();
-        let Ok(map) = self.stats.read() else {
-            return ProviderDistributionSnapshot::default();
-        };
         let mut by_proxy = HashMap::new();
-        for ((pid, p), st) in map.iter() {
-            if *p == prov {
-                by_proxy.insert(
-                    pid.clone(),
-                    ProviderProxySnap {
-                        success_count: st.success_count,
-                        failure_count: st.failure_count,
-                        in_cooldown: st.cooldown_until_epoch_secs.is_some_and(|exp| exp > now),
-                        last_leased_seq: st.last_leased_seq,
-                    },
-                );
+        if let Ok(map) = self.stats.read() {
+            for ((pid, p), st) in map.iter() {
+                if *p == prov {
+                    by_proxy.insert(
+                        pid.clone(),
+                        ProviderProxySnap {
+                            success_count: st.success_count,
+                            failure_count: st.failure_count,
+                            in_cooldown: st.cooldown_until_epoch_secs.is_some_and(|exp| exp > now),
+                            last_leased_seq: st.last_leased_seq,
+                        },
+                    );
+                }
+            }
+        }
+        let mut other_active_proxies = HashSet::new();
+        if !prov.is_empty() {
+            if let Ok(leases) = self.active_leases.read() {
+                for ((ck, p, _, _), lease) in leases.iter() {
+                    if *p == prov
+                        && lease.expires_at_epoch_secs > now
+                        && (caller_client_key.is_empty() || ck != caller_client_key)
+                    {
+                        other_active_proxies.insert(lease.proxy_id.clone());
+                    }
+                }
             }
         }
         ProviderDistributionSnapshot {
             has_provider: !prov.is_empty(),
             by_proxy,
+            other_active_proxies,
         }
+    }
+
+    pub(super) fn export_health_records(&self) -> Vec<ProviderHealthRecord> {
+        let Ok(map) = self.stats.read() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(map.len());
+        for ((proxy_id, provider), st) in map.iter() {
+            if provider.is_empty() {
+                continue;
+            }
+            out.push(ProviderHealthRecord {
+                proxy_id: proxy_id.clone(),
+                provider: provider.clone(),
+                success_count: st.success_count,
+                failure_count: st.failure_count,
+                cooldown_until_epoch_secs: st.cooldown_until_epoch_secs,
+                last_leased_seq: st.last_leased_seq,
+                lease_count: st.lease_count,
+                updated_at_epoch_secs: st.updated_at_epoch_secs,
+            });
+        }
+        out
+    }
+
+    pub(super) fn merge_health_records(&self, records: &[ProviderHealthRecord]) {
+        if records.is_empty() {
+            return;
+        }
+        let mut max_seq = self.lease_seq.load(Ordering::Relaxed);
+        if let Ok(mut map) = self.stats.write() {
+            for rec in records {
+                let pid = rec.proxy_id.trim();
+                let prov = norm_opt(Some(&rec.provider));
+                if pid.is_empty() || prov.is_empty() {
+                    continue;
+                }
+                let entry = map.entry((pid.to_string(), prov)).or_default();
+                if rec.updated_at_epoch_secs >= entry.updated_at_epoch_secs {
+                    entry.success_count = rec.success_count;
+                    entry.failure_count = rec.failure_count;
+                    entry.cooldown_until_epoch_secs = rec.cooldown_until_epoch_secs;
+                    entry.last_leased_seq = entry.last_leased_seq.max(rec.last_leased_seq);
+                    entry.lease_count = entry.lease_count.max(rec.lease_count);
+                    entry.updated_at_epoch_secs = rec.updated_at_epoch_secs;
+                } else {
+                    entry.last_leased_seq = entry.last_leased_seq.max(rec.last_leased_seq);
+                    entry.lease_count = entry.lease_count.max(rec.lease_count);
+                }
+                if rec.last_leased_seq >= max_seq {
+                    max_seq = rec.last_leased_seq.saturating_add(1);
+                }
+            }
+        }
+        let _ = self
+            .lease_seq
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                (max_seq > cur).then_some(max_seq)
+            });
     }
 }
 
@@ -182,6 +432,7 @@ struct ProviderProxySnap {
 pub(super) struct ProviderDistributionSnapshot {
     has_provider: bool,
     by_proxy: HashMap<String, ProviderProxySnap>,
+    other_active_proxies: HashSet<String>,
 }
 
 impl ProviderDistributionSnapshot {
@@ -196,6 +447,24 @@ impl ProviderDistributionSnapshot {
 
     pub(super) fn is_in_provider_cooldown(&self, proxy: &UpstreamProxy) -> bool {
         self.has_provider && self.find(proxy).is_some_and(|s| s.in_cooldown)
+    }
+
+    pub(super) fn in_use_by_same_provider_other_client(&self, proxy: &UpstreamProxy) -> bool {
+        self.has_provider
+            && (self.other_active_proxies.contains(&proxy.id)
+                || self
+                    .other_active_proxies
+                    .iter()
+                    .any(|id| same_proxy_identity(proxy, id)))
+    }
+
+    pub(super) fn effective_failure_count(&self, proxy: &UpstreamProxy) -> u32 {
+        if self.has_provider {
+            if let Some(st) = self.find(proxy) {
+                return st.failure_count;
+            }
+        }
+        proxy.failure_count
     }
 
     /// Returns provider-specific success rate in basis points (`0..=10_000`) when provider
