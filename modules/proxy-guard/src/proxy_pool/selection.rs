@@ -5,7 +5,10 @@
 use super::client_blocks::is_proxy_blocked_for_client_ids;
 use super::identity::{now_epoch_secs, same_proxy_identity, UNHEALTHY_FAILURE_THRESHOLD};
 use super::provider_distribution::ProviderDistributionSnapshot;
-use crate::domain::{ProxyProductTier, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy};
+use crate::domain::{
+    countries_match, normalize_iso_country, ProxyProductTier, ProxyRotationStrategy,
+    ProxySelectionQuery, UpstreamProxy,
+};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -97,12 +100,12 @@ fn apply_pool_country_tag_filters<'a>(
     }
 
     if let Some(ref c) = query.country {
-        let target_country = c.trim().to_ascii_uppercase();
+        let target_country = normalize_iso_country(c);
         let mut matched: Vec<Cow<'a, UpstreamProxy>> = Vec::with_capacity(candidates.len());
         for p in &candidates {
             if p.country
                 .as_ref()
-                .is_some_and(|pc| pc.eq_ignore_ascii_case(&target_country))
+                .is_some_and(|pc| countries_match(pc, &target_country))
             {
                 matched.push(p.clone());
             } else if p.country.is_none() {
@@ -331,11 +334,15 @@ pub(super) fn select_fallback_candidate(
         ctx.strategy == ProxyRotationStrategy::DynamicClean || query.dynamic_clean;
 
     if let Some(ref c) = query.country {
-        let target_country = c.trim().to_ascii_uppercase();
+        let target_country = normalize_iso_country(c);
         let exact: Vec<&UpstreamProxy> = fallback_candidates
             .iter()
             .copied()
-            .filter(|p| p.country.as_deref() == Some(&target_country))
+            .filter(|p| {
+                p.country
+                    .as_deref()
+                    .is_some_and(|pc| countries_match(pc, &target_country))
+            })
             .collect();
         if !exact.is_empty() {
             if use_dynamic_clean {
@@ -368,6 +375,8 @@ pub(super) fn select_fallback_candidate(
             }
             return adapted.into_iter().min_by_key(|p| p.failure_count);
         }
+        // Fail closed when an explicit country was requested and no matching/adaptable fallback exists
+        return None;
     }
 
     if use_dynamic_clean {

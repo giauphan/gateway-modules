@@ -30,6 +30,21 @@ pub(crate) fn is_country_acronym(s: &str) -> bool {
     t.len() == 2 && t.chars().all(|c| c.is_ascii_alphabetic())
 }
 
+/// Normalizes common 2-letter country aliases (`UK` -> `GB`) to ISO 3166-1 alpha-2 uppercase.
+pub fn normalize_iso_country(code: &str) -> String {
+    let upper = code.trim().to_ascii_uppercase();
+    if upper == "UK" {
+        "GB".to_string()
+    } else {
+        upper
+    }
+}
+
+/// Returns true if two country codes refer to the same country (case-insensitive, `UK` == `GB`).
+pub fn countries_match(a: &str, b: &str) -> bool {
+    normalize_iso_country(a) == normalize_iso_country(b)
+}
+
 pub(crate) fn infer_provider_host_country(host: &str) -> Option<String> {
     let lower = host.trim().to_ascii_lowercase();
     if lower.ends_with(".surfshark.com") {

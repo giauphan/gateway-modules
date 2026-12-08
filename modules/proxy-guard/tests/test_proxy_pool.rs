@@ -3253,3 +3253,73 @@ fn test_provider_clean_proxy_distribution_anti_collision_and_scoped_cooldown() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_strict_gb_country_matching_uk_alias_preferred_id_and_fallback_fail_closed() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_strict_gb_country_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    // US static proxy + UK-tagged static proxy
+    let p_us = UpstreamProxy::parse(
+        "https://u_us:p_us@us-nyc.prod.surfshark.com:443",
+        Some("Surfshark US"),
+        Some("US"),
+        None,
+    )
+    .expect("parse US");
+    let p_uk = UpstreamProxy::parse(
+        "https://u_uk:p_uk@198.51.100.44:443",
+        Some("Static UK"),
+        Some("UK"),
+        None,
+    )
+    .expect("parse UK");
+    let us_id = service.add_proxy(p_us).expect("add US");
+    let uk_id = service.add_proxy(p_uk).expect("add UK");
+
+    // 1. Requesting country="GB" matches proxy tagged "UK" and NEVER returns US
+    let sel_gb = service
+        .select_proxy(&ProxySelectionQuery {
+            country: Some("GB".to_string()),
+            ..Default::default()
+        })
+        .expect("GB query should match UK-tagged proxy");
+    assert_eq!(sel_gb.id, uk_id);
+
+    // 2. Even if stale preferred_id points to a US proxy, country="GB" MUST override and return GB/UK
+    let sel_pref = service
+        .select_proxy(&ProxySelectionQuery {
+            country: Some("GB".to_string()),
+            preferred_id: Some(us_id.clone()),
+            ..Default::default()
+        })
+        .expect("country=GB must not return US preferred_id");
+    assert_eq!(sel_pref.id, uk_id);
+
+    // 3. select_fallback with country="GB" MUST fail closed (None) instead of leaking US proxy
+    let fb_gb = service.select_fallback(
+        &uk_id,
+        &ProxySelectionQuery {
+            country: Some("GB".to_string()),
+            ..Default::default()
+        },
+    );
+    assert!(
+        fb_gb.is_none(),
+        "Fallback for country=GB must fail closed when no other GB proxy exists, instead of returning US"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
