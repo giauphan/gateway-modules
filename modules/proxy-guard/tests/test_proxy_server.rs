@@ -3029,4 +3029,27 @@ fn test_authenticated_socks5_auto_bridges_playwright_config_over_http() {
 
     shutdown.store(true, Ordering::Relaxed);
     let _ = socks_thread.join();
+
+    // 6. Remote client behind Cloudflare without public host must NOT receive unreachable http://127.0.0.1:3128
+    let remote_cf_resp = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/next",
+            "headers": {
+                "host": "gateway.genrostore.com",
+                "cf-ray": "abc123-SIN",
+                "cf-connecting-ip": "132.226.92.23"
+            },
+            "body": { "country": "US", "session_id": "remote1" }
+        }),
+        &service,
+    );
+    assert_eq!(remote_cf_resp["status"], 200);
+    let remote_cf_json: serde_json::Value =
+        serde_json::from_str(remote_cf_resp["body"].as_str().unwrap_or("{}")).expect("json");
+    assert_eq!(remote_cf_json["playwright_socks5_bridged"], false);
+    assert_eq!(
+        remote_cf_json["playwright_config"]["server"].as_str(),
+        Some(format!("socks5://127.0.0.1:{socks_port}").as_str())
+    );
 }
