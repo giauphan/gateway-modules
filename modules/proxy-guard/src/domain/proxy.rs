@@ -750,36 +750,43 @@ impl UpstreamProxy {
         if target_upper.len() != 2 || !target_upper.chars().all(|c| c.is_ascii_alphabetic()) {
             return None;
         }
-        if let Some(ref cfg) = self.sticky_session {
-            if cfg.enabled {
-                if let Some(ref tmpl) = cfg.username_template {
-                    if tmpl.contains("{country}") || tmpl.contains("{COUNTRY}") {
-                        let mut adapted = self.clone();
-                        adapted.country = Some(target_upper);
-                        return Some(adapted);
-                    }
-                }
-            }
+        let has_country_template = self
+            .sticky_session
+            .as_ref()
+            .filter(|cfg| cfg.enabled)
+            .and_then(|cfg| cfg.username_template.as_ref())
+            .is_some_and(|tmpl| tmpl.contains("{country}") || tmpl.contains("{COUNTRY}"));
+
+        let has_inline_country = extract_country_from_username(&a.username).is_some();
+        let replaced_username = if !has_country_template || has_inline_country {
+            replace_country_in_username(&a.username, target_country)
+        } else {
+            None
+        };
+        if !has_country_template && replaced_username.is_none() {
+            return None;
         }
-        let new_username = replace_country_in_username(&a.username, target_country)?;
+
         let mut adapted = self.clone();
         adapted.country = Some(target_upper);
-        let new_id = format!("{}:{}:{}", adapted.host, adapted.port, new_username);
-        adapted.id = new_id.clone();
-        adapted.name = new_id;
-        let new_auth = ProxyAuth {
-            username: new_username.clone(),
-            password: a.password.clone(),
-        };
-        adapted.url = format!(
-            "{}://{}:{}@{}:{}",
-            adapted.protocol.scheme(),
-            url_encode_userinfo(&new_username),
-            url_encode_userinfo(&new_auth.password),
-            adapted.host,
-            adapted.port
-        );
-        adapted.auth = Some(new_auth);
+        if let Some(new_username) = replaced_username {
+            let new_id = format!("{}:{}:{}", adapted.host, adapted.port, new_username);
+            adapted.id = new_id.clone();
+            adapted.name = new_id;
+            let new_auth = ProxyAuth {
+                username: new_username.clone(),
+                password: a.password.clone(),
+            };
+            adapted.url = format!(
+                "{}://{}:{}@{}:{}",
+                adapted.protocol.scheme(),
+                url_encode_userinfo(&new_username),
+                url_encode_userinfo(&new_auth.password),
+                adapted.host,
+                adapted.port
+            );
+            adapted.auth = Some(new_auth);
+        }
         Some(adapted)
     }
 }

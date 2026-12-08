@@ -18,6 +18,7 @@ pub use proxy::{
     parse_country_input, PlaywrightProxyConfig, ProxyAuth, ProxyProtocol, ProxyRotationStrategy,
     ProxySelectionQuery, StickySessionConfig, UpstreamProxy,
 };
+pub(crate) use proxy_parser::extract_country_from_username;
 pub use proxy_parser::{countries_match, normalize_iso_country};
 pub use proxy_range::{
     expand_host_range, expand_proxy_input_for_check, expand_proxy_input_items, expand_proxy_line,
