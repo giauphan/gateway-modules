@@ -314,6 +314,7 @@ pub fn render_dashboard_html_with_context(
         <button class="btn btn-sm" onclick="testProxy(null, this)" title="Test next proxy via active rotation strategy">🧪 Test Next</button>
         <button class="btn btn-secondary btn-sm" onclick="testAllProxies(this)" title="Concurrently probe all enabled proxies">🧪 Test All</button>
         <button class="btn btn-secondary btn-sm" onclick="restoreAllProxies()" title="Clear 407 quarantine and failure counters on all proxies">♻️ Restore Unhealthy</button>
+        <button id="batchEditSelectedProxiesBtn" class="btn btn-sm btn-secondary" onclick="openBatchEditProxyModal()" disabled style="display:none;" title="Batch update password/fields on checked proxy records">🔑 Batch Edit (<span id="selectedProxyEditCount">0</span>)</button>
         <button id="deleteSelectedProxiesBtn" class="btn btn-sm btn-del" onclick="removeSelectedProxies()" disabled style="display:none;" title="Delete checked proxy records">🗑️ Delete Selected (<span id="selectedProxyCount">0</span>)</button>
         <span class="muted" style="font-size:13px;">Strategy: <strong>{strat_str}</strong></span>
         <select aria-label="Rotation strategy" onchange="setStrategy(this.value)" style="width:auto;padding:4px 8px;font-size:12px;">

@@ -270,6 +270,77 @@ impl ProxyPool {
         Ok(updated)
     }
 
+    pub(super) fn update_proxies_batch_impl(
+        &self,
+        ids: &[String],
+        template_patch: &UpstreamProxyUpdate,
+    ) -> Result<Vec<UpstreamProxy>, String> {
+        let targets: HashSet<&str> = ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return Err("Missing required 'ids' list".to_string());
+        }
+        let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
+        let mut list = self.storage.load_proxies();
+        let mut updated_records = Vec::with_capacity(targets.len());
+        let mut renamed_ids: HashSet<String> = HashSet::new();
+
+        for item in &mut list {
+            if !targets.contains(item.id.as_str()) {
+                continue;
+            }
+            let old_id = item.id.clone();
+            let mut per_record_patch = template_patch.clone();
+            per_record_patch.id = old_id.clone();
+            let updated = per_record_patch.apply_to(item)?;
+            if updated.id != old_id {
+                renamed_ids.insert(old_id);
+            }
+            *item = updated.clone();
+            updated_records.push(updated);
+        }
+
+        if updated_records.is_empty() {
+            return Err("No matching proxy IDs found in pool".to_string());
+        }
+
+        let mut seen = HashSet::with_capacity(list.len());
+        for p in &list {
+            if !seen.insert(p.id.as_str()) {
+                return Err(format!(
+                    "Batch update would create duplicate proxy ID '{}'",
+                    p.id
+                ));
+            }
+        }
+
+        if updated_records.len() == 1 && renamed_ids.is_empty() {
+            self.storage.upsert_proxy(&updated_records[0], &list)?;
+        } else {
+            self.storage.save_proxies(&list)?;
+        }
+
+        if template_patch.reset_health {
+            if let Ok(seq) = self.storage.bump_health_reset_seq() {
+                self.last_health_reset_seq.store(seq, Ordering::Relaxed);
+            }
+        }
+        if let Ok(mut write_lock) = self.proxies.write() {
+            *write_lock = list;
+        }
+        if !renamed_ids.is_empty() {
+            if let Ok(mut sessions) = self.sticky_sessions.write() {
+                sessions.retain(|_, v| !renamed_ids.contains(&v.proxy_id));
+            }
+        }
+        self.last_pool_sync_secs
+            .store(now_epoch_secs(), Ordering::Relaxed);
+        Ok(updated_records)
+    }
+
     pub(super) fn restore_unhealthy_proxies_impl(&self) -> Result<usize, String> {
         let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
         let now_secs = now_epoch_secs();

@@ -33,6 +33,14 @@ impl ProxyPoolManagementPort for ProxyGuardService {
         self.proxy_pool.update_proxy(patch)
     }
 
+    fn update_proxies_batch(
+        &self,
+        ids: &[String],
+        template_patch: &UpstreamProxyUpdate,
+    ) -> Result<Vec<UpstreamProxy>, String> {
+        self.proxy_pool.update_proxies_batch(ids, template_patch)
+    }
+
     fn restore_unhealthy_proxies(&self) -> Result<usize, String> {
         self.proxy_pool.restore_unhealthy_proxies()
     }

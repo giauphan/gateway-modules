@@ -136,7 +136,64 @@ impl UpstreamProxyUpdate {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Missing required 'id' field".to_string())?
             .to_string();
+        Self::from_json_with_id(body, obj, id)
+    }
 
+    /// Parses a batch-update JSON payload (`{"ids": [...], "password": "...", ...}`) into
+    /// `(ids, template_patch)`.
+    pub fn from_batch_json(body: &Value) -> Result<(Vec<String>, Self), String> {
+        let obj = body
+            .as_object()
+            .ok_or_else(|| "Expected JSON object payload".to_string())?;
+        let arr = obj
+            .get("ids")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "Missing required 'ids' array".to_string())?;
+        let mut ids = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Invalid 'ids' entry: expected non-empty string".to_string())?;
+            if !ids.iter().any(|existing: &String| existing == s) {
+                ids.push(s.to_string());
+            }
+        }
+        if ids.is_empty() {
+            return Err("Missing proxy IDs in 'ids' array".to_string());
+        }
+        let patch = Self::from_json_with_id(body, obj, String::new())?;
+        if !patch.has_any_change() {
+            return Err("At least one field to update (e.g. 'password', 'account', 'country', 'pool_name', 'enabled', 'reset_health') is required".to_string());
+        }
+        Ok((ids, patch))
+    }
+
+    /// Returns `true` if any updatable field is set on this patch.
+    pub fn has_any_change(&self) -> bool {
+        self.url.is_some()
+            || self.name.is_some()
+            || self.protocol.is_some()
+            || self.host.is_some()
+            || self.port.is_some()
+            || self.account.is_some()
+            || self.password.is_some()
+            || self.clear_auth
+            || self.country.is_some()
+            || self.pool_name.is_some()
+            || self.tags.is_some()
+            || self.sticky_session.is_some()
+            || self.enabled.is_some()
+            || self.weight.is_some()
+            || self.reset_health
+    }
+
+    fn from_json_with_id(
+        body: &Value,
+        obj: &serde_json::Map<String, Value>,
+        id: String,
+    ) -> Result<Self, String> {
         let protocol = match obj.get("protocol").or_else(|| obj.get("scheme")) {
             Some(v) if !v.is_null() => {
                 let s = v

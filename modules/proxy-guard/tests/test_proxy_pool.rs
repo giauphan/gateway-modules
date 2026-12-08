@@ -3433,3 +3433,96 @@ fn test_v1_45_1_group_round_robin_skips_407_hosts_without_quarantining_group() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_v1_46_0_batch_update_password_and_fields_http_mcp_and_ui() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pg_v1_46_0_batch_update_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let svc = make_service_with_pool(&temp_dir);
+
+    let p1 = UpstreamProxy::parse(
+        "http://user1:oldpass1@198.51.100.10:8080",
+        None,
+        Some("US"),
+        None,
+    )
+    .expect("p1");
+    let p2 = UpstreamProxy::parse(
+        "http://user2:oldpass2@198.51.100.11:8080",
+        None,
+        Some("US"),
+        None,
+    )
+    .expect("p2");
+    let id1 = svc.add_proxy(p1).expect("add p1");
+    let id2 = svc.add_proxy(p2).expect("add p2");
+
+    // 1. HTTP POST /proxies/batch-update updates password & country across multiple selected records
+    let resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/batch-update",
+            "body": {
+                "ids": [id1, id2],
+                "password": "new_shared_pass_999",
+                "country": "GB",
+                "reset_health": true
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(resp["status"], 200, "resp: {resp:?}");
+    let body: serde_json::Value =
+        serde_json::from_str(resp["body"].as_str().unwrap_or("{}")).unwrap();
+    assert_eq!(body["updated_count"], 2);
+
+    let list = svc.list_proxies();
+    for p in &list {
+        assert_eq!(p.country.as_deref(), Some("GB"));
+        assert_eq!(
+            p.auth.as_ref().map(|a| a.password.as_str()),
+            Some("new_shared_pass_999")
+        );
+    }
+
+    // 2. MCP batch_update_proxies updates password & enabled state
+    let mcp_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/tools/call",
+            "body": {
+                "name": "batch_update_proxies",
+                "arguments": {
+                    "ids": [id1, id2],
+                    "password": "mcp_pass_123",
+                    "enabled": false
+                }
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(mcp_resp["status"], 200);
+    for p in svc.list_proxies() {
+        assert!(!p.enabled);
+        assert_eq!(
+            p.auth.as_ref().map(|a| a.password.as_str()),
+            Some("mcp_pass_123")
+        );
+    }
+
+    // 3. UI exposes batch edit button, modal, and submit handler
+    let ui_resp = handle_request(json!({ "method": "GET", "path": "/ui" }), &svc);
+    let html = ui_resp["body"].as_str().unwrap_or("");
+    assert!(html.contains("batchEditSelectedProxiesBtn"));
+    assert!(html.contains("batchEditProxyModal"));
+    assert!(html.contains("submitBatchEditProxies"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

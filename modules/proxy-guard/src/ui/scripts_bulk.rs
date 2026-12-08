@@ -60,12 +60,19 @@ function updateSelectedProxiesBar() {
   const selectedIds = getSelectedProxyIds();
   const count = selectedIds.length;
   const countEl = document.getElementById('selectedProxyCount');
+  const editCountEl = document.getElementById('selectedProxyEditCount');
   const btn = document.getElementById('deleteSelectedProxiesBtn');
+  const editBtn = document.getElementById('batchEditSelectedProxiesBtn');
   const selectAll = document.getElementById('selectAllProxies');
   if (countEl) countEl.textContent = String(count);
+  if (editCountEl) editCountEl.textContent = String(count);
   if (btn) {
     btn.disabled = count === 0;
     btn.style.display = count > 0 ? 'inline-block' : 'none';
+  }
+  if (editBtn) {
+    editBtn.disabled = count === 0;
+    editBtn.style.display = count > 0 ? 'inline-block' : 'none';
   }
   if (selectAll) {
     selectAll.checked = checkboxes.length > 0 && count === checkboxes.length;
@@ -128,6 +135,64 @@ async function removeSelectedProxies() {
     showToast('Request failed: ' + err, true);
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = prevText; }
+  }
+}
+
+function openBatchEditProxyModal() {
+  const ids = getSelectedProxyIds();
+  if (ids.length === 0) {
+    showToast('Select at least one proxy row first', true);
+    return;
+  }
+  const modal = document.getElementById('batchEditProxyModal');
+  if (!modal) return;
+  document.getElementById('batchEditCountLabel').textContent = String(ids.length);
+  document.getElementById('batchEditProxyPassword').value = '';
+  document.getElementById('batchEditProxyAccount').value = '';
+  document.getElementById('batchEditProxyCountry').value = '';
+  document.getElementById('batchEditProxyPool').value = '';
+  document.getElementById('batchEditProxyEnabled').value = '';
+  document.getElementById('batchEditProxyResetHealth').checked = false;
+  modal.style.display = 'block';
+  modal.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+function closeBatchEditProxyModal() {
+  const modal = document.getElementById('batchEditProxyModal');
+  if (modal) modal.style.display = 'none';
+}
+
+async function submitBatchEditProxies() {
+  const ids = getSelectedProxyIds();
+  if (ids.length === 0) {
+    showToast('Select at least one proxy row first', true);
+    return;
+  }
+  const payload = { ids };
+  const password = document.getElementById('batchEditProxyPassword').value;
+  const account = document.getElementById('batchEditProxyAccount').value.trim();
+  const country = document.getElementById('batchEditProxyCountry').value.trim();
+  const poolName = document.getElementById('batchEditProxyPool').value.trim();
+  const enabledVal = document.getElementById('batchEditProxyEnabled').value;
+  const resetHealth = document.getElementById('batchEditProxyResetHealth').checked;
+  if (password) payload.password = password;
+  if (account) payload.account = account;
+  if (country) payload.country = country;
+  if (poolName) payload.pool_name = poolName;
+  if (enabledVal === 'true') payload.enabled = true;
+  else if (enabledVal === 'false') payload.enabled = false;
+  if (resetHealth) payload.reset_health = true;
+  if (Object.keys(payload).length <= 1) {
+    showToast('Enter at least one field (e.g. Password) to update', true);
+    return;
+  }
+  const data = await postJson('/proxies/batch-update', payload);
+  if (data.status === 'ok') {
+    showToast('Updated ' + (data.updated_count || ids.length) + ' proxy record(s)', false);
+    closeBatchEditProxyModal();
+    setTimeout(() => location.reload(), 350);
+  } else {
+    showToast('Batch update failed: ' + (data.error || JSON.stringify(data)), true);
   }
 }
 

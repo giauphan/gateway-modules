@@ -310,6 +310,16 @@ fn handle_proxy_subroutes(
         return Some(handle_remove_proxy(&body, service));
     }
 
+    if clean_path.ends_with("/proxies/batch-update")
+        || clean_path.ends_with("/proxies/update-batch")
+    {
+        let body = match extract_request_body(req) {
+            Ok(b) => b,
+            Err(e) => return Some(make_error_resp(400, &e)),
+        };
+        return Some(handle_batch_update_proxies(&body, service));
+    }
+
     if clean_path.ends_with("/proxies/update") || clean_path.ends_with("/proxies/edit") {
         let body = match extract_request_body(req) {
             Ok(b) => b,
