@@ -4,6 +4,7 @@
 //! Resolves a single stored Group Proxy record (e.g. `jp-tok-v150-159.prod.surfshark.com:443`)
 //! into a concrete node hostname per selection turn (`round_robin` / `sticky_session` / failover).
 
+use super::identity::now_epoch_secs;
 use super::sticky::{
     sticky_session_key, StickyAssignment, DEFAULT_STICKY_TTL_SECS, MAX_STICKY_SESSIONS,
 };
@@ -25,6 +26,71 @@ impl ProxyPool {
             .collect();
         if let Ok(mut map) = self.group_rr_counters.lock() {
             map.retain(|id, _| live_ids.contains(id.as_str()));
+        }
+        if let Ok(mut unhealthy) = self.group_unhealthy_hosts.write() {
+            unhealthy.retain(|id, _| live_ids.contains(id.as_str()));
+        }
+    }
+
+    /// Records per-host health for a multi-host group proxy.
+    /// Healthy hosts are cleared from quarantine; failed hosts are quarantined until `now + ttl_secs`.
+    pub(super) fn record_group_host_health_impl(
+        &self,
+        group_id: &str,
+        outcomes: &[(String, bool, u64)],
+    ) {
+        if outcomes.is_empty() {
+            return;
+        }
+        let now = now_epoch_secs();
+        if let Ok(mut map) = self.group_unhealthy_hosts.write() {
+            let entry = map.entry(group_id.to_string()).or_default();
+            for (host, healthy, ttl_secs) in outcomes {
+                let key = host.trim().to_ascii_lowercase();
+                if key.is_empty() {
+                    continue;
+                }
+                if *healthy {
+                    entry.remove(&key);
+                } else {
+                    entry.insert(key, now.saturating_add((*ttl_secs).max(60)));
+                }
+            }
+            entry.retain(|_, until| *until > now);
+            if entry.is_empty() {
+                map.remove(group_id);
+            }
+        }
+    }
+
+    /// Returns the concrete hosts for `group`, filtering out any hosts currently quarantined
+    /// (falling back to all hosts only if every host in the group is quarantined).
+    pub(super) fn healthy_hosts_for_group(&self, group: &UpstreamProxy) -> Vec<String> {
+        let all_hosts = group.concrete_hosts();
+        if all_hosts.len() <= 1 {
+            return all_hosts;
+        }
+        let now = now_epoch_secs();
+        let healthy: Vec<String> = if let Ok(map) = self.group_unhealthy_hosts.read() {
+            if let Some(blocked) = map.get(&group.id) {
+                all_hosts
+                    .iter()
+                    .filter(|h| {
+                        let key = h.trim().to_ascii_lowercase();
+                        blocked.get(&key).is_none_or(|&until| until <= now)
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                return all_hosts;
+            }
+        } else {
+            return all_hosts;
+        };
+        if healthy.is_empty() {
+            all_hosts
+        } else {
+            healthy
         }
     }
 
@@ -113,8 +179,13 @@ impl ProxyPool {
         query: &ProxySelectionQuery,
         strategy: ProxyRotationStrategy,
     ) -> UpstreamProxy {
-        let hosts = selected.concrete_hosts();
+        let hosts = self.healthy_hosts_for_group(&selected);
         if hosts.len() <= 1 {
+            if let Some(only) = hosts.first() {
+                if selected.group_size() > 1 {
+                    return selected.materialize_host(only);
+                }
+            }
             return selected;
         }
 

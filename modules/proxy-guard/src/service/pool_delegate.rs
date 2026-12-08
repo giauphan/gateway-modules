@@ -99,6 +99,10 @@ impl ProxyPoolManagementPort for ProxyGuardService {
             .clear_proxy_client_failure(id, client_ip, provider);
     }
 
+    fn record_group_host_health(&self, group_id: &str, outcomes: &[(String, bool, u64)]) {
+        self.proxy_pool.record_group_host_health(group_id, outcomes);
+    }
+
     fn is_proxy_blocked_for_client(
         &self,
         id: &str,

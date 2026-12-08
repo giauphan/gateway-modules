@@ -283,6 +283,11 @@ pub trait ProxyPoolManagementPort: Send + Sync {
     /// Clears any per-`(client_ip, provider)` block for the given proxy ID.
     fn clear_proxy_client_failure(&self, _id: &str, _client_ip: &str, _provider: Option<&str>) {}
 
+    /// Records per-host health for a multi-host group proxy so unhealthy/407 hosts
+    /// are excluded from group round-robin and sticky selection.
+    /// Each tuple is `(host, healthy, ttl_secs)`.
+    fn record_group_host_health(&self, _group_id: &str, _outcomes: &[(String, bool, u64)]) {}
+
     /// Returns `true` if the proxy is currently isolated/blocked for `(client_ip, provider)`.
     fn is_proxy_blocked_for_client(
         &self,

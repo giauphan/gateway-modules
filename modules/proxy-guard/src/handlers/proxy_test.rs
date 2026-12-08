@@ -59,13 +59,21 @@ impl ProxyTestReport {
     }
 }
 
+fn representative_group_hosts(group: &UpstreamProxy) -> Vec<String> {
+    let hosts = group.concrete_hosts();
+    if hosts.len() <= 2 {
+        return hosts;
+    }
+    vec![hosts[0].clone(), hosts[hosts.len() - 1].clone()]
+}
+
 fn probe_group_proxy_hosts(
     group: &UpstreamProxy,
     target_url: &str,
     timeout_secs: u64,
 ) -> Result<(ProxyProbeResult, usize, Vec<ProxyGroupHostTest>), (u16, String)> {
     validate_probe_target_url(target_url).map_err(|e| (400, e))?;
-    let hosts = group.concrete_hosts();
+    let hosts = representative_group_hosts(group);
     let targets: Vec<UpstreamProxy> = hosts.iter().map(|h| group.materialize_host(h)).collect();
     let mut group_results: Vec<ProxyGroupHostTest> = Vec::with_capacity(targets.len());
 
@@ -299,6 +307,14 @@ pub fn execute_proxy_test_report(
             let (result, healthy_count, group_results) =
                 probe_group_proxy_hosts(&found, target_url, timeout_secs)?;
             if record_health {
+                let host_outcomes: Vec<(String, bool, u64)> = group_results
+                    .iter()
+                    .map(|r| {
+                        let ttl = if r.probe.auth_error { 3600 } else { 900 };
+                        (r.host.clone(), r.probe.ok, ttl)
+                    })
+                    .collect();
+                service.record_group_host_health(&found.id, &host_outcomes);
                 record_test_health_and_log(
                     service,
                     &found,
@@ -430,7 +446,7 @@ pub fn handle_test_all_proxies(body: &Value, service: &ProxyGuardService) -> Val
     // so group proxies do not nest a second parallel thread pool.
     let mut flat_targets: Vec<(usize, UpstreamProxy)> = Vec::new();
     for (idx, proxy) in enabled_proxies.iter().enumerate() {
-        let hosts = proxy.concrete_hosts();
+        let hosts = representative_group_hosts(proxy);
         for host in hosts {
             flat_targets.push((idx, proxy.materialize_host(&host)));
         }
@@ -547,6 +563,16 @@ pub fn handle_test_all_proxies(body: &Value, service: &ProxyGuardService) -> Val
             continue;
         };
         if record_health {
+            if proxy.group_size() > 1 {
+                let host_outcomes: Vec<(String, bool, u64)> = host_results
+                    .iter()
+                    .map(|r| {
+                        let ttl = if r.probe.auth_error { 3600 } else { 900 };
+                        (r.host.clone(), r.probe.ok, ttl)
+                    })
+                    .collect();
+                service.record_group_host_health(&proxy.id, &host_outcomes);
+            }
             record_test_health_and_log(service, proxy, target_url, &res, group_counts, body);
         }
         results.push(res);
