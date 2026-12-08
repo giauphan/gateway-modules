@@ -147,10 +147,15 @@ function openBatchEditProxyModal() {
   const modal = document.getElementById('batchEditProxyModal');
   if (!modal) return;
   document.getElementById('batchEditCountLabel').textContent = String(ids.length);
+  document.getElementById('batchEditProxyProtocol').value = '';
+  document.getElementById('batchEditProxyPort').value = '';
   document.getElementById('batchEditProxyPassword').value = '';
   document.getElementById('batchEditProxyAccount').value = '';
   document.getElementById('batchEditProxyCountry').value = '';
   document.getElementById('batchEditProxyPool').value = '';
+  document.getElementById('batchEditProxyTags').value = '';
+  document.getElementById('batchEditProxyWeight').value = '';
+  document.getElementById('batchEditPerRecordLines').value = '';
   document.getElementById('batchEditProxyEnabled').value = '';
   document.getElementById('batchEditProxyResetHealth').checked = false;
   modal.style.display = 'block';
@@ -164,27 +169,65 @@ function closeBatchEditProxyModal() {
 
 async function submitBatchEditProxies() {
   const ids = getSelectedProxyIds();
-  if (ids.length === 0) {
-    showToast('Select at least one proxy row first', true);
-    return;
-  }
-  const payload = { ids };
+  const perRecordRaw = (document.getElementById('batchEditPerRecordLines').value || '').trim();
+  const shared = {};
+  const protocol = document.getElementById('batchEditProxyProtocol').value;
+  const portVal = document.getElementById('batchEditProxyPort').value.trim();
   const password = document.getElementById('batchEditProxyPassword').value;
   const account = document.getElementById('batchEditProxyAccount').value.trim();
   const country = document.getElementById('batchEditProxyCountry').value.trim();
   const poolName = document.getElementById('batchEditProxyPool').value.trim();
+  const tagsRaw = document.getElementById('batchEditProxyTags').value.trim();
+  const weightVal = document.getElementById('batchEditProxyWeight').value.trim();
   const enabledVal = document.getElementById('batchEditProxyEnabled').value;
   const resetHealth = document.getElementById('batchEditProxyResetHealth').checked;
-  if (password) payload.password = password;
-  if (account) payload.account = account;
-  if (country) payload.country = country;
-  if (poolName) payload.pool_name = poolName;
-  if (enabledVal === 'true') payload.enabled = true;
-  else if (enabledVal === 'false') payload.enabled = false;
-  if (resetHealth) payload.reset_health = true;
-  if (Object.keys(payload).length <= 1) {
-    showToast('Enter at least one field (e.g. Password) to update', true);
-    return;
+  if (protocol) shared.protocol = protocol;
+  if (portVal) shared.port = Number(portVal);
+  if (password) shared.password = password;
+  if (account) shared.account = account;
+  if (country) shared.country = country;
+  if (poolName) shared.pool_name = poolName;
+  if (tagsRaw) shared.tags = tagsRaw.split(',').map((t) => t.trim()).filter(Boolean);
+  if (weightVal) shared.weight = Number(weightVal);
+  if (enabledVal === 'true') shared.enabled = true;
+  else if (enabledVal === 'false') shared.enabled = false;
+  if (resetHealth) shared.reset_health = true;
+
+  let payload;
+  if (perRecordRaw) {
+    const updates = [];
+    for (const rawLine of perRecordRaw.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const parts = line.split('|');
+      if (parts.length < 2) {
+        showToast('Invalid per-record line (expected id|password or id|account|password): ' + line, true);
+        return;
+      }
+      const entry = Object.assign({}, shared, { id: parts[0].trim() });
+      if (parts.length === 2) {
+        entry.password = parts[1].trim();
+      } else {
+        if (parts[1].trim()) entry.account = parts[1].trim();
+        if (parts[2].trim()) entry.password = parts[2].trim();
+      }
+      updates.push(entry);
+    }
+    if (updates.length === 0) {
+      showToast('Enter at least one valid per-record line', true);
+      return;
+    }
+    payload = { updates };
+  } else {
+    if (ids.length === 0) {
+      showToast('Select at least one proxy row first', true);
+      return;
+    }
+    if (Object.keys(shared).length === 0) {
+      showToast('Enter at least one field (e.g. Password) to update', true);
+      return;
+    }
+    payload = Object.assign({ ids }, shared);
   }
   const data = await postJson('/proxies/batch-update', payload);
   if (data.status === 'ok') {

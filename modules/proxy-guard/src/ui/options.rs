@@ -198,10 +198,24 @@ pub(super) fn render_edit_proxy_modal(edit_pool_select: &str, edit_tag_select: &
         <button class="btn btn-secondary btn-sm" type="button" onclick="closeBatchEditProxyModal()">✕ Close</button>
       </div>
       <div class="row-flex" style="margin-bottom:8px;">
-        <input type="password" id="batchEditProxyPassword" placeholder="New Password (leave blank to keep existing)" style="flex:1;min-width:200px;">
-        <input type="text" id="batchEditProxyAccount" placeholder="New Account / Username (blank = keep)" style="flex:1;min-width:180px;">
+        <select id="batchEditProxyProtocol" aria-label="Batch protocol" style="max-width:155px;">
+          <option value="">Protocol: Keep</option>
+          <option value="http">http</option>
+          <option value="https">https</option>
+          <option value="socks5">socks5</option>
+        </select>
+        <input type="number" id="batchEditProxyPort" min="1" max="65535" placeholder="Port (blank = keep)" style="max-width:150px;">
+        <input type="password" id="batchEditProxyPassword" placeholder="New Password (blank = keep)" style="flex:1;min-width:190px;">
+        <input type="text" id="batchEditProxyAccount" placeholder="New Account (blank = keep)" style="flex:1;min-width:170px;">
+      </div>
+      <div class="row-flex" style="margin-bottom:8px;">
         <input type="text" id="batchEditProxyCountry" placeholder="Country ISO (e.g. GB, US; blank = keep)" style="max-width:200px;">
         <input type="text" id="batchEditProxyPool" placeholder="Pool Name (blank = keep)" style="max-width:180px;">
+        <input type="text" id="batchEditProxyTags" placeholder="Tags (comma-separated; blank = keep)" style="flex:1;min-width:180px;">
+        <input type="number" id="batchEditProxyWeight" min="1" max="1000" placeholder="Weight (blank = keep)" style="max-width:150px;">
+      </div>
+      <div style="margin-bottom:8px;">
+        <textarea id="batchEditPerRecordLines" rows="3" placeholder="Optional per-record updates (1 per line): id|password OR id|account|password (overrides shared password/account per ID)" style="width:100%;font-size:12px;font-family:monospace;"></textarea>
       </div>
       <div class="row-flex" style="align-items:center;justify-content:space-between;">
         <div class="row-flex" style="gap:12px;flex:1;">

@@ -202,6 +202,13 @@ impl ProxyPoolManagementPort for ProxyPool {
         self.update_proxies_batch_impl(ids, template_patch)
     }
 
+    fn apply_proxy_updates_batch(
+        &self,
+        patches: &[UpstreamProxyUpdate],
+    ) -> Result<Vec<UpstreamProxy>, String> {
+        self.apply_proxy_updates_batch_impl(patches)
+    }
+
     fn restore_unhealthy_proxies(&self) -> Result<usize, String> {
         self.client_ip_blocks.clear_all();
         self.provider_dist.clear_cooldowns();

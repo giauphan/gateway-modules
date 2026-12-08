@@ -3568,3 +3568,61 @@ fn test_v1_46_1_credential_update_clears_407_quarantine_automatically() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_v1_47_0_per_record_updates_array_changes_many_passwords_and_fields() {
+    let temp_dir = std::env::temp_dir().join(format!("pg_v1_47_0_per_rec_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let svc = make_service_with_pool(&temp_dir);
+
+    let p1 = UpstreamProxy::parse("http://u1:old1@198.51.100.31:8080", None, Some("US"), None)
+        .expect("p1");
+    let p2 = UpstreamProxy::parse("http://u2:old2@198.51.100.32:8080", None, Some("US"), None)
+        .expect("p2");
+    let id1 = svc.add_proxy(p1).expect("add p1");
+    let id2 = svc.add_proxy(p2).expect("add p2");
+
+    // Per-record updates array sets different passwords, protocols, ports, and weights atomically
+    let resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/batch-update",
+            "body": {
+                "updates": [
+                    { "id": id1, "password": "pw_alpha_111", "protocol": "https", "port": 443, "weight": 5 },
+                    { "id": id2, "password": "pw_beta_222", "country": "GB", "tags": ["vip", "clean"] }
+                ]
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(resp["status"], 200, "resp: {resp:?}");
+    let list = svc.list_proxies();
+    let rec1 = list
+        .iter()
+        .find(|p| p.host == "198.51.100.31")
+        .expect("rec1");
+    let rec2 = list
+        .iter()
+        .find(|p| p.host == "198.51.100.32")
+        .expect("rec2");
+    assert_eq!(
+        rec1.auth.as_ref().map(|a| a.password.as_str()),
+        Some("pw_alpha_111")
+    );
+    assert_eq!(rec1.port, 443);
+    assert_eq!(rec1.weight, 5);
+    assert_eq!(
+        rec2.auth.as_ref().map(|a| a.password.as_str()),
+        Some("pw_beta_222")
+    );
+    assert_eq!(rec2.country.as_deref(), Some("GB"));
+    assert_eq!(rec2.tags, vec!["vip".to_string(), "clean".to_string()]);
+
+    let ui_resp = handle_request(json!({ "method": "GET", "path": "/ui" }), &svc);
+    let html = ui_resp["body"].as_str().unwrap_or("");
+    assert!(html.contains("batchEditPerRecordLines"));
+    assert!(html.contains("batchEditProxyProtocol"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
