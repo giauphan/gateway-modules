@@ -252,13 +252,26 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 "x"
             };
 
+            let client_is_remote = query.client_ip.as_deref().is_some_and(|ip| {
+                let trimmed = ip.trim();
+                !trimmed.is_empty()
+                    && trimmed != "127.0.0.1"
+                    && trimmed != "::1"
+                    && !trimmed.eq_ignore_ascii_case("localhost")
+            });
+            let bridge_is_loopback = interceptor_server.contains("://127.0.0.1")
+                || interceptor_server.contains("://localhost")
+                || interceptor_server.contains("://[::1]");
+
             // Playwright / Camoufox / Firefox / Chromium do not support authenticated `socks5://` proxies.
             // Automatically bridge `playwright_config` through Proxy Guard's local HTTP→SOCKS5 interceptor
-            // when the selected upstream proxy is authenticated SOCKS5 and the local listener is enabled.
+            // when the selected upstream proxy is authenticated SOCKS5, the local listener is enabled,
+            // AND the resolved bridge endpoint is actually reachable by the caller (not 127.0.0.1 for a remote worker).
             let auto_socks5_http_bridge = !use_interceptor
                 && proxy.protocol == ProxyProtocol::Socks5
                 && proxy.auth.is_some()
-                && listener_port > 0;
+                && listener_port > 0
+                && !(client_is_remote && bridge_is_loopback);
 
             if use_interceptor {
                 playwright_cfg.server.clone_from(&interceptor_server);
