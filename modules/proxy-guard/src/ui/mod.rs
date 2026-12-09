@@ -16,7 +16,10 @@ use crate::domain::{DefaultRoute, ProxyRotationStrategy};
 use crate::ports::{MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use crate::service::ProxyGuardService;
 use module_proxy::ModuleProxyView;
-use options::{collect_pool_tag_options, render_dashboard_quick_selects, render_edit_proxy_modal};
+use options::{
+    collect_pool_tag_options, render_dashboard_quick_selects, render_edit_proxy_modal,
+    render_sticky_template_select,
+};
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tables::{render_log_rows, render_proxy_rows};
@@ -166,6 +169,11 @@ pub fn render_dashboard_html_with_context(
         render_edit_proxy_modal(&quick_selects.edit_pool, &quick_selects.edit_tags);
     let add_pool_select = quick_selects.add_pool;
     let add_tag_select = quick_selects.add_tag;
+    let add_sticky_template_select = render_sticky_template_select(
+        "proxyStickyTemplateSelect",
+        "proxyStickyTemplate",
+        "Add proxy sticky template",
+    );
 
     let routing_html =
         routing::render_routing_section(service, &rules, &default_route, cost_per_gb);
@@ -441,7 +449,7 @@ pub fn render_dashboard_html_with_context(
       <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;">
         <input type="checkbox" id="proxyStickyEnabled" style="width:auto;margin:0;"> Sticky / Dynamic Template
       </label>
-      <input type="text" id="proxyStickyTemplate" placeholder="Optional template (e.g. {{base_user}}-country-{{country}}-session-{{session_id}}-ttl-{{ttl_secs}})" style="flex:3;min-width:260px;">
+      {add_sticky_template_select}
       <input type="number" id="proxyStickyTtl" min="60" max="86400" value="300" placeholder="TTL (s)" style="max-width:110px;">
     </div>
     <button class="btn" onclick="submitMultiProxy()">Add Bulk Proxies to Pool</button>

@@ -15,6 +15,30 @@ pub(super) const PRESET_POOL_TAG_OPTIONS: [&str; 5] = [
     "static_ip",
 ];
 
+/// Built-in sticky/dynamic username templates shown in Add/Edit proxy dropdowns.
+pub(super) const PRESET_STICKY_TEMPLATES: [(&str, &str); 5] = [
+    (
+        "Bifrost / DataImpulse (-country-{country}-session-{session_id}-ttl-{ttl_secs})",
+        "{base_user}-country-{country}-session-{session_id}-ttl-{ttl_secs}",
+    ),
+    (
+        "Oxylabs / Smartproxy (-cc-{country}-sessid-{session_id}-sesstime-{ttl_mins})",
+        "{base_user}-cc-{country}-sessid-{session_id}-sesstime-{ttl_mins}",
+    ),
+    (
+        "BrightData (-country-{country}-session-{session_id})",
+        "{base_user}-country-{country}-session-{session_id}",
+    ),
+    (
+        "Evomi / IPRoyal (_country-{country}_session-{session_id}_lifetime-{ttl_mins}m)",
+        "{base_user}_country-{country}_session-{session_id}_lifetime-{ttl_mins}m",
+    ),
+    (
+        "Generic Session (-session-{session_id}-ttl-{ttl_secs})",
+        "{base_user}-session-{session_id}-ttl-{ttl_secs}",
+    ),
+];
+
 /// Collected, deduplicated, and sorted pool/tag option lists for dashboard dropdowns.
 pub(super) struct PoolTagOptions {
     pub pools: Vec<String>,
@@ -144,8 +168,35 @@ pub(super) fn render_quick_select(spec: &QuickSelectSpec<'_>, extra_items: &[Str
     )
 }
 
+/// Renders a sticky/dynamic username template `<select>` preset picker paired with a custom `<input>`.
+pub(super) fn render_sticky_template_select(
+    select_id: &str,
+    input_id: &str,
+    aria_label: &str,
+) -> String {
+    let mut options_html = String::with_capacity(512);
+    for (label, value) in PRESET_STICKY_TEMPLATES {
+        let escaped_val = html_escape(value);
+        let escaped_lbl = html_escape(label);
+        options_html.push_str("<option value=\"");
+        options_html.push_str(&escaped_val);
+        options_html.push_str("\">");
+        options_html.push_str(&escaped_lbl);
+        options_html.push_str("</option>");
+    }
+    format!(
+        r#"<select id="{select_id}" aria-label="{}" onchange="onStickyTemplateSelectChange('{select_id}', '{input_id}')" style="flex:2;min-width:220px;"><option value="">Template: Auto / None</option>{options_html}<option value="__custom__">Custom template...</option></select><input type="text" id="{input_id}" placeholder="Optional template (e.g. {{base_user}}-country-{{country}}-session-{{session_id}}-ttl-{{ttl_secs}})" style="display:none;flex:3;min-width:260px;">"#,
+        html_escape(aria_label),
+    )
+}
+
 /// Renders the `#editProxyModal` block with quick-select pool and tag dropdowns.
 pub(super) fn render_edit_proxy_modal(edit_pool_select: &str, edit_tag_select: &str) -> String {
+    let edit_sticky_template_select = render_sticky_template_select(
+        "editProxyStickyTemplateSelect",
+        "editProxyStickyTemplate",
+        "Edit proxy sticky template",
+    );
     format!(
         r##"    <div id="editProxyModal" style="display:none;padding:16px;border-top:1px solid var(--border);background:var(--surface-2);">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
@@ -173,7 +224,7 @@ pub(super) fn render_edit_proxy_modal(edit_pool_select: &str, edit_tag_select: &
         <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;">
           <input type="checkbox" id="editProxyStickyEnabled" style="width:auto;margin:0;"> Sticky / Dynamic Template
         </label>
-        <input type="text" id="editProxyStickyTemplate" placeholder="Optional template (e.g. {{base_user}}-country-{{country}}-session-{{session_id}}-ttl-{{ttl_secs}})" style="flex:3;min-width:260px;">
+        {edit_sticky_template_select}
         <input type="number" id="editProxyStickyTtl" min="60" max="86400" value="300" placeholder="TTL (s)" style="max-width:110px;">
       </div>
       <div class="row-flex" style="align-items:center;justify-content:space-between;">

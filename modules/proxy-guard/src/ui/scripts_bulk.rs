@@ -257,10 +257,9 @@ function openEditProxyModal(btn) {
   document.getElementById('editProxyEnabled').checked = ds.enabled !== 'false';
   document.getElementById('editProxyResetHealth').checked = false;
   const stickyChk = document.getElementById('editProxyStickyEnabled');
-  const stickyTmpl = document.getElementById('editProxyStickyTemplate');
   const stickyTtl = document.getElementById('editProxyStickyTtl');
   if (stickyChk) stickyChk.checked = ds.stickyEnabled === 'true';
-  if (stickyTmpl) stickyTmpl.value = ds.stickyTemplate || '';
+  syncQuickSelect('editProxyStickyTemplateSelect', 'editProxyStickyTemplate', ds.stickyTemplate || '');
   if (stickyTtl) stickyTtl.value = ds.stickyTtl || '300';
   modal.style.display = 'block';
   modal.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -315,6 +314,16 @@ async function submitEditProxy() {
     }
   } catch (err) {
     showToast('Request failed: ' + err, true);
+  }
+}
+
+function onStickyTemplateSelectChange(selectId, inputId) {
+  onQuickSelectChange(selectId, inputId);
+  const sel = document.getElementById(selectId);
+  const chkId = selectId.startsWith('edit') ? 'editProxyStickyEnabled' : 'proxyStickyEnabled';
+  const chk = document.getElementById(chkId);
+  if (sel && chk && sel.value) {
+    chk.checked = true;
   }
 }
 

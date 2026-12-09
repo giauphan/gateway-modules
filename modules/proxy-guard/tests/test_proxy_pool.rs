@@ -2901,6 +2901,9 @@ fn test_dynamic_clean_prioritizes_static_ip_then_round_robins_residential() {
     assert!(html.contains(r#"value="dynamic_clean""#));
     assert!(html.contains(r#"id="mpDynamicClean""#));
     assert!(html.contains(r#"<option value="static_ip">static_ip</option>"#));
+    assert!(html.contains(r#"id="proxyStickyTemplateSelect""#));
+    assert!(html.contains(r#"id="editProxyStickyTemplateSelect""#));
+    assert!(html.contains(r#"{base_user}-country-{country}-session-{session_id}-ttl-{ttl_secs}"#));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
