@@ -235,6 +235,97 @@ When a fresh gateway instance is deployed, or before upstream proxies have been 
 
 ---
 
+### 2.6 Skipping Failed IPs & Client-Side Failover
+
+When a client encounters a blocked, rate-limited, or unreachable IP, choose the failover pattern that matches how your client connects:
+- **Use Option A (Lease API)** when your runner/browser fetches raw upstream credentials via `/proxies/next` and manages retries in application code.
+- **Use Option B (`:3128` Proxy Listener)** when your HTTP/HTTPS/SOCKS5 client points directly at `proxy-guard` (`:3128`) and relies on automatic tunnel failover.
+
+#### Option A: Lease API Retry Loop (`exclude_ids` + `POST /proxies/report`)
+1. Pass `exclude_ids` to `POST /proxies/next` (or `?exclude_ids=id1,id2` on `GET /proxies/next`) to immediately skip failed proxy IDs on the retry request.
+2. Call `POST /proxies/report` with `success: false` so subsequent requests also skip that IP:
+   - Include `status_code: 407` for **300s auth quarantine**.
+   - Include `status_code: 429` or `403` (or `rate_limited: true`) for **60s cooldown** (scoped to `(proxy, provider)` when `provider` is set and `global` is not `true`).
+   - Include `client_ip` (optional if the gateway already receives `X-Forwarded-For` / `CF-Connecting-IP`, with optional `provider`) for **300s per-`(client_ip, provider)` isolation** without poisoning the IP for other clients or providers.
+
+```python
+import requests
+
+BASE = "http://127.0.0.1:3128/custom/proxy-guard"
+CLIENT_IP = "203.0.113.10"
+exclude_ids = []
+
+for attempt in range(3):
+    lease = requests.post(
+        f"{BASE}/proxies/next",
+        json={
+            "country": "US",
+            "provider": "meta",
+            "client_ip": CLIENT_IP,
+            "dynamic_clean": True,
+            "exclude_ids": exclude_ids,
+        },
+        timeout=5,
+    )
+    if lease.status_code != 200:
+        break
+
+    proxy_data = lease.json()
+    proxy_id = proxy_data["proxy"]["id"]
+    proxy_cfg = proxy_data["playwright_config"]
+
+    try:
+        # Run your request / browser flow using proxy_cfg...
+        status = run_target_flow(proxy_cfg)
+        if status in (200, 201):
+            requests.post(
+                f"{BASE}/proxies/report",
+                json={
+                    "id": proxy_id,
+                    "success": True,
+                    "provider": "meta",
+                    "client_ip": CLIENT_IP,
+                },
+                timeout=5,
+            )
+            break
+
+        # Target rejected or rate-limited this IP: report & skip on next iteration
+        requests.post(
+            f"{BASE}/proxies/report",
+            json={
+                "id": proxy_id,
+                "success": False,
+                "status_code": status,
+                "provider": "meta",
+                "client_ip": CLIENT_IP,
+            },
+            timeout=5,
+        )
+        exclude_ids.append(proxy_id)
+    except Exception as exc:
+        requests.post(
+            f"{BASE}/proxies/report",
+            json={
+                "id": proxy_id,
+                "success": False,
+                "provider": "meta",
+                "client_ip": CLIENT_IP,
+                "error": str(exc),
+            },
+            timeout=5,
+        )
+        exclude_ids.append(proxy_id)
+```
+
+#### Option B: Direct `:3128` Proxy Listener Failover
+When routing traffic directly through `http://<host>:3128` or `socks5h://<host>:3128`:
+- **Automatic Tunnel Failover**: Proxy Guard automatically retries up to **5** upstream proxies if dialing, TLS handshake, or `407` proxy authentication fails, and puts `429`/`403` upstream responses into 60s cooldown.
+- **Avoid Pinning**: Do not use `id-<proxy_id>` or `X-Proxy-Id` if you want automatic failover; use `auto`, `<CC>`, or `dynamic_clean` (`clean`, `clean-<CC>`, `~<CC>~<session>~<provider>~clean`, or `X-Proxy-Dynamic-Clean: true` + `X-Proxy-Provider: <provider>`).
+- **Rotate `session_id` on Target Blocks**: If a target website blocks or challenges a request *inside* an established HTTPS tunnel, rotate your `session_id` (e.g., `~US~worker1-retry2~meta~clean` or `X-Proxy-Session: worker1-retry2`) and/or report the proxy via `POST /proxies/report` so the next request gets a fresh exit IP.
+
+---
+
 ## 3. Bandwidth Optimization & Website Compatibility
 
 Unlike crude blockers that return `403 Forbidden` or drop sockets (causing client-side JavaScript to crash with `Uncaught TypeError: window.dataLayer is undefined`), Proxy Guard uses **Synthetic Mock Generation**:

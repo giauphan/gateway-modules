@@ -78,8 +78,11 @@ This is the primary endpoint used by automation runners, web crawlers, and headl
   "country": "VN",
   "strategy": "lowest_failures",
   "session_id": "worker-profile-42",
+  "pool": "residential",
   "tag": "residential",
-  "preferred_id": "proxy.example.com:7777"
+  "provider": "meta",
+  "preferred_id": "proxy.example.com:7777",
+  "exclude_ids": ["bad-proxy-1.example.com:8080"]
 }
 ```
 
@@ -90,10 +93,13 @@ This is the primary endpoint used by automation runners, web crawlers, and headl
 | `country` | `string` | Optional | `null` | Two-letter ISO 3166-1 alpha-2 country code (e.g. `"VN"`, `"US"`, `"DE"`, `"SG"`). **Case-insensitive**. Automatically filters proxies tagged or detected with this country. |
 | `strategy` | `string` | Optional | Global pool strategy | Per-request balancing algorithm: <br>• `"round_robin"`: Equal distribution across candidates.<br>• `"sticky_session"` (`"sticky_10m"`, `"timed_10m"`): Holds 1 proxy IP for a 10-minute (600s) window then switches to a different IP (works with or without `session_id`).<br>• `"lowest_failures"`: Pick proxy with least recorded errors.<br>• `"random"`: Uniform random pick.<br>• `"dynamic_clean"` (`"clean_balance"`, `"clean"`, `"static_then_resi"`): Tiered cleanliness-first load balancer (high-success-rate `static_ip` first → overflow to high-success-rate `residential` round-robin). |
 | `dynamic_clean` | `boolean` | Optional | `false` | When `true`, overrides strategy to `"dynamic_clean"` for this request (prioritizes high-success-rate `static_ip` / Surfshark proxies, then overflows to `residential` round-robin). |
-| `client_ip` | `string` | Optional | `null` | Optional client IP address for session-aware load balancing and request audit logs. |
+| `client_ip` | `string` | Optional | `null` | Optional client IP address for session-aware load balancing, per-`(client_ip, provider)` failure isolation, and request audit logs. |
+| `provider` | `string` | Optional | `null` | Target provider/service scope (aliases: `service`, `target_provider`; e.g. `"meta"`, `"muse"`). Enables per-`(client_ip, provider)` failure isolation and provider-scoped cooldowns. |
+| `pool` | `string` | Optional | `null` | Named upstream pool filter (alias: `pool_name`, e.g. `"residential"`, `"static_ip"`). Fail-closed: returns `404` if no healthy proxy matches the named pool. |
 | `session_id` | `string` | Optional | `null` | Persistent session key (e.g. user ID, profile name, or UUID). When using `"sticky_session"`, requests with the same `session_id` (or the same pool/country slot when omitted) keep one upstream proxy for the 10-minute window until expiry or failure. |
 | `tag` | `string` | Optional | `null` | Filter candidates by tag (e.g. `"static_ip"`, `"residential"`, `"mobile"`, `"datacenter"`). |
 | `preferred_id` | `string` | Optional | `null` | Specific proxy ID (usually `host:port`) to prefer if healthy. |
+| `exclude_ids` | `string[]` \| `string` | Optional | `[]` | Proxy IDs to skip on this selection (accepts a JSON string array on `POST` or comma-separated `exclude_ids` / `exclude_id` query param on `GET`). Useful when retrying immediately after a failed IP. |
 
 ---
 
