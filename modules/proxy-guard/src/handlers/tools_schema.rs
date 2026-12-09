@@ -133,7 +133,7 @@ pub(super) fn get_mcp_tools_list() -> Value {
                     "strategy": { "type": "string", "description": "Optional rotation strategy override: round_robin, sticky_session (10m auto-rotate), sticky_10m, lowest_failures, random, or dynamic_clean" },
                     "dynamic_clean": { "type": "boolean", "description": "When true, activates dynamic_clean tiered load balancing: prefers high-success-rate clean static_ip/Surfshark proxies first, then overflows to high-success-rate residential proxies with strict round-robin" },
                     "client_ip": { "type": "string", "description": "Optional client IP address for session-aware load balancing and audit logging" },
-                    "provider": { "type": "string", "description": "Optional target provider/service scope (e.g. 'muse', 'sheerid', 'meta') for per-(client_ip, provider) failure isolation" },
+                    "provider": { "type": "string", "description": "Optional target provider/service scope (e.g. 'muse', 'domain', 'meta') for per-(client_ip, provider) failure isolation" },
                     "session_id": { "type": "string", "description": "Optional session key for sticky routing" },
                     "country": { "type": "string", "description": "Optional country filter (e.g. US)" },
                     "pool": { "type": "string", "description": "Optional named pool filter (e.g. static_ip, residential, static_isp)" },

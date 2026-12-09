@@ -551,7 +551,7 @@ fn test_connect_automatically_fails_over_on_upstream_407() {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("timeout");
     client
-        .write_all(b"CONNECT services.sheerid.com:443 HTTP/1.1\r\nHost: services.sheerid.com:443\r\nX-Proxy-Country: JP\r\n\r\n")
+        .write_all(b"CONNECT services.domain.example:443 HTTP/1.1\r\nHost: services.domain.example:443\r\nX-Proxy-Country: JP\r\n\r\n")
         .expect("write");
 
     let resp = read_full_response(&mut client);
@@ -636,7 +636,7 @@ fn test_v1_15_6_407_quarantine_cache_avoids_subsequent_dials() {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout");
         client
-            .write_all(b"CONNECT services.sheerid.com:443 HTTP/1.1\r\nHost: services.sheerid.com:443\r\nX-Proxy-Country: JP\r\n\r\n")
+            .write_all(b"CONNECT services.domain.example:443 HTTP/1.1\r\nHost: services.domain.example:443\r\nX-Proxy-Country: JP\r\n\r\n")
             .expect("write");
         let resp = read_full_response(&mut client);
         assert!(resp.contains("HTTP/1.1 502 Bad Gateway"));
@@ -856,7 +856,7 @@ fn test_v1_25_0_live_proxy_test_endpoint_ssrf_407_and_mcp() {
             "method": "POST",
             "path": "/proxies/test",
             "body": {
-                "url": format!("http://7rbbQ57XMxMecT4mRQD6C7Es-cc-us:bad@127.0.0.1:{auth_port}"),
+                "url": format!("http://surfshark_user_01-cc-us:bad@127.0.0.1:{auth_port}"),
                 "target_url": "http://93.184.216.34/ip",
                 "timeout_secs": 3
             }
@@ -1338,7 +1338,7 @@ fn test_structured_4_field_proxy_add_config_and_module_proxy_endpoint() {
             "method": "GET",
             "path": "/module-proxy",
             "headers": {
-                "host": "gateway.genrostore.com",
+                "host": "gateway.example.com",
                 "cf-ray": "a641213f8d4ea667-SIN"
             }
         }),
@@ -1366,7 +1366,7 @@ fn test_structured_4_field_proxy_add_config_and_module_proxy_endpoint() {
             "method": "GET",
             "path": "/ui",
             "headers": {
-                "host": "gateway.genrostore.com",
+                "host": "gateway.example.com",
                 "cf-connecting-ip": "140.245.103.185"
             }
         }),
@@ -2284,7 +2284,7 @@ fn test_inbound_socks5_routing_credentials_to_http_and_socks5_upstreams() {
             socks5_send_rfc1929_auth(&mut c, &format!("id-{s5_id}"), "x"),
             [0x01, 0x00]
         );
-        let rep = socks5_connect_domain(&mut c, "services.sheerid.com", 443);
+        let rep = socks5_connect_domain(&mut c, "services.domain.example", 443);
         assert_eq!(rep[1], 0x00);
         c.write_all(b"hi-jp").unwrap();
         let mut out = String::new();
@@ -2296,7 +2296,7 @@ fn test_inbound_socks5_routing_credentials_to_http_and_socks5_upstreams() {
     assert_eq!(s5_hits.load(Ordering::Relaxed), 1);
     assert_eq!(
         s5_targets.lock().unwrap().as_slice(),
-        &["services.sheerid.com:443".to_string()]
+        &["services.domain.example:443".to_string()]
     );
 
     stop_flag.store(true, Ordering::Relaxed);
@@ -3050,9 +3050,9 @@ fn test_authenticated_socks5_auto_bridges_playwright_config_over_http() {
             "method": "POST",
             "path": "/proxies/next",
             "headers": {
-                "host": "gateway.genrostore.com",
+                "host": "gateway.example.com",
                 "cf-ray": "abc123-SIN",
-                "cf-connecting-ip": "132.226.92.23"
+                "cf-connecting-ip": "203.0.113.23"
             },
             "body": { "country": "US", "session_id": "remote1" }
         }),
@@ -3092,7 +3092,7 @@ fn test_provider_scoped_429_failover_isolates_providers_on_data_plane() {
 
     let stop_flag = Arc::new(AtomicBool::new(false));
 
-    // Mock upstream 1: returns 429 for muse.ai, 200 OK ("ip1-sheerid") for services.sheerid.com
+    // Mock upstream 1: returns 429 for app.example, 200 OK ("ip1-domain") for services.domain.example
     let up1 = TcpListener::bind("127.0.0.1:0").expect("bind up1");
     let up1_port = up1.local_addr().expect("addr1").port();
     up1.set_nonblocking(true).expect("nb1");
@@ -3104,10 +3104,10 @@ fn test_provider_scoped_429_failover_isolates_providers_on_data_plane() {
                 let mut buf = [0u8; 2048];
                 let n = s.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                if req.contains("muse.ai") {
+                if req.contains("app.example") {
                     let _ = s.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4\r\nConnection: close\r\n\r\nwait");
                 } else {
-                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nip1-sheerid");
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nip1-domain");
                 }
             } else {
                 thread::sleep(Duration::from_millis(10));
@@ -3151,21 +3151,21 @@ fn test_provider_scoped_429_failover_isolates_providers_on_data_plane() {
     .expect("p2");
     let id1 = service.add_proxy(p1).expect("add p1");
     let _id2 = service.add_proxy(p2).expect("add p2");
-    // Give IP-1 an existing healthy baseline on sheerid (10_000 bps)
-    service.record_provider_proxy_outcome(&id1, "sheerid", true);
+    // Give IP-1 an existing healthy baseline on domain (10_000 bps)
+    service.record_provider_proxy_outcome(&id1, "domain", true);
 
     let server = ProxyServer::new(0, None, Arc::clone(&service));
     let shutdown = server.shutdown_handle();
     let (_handle, port) = server.start_background().expect("start proxy");
     thread::sleep(Duration::from_millis(40));
 
-    // 1. Request to muse.ai hits IP-1 (429), cools down IP-1 ONLY for "muse", and fails over to IP-2
+    // 1. Request to app.example hits IP-1 (429), cools down IP-1 ONLY for "muse", and fails over to IP-2
     let muse_auth = base64_encode(b"~US~worker1~clean:x");
     let mut c1 = TcpStream::connect(format!("127.0.0.1:{port}")).expect("c1");
     c1.set_read_timeout(Some(Duration::from_secs(5))).ok();
     c1.write_all(
         format!(
-            "GET http://api.muse.ai/v1/test HTTP/1.1\r\nHost: api.muse.ai\r\nProxy-Authorization: Basic {muse_auth}\r\nConnection: close\r\n\r\n"
+            "GET http://api.app.example/v1/test HTTP/1.1\r\nHost: api.app.example\r\nProxy-Authorization: Basic {muse_auth}\r\nConnection: close\r\n\r\n"
         )
         .as_bytes(),
     )
@@ -3173,24 +3173,24 @@ fn test_provider_scoped_429_failover_isolates_providers_on_data_plane() {
     let r1 = read_full_response(&mut c1);
     assert!(
         r1.contains("200 OK") && r1.contains("ip2-muse"),
-        "muse.ai 429 must fail over to ip2-muse, got: {r1}"
+        "app.example 429 must fail over to ip2-muse, got: {r1}"
     );
 
-    // 2. Request to services.sheerid.com from a caller MUST still be able to use IP-1!
-    let sheerid_auth = base64_encode(b"~US~worker2~sheerid~clean:x");
+    // 2. Request to services.domain.example from a caller MUST still be able to use IP-1!
+    let domain_auth = base64_encode(b"~US~worker2~domain~clean:x");
     let mut c2 = TcpStream::connect(format!("127.0.0.1:{port}")).expect("c2");
     c2.set_read_timeout(Some(Duration::from_secs(5))).ok();
     c2.write_all(
         format!(
-            "GET http://services.sheerid.com/rest/v2 HTTP/1.1\r\nHost: services.sheerid.com\r\nProxy-Authorization: Basic {sheerid_auth}\r\nConnection: close\r\n\r\n"
+            "GET http://services.domain.example/rest/v2 HTTP/1.1\r\nHost: services.domain.example\r\nProxy-Authorization: Basic {domain_auth}\r\nConnection: close\r\n\r\n"
         )
         .as_bytes(),
     )
     .expect("w2");
     let r2 = read_full_response(&mut c2);
     assert!(
-        r2.contains("200 OK") && r2.contains("ip1-sheerid"),
-        "services.sheerid.com must still use IP-1 after muse.ai 429, got: {r2}"
+        r2.contains("200 OK") && r2.contains("ip1-domain"),
+        "services.domain.example must still use IP-1 after app.example 429, got: {r2}"
     );
 
     shutdown.store(true, Ordering::Relaxed);

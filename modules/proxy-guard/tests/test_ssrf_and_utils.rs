@@ -191,18 +191,19 @@ fn test_proxy_authorization_session_priority_over_header() {
     use proxy_guard::proxy_server::utils::{base64_decode, base64_encode};
 
     // Priority 1: Proxy-Authorization Basic `<pool>:<session_id>:<pass>` overrides X-Proxy-Session
-    let b64_pool_sess = base64_encode(b"residential:sheerid-42:x");
+    let b64_pool_sess = base64_encode(b"residential:domain-42:x");
     let headers = format!(
-        "CONNECT services.sheerid.com:443 HTTP/1.1\r\nHost: services.sheerid.com:443\r\nProxy-Authorization: Basic {b64_pool_sess}\r\nX-Proxy-Session: fallback-hdr\r\n\r\n"
+        "CONNECT services.domain.example:443 HTTP/1.1\r\nHost: services.domain.example:443\r\nProxy-Authorization: Basic {b64_pool_sess}\r\nX-Proxy-Session: fallback-hdr\r\n\r\n"
     );
     let q = extract_proxy_query_from_headers(&headers);
     assert_eq!(q.pool.as_deref(), Some("residential"));
-    assert_eq!(q.session_id.as_deref(), Some("sheerid-42"));
+    assert_eq!(q.session_id.as_deref(), Some("domain-42"));
 
     // Priority 1b: Proxy-Authorization Basic `session-<id>:<pass>`
     let b64_sess = base64_encode(b"session-alpha99:x");
-    let headers2 =
-        format!("CONNECT muse.ai:443 HTTP/1.1\r\nProxy-Authorization: Basic {b64_sess}\r\n\r\n");
+    let headers2 = format!(
+        "CONNECT app.example:443 HTTP/1.1\r\nProxy-Authorization: Basic {b64_sess}\r\n\r\n"
+    );
     let q2 = extract_proxy_query_from_headers(&headers2);
     assert_eq!(q2.session_id.as_deref(), Some("alpha99"));
     assert_eq!(q2.pool, None);
@@ -531,11 +532,11 @@ fn test_ip_allowlist_parsing_and_cidr_matching() {
 #[test]
 fn test_dynamic_clean_header_and_username_routing() {
     let q_hdr = extract_proxy_query_from_headers(
-        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nX-Proxy-Dynamic-Clean: true\r\nX-Proxy-Country: US\r\nX-Proxy-Provider: SheerID\r\n\r\n",
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nX-Proxy-Dynamic-Clean: true\r\nX-Proxy-Country: US\r\nX-Proxy-Provider: Domain\r\n\r\n",
     );
     assert!(q_hdr.dynamic_clean);
     assert_eq!(q_hdr.country.as_deref(), Some("US"));
-    assert_eq!(q_hdr.provider.as_deref(), Some("sheerid"));
+    assert_eq!(q_hdr.provider.as_deref(), Some("domain"));
 
     let b64_clean = proxy_guard::proxy_server::utils::base64_encode(b"~JP~worker1~clean:secret");
     let q_auth = extract_proxy_query_from_headers(&format!(
@@ -556,12 +557,12 @@ fn test_dynamic_clean_header_and_username_routing() {
 
     // 4-segment + ~clean extracts trailing provider while preserving `~` inside session_id
     let q_socks_flag =
-        extract_proxy_query_from_socks5_username("residential~US~worker~east~sheerid~clean");
+        extract_proxy_query_from_socks5_username("residential~US~worker~east~domain~clean");
     assert!(q_socks_flag.dynamic_clean);
     assert_eq!(q_socks_flag.pool.as_deref(), Some("residential"));
     assert_eq!(q_socks_flag.country.as_deref(), Some("US"));
     assert_eq!(q_socks_flag.session_id.as_deref(), Some("worker~east"));
-    assert_eq!(q_socks_flag.provider.as_deref(), Some("sheerid"));
+    assert_eq!(q_socks_flag.provider.as_deref(), Some("domain"));
 
     // Preserves literal pool name `clean` when Dynamic Clean suffix is not set
     let q_literal_pool = extract_proxy_query_from_socks5_username("clean~US~s1");
@@ -576,18 +577,18 @@ fn test_provider_routing_and_domain_inference() {
     use proxy_guard::domain::{infer_provider_from_host, is_shared_captcha_host};
 
     // 4-segment without ~clean
-    let q_4seg = extract_proxy_query_from_socks5_username("~US~worker1~SheerID");
+    let q_4seg = extract_proxy_query_from_socks5_username("~US~worker1~Domain");
     assert!(!q_4seg.dynamic_clean);
     assert_eq!(q_4seg.pool, None);
     assert_eq!(q_4seg.country.as_deref(), Some("US"));
     assert_eq!(q_4seg.session_id.as_deref(), Some("worker1"));
-    assert_eq!(q_4seg.provider.as_deref(), Some("sheerid"));
+    assert_eq!(q_4seg.provider.as_deref(), Some("domain"));
 
     // 5-segment with ~clean over HTTP Proxy-Authorization
     let b64_5seg =
         proxy_guard::proxy_server::utils::base64_encode(b"static_ip~GB~w1~muse~clean:pw");
     let q_http_5seg = extract_proxy_query_from_headers(&format!(
-        "CONNECT api.muse.ai:443 HTTP/1.1\r\nProxy-Authorization: Basic {b64_5seg}\r\n\r\n"
+        "CONNECT api.app.example:443 HTTP/1.1\r\nProxy-Authorization: Basic {b64_5seg}\r\n\r\n"
     ));
     assert!(q_http_5seg.dynamic_clean);
     assert_eq!(q_http_5seg.pool.as_deref(), Some("static_ip"));
@@ -601,18 +602,18 @@ fn test_provider_routing_and_domain_inference() {
     assert_eq!(q_short.country.as_deref(), Some("US"));
     assert_eq!(q_short.provider.as_deref(), Some("muse"));
 
-    let q_short2 = extract_proxy_query_from_socks5_username("dynamic_clean-gb-sheerid");
+    let q_short2 = extract_proxy_query_from_socks5_username("dynamic_clean-gb-domain");
     assert!(q_short2.dynamic_clean);
     assert_eq!(q_short2.country.as_deref(), Some("GB"));
-    assert_eq!(q_short2.provider.as_deref(), Some("sheerid"));
+    assert_eq!(q_short2.provider.as_deref(), Some("domain"));
 
     // Domain inference (zero-copy Cow::Borrowed for lowercase, owned for uppercase)
     assert_eq!(
-        infer_provider_from_host("services.sheerid.com:443").as_deref(),
-        Some("sheerid")
+        infer_provider_from_host("services.domain.example:443").as_deref(),
+        Some("domain")
     );
     assert_eq!(
-        infer_provider_from_host("API.MUSE.AI:443").as_deref(),
+        infer_provider_from_host("API.APP.EXAMPLE:443").as_deref(),
         Some("muse")
     );
     assert_eq!(
@@ -638,5 +639,5 @@ fn test_provider_routing_and_domain_inference() {
     assert!(is_shared_captcha_host("challenges.cloudflare.com:443"));
     assert!(is_shared_captcha_host("newassets.hcaptcha.com:443"));
     assert!(is_shared_captcha_host("www.recaptcha.net:443"));
-    assert!(!is_shared_captcha_host("services.sheerid.com:443"));
+    assert!(!is_shared_captcha_host("services.domain.example:443"));
 }

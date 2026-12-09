@@ -118,7 +118,7 @@ pub(super) fn render_routing_section(
       <label class="toggle-chip"><input type="checkbox" {chk_http_cache} onchange="toggleHttpCache(this.checked)"> HTTP Cache (GET/HEAD)</label>
     </div>
     <div class="row-flex">
-      <input type="text" id="ruleDomain" placeholder="Domain (e.g. services.sheerid.com or *.cdn.example.com)" style="flex:2;min-width:220px;">
+      <input type="text" id="ruleDomain" placeholder="Domain (e.g. services.domain.example or *.cdn.example.com)" style="flex:2;min-width:220px;">
       <select id="ruleAction" onchange="toggleRulePoolInput()" style="flex:1;min-width:170px;">
         <option value="pool">Route to Pool</option>
         <option value="direct">Direct Bypass (0 GB)</option>

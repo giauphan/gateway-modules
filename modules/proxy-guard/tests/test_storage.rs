@@ -248,7 +248,7 @@ fn test_v1_19_0_legacy_rules_merge_and_cache_config_persistence() {
 
     // 2. Verify HTTP cache config persists across FileStorageAdapter reloads
     let mut overrides = HashMap::new();
-    overrides.insert("orgsearch.sheerid.net".to_string(), 3600);
+    overrides.insert("orgsearch.domain.example".to_string(), 3600);
     let cfg = HttpCacheConfig {
         enabled: true,
         max_entries: 2048,
@@ -267,7 +267,7 @@ fn test_v1_19_0_legacy_rules_merge_and_cache_config_persistence() {
     assert_eq!(
         loaded_cfg
             .domain_ttl_overrides
-            .get("orgsearch.sheerid.net")
+            .get("orgsearch.domain.example")
             .copied(),
         Some(3600)
     );
@@ -315,7 +315,7 @@ fn test_gateway_sqlite_storage_registers_tables_and_persists_service_data() {
             Some("script"),
         );
         assert!(blocked.is_blocked());
-        svc.evaluate_url("https://api.muse.ai/v1/chat", "POST", Some("xhr"));
+        svc.evaluate_url("https://api.app.example/v1/chat", "POST", Some("xhr"));
         svc.flush_dirty_state().expect("flush dirty state");
     }
 
@@ -518,7 +518,7 @@ fn test_v1_28_2_multi_instance_sqlite_health_and_mutations_never_overwrite_sibli
         .remove_proxy(&old_no_auth.id)
         .expect("remove old in B");
     let new_with_auth = UpstreamProxy::parse(
-        "https://vn-hcm.prod.surfshark.com:443:7rbbQ57XMxMecT4mRQD6C7Es:secret_pass:VN",
+        "https://vn-hcm.prod.surfshark.com:443:surfshark_user_01:secret_pass:VN",
         None,
         None,
         None,
@@ -544,7 +544,7 @@ fn test_v1_28_2_multi_instance_sqlite_health_and_mutations_never_overwrite_sibli
         .expect("new authenticated proxy must remain in DB");
     assert_eq!(
         saved_new.auth.as_ref().map(|a| a.username.as_str()),
-        Some("7rbbQ57XMxMecT4mRQD6C7Es")
+        Some("surfshark_user_01")
     );
     let saved_keep = after_health
         .iter()
@@ -714,7 +714,7 @@ fn test_v1_29_0_persistence_validation_rejects_missing_auth_and_invalid_fields()
 
     // 5. Valid authenticated Surfshark proxy saves cleanly
     let valid = UpstreamProxy::parse(
-        "https://vn-hcm.prod.surfshark.com:443:7rbbQ57XMxMecT4mRQD6C7Es:secret_pass:VN",
+        "https://vn-hcm.prod.surfshark.com:443:surfshark_user_01:secret_pass:VN",
         None,
         None,
         None,
@@ -781,17 +781,17 @@ fn test_provider_health_persists_and_syncs_across_sqlite_instances() {
         "p1 must be cooled down for muse in instance B"
     );
 
-    // Meanwhile "sheerid" in Instance B can still use p1 or p2
-    let sel_sheerid = pool_b
+    // Meanwhile "domain" in Instance B can still use p1 or p2
+    let sel_domain = pool_b
         .select_proxy(&proxy_guard::domain::ProxySelectionQuery {
             country: Some("US".to_string()),
-            provider: Some("sheerid".to_string()),
+            provider: Some("domain".to_string()),
             preferred_id: Some(id1.clone()),
             dynamic_clean: true,
             ..Default::default()
         })
-        .expect("select sheerid");
-    assert_eq!(sel_sheerid.id, id1, "p1 must remain healthy for sheerid");
+        .expect("select domain");
+    assert_eq!(sel_domain.id, id1, "p1 must remain healthy for domain");
 
     // Restoring unhealthy proxies must clear SQLite provider_health cooldowns (no zombie cooldown)
     pool_a.restore_unhealthy_proxies().expect("restore");

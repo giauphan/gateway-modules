@@ -50,13 +50,13 @@ export async function setupPuppeteerProxyGuard(page: Page, blockImages = true) {
 pub(super) fn mitmproxy_py() -> String {
     r#"# [Proxy Guard] mitmproxy Bandwidth Saver Addon (Python)
 # WARNING (TLS Fingerprint): mitmproxy terminates client TLS and re-handshakes with OpenSSL.
-# Always bypass sensitive anti-bot hosts (services.sheerid.com, muse.ai, auth.meta.com) using
+# Always bypass sensitive anti-bot hosts (services.domain.example, app.example, auth.meta.com) using
 # --ignore-hosts so their original browser TLS fingerprint stays intact, or prefer non-MITM
 # domain split-routing via Proxy Guard (127.0.0.1:3128) / mihomo / proxy-chain.
 # Usage:
 #   mitmproxy -s proxy_guard_addon.py \
 #     --mode upstream:http://upstream-proxy:8080 --set upstream_auth=user:pass \
-#     --ignore-hosts '^(services\.sheerid\.com|muse\.ai|.*\.muse\.ai|auth\.meta\.com):443$'
+#     --ignore-hosts '^(services\.domain\.example|app\.example|.*\.app\.example|auth\.meta\.com):443$'
 
 from mitmproxy import http
 

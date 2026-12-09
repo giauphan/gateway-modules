@@ -111,7 +111,7 @@ async function submitQuickRule() {
   const domain = document.getElementById('ruleDomain').value.trim();
   const mode = document.getElementById('ruleAction').value;
   const pool = document.getElementById('rulePool').value.trim();
-  if (!domain) { showToast('Enter a domain (e.g. services.sheerid.com)', true); return; }
+  if (!domain) { showToast('Enter a domain (e.g. services.domain.example)', true); return; }
 
   const payload = {};
   if (mode === 'block') {

@@ -344,61 +344,61 @@ fn test_split_routing_precedence_reject_direct_and_named_pools() {
     let mut rules = RulesEngine::builtin_rules();
     // Wildcard suffix -> residential
     rules.push(Rule::new(
-        "pool:suffix:sheerid",
-        "SheerID Suffix",
+        "pool:suffix:domain",
+        "Domain Example Suffix",
         RuleCategory::Custom,
         PatternType::DomainSuffix,
-        "sheerid.com",
+        "domain.example",
         RuleAction::RoutePool("residential".to_string()),
         130,
-        "SheerID wildcard pool",
+        "Domain Example wildcard pool",
     ));
     // Exact domain -> higher priority (overrides suffix if different pool)
     rules.push(Rule::new(
-        "pool:exact:services.sheerid.com",
-        "SheerID Exact",
+        "pool:exact:services.domain.example",
+        "Domain Example Exact",
         RuleCategory::Custom,
         PatternType::ExactDomain,
-        "services.sheerid.com",
+        "services.domain.example",
         RuleAction::RoutePool("residential".to_string()),
         140,
-        "SheerID exact pool",
+        "Domain Example exact pool",
     ));
-    // Muse.ai -> static_isp_us
+    // App Example -> static_isp_us
     rules.push(Rule::new(
-        "pool:suffix:muse.ai",
-        "Muse.ai Pool",
+        "pool:suffix:app.example",
+        "App Example Pool",
         RuleCategory::Custom,
         PatternType::DomainSuffix,
-        "muse.ai",
+        "app.example",
         RuleAction::RoutePool("static_isp_us".to_string()),
         130,
-        "Muse.ai static US ISP",
+        "App Example static US ISP",
     ));
 
     let engine = RulesEngine::with_default_route(rules, Vec::new(), DefaultRoute::Direct);
 
-    // 1. Sensitive SheerID -> Pool("residential")
-    let d_sheerid = engine.evaluate(
-        "https://services.sheerid.com/rest/v2/verification",
+    // 1. Sensitive Domain Example -> Pool("residential")
+    let d_domain = engine.evaluate(
+        "https://services.domain.example/rest/v2/verification",
         "POST",
         None,
     );
     assert_eq!(
-        d_sheerid.action,
+        d_domain.action,
         RuleAction::RoutePool("residential".to_string())
     );
-    assert_eq!(d_sheerid.target_pool(), Some("residential"));
-    assert!(!d_sheerid.is_blocked());
+    assert_eq!(d_domain.target_pool(), Some("residential"));
+    assert!(!d_domain.is_blocked());
 
-    let d_sheerid_sub = engine.evaluate("https://my.sheerid.com/verify", "GET", None);
+    let d_domain_sub = engine.evaluate("https://my.domain.example/verify", "GET", None);
     assert_eq!(
-        d_sheerid_sub.action,
+        d_domain_sub.action,
         RuleAction::RoutePool("residential".to_string())
     );
 
-    // 2. Muse.ai & auth subdomain -> Pool("static_isp_us")
-    let d_muse = engine.evaluate("https://auth.muse.ai/oauth/login", "POST", None);
+    // 2. App Example & auth subdomain -> Pool("static_isp_us")
+    let d_muse = engine.evaluate("https://auth.app.example/oauth/login", "POST", None);
     assert_eq!(
         d_muse.action,
         RuleAction::RoutePool("static_isp_us".to_string())
@@ -447,9 +447,9 @@ fn test_v1_16_4_safe_bloat_rules_and_activation_domains_preserved() {
         "https://gateway.accountscenter.meta.com/graphql",
         "https://facebook.com/",
         "https://instagram.com/",
-        "https://muse.ai/",
-        "https://api.muse.ai/api/files/list",
-        "https://auth.muse.ai/oauth/token",
+        "https://app.example/",
+        "https://api.app.example/api/files/list",
+        "https://auth.app.example/oauth/token",
         "https://m.stripe.com/6",
         "https://m.stripe.network/out-4.5.43.js",
         "https://api.stripe.com/v1/tokens",
@@ -474,11 +474,11 @@ fn test_v1_17_0_normalized_zero_alloc_rule_matching_and_mixed_case_whitelist() {
     use proxy_guard::domain::{DefaultRoute, PatternType, Rule, RuleCategory};
 
     let custom_pool = Rule::new(
-        "pool-sheerid",
-        "SheerID Mixed Case",
+        "pool-domain",
+        "Domain Example Mixed Case",
         RuleCategory::Custom,
         PatternType::ExactDomain,
-        "services.sheerid.com",
+        "services.domain.example",
         RuleAction::RoutePool("residential".to_string()),
         130,
         "Mixed case domain test",
@@ -489,7 +489,11 @@ fn test_v1_17_0_normalized_zero_alloc_rule_matching_and_mixed_case_whitelist() {
 
     let engine = RulesEngine::with_default_route(rules, custom_wl, DefaultRoute::Direct);
 
-    let d_pool = engine.evaluate("HTTPS://SERVICES.SHEERID.COM:443/verify", "connect", None);
+    let d_pool = engine.evaluate(
+        "HTTPS://SERVICES.DOMAIN.EXAMPLE:443/verify",
+        "connect",
+        None,
+    );
     assert_eq!(d_pool.target_pool(), Some("residential"));
     assert_eq!(d_pool.method, "CONNECT");
 
@@ -537,13 +541,13 @@ fn test_v1_19_0_december_telemetry_and_cdn_split_routing() {
 
     // 3. Payment, Auth, Captcha, Activation & IP check endpoints must stay forwarded (non-blocked)
     for url in [
-        "https://services.sheerid.com/verify/123",
-        "https://my.sheerid.com/org/abc",
+        "https://services.domain.example/verify/123",
+        "https://my.domain.example/org/abc",
         "https://challenges.cloudflare.com/turnstile/v0/api.js",
         "https://api.ipify.org/?format=json",
         "https://auth.meta.com/login",
-        "https://auth.muse.ai/token",
-        "https://api.muse.ai/v1/projects",
+        "https://auth.app.example/token",
+        "https://api.app.example/v1/projects",
     ] {
         let d = engine.evaluate(url, "GET", None);
         assert_eq!(d.action, RuleAction::ForwardUpstream, "Must preserve {url}");

@@ -53,7 +53,7 @@ fn test_script_generation_targets() {
     assert!(mitm.contains("http.Response.make"));
     assert!(mitm.contains("204"));
     assert!(mitm.contains("--ignore-hosts"));
-    assert!(mitm.contains("services\\.sheerid\\.com"));
+    assert!(mitm.contains("services\\.domain\\.example"));
     assert!(mitm.contains("hatch.metaaivm.com"));
 
     assert!(service.generate_client_script("invalid_target").is_err());

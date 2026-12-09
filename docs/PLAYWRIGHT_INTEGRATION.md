@@ -1,6 +1,6 @@
 # Playwright Integration Guide for Proxy Guard & Toolcase Gateway
 
-Comprehensive guide for integrating **Playwright** (TypeScript, Node.js, and Python) with **Proxy Guard** to reduce paid proxy bandwidth usage by **60% – 95%**, enforce sticky IP rotation, and preserve anti-bot verification (Cloudflare Turnstile, SheerID).
+Comprehensive guide for integrating **Playwright** (TypeScript, Node.js, and Python) with **Proxy Guard** to reduce paid proxy bandwidth usage by **60% – 95%**, enforce sticky IP rotation, and preserve anti-bot verification (Cloudflare Turnstile, Domain Example).
 
 ---
 
@@ -15,7 +15,7 @@ When running automated browser workflows through paid residential, mobile, or da
 | **Web Fonts** | `fonts.gstatic.com`, `fonts.googleapis.com` | **Blocked (204 No Content)** | **~0.15 MB** | **0% impact**: Browser cleanly falls back to system fonts (Arial, sans-serif); DOM selectors & clicks are unchanged. |
 | **Analytics & Tag Managers** | `googletagmanager.com`, `google-analytics.com` | **Synthetic JS Mock (200 OK)** | **~0.20 MB** | **0% impact**: Provides harmless `window.dataLayer`, `gtag()`, `ga()` stubs so client scripts do not throw runtime exceptions. |
 | **Pixels & Error Telemetry** | `connect.facebook.net`, `sentry.io`, `newrelic.com` | **Synthetic JS Mock / Empty JSON** | **~0.08 MB** | **0% impact**: Provides `window.fbq()`, `Sentry.captureException()` stubs. |
-| **Anti-Fraud & Verification** | `online-metrix.net` (ThreatMetrix), `sheerid.com` | **Forwarded (Allowed)** | 0 KB | **Preserved**: Required by sensitive identity and verification platforms. |
+| **Anti-Fraud & Verification** | `online-metrix.net` (ThreatMetrix), `domain.example` | **Forwarded (Allowed)** | 0 KB | **Preserved**: Required by sensitive identity and verification platforms. |
 | **Cloudflare Turnstile** | `challenges.cloudflare.com` | **Forwarded (Allowed)** | 0 KB | **Preserved**: Allows bot / automation tools to render and solve Turnstile Captchas cleanly. |
 
 ---
@@ -43,7 +43,7 @@ flowchart TD
 
     subgraph External ["Upstream Proxy Networks & Target Websites"]
         Upstream["Residential / Mobile Proxy (Oxylabs, BrightData, Smartproxy)"]
-        Target["Target Website (e-Commerce, Travel, SheerID)"]
+        Target["Target Website (e-Commerce, Travel, Domain Example)"]
     end
 
     PW_Browser -->|"Mode 1: proxy: { server: 'http://127.0.0.1:3128' }"| PG_Server
@@ -57,7 +57,7 @@ flowchart TD
     PW_Route -->|204 No Content / Mock Stub| PW_Context
 ```
 
-- **Mode 1: Native Proxy Forwarding & Domain Split Routing (`127.0.0.1:3128`) *(Recommended)***: Zero code changes. Playwright points its proxy server to Proxy Guard. Proxy Guard blocks heavy bloat (`REJECT`), routes public static CDNs `DIRECT` (`BypassDirect`), and forwards only sensitive domains (`services.sheerid.com`, `muse.ai`, `auth.meta.com`) to the upstream proxy pool — **preserving both the browser's HTTP cache AND original TLS fingerprint**.
+- **Mode 1: Native Proxy Forwarding & Domain Split Routing (`127.0.0.1:3128`) *(Recommended)***: Zero code changes. Playwright points its proxy server to Proxy Guard. Proxy Guard blocks heavy bloat (`REJECT`), routes public static CDNs `DIRECT` (`BypassDirect`), and forwards only sensitive domains (`services.domain.example`, `app.example`, `auth.meta.com`) to the upstream proxy pool — **preserving both the browser's HTTP cache AND original TLS fingerprint**.
 - **Mode 2: In-Browser Route Interception (`page.route()`) *(Fallback Only)***: Blocks or mocks requests inside the browser process when you cannot run a local proxy. **Note:** Enabling `page.route()` disables Chromium's HTTP cache (see [Section 4](#4-mode-2-in-browser-route-interception-pageroute--http-cache-trap)).
 - **Mode 3: Dynamic Multi-Proxy Rotation**: Query Proxy Guard's `/proxies/next` endpoint to receive a Playwright-ready proxy dictionary (`{ server, username, password }`).
 
@@ -203,7 +203,7 @@ if __name__ == "__main__":
 
 ### 4.0 Recommended Alternative: Persistent Disk Cache + Local Proxy Split Routing
 
-To achieve maximum GB savings **without** triggering the `page.route()` cache trap or breaking TLS fingerprints on strict platforms (`services.sheerid.com`, `muse.ai`):
+To achieve maximum GB savings **without** triggering the `page.route()` cache trap or breaking TLS fingerprints on strict platforms (`services.domain.example`, `app.example`):
 
 1. **Preserve Browser Disk Cache Across Sessions (`launchPersistentContext` / `user_data_dir`)**:
    Instead of launching an ephemeral blank profile every run, reuse a persistent `user_data_dir` (or shared cache directory) so static JS/CSS assets are served from local disk cache at **0 bytes**:
@@ -221,7 +221,7 @@ To achieve maximum GB savings **without** triggering the `page.route()` cache tr
      // (NO page.route() needed — HTTP disk cache and TLS fingerprint stay 100% intact!)
      proxy: {
        server: 'http://127.0.0.1:3128',
-       username: 'residential:sheerid-session-01',
+       username: 'residential:domain-session-01',
        password: 'x',
      },
      args: [
@@ -248,7 +248,7 @@ To achieve maximum GB savings **without** triggering the `page.route()` cache tr
            locale="en-US",
            proxy={
                "server": "http://127.0.0.1:3128",
-               "username": "residential:sheerid-session-01",
+               "username": "residential:domain-session-01",
                "password": "x",
            },
            args=[
@@ -262,7 +262,7 @@ To achieve maximum GB savings **without** triggering the `page.route()` cache tr
            ],
        )
        page = context.new_page()
-       page.goto("https://services.sheerid.com", wait_until="domcontentloaded")
+       page.goto("https://services.domain.example", wait_until="domcontentloaded")
        context.close()
    ```
 
@@ -312,7 +312,7 @@ export async function attachProxyGuardInterceptor(context: BrowserContext): Prom
     if (
       url.includes('challenges.cloudflare.com') ||
       url.includes('online-metrix.net') ||
-      url.includes('sheerid.com')
+      url.includes('domain.example')
     ) {
       return route.continue();
     }
@@ -378,7 +378,7 @@ interface PlaywrightProxyConfig {
 
 // Fallback configuration when upstream pool in Proxy Guard is empty or uninitialized
 const LOCAL_FALLBACK_PROXY: PlaywrightProxyConfig = {
-  server: process.env.FALLBACK_PROXY_SERVER || 'http://pr.oxylabs.io:7777',
+  server: process.env.FALLBACK_PROXY_SERVER || 'http://proxy.example.com:7777',
   username: process.env.FALLBACK_PROXY_USERNAME,
   password: process.env.FALLBACK_PROXY_PASSWORD,
 };
@@ -474,7 +474,7 @@ Comparison of bandwidth consumed by Playwright navigating real-world target flow
 +------------------------------------+------------------+---------------------+-------------------+
 | Target Platform Flow               | Direct Upstream  | With Proxy Guard    | Bandwidth Saved   |
 +------------------------------------+------------------+---------------------+-------------------+
-| SheerID Student Verification       | 15.68 MB         | 0.82 MB             | 94.7% ($ saved)   |
+| Domain Verification Flow       | 15.68 MB         | 0.82 MB             | 94.7% ($ saved)   |
 | High-Traffic E-Commerce Search     | 24.30 MB         | 1.45 MB             | 94.0% ($ saved)   |
 | Cloudflare Turnstile Challenge Page|  6.80 MB         | 5.10 MB (Protected) | 25.0% (Turnstile) |
 | Travel / Hotel Booking Aggregator  | 32.10 MB         | 2.80 MB             | 91.3% ($ saved)   |

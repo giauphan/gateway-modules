@@ -34,7 +34,7 @@ Proxy Guard sits between your automation tools and the paid proxy providers as a
 │     │   │   js.stripe.com, custom add_direct_bypass_domains)│
 │     │   └── Preserves original TLS fingerprint & HTTP cache │
 │     └── Forward Upstream (Sensitive Domains Only):          │
-│         ├── services.sheerid.com, muse.ai, auth.meta.com    │
+│         ├── services.domain.example, app.example, auth.meta.com    │
 │         ├── Request Optimizer (strip utm_*, fbclid, sec-ch) │
 │         └── RFC 9110 Safe Compression Rewriter              │
 │                                                             │
@@ -53,7 +53,7 @@ Proxy Guard sits between your automation tools and the paid proxy providers as a
                                ▼
 ┌─────────────────────────────────────────────────────────────┐
 │                     TARGET WEBSITES                         │
-│             SheerID │ E-Commerce │ SaaS APIs                │
+│             Domain Example │ E-Commerce │ SaaS APIs                │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -75,7 +75,7 @@ Proxy Guard supports managing multiple upstream proxies with automatic rotation,
 
 | Format | Example | Protocol |
 | :--- | :--- | :--- |
-| **Standard URL with Auth** | `http://user:pass@pr.oxylabs.io:7777` | HTTP / HTTPS |
+| **Standard URL with Auth** | `http://user:pass@proxy.example.com:7777` | HTTP / HTTPS |
 | **SOCKS5 URL with Auth** | `socks5://user:pass@127.0.0.1:1080` | SOCKS5 (RFC 1928/1929) |
 | **Compact Vendor Format** | `192.168.1.50:9000:myuser:mypass` | HTTP |
 | **Bracketed IPv6** | `http://user:pass@[2001:db8::1]:8080` | Dual-Stack IPv6 |
@@ -88,7 +88,7 @@ Proxy Guard supports managing multiple upstream proxies with automatic rotation,
 curl -X POST http://127.0.0.1:3128/custom/proxy-guard/proxies/add \
   -H "Content-Type: application/json" \
   -d '{
-    "url": "http://customer-xyz:pass123@pr.oxylabs.io:7777",
+    "url": "http://customer-xyz:pass123@proxy.example.com:7777",
     "name": "oxylabs-us-1",
     "country": "US",
     "tags": ["residential", "fast"]
@@ -210,7 +210,7 @@ When a fresh gateway instance is deployed, or before upstream proxies have been 
      ```bash
      curl -X POST http://127.0.0.1:3128/custom/proxy-guard/proxies/add \
        -H "Content-Type: application/json" \
-       -d '{"url":"http://user:pass@pr.oxylabs.io:7777","country":"US"}'
+       -d '{"url":"http://user:pass@proxy.example.com:7777","country":"US"}'
      ```
 2. **Client-Side Graceful Fallback**:
    Automation scripts (such as Playwright, Puppeteer, or crawler bots) should catch the 404 error and fall back to local proxy settings (e.g., in `config/settings.yaml` or environment variables) so runs never abort unexpectedly:
@@ -218,7 +218,7 @@ When a fresh gateway instance is deployed, or before upstream proxies have been 
    # Python Requests / Playwright Client Example
    try:
        resp = requests.post(
-           "https://gateway.genrostore.com/custom/proxy-guard/proxies/next",
+           "https://gateway.example.com/custom/proxy-guard/proxies/next",
            json={"country": "VN", "strategy": "lowest_failures"},
            timeout=5,
        )
@@ -247,7 +247,7 @@ Unlike crude blockers that return `403 Forbidden` or drop sockets (causing clien
 | **Analytics & Tag Managers** | `googletagmanager.com`, `google-analytics.com` | **Mock JS Stub (200 OK)** | **0.20 MB** | **0% impact**: Provides `dataLayer`, `gtag()`, `ga()` stubs; page scripts run error-free. |
 | **Pixels & Error Telemetry** | `connect.facebook.net`, `js-agent.newrelic.com`, `sentry.io` | **Mock JS Stub / Empty JSON** | **0.07 MB** | **0% impact**: Provides `fbq()`, `Sentry.captureException()` stubs. |
 | **Web Fonts** | `fonts.gstatic.com`, `fonts.googleapis.com` | **Block (204 No Content)** | **0.11 MB** | **0% impact**: Browser falls back to system fonts (Arial, Roboto); buttons and DOM selectors are identical. |
-| **Anti-Fraud Profiling** | `online-metrix.net` (LexisNexis ThreatMetrix) | **Forwarded (Allowed)** | 0 KB | **Preserved**: Required by sensitive identity platforms (e.g. SheerID) to prevent fraud rejection. |
+| **Anti-Fraud Profiling** | `online-metrix.net` (LexisNexis ThreatMetrix) | **Forwarded (Allowed)** | 0 KB | **Preserved**: Required by sensitive identity platforms (e.g. Domain Example) to prevent fraud rejection. |
 | **Cloudflare Turnstile** | `challenges.cloudflare.com` | **Forwarded (Allowed)** | 0 KB | **Preserved**: Allows bot / automation tools to render and solve Turnstile Captchas cleanly. |
 
 ### 3.2 Live Request Audit Logs & Reduction Monitoring (v1.5.0+)
@@ -332,13 +332,13 @@ The interactive web dashboard displays:
 
 ### 3.3 Domain Split Routing, Caching & TLS Fingerprint Strategy (v1.15.0+)
 
-For strict anti-bot platforms such as **`services.sheerid.com`** and **`muse.ai`**, the most effective way to cut paid residential proxy GB consumption is **not just caching**, but **domain-based split routing** so heavy non-sensitive assets never traverse pay-per-GB proxies while sensitive hosts retain their exact original browser TLS fingerprint.
+For strict anti-bot platforms such as **`services.domain.example`** and **`app.example`**, the most effective way to cut paid residential proxy GB consumption is **not just caching**, but **domain-based split routing** so heavy non-sensitive assets never traverse pay-per-GB proxies while sensitive hosts retain their exact original browser TLS fingerprint.
 
 #### Built-In v1.15.0 Split Routing, Sticky Sessions & Safe HTTP Cache
 - **3-Way Split Routing (`Reject` / `Direct` / `Pool(name)`)**:
   - `Reject`: dropped early at `HTTP CONNECT` with `403 Forbidden` (**0 upstream connections, 0 upstream bytes**).
   - `Direct`: dials target directly with mandatory SSRF protection (blocks loopback, RFC1918, ULA, and `169.254.169.254`).
-  - `Pool(name)`: fail-closed routing to a named upstream pool (e.g. `services.sheerid.com` & `*.sheerid.com` → `Pool("residential")`; `muse.ai` & `*.muse.ai` → `Pool("static_isp_us")`).
+  - `Pool(name)`: fail-closed routing to a named upstream pool (e.g. `services.domain.example` & `*.domain.example` → `Pool("residential")`; `app.example` & `*.app.example` → `Pool("static_isp_us")`).
   - Deterministic precedence: **explicit user rules (exact > wildcard/suffix) → built-in catalog (`Reject`) → configurable `default_route` (`direct` / `forward_upstream` / `pool`)**.
 - **Sticky Sessions for Rotating Residential Proxies**:
   - Configure `sticky_session: { enabled: true, ttl_secs: 600, username_template: "{base_user}_cr.{country}_sid.{session_id}_ttl.{ttl_mins}m" }` per upstream proxy (compatible with DataImpulse, Oxylabs, Evomi, IPRoyal).
@@ -351,15 +351,15 @@ For strict anti-bot platforms such as **`services.sheerid.com`** and **`muse.ai`
 > [!IMPORTANT]
 > **Critical IP-Alignment Rule When Using `default_route: "direct"`:**
 > Never route only the bare apex domain when `default_route` is `"direct"`:
-> - **SheerID + CAPTCHA**: Route `services.sheerid.com`, `*.sheerid.com` (`my.sheerid.com`, `verify.sheerid.com`), **and** CAPTCHA domains (`challenges.cloudflare.com`, `*.hcaptcha.com`, `*.recaptcha.net`) through the **same `residential` pool + `session_id`**. If CAPTCHA falls back to `direct` (local IP) while SheerID uses a US residential IP, verification tokens will be rejected for IP mismatch.
-> - **Muse.ai + Meta Login**: Route `muse.ai`, `*.muse.ai`, **`auth.meta.com`, `*.meta.com`**, and Stripe telemetry (`m.stripe.com`, `m.stripe.network`, `api.stripe.com`) through the **same `static_isp_us` pool** (while keeping `static.xx.fbcdn.net` and `js.stripe.com` on `direct`), preventing login/session IP splits that trigger Meta checkpoints or Waitlist screens.
+> - **Domain Example + CAPTCHA**: Route `services.domain.example`, `*.domain.example` (`my.domain.example`, `verify.domain.example`), **and** CAPTCHA domains (`challenges.cloudflare.com`, `*.hcaptcha.com`, `*.recaptcha.net`) through the **same `residential` pool + `session_id`**. If CAPTCHA falls back to `direct` (local IP) while Domain Example uses a US residential IP, verification tokens will be rejected for IP mismatch.
+> - **App Example + Meta Login**: Route `app.example`, `*.app.example`, **`auth.meta.com`, `*.meta.com`**, and Stripe telemetry (`m.stripe.com`, `m.stripe.network`, `api.stripe.com`) through the **same `static_isp_us` pool** (while keeping `static.xx.fbcdn.net` and `js.stripe.com` on `direct`), preventing login/session IP splits that trigger Meta checkpoints or Waitlist screens.
 > - See [`modules/proxy-guard/config.example.json`](../modules/proxy-guard/config.example.json) for the complete IP-aligned preset.
 
 #### Recommended 3-Tier Solution Architecture
 
 | Tier | Approach | GB Saved | TLS Fingerprint | Best For |
 | :--- | :--- | :---: | :---: | :--- |
-| **Group 1 (Recommended)** | **Domain Split Routing (`REJECT` / `DIRECT` / `Upstream`)** | **70% – 90%+** | **100% Preserved** | Headless browsers & strict anti-bot targets (`services.sheerid.com`, `muse.ai`, `auth.meta.com`) |
+| **Group 1 (Recommended)** | **Domain Split Routing (`REJECT` / `DIRECT` / `Upstream`)** | **70% – 90%+** | **100% Preserved** | Headless browsers & strict anti-bot targets (`services.domain.example`, `app.example`, `auth.meta.com`) |
 | **Group 2** | **HTTP Client-Layer Caching** (`hishel`, `requests-cache`) | **50% – 85%** | **100% Preserved** | Pure REST API tools with repeated lookups (school/org search, metadata) |
 | **Group 3 (Use with Care)** | **MITM Caching Proxy** (`mitmproxy-anycache`, `python-mitmcache`) | **60% – 80%** | **Altered (OpenSSL)** | Static/CDN hosts only — **must** exclude sensitive hosts via `--ignore-hosts` |
 
@@ -371,8 +371,8 @@ Route only sensitive domains through paid upstream proxies; **reject** trackers/
 
 | Domain / Host Pattern | Recommended Route | Proxy Guard Action | Paid Proxy GB |
 | :--- | :--- | :--- | :---: |
-| `services.sheerid.com` | Paid Residential Proxy (e.g. DataImpulse / Oxylabs) | `ForwardUpstream` | Minimal (API/HTML only) |
-| `muse.ai`, `auth.muse.ai`, `api.muse.ai` | Static US ISP / Residential Proxy | `ForwardUpstream` | Minimal (API/HTML only) |
+| `services.domain.example` | Paid Residential Proxy (e.g. DataImpulse / Oxylabs) | `ForwardUpstream` | Minimal (API/HTML only) |
+| `app.example`, `auth.app.example`, `api.app.example` | Static US ISP / Residential Proxy | `ForwardUpstream` | Minimal (API/HTML only) |
 | `auth.meta.com`, `m.stripe.com`, `challenges.cloudflare.com` | Paid Upstream Proxy | `ForwardUpstream` | Minimal |
 | `static.xx.fbcdn.net`, `js.stripe.com`, public JS/CSS CDNs | **`DIRECT`** (Local network, SSRF-checked) | `BypassDirect` | **0 GB** |
 | `scontent*.fbcdn.net`, `*.gvt1.com`, `fonts.gstatic.com`, trackers/ads | **`REJECT`** (204 / Harmless JS Stub) | `Block204` / `MockScript` | **0 GB** |
@@ -388,7 +388,7 @@ curl -X POST http://127.0.0.1:3128/custom/proxy-guard/rules \
 ```
 
 **Open-Source Local Split-Router Alternatives (Standalone / Multi-Upstream):**
-- **`MetaCubeX/mihomo`** *(Clash Meta core)*: Flexible `DOMAIN` / `DOMAIN-SUFFIX` rule engine (e.g., `services.sheerid.com` → DataImpulse proxy, `muse.ai` → Static US ISP, heavy CDNs/trackers → `DIRECT` or `REJECT`).
+- **`MetaCubeX/mihomo`** *(Clash Meta core)*: Flexible `DOMAIN` / `DOMAIN-SUFFIX` rule engine (e.g., `services.domain.example` → DataImpulse proxy, `app.example` → Static US ISP, heavy CDNs/trackers → `DIRECT` or `REJECT`).
 - **`apify/proxy-chain`** *(Node.js / TypeScript)*: Programmable local proxy server for scraping/automation with upstream HTTP/HTTPS/SOCKS5 chaining and dynamic per-request routing/blocking.
 - **`go-gost/gost`** *(Go)*: Lightweight tunnel/proxy router with rule-based routing and basic forward/reverse proxy caching.
 
@@ -410,8 +410,8 @@ When a language-agnostic caching proxy is needed in front of an upstream proxy t
 
 > [!CAUTION]
 > **TLS Fingerprint Warning (`mitmproxy --mode upstream`):**
-> Decrypting HTTPS via MITM terminates the browser's TLS connection and opens a new TLS handshake using `mitmproxy`'s OpenSSL stack. Strict anti-bot systems such as **`services.sheerid.com`** and **`muse.ai`** inspect JA3/JA4 TLS fingerprints and may flag or block MITM traffic.
-> - **Always exclude sensitive hosts** with `--ignore-hosts '^(services\.sheerid\.com|muse\.ai|.*\.muse\.ai|auth\.meta\.com):443$'`.
+> Decrypting HTTPS via MITM terminates the browser's TLS connection and opens a new TLS handshake using `mitmproxy`'s OpenSSL stack. Strict anti-bot systems such as **`services.domain.example`** and **`app.example`** inspect JA3/JA4 TLS fingerprints and may flag or block MITM traffic.
+> - **Always exclude sensitive hosts** with `--ignore-hosts '^(services\.domain\.example|app\.example|.*\.app\.example|auth\.meta\.com):443$'`.
 > - For browser automation, prefer **Group 1 (non-MITM local proxy split routing)** combined with a **persistent browser disk cache** (see [Playwright Integration Guide](./PLAYWRIGHT_INTEGRATION.md#40-recommended-alternative-persistent-disk-cache--local-proxy-split-routing)).
 
 ---
@@ -454,7 +454,7 @@ async function run() {
   });
 
   const page = await context.newPage();
-  await page.goto('https://content.sheerid.com/verify');
+  await page.goto('https://content.domain.example/verify');
   
   console.log('Page loaded with zero wasted bandwidth!');
   await browser.close();
@@ -558,7 +558,7 @@ Execute `run.sh` with `--proxy-port`:
 
 ```bash
 # Start on port 3128 and forward allowed traffic to an upstream proxy
-./modules/proxy-guard/run.sh --proxy-port 3128 --upstream "http://user:pass@pr.oxylabs.io:7777"
+./modules/proxy-guard/run.sh --proxy-port 3128 --upstream "http://user:pass@proxy.example.com:7777"
 ```
 
 ### 6.2 Verifying Interception

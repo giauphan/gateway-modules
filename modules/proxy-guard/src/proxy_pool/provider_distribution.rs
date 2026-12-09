@@ -5,7 +5,7 @@
 //! Tracks `(proxy_id, provider)` health, cooldowns, monotonic lease sequences, and
 //! short-TTL `(effective_client_key, provider, country, pool)` affinity leases so:
 //! - Rate-limits (HTTP 429/403) reported for one `provider` (e.g. `"muse"`) only cool down
-//!   that proxy for that `provider`, leaving other providers (e.g. `"sheerid"`) unaffected.
+//!   that proxy for that `provider`, leaving other providers (e.g. `"domain"`) unaffected.
 //! - Distinct `(client_ip, session_id, provider)` callers avoid colliding on the same Exit IP.
 //! - Parallel `:3128` connections from the same browser session to the same provider keep a
 //!   consistent Exit IP for a short TTL (180s) so TLS/CAPTCHA flows do not break mid-page.

@@ -38,7 +38,7 @@
 
 ## 1. Endpoint Quick Reference
 
-All endpoints are reachable under either direct paths (e.g. `http://127.0.0.1:3128/proxies/...`) or Gateway reverse-proxy mounted paths (e.g. `https://gateway.genrostore.com/custom/proxy-guard/proxies/...`).
+All endpoints are reachable under either direct paths (e.g. `http://127.0.0.1:3128/proxies/...`) or Gateway reverse-proxy mounted paths (e.g. `https://gateway.example.com/custom/proxy-guard/proxies/...`).
 
 | Method | Endpoint Path | Purpose | Request Body |
 | :--- | :--- | :--- | :--- |
@@ -79,7 +79,7 @@ This is the primary endpoint used by automation runners, web crawlers, and headl
   "strategy": "lowest_failures",
   "session_id": "worker-profile-42",
   "tag": "residential",
-  "preferred_id": "pr.oxylabs.io:7777"
+  "preferred_id": "proxy.example.com:7777"
 }
 ```
 
@@ -151,13 +151,13 @@ Candidates = VN Proxies       Fallback: Candidates = All Healthy Proxies
   "status": "ok",
   "strategy_applied": "lowest_failures",
   "proxy": {
-    "id": "pr.oxylabs.io:7777",
-    "name": "pr.oxylabs.io:7777",
+    "id": "proxy.example.com:7777",
+    "name": "proxy.example.com:7777",
     "protocol": "http",
-    "host": "pr.oxylabs.io",
+    "host": "proxy.example.com",
     "port": 7777,
     "auth": {
-      "username": "customer-resi_e58ec6d4-cc-vn",
+      "username": "customer-resi_test01-cc-vn",
       "password": "secret_password_here"
     },
     "country": "VN",
@@ -166,11 +166,11 @@ Candidates = VN Proxies       Fallback: Candidates = All Healthy Proxies
     "enabled": true,
     "success_count": 42,
     "failure_count": 0,
-    "url": "http://customer-resi_e58ec6d4-cc-vn:secret_password_here@pr.oxylabs.io:7777"
+    "url": "http://customer-resi_test01-cc-vn:secret_password_here@proxy.example.com:7777"
   },
   "playwright_config": {
-    "server": "http://pr.oxylabs.io:7777",
-    "username": "customer-resi_e58ec6d4-cc-vn",
+    "server": "http://proxy.example.com:7777",
+    "username": "customer-resi_test01-cc-vn",
     "password": "secret_password_here"
   },
   "interceptor_server": "http://127.0.0.1:3128",
@@ -180,21 +180,21 @@ Candidates = VN Proxies       Fallback: Candidates = All Healthy Proxies
     "server_address": "127.0.0.1",
     "host": "127.0.0.1",
     "port": 3128,
-    "account": "id-pr.oxylabs.io:7777",
-    "username": "id-pr.oxylabs.io:7777",
+    "account": "id-proxy.example.com:7777",
+    "username": "id-proxy.example.com:7777",
     "password": "x",
     "server": "http://127.0.0.1:3128",
-    "http_proxy": "http://id-pr.oxylabs.io%3A7777:x@127.0.0.1:3128",
-    "https_proxy": "http://id-pr.oxylabs.io%3A7777:x@127.0.0.1:3128",
-    "url": "http://id-pr.oxylabs.io%3A7777:x@127.0.0.1:3128",
+    "http_proxy": "http://id-proxy.example.com%3A7777:x@127.0.0.1:3128",
+    "https_proxy": "http://id-proxy.example.com%3A7777:x@127.0.0.1:3128",
+    "url": "http://id-proxy.example.com%3A7777:x@127.0.0.1:3128",
     "playwright_config": {
       "server": "http://127.0.0.1:3128",
-      "username": "id-pr.oxylabs.io:7777",
+      "username": "id-proxy.example.com:7777",
       "password": "x"
     }
   },
   "puppeteer_args": [
-    "--proxy-server=http://pr.oxylabs.io:7777"
+    "--proxy-server=http://proxy.example.com:7777"
   ]
 }
 ```
@@ -222,12 +222,12 @@ Candidates = VN Proxies       Fallback: Candidates = All Healthy Proxies
 #### cURL
 ```bash
 # POST with JSON body (Recommended)
-curl -s -X POST https://gateway.genrostore.com/custom/proxy-guard/proxies/next \
+curl -s -X POST https://gateway.example.com/custom/proxy-guard/proxies/next \
   -H "Content-Type: application/json" \
   -d '{"country": "VN", "strategy": "lowest_failures", "session_id": "worker-1"}'
 
 # GET with Query Parameters
-curl -s "https://gateway.genrostore.com/custom/proxy-guard/proxies/next?country=VN&strategy=round_robin"
+curl -s "https://gateway.example.com/custom/proxy-guard/proxies/next?country=VN&strategy=round_robin"
 ```
 
 #### Python (Playwright & Requests)
@@ -236,7 +236,7 @@ import requests
 from playwright.sync_api import sync_playwright
 
 def get_leased_proxy(country="VN", session_id="task-01"):
-    url = "https://gateway.genrostore.com/custom/proxy-guard/proxies/next"
+    url = "https://gateway.example.com/custom/proxy-guard/proxies/next"
     payload = {
         "country": country,
         "strategy": "lowest_failures",
@@ -246,7 +246,7 @@ def get_leased_proxy(country="VN", session_id="task-01"):
     if resp.status_code == 200:
         return resp.json()["playwright_config"]
     # Fallback to local default proxy if gateway pool is empty
-    return {"server": "http://pr.oxylabs.io:7777", "username": "user", "password": "pass"}
+    return {"server": "http://proxy.example.com:7777", "username": "user", "password": "pass"}
 
 with sync_playwright() as p:
     proxy_config = get_leased_proxy("VN", "session-worker-99")
@@ -262,7 +262,7 @@ with sync_playwright() as p:
 import { chromium } from 'playwright';
 
 async function fetchProxy(country = 'VN') {
-  const res = await fetch('https://gateway.genrostore.com/custom/proxy-guard/proxies/next', {
+  const res = await fetch('https://gateway.example.com/custom/proxy-guard/proxies/next', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ country, strategy: 'lowest_failures' }),
@@ -296,7 +296,7 @@ Supports either a combined `url` **or** separate 4-field attributes (`server_add
 
 ```json
 {
-  "url": "http://customer-resi_e58ec6d4-cc-vn:pass_with_equals=123@pr.oxylabs.io:7777",
+  "url": "http://customer-resi_test01-cc-vn:pass_with_equals=123@proxy.example.com:7777",
   "name": "oxylabs-vn-residential",
   "country": "VN",
   "tags": ["residential", "premium"]
@@ -306,9 +306,9 @@ Supports either a combined `url` **or** separate 4-field attributes (`server_add
 Or structured 4-field registration (compatible with the Dashboard Quick-Add form):
 ```json
 {
-  "server_address": "pr.oxylabs.io",
+  "server_address": "proxy.example.com",
   "port": 7777,
-  "account": "customer-resi_e58ec6d4-cc-vn",
+  "account": "customer-resi_test01-cc-vn",
   "password": "secret",
   "protocol": "http",
   "country": "VN"
@@ -328,7 +328,7 @@ Or structured 4-field registration (compatible with the Dashboard Quick-Add form
 {
   "status": "ok",
   "message": "Proxy registered successfully",
-  "id": "pr.oxylabs.io:7777"
+  "id": "proxy.example.com:7777"
 }
 ```
 
@@ -342,12 +342,12 @@ Add an array of proxy objects (`url` or structured 4-field `server_address` + `p
 {
   "proxies": [
     {
-      "url": "http://customer-user-cc-vn:pass1@pr.oxylabs.io:7777",
+      "url": "http://customer-user-cc-vn:pass1@proxy.example.com:7777",
       "country": "VN",
       "tags": ["vn-pool"]
     },
     {
-      "url": "http://customer-user-cc-us:pass2@pr.oxylabs.io:7777",
+      "url": "http://customer-user-cc-us:pass2@proxy.example.com:7777",
       "country": "US",
       "tags": ["us-pool"]
     },
@@ -362,8 +362,8 @@ Add an array of proxy objects (`url` or structured 4-field `server_address` + `p
   "status": "ok",
   "added_count": 3,
   "added_ids": [
-    "pr.oxylabs.io:7777",
-    "pr.oxylabs.io:7777",
+    "proxy.example.com:7777",
+    "proxy.example.com:7777",
     "10.0.0.5:1080"
   ],
   "errors": []
@@ -379,9 +379,9 @@ Add an array of proxy objects (`url` or structured 4-field `server_address` + `p
 | **Bare IPv4 / IPv6 (Default `:8080`)** | `1.2.3.4`, `1.2.3.4#US`, `[2001:db8::1]` | HTTP (`:8080`) |
 | **User/Pass + Bare IP (Default `:8080`)** | `user:pass@1.2.3.4`, `user:pass@2001:db8::1` | HTTP (`:8080`) |
 | **Copy-Pasted `curl` Proxy Snippet** | `curl -x https://user:pass@host:443`, `--proxy=...` | Auto-stripped (`HTTP` / `HTTPS` / `SOCKS5`) |
-| **Standard HTTP URL** | `http://user:pass@pr.oxylabs.io:7777` | HTTP |
+| **Standard HTTP URL** | `http://user:pass@proxy.example.com:7777` | HTTP |
 | **SOCKS5 URL** | `socks5://user:pass@127.0.0.1:1080` | SOCKS5 (RFC 1928) |
-| **Vendor Shorthand** | `pr.oxylabs.io:7777:user:pass` | HTTP |
+| **Vendor Shorthand** | `proxy.example.com:7777:user:pass` | HTTP |
 | **Dual-Stack IPv6** | `http://user:pass@[2001:db8::1]:8080` | Dual-Stack IPv6 |
 | **Passwords with `=` or `%`** | `http://user:pass=token%21@proxy:8080` | Preserved without truncation |
 
@@ -419,13 +419,13 @@ Returns all registered upstream proxies with passwords masked.
   "total_proxies": 2,
   "proxies": [
     {
-      "id": "pr.oxylabs.io:7777",
-      "name": "pr.oxylabs.io:7777",
+      "id": "proxy.example.com:7777",
+      "name": "proxy.example.com:7777",
       "protocol": "http",
-      "host": "pr.oxylabs.io",
+      "host": "proxy.example.com",
       "port": 7777,
       "auth": {
-        "username": "customer-resi_e58ec6d4-cc-vn",
+        "username": "customer-resi_test01-cc-vn",
         "password": "***"
       },
       "country": "VN",
@@ -434,7 +434,7 @@ Returns all registered upstream proxies with passwords masked.
       "enabled": true,
       "success_count": 150,
       "failure_count": 0,
-      "url": "http://customer-resi_e58ec6d4-cc-vn:***@pr.oxylabs.io:7777"
+      "url": "http://customer-resi_test01-cc-vn:***@proxy.example.com:7777"
     }
   ]
 }
@@ -448,7 +448,7 @@ Removes one upstream proxy (`id`) or multiple selected upstream proxies in batch
 #### Single Proxy Request Payload:
 ```json
 {
-  "id": "pr.oxylabs.io:7777"
+  "id": "proxy.example.com:7777"
 }
 ```
 
@@ -508,7 +508,7 @@ Reports proxy health feedback (`success: true | false`) from clients so routing 
 #### Request Payload:
 ```json
 {
-  "id": "pr.oxylabs.io:7777:customer-resi_f4012494",
+  "id": "proxy.example.com:7777:customer-resi_test02",
   "success": true,
   "provider": "muse",
   "status_code": 200,
@@ -526,7 +526,7 @@ Reports proxy health feedback (`success: true | false`) from clients so routing 
 ```json
 {
   "status": "ok",
-  "id": "pr.oxylabs.io:7777:customer-resi_f4012494",
+  "id": "proxy.example.com:7777:customer-resi_test02",
   "success": true,
   "quarantined": false,
   "cooldown": false,
@@ -549,9 +549,9 @@ Port `:3128` auto-detects both **HTTP/HTTPS CONNECT** and **inbound SOCKS5 (RFC 
 | :--- | :--- | :--- |
 | `auto` (or empty when auth disabled) | `http://auto:<pw>@host:3128` | Uses configured pool & rotation strategy across all healthy upstream proxies. |
 | **`clean` / `clean-<CC>` / `clean-<CC>-<provider>`** | `http://clean:<pw>@host:3128`, `socks5h://clean-US-muse:<pw>@host:3128` | Activates `dynamic_clean` tiered load balancing (high-success-rate `static_ip` → `residential` RR), optionally filtered to `<CC>` and scoped to `<provider>`. |
-| **`<pool>~<CC>~<session>[~<provider>]~clean`** | `http://~US~w1~sheerid~clean:<pw>@host:3128`, `socks5h://residential~US~worker~east~sheerid~clean:<pw>@host:3128` | Activates `dynamic_clean` with optional pool, country, session, and provider scope (preserves `~` inside `<session>` when trailing `~<provider>~clean` is used; keeps literal pool names like `clean` distinct when `~clean` is omitted). |
+| **`<pool>~<CC>~<session>[~<provider>]~clean`** | `http://~US~w1~domain~clean:<pw>@host:3128`, `socks5h://residential~US~worker~east~domain~clean:<pw>@host:3128` | Activates `dynamic_clean` with optional pool, country, session, and provider scope (preserves `~` inside `<session>` when trailing `~<provider>~clean` is used; keeps literal pool names like `clean` distinct when `~clean` is omitted). |
 | **Bare 2-letter ISO code** (`CC`) | `http://us:<pw>@host:3128`, `http://jp:<pw>@host:3128` | Filters to proxies matching country `US` / `JP` and applies the active rotation strategy (`round_robin` cycles all matching proxies for that country automatically; does **not** treat 2-letter codes as `session_id`; fails closed if none match). |
-| `<pool>~<CC>~<session>[~<provider>]` | `http://surfshark~US~w1:<pw>@host:3128`, `http://static_ip~GB~w1~muse:<pw>@host:3128` | Selects named pool, ISO country, sticky session key, and optional provider scope together (any segment may be omitted, e.g. `~VN~s1` or `~~s1~sheerid`). |
+| `<pool>~<CC>~<session>[~<provider>]` | `http://surfshark~US~w1:<pw>@host:3128`, `http://static_ip~GB~w1~muse:<pw>@host:3128` | Selects named pool, ISO country, sticky session key, and optional provider scope together (any segment may be omitted, e.g. `~VN~s1` or `~~s1~domain`). |
 | `id-<proxy_id>` | `http://id-proxy.example.com:8080:<pw>@host:3128` | Pins traffic directly to the specific upstream proxy ID (available in 1 click via **Use Module** in the dashboard). |
 | `<session_id>` (length != 2) | `http://worker1:<pw>@host:3128` | Treats custom token as sticky `session_id`. |
 
@@ -721,7 +721,7 @@ When using AI agents (Gemini, Antigravity, Claude, OpenAI), Proxy Guard register
 | `proxy-guard__get_next_proxy` | `{"country": "VN", "strategy": "lowest_failures", "session_id": "profile-1"}` | Leased proxy credentials and Playwright launch config. |
 | `proxy-guard__add_upstream_proxy` | `{"url": "...", "name": "...", "country": "US", "tags": ["res"]}` | Registration confirmation with proxy ID. |
 | `proxy-guard__list_upstream_proxies` | `{}` | JSON array of active proxies with masked secrets. |
-| `proxy-guard__remove_upstream_proxy` | `{"id": "pr.oxylabs.io:7777"}` or `{"ids": ["id1", "id2"]}` | Confirmation message with removed count & IDs. |
+| `proxy-guard__remove_upstream_proxy` | `{"id": "proxy.example.com:7777"}` or `{"ids": ["id1", "id2"]}` | Confirmation message with removed count & IDs. |
 | `proxy-guard__update_upstream_proxy` | `{"id": "...", "name": "...", "country": "US", "pool_name": "vip", "enabled": true}` | Updated masked proxy record (preserves password/counters unless specified). |
 | `proxy-guard__range_check_proxies` | `{"server_address": "jp-tok-v150-159.prod.surfshark.com:443", "add_healthy": true, "round_robin": true}` | Expanded range probe results (`exit_ip` / `resolved_ip`, `latency_ms`) and registered IDs. |
 | `proxy-guard__set_rotation_strategy` | `{"strategy": "round_robin"}` | Updated strategy acknowledgment. |
@@ -729,7 +729,7 @@ When using AI agents (Gemini, Antigravity, Claude, OpenAI), Proxy Guard register
 | `proxy-guard__get_request_logs` | `{"limit": 25}` | Ring-buffer logs and request reduction percentage. |
 | `proxy-guard__get_metrics` | `{}` | Cumulative metrics counters and dollar savings. |
 | `proxy-guard__evaluate_url` | `{"url": "...", "method": "GET"}` | Diagnostic match report (`block_204`, `mock_script`, `bypass_direct`, `forward_upstream`). |
-| `proxy-guard__configure_rules` | `{"add_pool_routes": [{"domain": "services.sheerid.com", "pool": "residential"}], "add_direct_bypass_domains": ["cdn.jsdelivr.net"], "default_route": "direct", "cache": {"enabled": true}}` | Updates category toggles, custom block/whitelist/direct-bypass rules, named pool split-routing, fallback route, and bounded HTTP response cache. |
+| `proxy-guard__configure_rules` | `{"add_pool_routes": [{"domain": "services.domain.example", "pool": "residential"}], "add_direct_bypass_domains": ["cdn.jsdelivr.net"], "default_route": "direct", "cache": {"enabled": true}}` | Updates category toggles, custom block/whitelist/direct-bypass rules, named pool split-routing, fallback route, and bounded HTTP response cache. |
 
 ---
 

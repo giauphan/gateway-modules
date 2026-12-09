@@ -124,7 +124,7 @@ pub(super) fn render_module_proxy_section(view: &ModuleProxyView<'_>) -> String 
       {filter_pool_html}
       <input type="text" id="mpFilterCountry" placeholder="Country (e.g. US)" oninput="onModuleFilterInput()" style="max-width:120px;">
       <input type="text" id="mpFilterSession" placeholder="Session ID (e.g. worker1)" oninput="onModuleFilterInput()" style="flex:1;min-width:140px;">
-      <input type="text" id="mpFilterProvider" placeholder="Provider (e.g. muse, sheerid)" oninput="onModuleFilterInput()" style="flex:1;min-width:150px;">
+      <input type="text" id="mpFilterProvider" placeholder="Provider (e.g. muse, domain)" oninput="onModuleFilterInput()" style="flex:1;min-width:150px;">
       <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:5px;white-space:nowrap;cursor:pointer;" title="Prefer clean static_ip (Surfshark/ISP) first, then overflow to Residential Round-Robin">
         <input type="checkbox" id="mpDynamicClean" onchange="onModuleFilterInput()"> ✨ Dynamic Clean
       </label>

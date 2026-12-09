@@ -331,7 +331,7 @@ fn test_dashboard_ui_endpoint() {
                 "cache": {
                     "enabled": true,
                     "max_entries": 2048,
-                    "domain_ttl_overrides": { "orgsearch.sheerid.net": 3600 }
+                    "domain_ttl_overrides": { "orgsearch.domain.example": 3600 }
                 }
             }
         }),
@@ -353,7 +353,7 @@ fn test_dashboard_ui_endpoint() {
     assert_eq!(
         current_cache
             .domain_ttl_overrides
-            .get("orgsearch.sheerid.net")
+            .get("orgsearch.domain.example")
             .copied(),
         Some(3600)
     );

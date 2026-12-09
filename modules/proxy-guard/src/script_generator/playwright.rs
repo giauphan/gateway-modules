@@ -47,7 +47,7 @@ export async function launchWithProxyGuard(
     proxyServer = 'http://127.0.0.1:3128',
     userDataDir = './cache/pw-profile',
     assetCacheDir = './cache/browser_assets',
-    sessionId = 'sheerid-session-01',
+    sessionId = 'domain-session-01',
     pool = 'residential',
     timezoneId = 'America/New_York',
     locale = 'en-US',
@@ -93,11 +93,11 @@ const FALLBACK_BLOCKED_DOMAINS = [
 const FALLBACK_STUB_SCRIPTS = ['connect.facebook.net', 'googletagmanager.com', 'google-analytics.com'];
 const CACHEABLE_CDN_HOSTS = [
   'static.xx.fbcdn.net', 'js.stripe.com', 'cdn.jsdelivr.net',
-  'gstatic.com', 'ssl.gstatic.com', 'content.sheerid.com', 'muse.ai',
+  'gstatic.com', 'ssl.gstatic.com', 'content.domain.example', 'app.example',
 ];
 const NEVER_CACHE_DOMAINS = [
-  'auth.meta.com', 'auth.muse.ai', 'api.muse.ai', 'm.stripe.com', 'm.stripe.network',
-  'api.stripe.com', 'challenges.cloudflare.com', 'services.sheerid.com', 'my.sheerid.com', 'api.ipify.org',
+  'auth.meta.com', 'auth.app.example', 'api.app.example', 'm.stripe.com', 'm.stripe.network',
+  'api.stripe.com', 'challenges.cloudflare.com', 'services.domain.example', 'my.domain.example', 'api.ipify.org',
 ];
 
 async function attachFallbackRouteBlocker(
@@ -189,11 +189,11 @@ FALLBACK_BLOCKED_DOMAINS = (
 FALLBACK_STUB_SCRIPTS = ("connect.facebook.net", "googletagmanager.com", "google-analytics.com")
 CACHEABLE_CDN_HOSTS = (
     "static.xx.fbcdn.net", "js.stripe.com", "cdn.jsdelivr.net",
-    "gstatic.com", "ssl.gstatic.com", "content.sheerid.com", "muse.ai",
+    "gstatic.com", "ssl.gstatic.com", "content.domain.example", "app.example",
 )
 NEVER_CACHE_DOMAINS = (
-    "auth.meta.com", "auth.muse.ai", "api.muse.ai", "m.stripe.com", "m.stripe.network",
-    "api.stripe.com", "challenges.cloudflare.com", "services.sheerid.com", "my.sheerid.com", "api.ipify.org",
+    "auth.meta.com", "auth.app.example", "api.app.example", "m.stripe.com", "m.stripe.network",
+    "api.stripe.com", "challenges.cloudflare.com", "services.domain.example", "my.domain.example", "api.ipify.org",
 )
 
 
@@ -202,7 +202,7 @@ def launch_with_proxy_guard(
     proxy_server: str = "http://127.0.0.1:3128",
     user_data_dir: str = "./cache/pw-profile",
     asset_cache_dir: str = "./cache/browser_assets",
-    session_id: str = "sheerid-session-01",
+    session_id: str = "domain-session-01",
     pool: str = "residential",
     timezone_id: str = "America/New_York",
     locale: str = "en-US",

@@ -460,18 +460,18 @@ fn test_config_json_sync_and_country_autodetection() {
     let _ = std::fs::create_dir_all(&temp_dir);
 
     // 1. Test auto-detection of country from Oxylabs username with special chars in password
-    let oxylabs_url = "http://customer-resi_e58ec6d4-cc-vn:_yvFme7=XRnH@pr.oxylabs.io:7777";
+    let oxylabs_url = "http://customer-resi_test01-cc-vn:test_pass=123@pr.oxylabs.io:7777";
     let p_auto = UpstreamProxy::parse(oxylabs_url, None, None, None).unwrap();
     assert_eq!(p_auto.country.as_deref(), Some("VN"));
     assert_eq!(
         p_auto.auth.as_ref().unwrap().username,
-        "customer-resi_e58ec6d4-cc-vn"
+        "customer-resi_test01-cc-vn"
     );
-    assert_eq!(p_auto.auth.as_ref().unwrap().password, "_yvFme7=XRnH");
+    assert_eq!(p_auto.auth.as_ref().unwrap().password, "test_pass=123");
 
     // 2. Write a gateway-style config.json in temp_dir
     let config_json = json!({
-        "upstream_proxy_pool": "http://customer-resi_e58ec6d4-cc-vn:_yvFme7=XRnH@pr.oxylabs.io:7777\nsocks5://backup:pass123@1.1.1.1:1080",
+        "upstream_proxy_pool": "http://customer-resi_test01-cc-vn:test_pass=123@pr.oxylabs.io:7777\nsocks5://backup:pass123@1.1.1.1:1080",
         "rotation_strategy": "lowest_failures",
         "cost_per_gb_usd": 4.5,
         "block_analytics": true
@@ -526,7 +526,7 @@ fn test_dynamic_country_adaptation_and_shared_endpoint() {
 
     // Add Oxylabs VN residential proxy
     let p_vn = UpstreamProxy::parse(
-        "http://customer-resi_e58ec6d4-cc-vn:_yvFme7%3DXRnH@pr.oxylabs.io:7777",
+        "http://customer-resi_test01-cc-vn:test_pass%3D123@pr.oxylabs.io:7777",
         None,
         None,
         None,
@@ -544,7 +544,7 @@ fn test_dynamic_country_adaptation_and_shared_endpoint() {
     let pw_vn = sel_vn.to_playwright_config();
     assert_eq!(
         pw_vn.username.as_deref(),
-        Some("customer-resi_e58ec6d4-cc-vn")
+        Some("customer-resi_test01-cc-vn")
     );
 
     // 2. Query for US -> dynamically adapts username from -cc-vn to -cc-us!
@@ -557,12 +557,12 @@ fn test_dynamic_country_adaptation_and_shared_endpoint() {
     let pw_us = sel_us.to_playwright_config();
     assert_eq!(
         pw_us.username.as_deref(),
-        Some("customer-resi_e58ec6d4-cc-us")
+        Some("customer-resi_test01-cc-us")
     );
 
     // 3. Add explicit US proxy to same host and port -> both coexist with distinct IDs
     let p_us = UpstreamProxy::parse(
-        "http://customer-resi_e58ec6d4-cc-us:_yvFme7%3DXRnH@pr.oxylabs.io:7777",
+        "http://customer-resi_test01-cc-us:test_pass%3D123@pr.oxylabs.io:7777",
         None,
         None,
         None,
@@ -589,7 +589,7 @@ fn test_dynamic_country_adaptation_and_shared_endpoint() {
     assert_eq!(body["proxy"]["country"], "US");
     assert_eq!(
         body["playwright_config"]["username"],
-        "customer-resi_e58ec6d4-cc-us"
+        "customer-resi_test01-cc-us"
     );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -748,7 +748,7 @@ fn test_inline_country_acronym_formats_and_uniqueness() {
         "method": "POST",
         "path": "/config",
         "body": {
-            "upstream_proxy_pool": "http://customer-resi_f4012494:pass#123@pr.oxylabs.io:7777#oxylabs\nhttp://user-dc_0abe5c4c:xxx@dc.oxylabs.io:8000#oxylabs",
+            "upstream_proxy_pool": "http://customer-resi_test02:pass#123@pr.oxylabs.io:7777#oxylabs\nhttp://user-dc_test01:xxx@dc.oxylabs.io:8000#oxylabs",
             "default_country": "VN",
             "append_cc_to_username": true
         }
@@ -846,7 +846,7 @@ fn test_oxylabs_datacenter_country_adaptation_and_round_robin() {
 
     pool.add_proxy(
         UpstreamProxy::parse(
-            "http://customer-resi_f4012494:pass1@pr.oxylabs.io:7777#oxylabs",
+            "http://customer-resi_test02:pass1@pr.oxylabs.io:7777#oxylabs",
             None,
             None,
             None,
@@ -856,7 +856,7 @@ fn test_oxylabs_datacenter_country_adaptation_and_round_robin() {
     .unwrap();
     pool.add_proxy(
         UpstreamProxy::parse(
-            "http://user-dc_0abe5c4c:pass2@dc.oxylabs.io:8000#oxylabs",
+            "http://user-dc_test01:pass2@dc.oxylabs.io:8000#oxylabs",
             None,
             None,
             None,
@@ -874,11 +874,11 @@ fn test_oxylabs_datacenter_country_adaptation_and_round_robin() {
 
     assert_eq!(
         p1.auth.as_ref().map(|a| a.username.as_str()),
-        Some("customer-resi_f4012494-cc-us")
+        Some("customer-resi_test02-cc-us")
     );
     assert_eq!(
         p2.auth.as_ref().map(|a| a.username.as_str()),
-        Some("user-dc_0abe5c4c-country-US")
+        Some("user-dc_test01-country-US")
     );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -976,7 +976,7 @@ fn test_v1_15_5_adapted_id_407_quarantine_exclude_ids_and_tag_fallback() {
     service
         .add_proxy(
             UpstreamProxy::parse(
-                "http://customer-resi_a553ef4e:pass1@pr.oxylabs.io:7777",
+                "http://customer-resi_test03:pass1@pr.oxylabs.io:7777",
                 None,
                 None,
                 None,
@@ -997,7 +997,7 @@ fn test_v1_15_5_adapted_id_407_quarantine_exclude_ids_and_tag_fallback() {
         .expect("add dc");
 
     // 1. select_fallback with country-adapted failed_id (`-cc-jp`) MUST NOT return pr.oxylabs.io:7777!
-    let adapted_failed_id = "pr.oxylabs.io:7777:customer-resi_a553ef4e-cc-jp";
+    let adapted_failed_id = "pr.oxylabs.io:7777:customer-resi_test03-cc-jp";
     let q_jp = ProxySelectionQuery {
         country: Some("JP".to_string()),
         ..Default::default()
@@ -1435,7 +1435,7 @@ fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
             "method": "POST",
             "path": "/config",
             "body": {
-                "upstream_proxy_pool": "https://7rbbQ57XMxMecT4mRQD6C7Es:surfpass@us-buf-v030.prod.surfshark.com:443\nhttp://customer-resi_abc:oxypass@pr.oxylabs.io:7777",
+                "upstream_proxy_pool": "https://surfshark_user_01:surfpass@us-buf-v030.prod.surfshark.com:443\nhttp://customer-resi_abc:oxypass@pr.oxylabs.io:7777",
                 "default_country": "US",
                 "append_cc_to_username": true
             }
@@ -1453,12 +1453,12 @@ fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
         .expect("surfshark proxy");
     assert_eq!(
         surfshark.auth.as_ref().map(|a| a.username.as_str()),
-        Some("7rbbQ57XMxMecT4mRQD6C7Es"),
+        Some("surfshark_user_01"),
         "Surfshark username must never have -cc-us appended"
     );
     assert_eq!(
         surfshark.id,
-        "us-buf-v030.prod.surfshark.com:443:7rbbQ57XMxMecT4mRQD6C7Es"
+        "us-buf-v030.prod.surfshark.com:443:surfshark_user_01"
     );
     assert_eq!(surfshark.country.as_deref(), Some("US"));
     assert!(!surfshark.supports_cc_username_suffix());
@@ -1475,7 +1475,7 @@ fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
 
     // 3. Direct UpstreamProxy::parse with `-cc-us` country input also leaves Surfshark username intact
     let parsed = UpstreamProxy::parse(
-        "https://7rbbQ57XMxMecT4mRQD6C7Es:surfpass@us-buf-v030.prod.surfshark.com:443",
+        "https://surfshark_user_01:surfpass@us-buf-v030.prod.surfshark.com:443",
         None,
         Some("-cc-us"),
         None,
@@ -1483,13 +1483,13 @@ fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
     .expect("parse surfshark");
     assert_eq!(
         parsed.auth.as_ref().map(|a| a.username.as_str()),
-        Some("7rbbQ57XMxMecT4mRQD6C7Es")
+        Some("surfshark_user_01")
     );
     assert_eq!(parsed.country.as_deref(), Some("US"));
 
     // 4. Detecting an already-persisted unintended -cc-us suffix on Surfshark
     let corrupted = UpstreamProxy::parse(
-        "https://7rbbQ57XMxMecT4mRQD6C7Es-cc-us:surfpass@us-buf-v030.prod.surfshark.com:443",
+        "https://surfshark_user_01-cc-us:surfpass@us-buf-v030.prod.surfshark.com:443",
         None,
         None,
         None,
@@ -1507,13 +1507,13 @@ fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
                 "proxies": [
                     {
                         "url": "https://us-mia.prod.surfshark.com:443",
-                        "username": "7rbbQ57XMxMecT4mRQD6C7Es",
+                        "username": "surfshark_user_01",
                         "password": "surf_secret_password",
                         "pool_name": "surfshark",
                         "country": "US"
                     },
                     {
-                        "url": "curl -x https://jp-tok.prod.surfshark.com:443 -U 7rbbQ57XMxMecT4mRQD6C7Es:surf_secret_password",
+                        "url": "curl -x https://jp-tok.prod.surfshark.com:443 -U surfshark_user_01:surf_secret_password",
                         "pool_name": "surfshark",
                         "country": "JP"
                     }
@@ -1530,7 +1530,7 @@ fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
         .expect("us-mia proxy");
     assert_eq!(
         mia.auth.as_ref().map(|a| a.username.as_str()),
-        Some("7rbbQ57XMxMecT4mRQD6C7Es")
+        Some("surfshark_user_01")
     );
     assert_eq!(
         mia.auth.as_ref().map(|a| a.password.as_str()),
@@ -1542,10 +1542,10 @@ fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
         .expect("jp-tok proxy");
     assert_eq!(
         tok.auth.as_ref().map(|a| a.username.as_str()),
-        Some("7rbbQ57XMxMecT4mRQD6C7Es")
+        Some("surfshark_user_01")
     );
     let at_pass = UpstreamProxy::parse(
-        "https://7rbbQ57XMxMecT4mRQD6C7Es:p@ss@us-mia.prod.surfshark.com:443",
+        "https://surfshark_user_01:p@ss@us-mia.prod.surfshark.com:443",
         None,
         None,
         None,
@@ -1566,7 +1566,7 @@ fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
                 "name": "proxy-guard__add_upstream_proxy",
                 "arguments": {
                     "url": "https://us-slc.prod.surfshark.com:443",
-                    "username": "7rbbQ57XMxMecT4mRQD6C7Es",
+                    "username": "surfshark_user_01",
                     "password": "surf_secret_password",
                     "country": "US",
                     "pool_name": "surfshark"
@@ -1583,7 +1583,7 @@ fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
         .expect("us-slc proxy added via MCP");
     assert_eq!(
         slc.auth.as_ref().map(|a| a.username.as_str()),
-        Some("7rbbQ57XMxMecT4mRQD6C7Es")
+        Some("surfshark_user_01")
     );
     assert_eq!(
         slc.auth.as_ref().map(|a| a.password.as_str()),
@@ -1591,7 +1591,7 @@ fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
     );
 
     let curl_reordered = UpstreamProxy::parse(
-        "curl -U 7rbbQ57XMxMecT4mRQD6C7Es:surf_secret_password -x https://ca-tor.prod.surfshark.com:443",
+        "curl -U surfshark_user_01:surf_secret_password -x https://ca-tor.prod.surfshark.com:443",
         None,
         Some("CA"),
         None,
@@ -1600,12 +1600,12 @@ fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
     assert_eq!(curl_reordered.host, "ca-tor.prod.surfshark.com");
     assert_eq!(
         curl_reordered.auth.as_ref().map(|a| a.username.as_str()),
-        Some("7rbbQ57XMxMecT4mRQD6C7Es")
+        Some("surfshark_user_01")
     );
 
     // 7. Scheme + colon-separated `https://host:443:user:pass[:CC]` must preserve auth (not silently drop it)
     let scheme_colon = UpstreamProxy::parse(
-        "https://vn-hcm.prod.surfshark.com:443:7rbbQ57XMxMecT4mRQD6C7Es:surf_secret_password:VN",
+        "https://vn-hcm.prod.surfshark.com:443:surfshark_user_01:surf_secret_password:VN",
         None,
         None,
         None,
@@ -1617,7 +1617,7 @@ fn test_v1_25_1_surfshark_username_not_mutated_with_cc_suffix() {
     assert_eq!(scheme_colon.country.as_deref(), Some("VN"));
     assert_eq!(
         scheme_colon.auth.as_ref().map(|a| a.username.as_str()),
-        Some("7rbbQ57XMxMecT4mRQD6C7Es")
+        Some("surfshark_user_01")
     );
     assert_eq!(
         scheme_colon.auth.as_ref().map(|a| a.password.as_str()),
@@ -2944,12 +2944,12 @@ fn test_client_ip_scoped_failure_isolates_only_reporting_client_ip() {
     let p1_id = service.add_proxy(p1).expect("add p1");
     let p2_id = service.add_proxy(p2).expect("add p2");
 
-    // 1. Client 132.226.92.23 reports failure on p1 (no error detail, no 407)
+    // 1. Client 203.0.113.23 reports failure on p1 (no error detail, no 407)
     let rep_resp = handle_request(
         json!({
             "method": "POST",
             "path": "/proxies/report",
-            "headers": { "X-Forwarded-For": "132.226.92.23" },
+            "headers": { "X-Forwarded-For": "203.0.113.23" },
             "body": { "id": p1_id, "success": false }
         }),
         &service,
@@ -2976,13 +2976,13 @@ fn test_client_ip_scoped_failure_isolates_only_reporting_client_ip() {
         "Dashboard must NOT render a Recovering status badge for client-scoped failure"
     );
 
-    // 3. Reporting client 132.226.92.23 skips p1 and only gets p2
+    // 3. Reporting client 203.0.113.23 skips p1 and only gets p2
     for _ in 0..3 {
         let next_same = handle_request(
             json!({
                 "method": "POST",
                 "path": "/proxies/next",
-                "headers": { "X-Forwarded-For": "132.226.92.23" },
+                "headers": { "X-Forwarded-For": "203.0.113.23" },
                 "body": { "country": "US" }
             }),
             &service,
@@ -2992,7 +2992,7 @@ fn test_client_ip_scoped_failure_isolates_only_reporting_client_ip() {
             serde_json::from_str(next_same["body"].as_str().expect("body")).expect("json");
         assert_eq!(
             body_same["proxy"]["id"], p2_id,
-            "Reporting client IP 132.226.92.23 must NOT receive blocked p1"
+            "Reporting client IP 203.0.113.23 must NOT receive blocked p1"
         );
     }
 
@@ -3018,27 +3018,27 @@ fn test_client_ip_scoped_failure_isolates_only_reporting_client_ip() {
         "Different client IP 203.0.113.99 must still be able to use p1"
     );
 
-    // 5. Same client IP 132.226.92.23 reporting failure for provider "muse" blocks p1 ONLY for (132.226.92.23, "muse"):
+    // 5. Same client IP 203.0.113.23 reporting failure for provider "muse" blocks p1 ONLY for (203.0.113.23, "muse"):
     //    - same client IP requesting provider "muse" -> skips p1 (gets p2)
-    //    - same client IP requesting a DIFFERENT provider "sheerid" -> CAN round-robin p1!
+    //    - same client IP requesting a DIFFERENT provider "domain" -> CAN round-robin p1!
     //    - different client IP requesting provider "muse" -> CAN use p1!
     let ok_resp = handle_request(
         json!({
             "method": "POST",
             "path": "/proxies/report",
-            "headers": { "X-Forwarded-For": "132.226.92.23" },
+            "headers": { "X-Forwarded-For": "203.0.113.23" },
             "body": { "id": p1_id, "success": true }
         }),
         &service,
     );
     assert_eq!(ok_resp["status"], 200);
-    assert!(!service.is_proxy_blocked_for_client(&p1_id, "132.226.92.23", None));
+    assert!(!service.is_proxy_blocked_for_client(&p1_id, "203.0.113.23", None));
 
     let rep_muse = handle_request(
         json!({
             "method": "POST",
             "path": "/proxies/report",
-            "headers": { "X-Forwarded-For": "132.226.92.23", "X-Proxy-Provider": "muse" },
+            "headers": { "X-Forwarded-For": "203.0.113.23", "X-Proxy-Provider": "muse" },
             "body": { "id": p1_id, "success": false }
         }),
         &service,
@@ -3055,7 +3055,7 @@ fn test_client_ip_scoped_failure_isolates_only_reporting_client_ip() {
             json!({
                 "method": "POST",
                 "path": "/proxies/next",
-                "headers": { "X-Forwarded-For": "132.226.92.23", "X-Proxy-Provider": "muse" },
+                "headers": { "X-Forwarded-For": "203.0.113.23", "X-Proxy-Provider": "muse" },
                 "body": { "country": "US" }
             }),
             &service,
@@ -3068,30 +3068,25 @@ fn test_client_ip_scoped_failure_isolates_only_reporting_client_ip() {
         );
     }
 
-    // 5b. Same client IP + DIFFERENT provider "sheerid" MUST be able to round-robin p1!
-    let mut sheerid_picks = Vec::new();
+    // 5b. Same client IP + DIFFERENT provider "domain" MUST be able to round-robin p1!
+    let mut domain_picks = Vec::new();
     for _ in 0..4 {
-        let next_sheerid = handle_request(
+        let next_domain = handle_request(
             json!({
                 "method": "POST",
                 "path": "/proxies/next",
-                "headers": { "X-Forwarded-For": "132.226.92.23", "X-Proxy-Provider": "sheerid" },
+                "headers": { "X-Forwarded-For": "203.0.113.23", "X-Proxy-Provider": "domain" },
                 "body": { "country": "US" }
             }),
             &service,
         );
-        let body_sheerid: serde_json::Value =
-            serde_json::from_str(next_sheerid["body"].as_str().expect("body")).expect("json");
-        sheerid_picks.push(
-            body_sheerid["proxy"]["id"]
-                .as_str()
-                .expect("id")
-                .to_string(),
-        );
+        let body_domain: serde_json::Value =
+            serde_json::from_str(next_domain["body"].as_str().expect("body")).expect("json");
+        domain_picks.push(body_domain["proxy"]["id"].as_str().expect("id").to_string());
     }
     assert!(
-        sheerid_picks.contains(&p1_id) && sheerid_picks.contains(&p2_id),
-        "Same client IP 132.226.92.23 with different provider 'sheerid' must round-robin both p1 and p2, got: {sheerid_picks:?}"
+        domain_picks.contains(&p1_id) && domain_picks.contains(&p2_id),
+        "Same client IP 203.0.113.23 with different provider 'domain' must round-robin both p1 and p2, got: {domain_picks:?}"
     );
 
     // 5c. Different client IP + same provider "muse" MUST still be able to use p1
@@ -3194,7 +3189,7 @@ fn test_provider_clean_proxy_distribution_anti_collision_and_scoped_cooldown() {
     );
 
     // 2. Provider-scoped HTTP 429 cooldown on p1 for "muse" skips p1 ONLY for "muse",
-    //    while "sheerid" can still use p1 normally and p1 stays globally healthy!
+    //    while "domain" can still use p1 normally and p1 stays globally healthy!
     let rep_429 = handle_request(
         json!({
             "method": "POST",
@@ -3232,13 +3227,13 @@ fn test_provider_clean_proxy_distribution_anti_collision_and_scoped_cooldown() {
         );
     }
 
-    let mut sheerid_ids = Vec::new();
+    let mut domain_ids = Vec::new();
     for _ in 0..4 {
         let sh_next = handle_request(
             json!({
                 "method": "POST",
                 "path": "/proxies/next",
-                "headers": { "X-Forwarded-For": "10.10.1.9", "X-Proxy-Provider": "sheerid" },
+                "headers": { "X-Forwarded-For": "10.10.1.9", "X-Proxy-Provider": "domain" },
                 "body": { "country": "US", "dynamic_clean": true }
             }),
             &service,
@@ -3248,11 +3243,11 @@ fn test_provider_clean_proxy_distribution_anti_collision_and_scoped_cooldown() {
             .as_str()
             .expect("id")
             .to_string();
-        sheerid_ids.push(sh_id);
+        domain_ids.push(sh_id);
     }
     assert!(
-        sheerid_ids.contains(&p1_id) && sheerid_ids.contains(&p2_id),
-        "Provider 'sheerid' must still round-robin both p1 and p2 despite 'muse' 429 cooldown on p1, got: {sheerid_ids:?}"
+        domain_ids.contains(&p1_id) && domain_ids.contains(&p2_id),
+        "Provider 'domain' must still round-robin both p1 and p2 despite 'muse' 429 cooldown on p1, got: {domain_ids:?}"
     );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -3771,17 +3766,17 @@ fn test_dynamic_clean_lease_affinity_and_anti_collision() {
         "anti-collision must give distinct clean IP to second caller on same provider"
     );
 
-    // 3. Different provider ("sheerid") still has full pool access
-    let q_sheerid = ProxySelectionQuery {
+    // 3. Different provider ("domain") still has full pool access
+    let q_domain = ProxySelectionQuery {
         country: Some("US".to_string()),
         dynamic_clean: true,
         client_ip: Some("127.0.0.1".to_string()),
         session_id: Some("worker1".to_string()),
-        provider: Some("sheerid".to_string()),
+        provider: Some("domain".to_string()),
         lease_affinity: true,
         ..Default::default()
     };
-    assert!(svc.select_proxy(&q_sheerid).is_some());
+    assert!(svc.select_proxy(&q_domain).is_some());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

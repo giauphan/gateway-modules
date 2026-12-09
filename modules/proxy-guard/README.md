@@ -18,7 +18,7 @@ When running automated browser workflows (Playwright, Puppeteer, Selenium), scra
 | **Error Telemetry** (Sentry, Datadog RUM, New Relic) | **300 KB – 1 MB** | ❌ No | **Blocked (Empty JSON / 204)** |
 | **Custom Web Fonts** (`.woff2`, `.woff`, `.ttf`) | **800 KB – 2 MB** | ❌ No | **Blocked (204 No Content)** |
 | **Public Static JS/CSS CDNs** (`static.xx.fbcdn.net`, `js.stripe.com`, custom `add_direct_bypass_domains`) | **1 MB – 8 MB** | ✅ **YES** | **Split-Routed DIRECT (`BypassDirect` — 0 GB paid proxy, TLS & cache intact)** |
-| **Core Document HTML & Essential JSON APIs** (`services.sheerid.com`, `muse.ai`, `auth.meta.com`) | **50 KB – 500 KB** | ✅ **YES** | **Forwarded to Upstream Proxy** |
+| **Core Document HTML & Essential JSON APIs** (`services.domain.example`, `app.example`, `auth.meta.com`) | **50 KB – 500 KB** | ✅ **YES** | **Forwarded to Upstream Proxy** |
 
 **Result**: A flow that previously burned **16 MB – 30 MB** is compressed down to **< 1 MB – 6 MB**, saving **60% to 95% of proxy bandwidth and cost**!
 
@@ -34,7 +34,7 @@ modules/proxy-guard/
 ├── module.json         # Declarative gateway manifest & MCP schemas
 ├── run.sh              # Sub-millisecond precompiled binary launcher
 ├── proxy-guard         # Native prebuilt release binary
-├── config.example.json # Gateway configuration template (SheerID + Muse.ai split-routing preset)
+├── config.example.json # Gateway configuration template (Domain Example + App Example split-routing preset)
 ├── src/
 │   ├── domain/         # Pure business rules, entities, metrics, and value objects
 │   │   ├── metrics.rs  # Domain metrics aggregation, per-pool stats & telemetry
@@ -90,7 +90,7 @@ modules/proxy-guard/
 ### Mode A: Standalone / Gateway Module HTTP, HTTPS & SOCKS5 Proxy (`:3128`)
 Inside Toolcase Gateway, the local intercepting proxy listener auto-starts on port `3128` (configurable via `proxy_listener_port`, CLI `--proxy-port`, or `PROXY_GUARD_PROXY_PORT`; set `0` to disable) and transparently auto-detects both **HTTP/HTTPS CONNECT** and **inbound SOCKS5 (RFC 1928 + RFC 1929 auth)** on the same port:
 ```bash
-./proxy-guard --proxy-port 3128 --upstream "http://user:pass@pr.oxylabs.io:7777"
+./proxy-guard --proxy-port 3128 --upstream "http://user:pass@proxy.example.com:7777"
 ```
 
 Configure HTTP, HTTPS, or SOCKS5 tools (`curl`, `httpx`, `requests`, Playwright, Puppeteer, Camoufox, or 4-field `Server address` / `Port` / `Account` / `Password` apps) to route via `http://127.0.0.1:3128` or `socks5://127.0.0.1:3128` (or a direct DNS-only hostname / origin IP with TCP `3128` open, since Cloudflare-proxied hostnames drop non-HTTP raw proxy ports):
@@ -105,8 +105,8 @@ curl -x "socks5h://~US~worker1:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipif
 curl -x "http://us:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
 
 # Dynamic Clean load balancing (prefers high-success-rate static_ip -> overflows to Resi RR)
-curl -x "http://~US~worker1~sheerid~clean:<PROXY_PASSWORD>@127.0.0.1:3128" https://services.sheerid.com
-curl -x "http://clean-US-muse:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.muse.ai
+curl -x "http://~US~worker1~domain~clean:<PROXY_PASSWORD>@127.0.0.1:3128" https://services.domain.example
+curl -x "http://clean-US-muse:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.app.example
 curl -x "http://auto:<PROXY_PASSWORD>@127.0.0.1:3128" -H "X-Proxy-Dynamic-Clean: true" https://api.ipify.org
 
 # Pool / country / sticky session / provider routing via Proxy-Authorization (<pool>~<CC>~<session>[~<provider>] or id-<proxy_id>)
@@ -140,7 +140,7 @@ Manage proxies via API, Gateway Settings UI (`/modules/proxy-guard/config`), or 
 ```bash
 curl -X POST http://127.0.0.1:3128/custom/proxy-guard/proxies/add \
   -H "Content-Type: application/json" \
-  -d '{"url": "http://user:pass@pr.oxylabs.io:7777#US", "name": "oxylabs-1"}'
+  -d '{"url": "http://user:pass@proxy.example.com:7777#US", "name": "oxylabs-1"}'
 ```
 
 **Multi-Proxy Pool & `-cc-<country>` Acronym (`upstream_proxy_pool` + `default_country`)**:

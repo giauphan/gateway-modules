@@ -162,20 +162,20 @@ fn test_dynamic_split_routing_direct_bypass_and_savings() {
     assert!(!direct_decision.is_blocked());
 
     // Sensitive anti-bot platforms MUST stay ForwardUpstream (through paid proxy)
-    let sheerid = service.evaluate_url(
-        "https://services.sheerid.com/rest/v2/verification",
+    let domain = service.evaluate_url(
+        "https://services.domain.example/rest/v2/verification",
         "POST",
         Some("xhr"),
     );
-    assert_eq!(sheerid.action, RuleAction::ForwardUpstream);
+    assert_eq!(domain.action, RuleAction::ForwardUpstream);
 
-    let muse = service.evaluate_url("https://api.muse.ai/v1/session", "GET", Some("xhr"));
+    let muse = service.evaluate_url("https://api.app.example/v1/session", "GET", Some("xhr"));
     assert_eq!(muse.action, RuleAction::ForwardUpstream);
 
     // Verify optimize_flow counts BypassDirect as 0 paid-proxy bytes
     let flow = vec![
         FlowRequestDto {
-            url: "https://services.sheerid.com/rest/v2/verification".to_string(),
+            url: "https://services.domain.example/rest/v2/verification".to_string(),
             method: Some("POST".to_string()),
             resource_type: Some("xhr".to_string()),
             size_bytes: Some(20_000),
@@ -256,7 +256,7 @@ fn test_sticky_session_template_ttl_rotation_and_credential_masking() {
     // 1. Within TTL: same session_id produces identical sticky username
     let q_a = ProxySelectionQuery {
         pool: Some("residential".to_string()),
-        session_id: Some("sheerid-user-1".to_string()),
+        session_id: Some("domain-user-1".to_string()),
         country: Some("US".to_string()),
         ..Default::default()
     };
@@ -271,7 +271,7 @@ fn test_sticky_session_template_ttl_rotation_and_credential_masking() {
     // 2. Different session_id rotates immediately
     let q_b = ProxySelectionQuery {
         pool: Some("residential".to_string()),
-        session_id: Some("sheerid-user-2".to_string()),
+        session_id: Some("domain-user-2".to_string()),
         country: Some("US".to_string()),
         ..Default::default()
     };
@@ -340,22 +340,22 @@ fn test_v1_15_2_pool_route_update_overwrites_without_duplicates() {
     );
 
     service
-        .add_pool_route_domain("services.sheerid.com", "residential", None)
+        .add_pool_route_domain("services.domain.example", "residential", None)
         .expect("add initial pool route");
     assert_eq!(
         service
-            .evaluate_url("https://services.sheerid.com/rest/v2", "GET", None)
+            .evaluate_url("https://services.domain.example/rest/v2", "GET", None)
             .action,
         RuleAction::RoutePool("residential".to_string())
     );
 
     // Re-route the same domain to a different pool -> MUST overwrite cleanly
     service
-        .add_pool_route_domain("services.sheerid.com", "static_isp_us", None)
+        .add_pool_route_domain("services.domain.example", "static_isp_us", None)
         .expect("update pool route");
     assert_eq!(
         service
-            .evaluate_url("https://services.sheerid.com/rest/v2", "GET", None)
+            .evaluate_url("https://services.domain.example/rest/v2", "GET", None)
             .action,
         RuleAction::RoutePool("static_isp_us".to_string())
     );
@@ -364,7 +364,7 @@ fn test_v1_15_2_pool_route_update_overwrites_without_duplicates() {
         .get_rules()
         .into_iter()
         .filter(|r| {
-            r.id == "pool:exact:services.sheerid.com" || r.pattern == "services.sheerid.com"
+            r.id == "pool:exact:services.domain.example" || r.pattern == "services.domain.example"
         })
         .collect();
     assert_eq!(
@@ -576,7 +576,7 @@ fn test_v1_15_3_short_run_metrics_flush_and_example_config_ip_alignment() {
     assert_eq!(on_disk.bytes_tx, 800);
     assert_eq!(on_disk.bytes_rx, 3200);
 
-    // 2. Verify config.example.json IP-alignment rules for SheerID + CAPTCHA and Muse.ai + Meta
+    // 2. Verify config.example.json IP-alignment rules for Domain Example + CAPTCHA and App Example + Meta
     let example_path =
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.example.json");
     let raw = std::fs::read_to_string(&example_path).expect("read config.example.json");
@@ -606,10 +606,10 @@ fn test_v1_15_3_short_run_metrics_flush_and_example_config_ip_alignment() {
         }
     }
 
-    // SheerID + CAPTCHAs all share residential pool
+    // Domain Example + CAPTCHAs all share residential pool
     for host in [
-        "https://services.sheerid.com/rest/v2/verification",
-        "https://my.sheerid.com/verify",
+        "https://services.domain.example/rest/v2/verification",
+        "https://my.domain.example/verify",
         "https://challenges.cloudflare.com/turnstile/v0/api.js",
         "https://api.hcaptcha.com/checksiteconfig",
         "https://www.recaptcha.net/recaptcha/api.js",
@@ -621,10 +621,10 @@ fn test_v1_15_3_short_run_metrics_flush_and_example_config_ip_alignment() {
         );
     }
 
-    // Muse.ai + Meta auth + Stripe telemetry all share static_isp_us pool
+    // App Example + Meta auth + Stripe telemetry all share static_isp_us pool
     for host in [
-        "https://muse.ai/app",
-        "https://auth.muse.ai/login",
+        "https://app.example/app",
+        "https://auth.app.example/login",
         "https://auth.meta.com/oauth",
         "https://accountscenter.meta.com/profiles",
         "https://m.stripe.com/6",
@@ -735,7 +735,7 @@ fn test_v1_18_0_daemon_batches_proxy_health_and_logs_while_407_flushes_immediate
             service.record_proxy_result(&pid, true);
         }
         let _ = service.evaluate_url("https://www.google-analytics.com/g/collect", "GET", None);
-        let _ = service.evaluate_url("https://services.sheerid.com/verify", "GET", None);
+        let _ = service.evaluate_url("https://services.domain.example/verify", "GET", None);
 
         // Critical HTTP 407 failure MUST flush immediately even in daemon batch mode
         service.record_proxy_auth_failure(&pid);

@@ -15,7 +15,7 @@
       "pool_name": "residential",
       "url": "http://your_resi_user:your_resi_pass@gw.dataimpulse.com:823",
       "country": "US",
-      "tags": ["residential", "sheerid"],
+      "tags": ["residential", "domain"],
       "sticky_session": {
         "enabled": true,
         "ttl_secs": 600,
@@ -36,64 +36,64 @@
   ],
   "routing_rules": [
     {
-      "domain": "services.sheerid.com",
+      "domain": "services.domain.example",
       "action": "pool",
       "pool": "residential",
-      "name": "SheerID Verification API (Residential)"
+      "name": "Domain Example Verification API (Residential)"
     },
     {
-      "domain": "*.sheerid.com",
+      "domain": "*.domain.example",
       "action": "pool",
       "pool": "residential",
-      "name": "SheerID Subdomains (my/verify.sheerid.com -> Residential)"
+      "name": "Domain Example Subdomains (my/verify.domain.example -> Residential)"
     },
     {
       "domain": "challenges.cloudflare.com",
       "action": "pool",
       "pool": "residential",
-      "name": "Cloudflare Turnstile (IP-aligned with SheerID Residential)"
+      "name": "Cloudflare Turnstile (IP-aligned with Domain Example Residential)"
     },
     {
       "domain": "hcaptcha.com",
       "action": "pool",
       "pool": "residential",
-      "name": "hCaptcha Apex (IP-aligned with SheerID Residential)"
+      "name": "hCaptcha Apex (IP-aligned with Domain Example Residential)"
     },
     {
       "domain": "*.hcaptcha.com",
       "action": "pool",
       "pool": "residential",
-      "name": "hCaptcha Subdomains (IP-aligned with SheerID Residential)"
+      "name": "hCaptcha Subdomains (IP-aligned with Domain Example Residential)"
     },
     {
       "domain": "recaptcha.net",
       "action": "pool",
       "pool": "residential",
-      "name": "reCAPTCHA Apex (IP-aligned with SheerID Residential)"
+      "name": "reCAPTCHA Apex (IP-aligned with Domain Example Residential)"
     },
     {
       "domain": "*.recaptcha.net",
       "action": "pool",
       "pool": "residential",
-      "name": "reCAPTCHA Subdomains (IP-aligned with SheerID Residential)"
+      "name": "reCAPTCHA Subdomains (IP-aligned with Domain Example Residential)"
     },
     {
-      "domain": "muse.ai",
+      "domain": "app.example",
       "action": "pool",
       "pool": "static_isp_us",
-      "name": "Muse.ai Apex (Static US ISP)"
+      "name": "App Example Apex (Static US ISP)"
     },
     {
-      "domain": "*.muse.ai",
+      "domain": "*.app.example",
       "action": "pool",
       "pool": "static_isp_us",
-      "name": "Muse.ai Auth & API Subdomains (Static US ISP)"
+      "name": "App Example Auth & API Subdomains (Static US ISP)"
     },
     {
       "domain": "auth.meta.com",
       "action": "pool",
       "pool": "static_isp_us",
-      "name": "Meta Auth Domain (IP-aligned with Muse.ai Static US ISP)"
+      "name": "Meta Auth Domain (IP-aligned with App Example Static US ISP)"
     },
     {
       "domain": "*.meta.com",
@@ -215,7 +215,7 @@
     "max_body_bytes": 4194304,
     "default_ttl_secs": 900,
     "domain_ttl_overrides": {
-      "orgsearch.sheerid.net": 3600
+      "orgsearch.domain.example": 3600
     },
     "auth_whitelisted_domains": []
   },

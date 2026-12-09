@@ -71,10 +71,10 @@ pub fn infer_provider_from_host(raw_host: &str) -> Option<Cow<'_, str>> {
         Cow::Borrowed(host)
     };
 
-    if lower == "sheerid.com" || lower.ends_with(".sheerid.com") {
-        return Some(Cow::Borrowed("sheerid"));
+    if lower == "domain.example" || lower.ends_with(".domain.example") {
+        return Some(Cow::Borrowed("domain"));
     }
-    if lower == "muse.ai" || lower.ends_with(".muse.ai") {
+    if lower == "app.example" || lower.ends_with(".app.example") {
         return Some(Cow::Borrowed("muse"));
     }
     if lower == "meta.com"

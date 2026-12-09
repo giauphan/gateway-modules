@@ -118,7 +118,7 @@ pub struct ProxySelectionQuery {
     /// Optional client IP address for session-aware load balancing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_ip: Option<String>,
-    /// Optional target provider/service scope (e.g. `"muse"`, `"sheerid"`, `"meta"`) for per-`(client_ip, provider)` failure isolation.
+    /// Optional target provider/service scope (e.g. `"muse"`, `"domain"`, `"meta"`) for per-`(client_ip, provider)` failure isolation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// Enables short-TTL lease affinity for data-plane connections (`:3128`) so parallel
