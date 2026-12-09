@@ -48,9 +48,9 @@ flowchart TD
 
     PW_Browser -->|"Mode 1: proxy: { server: 'http://127.0.0.1:3128' }"| PG_Server
     PG_Server --> PG_Rules
-    PG_Rules -->|Blocked / Mocked (0 GB)| PW_Browser
-    PG_Rules -->|BypassDirect / DIRECT (0 GB paid proxy)| Target
-    PG_Rules -->|Forwarded (Sensitive Hosts)| PG_Pool
+    PG_Rules -->|"Blocked / Mocked (0 GB)"| PW_Browser
+    PG_Rules -->|"BypassDirect / DIRECT (0 GB paid proxy)"| Target
+    PG_Rules -->|"Forwarded (Sensitive Hosts)"| PG_Pool
     PG_Pool --> Upstream --> Target
 
     PW_Context -->|"Mode 2: context.route('**/*') abort/fulfill (disables HTTP cache!)"| PW_Route
