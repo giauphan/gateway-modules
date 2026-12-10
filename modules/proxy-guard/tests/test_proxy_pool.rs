@@ -4191,3 +4191,217 @@ fn test_rainproxy_bifrost_no_duplicate_country_session_and_rejects_malformed_use
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_resi_fallback_for_countries_without_static_ips_strict() {
+    use proxy_guard::domain::ProxyProductTier;
+    use proxy_guard::proxy_server::auth_routing::extract_proxy_query_from_headers;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pg_resi_country_fallback_strict_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::DynamicClean,
+    ));
+    let service = ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    let mut static_us = UpstreamProxy::parse(
+        "https://u1:p1@us-nyc.prod.surfshark.com:443",
+        Some("Surfshark US"),
+        Some("US"),
+        Some(vec!["static_ip".to_string()]),
+    )
+    .expect("parse static_us");
+    static_us.pool_name = Some("static_ip".to_string());
+    let static_us_id = service.add_proxy(static_us).expect("add static_us");
+
+    let mut static_gb = UpstreamProxy::parse(
+        "http://u2:p2@198.51.100.30:8080",
+        Some("Static ISP GB"),
+        Some("GB"),
+        Some(vec!["static_isp".to_string()]),
+    )
+    .expect("parse static_gb");
+    static_gb.pool_name = Some("static_ip".to_string());
+    let static_gb_id = service.add_proxy(static_gb).expect("add static_gb");
+
+    let q_br_clean = ProxySelectionQuery {
+        country: Some("BR".to_string()),
+        dynamic_clean: true,
+        ..Default::default()
+    };
+    assert!(
+        service.select_proxy(&q_br_clean).is_none(),
+        "Static-only pool must fail closed for unavailable country BR rather than leaking US/GB"
+    );
+
+    let mut resi_oxy = UpstreamProxy::parse(
+        "http://customer-resi_aaa-cc-us:pass1@pr.oxylabs.io:7777",
+        Some("Oxylabs Resi"),
+        Some("US"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse resi_oxy");
+    resi_oxy.pool_name = Some("residential".to_string());
+    let resi_oxy_id = service.add_proxy(resi_oxy).expect("add resi_oxy");
+
+    let mut resi_bifrost = UpstreamProxy::parse(
+        "socks5://resi.eco_bbb-country-us-session-111-ttl-300:pass2@gw-us.bifrostnetwork.cc:9521",
+        Some("Bifrost Resi"),
+        Some("US"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse resi_bifrost");
+    resi_bifrost.pool_name = Some("residential".to_string());
+    let resi_bifrost_id = service.add_proxy(resi_bifrost).expect("add resi_bifrost");
+
+    let sel_us = service
+        .select_proxy(&ProxySelectionQuery {
+            country: Some("US".to_string()),
+            dynamic_clean: true,
+            ..Default::default()
+        })
+        .expect("select US");
+    assert_eq!(sel_us.id, static_us_id);
+    assert_eq!(sel_us.product_tier(), ProxyProductTier::StaticIp);
+
+    let sel_gb = service
+        .select_proxy(&ProxySelectionQuery {
+            country: Some("GB".to_string()),
+            dynamic_clean: true,
+            ..Default::default()
+        })
+        .expect("select GB");
+    assert_eq!(sel_gb.id, static_gb_id);
+    assert_eq!(sel_gb.product_tier(), ProxyProductTier::StaticIp);
+
+    let br_1 = service.select_proxy(&q_br_clean).expect("select BR 1");
+    let br_2 = service.select_proxy(&q_br_clean).expect("select BR 2");
+    assert_eq!(br_1.product_tier(), ProxyProductTier::Residential);
+    assert_eq!(br_2.product_tier(), ProxyProductTier::Residential);
+    assert_eq!(br_1.country.as_deref(), Some("BR"));
+    assert_eq!(br_2.country.as_deref(), Some("BR"));
+    assert_ne!(br_1.host, br_2.host);
+
+    let explicit_resi_us = service
+        .select_proxy(&ProxySelectionQuery {
+            country: Some("US".to_string()),
+            pool: Some("residential".to_string()),
+            ..Default::default()
+        })
+        .expect("explicit residential US");
+    assert!(explicit_resi_us.id == resi_oxy_id || explicit_resi_us.id == resi_bifrost_id);
+
+    // Active lease affinity MUST preserve geo-adapted RESI country (e.g. JP) across consecutive :3128 connections!
+    let q_jp_affinity = ProxySelectionQuery {
+        country: Some("JP".to_string()),
+        provider: Some("meta".to_string()),
+        client_ip: Some("10.20.30.40".to_string()),
+        session_id: Some("sess-jp-affinity".to_string()),
+        dynamic_clean: true,
+        lease_affinity: true,
+        ..Default::default()
+    };
+    let jp_first = service.select_proxy(&q_jp_affinity).expect("jp lease 1");
+    let jp_second = service.select_proxy(&q_jp_affinity).expect("jp lease 2");
+    assert_eq!(
+        jp_first.host, jp_second.host,
+        "Active lease affinity must keep same RESI gateway for geo-adapted country"
+    );
+    assert_eq!(jp_second.country.as_deref(), Some("JP"));
+    let jp_user = jp_second
+        .auth
+        .as_ref()
+        .expect("auth")
+        .username
+        .to_ascii_lowercase();
+    assert!(
+        jp_user.contains("-cc-jp") || jp_user.contains("-country-jp"),
+        "got {jp_user}"
+    );
+
+    // Reporting failure for provider invalidates the active lease so next connection rotates immediately
+    let report_fail = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/report",
+            "body": {
+                "id": jp_first.id,
+                "client_ip": "10.20.30.40",
+                "session_id": "sess-jp-affinity",
+                "provider": "meta",
+                "success": false,
+                "status_code": 429
+            }
+        }),
+        &service,
+    );
+    assert_eq!(report_fail["status"], 200);
+    let jp_after_fail = service
+        .select_proxy(&q_jp_affinity)
+        .expect("jp lease after fail");
+    assert_ne!(
+        jp_after_fail.host, jp_first.host,
+        "Failed provider report must invalidate active lease and rotate"
+    );
+
+    // Data-plane :3128 header extraction + failover sticky session preservation
+    let headers =
+        "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic cmVzaWRlbnRpYWx+SlB+c2Vzczk5fm1ldGF+Y2xlYW46eA==\r\n\r\n";
+    let auth_query = extract_proxy_query_from_headers(headers);
+    assert_eq!(auth_query.country.as_deref(), Some("JP"));
+    let fb = service
+        .select_fallback(
+            &resi_oxy_id,
+            &ProxySelectionQuery {
+                session_id: Some("sticky-fb-99".to_string()),
+                country: Some("VN".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("select_fallback with session_id");
+    let fb_user = fb
+        .auth
+        .as_ref()
+        .expect("fb auth")
+        .username
+        .to_ascii_lowercase();
+    assert!(
+        fb_user.contains("sticky-fb-99")
+            || fb_user.contains("session-")
+            || fb_user.contains("sessid-"),
+        "select_fallback must apply sticky session token, got {fb_user}"
+    );
+
+    // Rayobyte password-routed proxy update must preserve -country-XX in computed ID
+    let rayo_us = UpstreamProxy::parse(
+        "http://rayouser:rayopass-country-US@la.residential.rayobyte.com:8000",
+        None,
+        None,
+        None,
+    )
+    .expect("rayo_us");
+    let rayo_id = service.add_proxy(rayo_us).expect("add rayo_us");
+    assert!(rayo_id.ends_with("-country-US"), "got {rayo_id}");
+    let patch = proxy_guard::domain::UpstreamProxyUpdate::from_json(&serde_json::json!({
+        "id": rayo_id,
+        "weight": 5
+    }))
+    .expect("patch parse");
+    let updated_rayo = service.update_proxy(patch).expect("update rayo");
+    assert_eq!(
+        updated_rayo.id, rayo_id,
+        "Updating weight must not strip :country-US from Rayobyte ID"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

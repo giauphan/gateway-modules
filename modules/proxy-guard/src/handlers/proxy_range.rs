@@ -18,7 +18,7 @@ use crate::rpc::{make_error_resp, make_json_resp};
 use crate::service::ProxyGuardService;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::net::{IpAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 const RANGE_CHECK_CONCURRENCY: usize = 16;
@@ -46,67 +46,112 @@ pub struct RangeCheckItemResult {
     pub error: Option<String>,
 }
 
-fn check_dns_and_tcp(proxy: &UpstreamProxy, timeout_secs: u64) -> RangeCheckItemResult {
-    let start = Instant::now();
+fn make_failed_range_item(
+    proxy: &UpstreamProxy,
+    masked: String,
+    check_mode: &'static str,
+    resolved_ip: Option<String>,
+    latency_ms: u64,
+    error: String,
+) -> RangeCheckItemResult {
+    RangeCheckItemResult {
+        id: proxy.id.clone(),
+        host: proxy.host.clone(),
+        port: proxy.port,
+        protocol: proxy.protocol.scheme().to_string(),
+        country: proxy.country.clone(),
+        proxy_url_masked: masked,
+        ok: false,
+        check_mode,
+        http_status: None,
+        exit_ip: None,
+        resolved_ip,
+        latency_ms,
+        error: Some(error),
+    }
+}
+
+/// Validates and resolves a range-check candidate host against SSRF rules before any outbound
+/// TCP/HTTP probe is attempted (preventing `/proxies/range-check` from scanning internal networks).
+fn resolve_and_validate_range_host(
+    proxy: &UpstreamProxy,
+    check_mode: &'static str,
+    start: Instant,
+) -> Result<Vec<SocketAddr>, Box<RangeCheckItemResult>> {
     let masked = proxy.to_masked().url;
-    let host_clean = proxy.host.trim().trim_matches(['[', ']']);
+    let host_clean = proxy
+        .host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.');
+    let host_lower = host_clean.to_ascii_lowercase();
+
+    if host_lower.is_empty()
+        || host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower == "metadata.google.internal"
+        || host_lower.ends_with(".internal")
+    {
+        return Err(Box::new(make_failed_range_item(
+            proxy,
+            masked,
+            check_mode,
+            None,
+            start.elapsed().as_millis() as u64,
+            "Host blocked by SSRF protection".to_string(),
+        )));
+    }
 
     if let Ok(ip) = host_clean.parse::<IpAddr>() {
         if is_private_or_restricted(&ip) {
-            return RangeCheckItemResult {
-                id: proxy.id.clone(),
-                host: proxy.host.clone(),
-                port: proxy.port,
-                protocol: proxy.protocol.scheme().to_string(),
-                country: proxy.country.clone(),
-                proxy_url_masked: masked,
-                ok: false,
-                check_mode: "dns_tcp",
-                http_status: None,
-                exit_ip: None,
-                resolved_ip: Some(ip.to_string()),
-                latency_ms: start.elapsed().as_millis() as u64,
-                error: Some("Host IP blocked by SSRF protection".to_string()),
-            };
+            return Err(Box::new(make_failed_range_item(
+                proxy,
+                masked,
+                check_mode,
+                Some(ip.to_string()),
+                start.elapsed().as_millis() as u64,
+                "Host IP blocked by SSRF protection".to_string(),
+            )));
         }
     }
 
-    let host_port = format!("{}:{}", proxy.host, proxy.port);
-    let Some(addrs) = resolve_cached_addrs(&host_port) else {
-        return RangeCheckItemResult {
-            id: proxy.id.clone(),
-            host: proxy.host.clone(),
-            port: proxy.port,
-            protocol: proxy.protocol.scheme().to_string(),
-            country: proxy.country.clone(),
-            proxy_url_masked: masked,
-            ok: false,
-            check_mode: "dns_tcp",
-            http_status: None,
-            exit_ip: None,
-            resolved_ip: None,
-            latency_ms: start.elapsed().as_millis() as u64,
-            error: Some("DNS resolution failed (NXDOMAIN / unreachable)".to_string()),
-        };
+    let dial_host = if host_clean.contains(':') {
+        format!("[{host_clean}]:{}", proxy.port)
+    } else {
+        format!("{host_clean}:{}", proxy.port)
+    };
+    let Some(addrs) = resolve_cached_addrs(&dial_host) else {
+        return Err(Box::new(make_failed_range_item(
+            proxy,
+            masked,
+            check_mode,
+            None,
+            start.elapsed().as_millis() as u64,
+            "DNS resolution failed (NXDOMAIN / unreachable)".to_string(),
+        )));
     };
 
     if addrs.iter().any(|a| is_private_or_restricted(&a.ip())) {
-        return RangeCheckItemResult {
-            id: proxy.id.clone(),
-            host: proxy.host.clone(),
-            port: proxy.port,
-            protocol: proxy.protocol.scheme().to_string(),
-            country: proxy.country.clone(),
-            proxy_url_masked: masked,
-            ok: false,
-            check_mode: "dns_tcp",
-            http_status: None,
-            exit_ip: None,
-            resolved_ip: addrs.first().map(|a| a.ip().to_string()),
-            latency_ms: start.elapsed().as_millis() as u64,
-            error: Some("Resolved IP blocked by SSRF protection".to_string()),
-        };
+        return Err(Box::new(make_failed_range_item(
+            proxy,
+            masked,
+            check_mode,
+            addrs.first().map(|a| a.ip().to_string()),
+            start.elapsed().as_millis() as u64,
+            "Resolved IP blocked by SSRF protection".to_string(),
+        )));
     }
+
+    Ok(addrs)
+}
+
+fn check_dns_and_tcp(proxy: &UpstreamProxy, timeout_secs: u64) -> RangeCheckItemResult {
+    let start = Instant::now();
+    let addrs = match resolve_and_validate_range_host(proxy, "dns_tcp", start) {
+        Ok(addrs) => addrs,
+        Err(blocked) => return *blocked,
+    };
+    let masked = proxy.to_masked().url;
 
     let timeout = Duration::from_secs(timeout_secs.clamp(1, 10));
     let mut connected_ip = None;
@@ -134,21 +179,14 @@ fn check_dns_and_tcp(proxy: &UpstreamProxy, timeout_secs: u64) -> RangeCheckItem
             latency_ms,
             error: None,
         },
-        None => RangeCheckItemResult {
-            id: proxy.id.clone(),
-            host: proxy.host.clone(),
-            port: proxy.port,
-            protocol: proxy.protocol.scheme().to_string(),
-            country: proxy.country.clone(),
-            proxy_url_masked: masked,
-            ok: false,
-            check_mode: "dns_tcp",
-            http_status: None,
-            exit_ip: None,
-            resolved_ip: addrs.first().map(|a| a.ip().to_string()),
+        None => make_failed_range_item(
+            proxy,
+            masked,
+            "dns_tcp",
+            addrs.first().map(|a| a.ip().to_string()),
             latency_ms,
-            error: Some(format!("TCP connect timed out on port {}", proxy.port)),
-        },
+            format!("TCP connect timed out on port {}", proxy.port),
+        ),
     }
 }
 
@@ -163,8 +201,13 @@ fn check_single_expanded_proxy(
         return check_dns_and_tcp(proxy, timeout_secs);
     }
 
-    let resolved_ip = resolve_cached_addrs(&format!("{}:{}", proxy.host, proxy.port))
-        .and_then(|v| v.first().map(|a| a.ip().to_string()));
+    let start = Instant::now();
+    let addrs = match resolve_and_validate_range_host(proxy, "probe", start) {
+        Ok(addrs) => addrs,
+        Err(blocked) => return *blocked,
+    };
+    let resolved_ip = addrs.first().map(|a| a.ip().to_string());
+
     match probe_upstream_proxy(proxy, target_url, timeout_secs) {
         Ok(probe) => RangeCheckItemResult {
             id: probe.proxy_id,
@@ -181,21 +224,14 @@ fn check_single_expanded_proxy(
             latency_ms: probe.latency_ms,
             error: probe.error,
         },
-        Err(err) => RangeCheckItemResult {
-            id: proxy.id.clone(),
-            host: proxy.host.clone(),
-            port: proxy.port,
-            protocol: proxy.protocol.scheme().to_string(),
-            country: proxy.country.clone(),
-            proxy_url_masked: proxy.to_masked().url,
-            ok: false,
-            check_mode: "probe",
-            http_status: None,
-            exit_ip: None,
+        Err(err) => make_failed_range_item(
+            proxy,
+            proxy.to_masked().url,
+            "probe",
             resolved_ip,
-            latency_ms: 0,
-            error: Some(err),
-        },
+            start.elapsed().as_millis() as u64,
+            err,
+        ),
     }
 }
 

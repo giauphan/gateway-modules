@@ -644,3 +644,329 @@ fn test_provider_routing_and_domain_inference() {
     assert!(is_shared_captcha_host("www.recaptcha.net:443"));
     assert!(!is_shared_captcha_host("services.domain.example:443"));
 }
+
+#[test]
+fn test_regression_ssrf_url_host_cache_and_mcp_fixes() {
+    use proxy_guard::domain::{PatternType, ResourceType, Rule, RuleAction, RuleCategory};
+    use proxy_guard::handlers::handle_request;
+    use proxy_guard::http_cache::{CacheLookup, HttpCacheConfig, HttpResponseCache};
+    use proxy_guard::mcp::handle_mcp_tool_request;
+    use proxy_guard::ports::ProxyPoolManagementPort;
+    use proxy_guard::proxy_pool::ProxyPool;
+    use proxy_guard::proxy_server::probe::validate_probe_target_url;
+    use proxy_guard::proxy_server::utils::{base64_decode, is_private_or_restricted};
+    use proxy_guard::request_optimizer::{count_stripped_params, strip_tracking_params_from_url};
+    use proxy_guard::rules_engine::{extract_host, RulesEngine};
+    use proxy_guard::service::ProxyGuardService;
+    use proxy_guard::storage::FileStorageAdapter;
+    use std::net::IpAddr;
+    use std::sync::Arc;
+
+    // 1. extract_host & RulesEngine bypass protections (userinfo @, ?query, #fragment, trailing dot, IPv6)
+    assert_eq!(
+        extract_host("http://api.ipify.org?format=json"),
+        "api.ipify.org"
+    );
+    assert_eq!(extract_host("http://api.ipify.org#frag"), "api.ipify.org");
+    assert_eq!(
+        extract_host("https://safe.example.com:443@www.google-analytics.com/analytics.js"),
+        "www.google-analytics.com"
+    );
+    assert_eq!(
+        extract_host("https://www.google-analytics.com./collect"),
+        "www.google-analytics.com"
+    );
+    assert_eq!(
+        extract_host("http://[2001:4860:4860::8888]:8080/test"),
+        "2001:4860:4860::8888"
+    );
+
+    let engine = RulesEngine::with_builtin_rules();
+    assert!(
+        engine
+            .evaluate(
+                "https://safe.com@www.google-analytics.com/analytics.js",
+                "GET",
+                None
+            )
+            .is_blocked(),
+        "userinfo@ must not bypass domain blocking rules"
+    );
+    assert!(
+        engine
+            .evaluate(
+                "https://www.google-analytics.com./analytics.js",
+                "GET",
+                None
+            )
+            .is_blocked(),
+        "trailing FQDN dot must not bypass domain blocking rules"
+    );
+    assert_eq!(
+        ResourceType::infer("https://cdn.example.com/video.mp4#t=10", None),
+        ResourceType::MediaVideo
+    );
+    let ext_rule = Rule::new(
+        "r_mp4",
+        "Block MP4",
+        RuleCategory::HeavyMedia,
+        PatternType::Extension,
+        ".mp4",
+        RuleAction::Block204,
+        100,
+        "test",
+    );
+    assert!(ext_rule.matches(
+        "cdn.example.com.",
+        "https://cdn.example.com./clip.mp4#autoplay"
+    ));
+
+    // 2. validate_probe_target_url SSRF & HTTP request-line injection protections
+    assert!(validate_probe_target_url("http://1.1.1.1/foo bar").is_err());
+    assert!(validate_probe_target_url("http://localhost./admin").is_err());
+    assert!(
+        validate_probe_target_url("http://metadata.google.internal./computeMetadata/v1/").is_err()
+    );
+    assert!(validate_probe_target_url("http://localhost?@1.1.1.1/").is_err());
+    let (_, host, port, pq) =
+        validate_probe_target_url("http://user:fake@1.1.1.1:8080/ip?format=json#frag")
+            .expect("valid public probe url");
+    assert_eq!(host, "1.1.1.1");
+    assert_eq!(port, 8080);
+    assert_eq!(pq, "/ip?format=json");
+
+    // 3. Expanded restricted IPv4/IPv6 SSRF ranges
+    for blocked_ip in [
+        "240.0.0.1",
+        "198.18.0.1",
+        "198.19.255.254",
+        "::127.0.0.1",
+        "64:ff9b::127.0.0.1",
+        "64:ff9b::169.254.169.254",
+        "2001:db8::1",
+    ] {
+        let ip: IpAddr = blocked_ip.parse().expect("ip parse");
+        assert!(
+            is_private_or_restricted(&ip),
+            "Expected {blocked_ip} to be restricted"
+        );
+    }
+
+    // 4. Strict RFC 4648 base64_decode padding
+    assert!(base64_decode("YWJj").is_some());
+    assert!(base64_decode("YWI=").is_some());
+    assert!(base64_decode("YQ==").is_some());
+    assert!(
+        base64_decode("YQ=A").is_none(),
+        "AB=C invalid padding must be rejected"
+    );
+    assert!(
+        base64_decode("YWI=YWJj").is_none(),
+        "mid-stream padding must be rejected"
+    );
+
+    // 5. request_optimizer #fragment preservation
+    assert_eq!(
+        strip_tracking_params_from_url("https://example.com/p?id=7&utm_source=x#sec-2"),
+        "https://example.com/p?id=7#sec-2"
+    );
+    assert_eq!(
+        strip_tracking_params_from_url("https://example.com/p?utm_source=x#sec-2"),
+        "https://example.com/p#sec-2"
+    );
+    assert_eq!(
+        count_stripped_params("https://example.com/p?utm_source=x#utm_medium=y"),
+        1
+    );
+
+    // 6. HttpResponseCache: api.ipify.org?format=json blocked, auth scoping, Vary: *, truncated body rejected
+    let cache = HttpResponseCache::new(HttpCacheConfig {
+        enabled: true,
+        auth_whitelisted_domains: vec!["orgsearch.domain.example".to_string()],
+        ..Default::default()
+    });
+    assert!(
+        !cache.is_request_cacheable(
+            "GET",
+            "http://api.ipify.org?format=json",
+            b"GET http://api.ipify.org?format=json HTTP/1.1
+Host: api.ipify.org
+
+"
+        ),
+        "api.ipify.org without slash before ? must never be cacheable"
+    );
+    assert!(
+        !cache.is_request_cacheable(
+            "GET",
+            "http://cdn.jsdelivr.net/a.js",
+            b"GET http://cdn.jsdelivr.net/a.js HTTP/1.1
+Cache-Control: no-cache
+
+"
+        ),
+        "Request Cache-Control: no-cache must bypass cache"
+    );
+    let k_user_a = HttpResponseCache::cache_key_for_request(
+        "GET",
+        "http://orgsearch.domain.example/items",
+        b"GET /items HTTP/1.1
+Authorization: Bearer token_A
+
+",
+    );
+    let k_user_b = HttpResponseCache::cache_key_for_request(
+        "GET",
+        "http://orgsearch.domain.example/items",
+        b"GET /items HTTP/1.1
+Authorization: Bearer token_B
+
+",
+    );
+    assert_ne!(
+        k_user_a, k_user_b,
+        "Distinct Authorization tokens must never share a cache key"
+    );
+    assert!(
+        !cache.store(
+            "GET:http://cdn.jsdelivr.net/trunc.js",
+            "http://cdn.jsdelivr.net/trunc.js",
+            b"HTTP/1.1 200 OK
+Content-Length: 50
+
+short"
+        ),
+        "Truncated response shorter than Content-Length must not be cached"
+    );
+    assert!(
+        !cache.store(
+            "GET:http://cdn.jsdelivr.net/vary.js",
+            "http://cdn.jsdelivr.net/vary.js",
+            b"HTTP/1.1 200 OK
+Vary: *
+Content-Length: 2
+
+ok"
+        ),
+        "Vary: * response must not be cached"
+    );
+    assert!(matches!(cache.lookup(&k_user_a), CacheLookup::Miss));
+
+    // 7. MCP chat/list_models JSON unwrapping + mask_credentials + HAR optimize_flow + header case-insensitivity
+    let temp_dir = std::env::temp_dir().join(format!("pg_mcp_reg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        proxy_guard::domain::ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    );
+    service
+        .add_proxy(
+            proxy_guard::domain::UpstreamProxy::parse(
+                "http://secretuser:secretpass@198.51.100.10:8080",
+                None,
+                Some("US"),
+                None,
+            )
+            .expect("parse proxy"),
+        )
+        .expect("add proxy");
+
+    let chat_mcp = handle_mcp_tool_request(
+        "chat",
+        &serde_json::json!({"messages": [{"role": "user", "content": "status"}]}),
+        &service,
+    );
+    let chat_text = chat_mcp["content"][0]["text"].as_str().expect("mcp text");
+    let chat_parsed: serde_json::Value = serde_json::from_str(chat_text).expect("valid json");
+    assert!(
+        chat_parsed.get("reply").and_then(|v| v.as_str()).is_some(),
+        "got {chat_parsed}"
+    );
+
+    let models_mcp = handle_mcp_tool_request("list_models", &serde_json::json!({}), &service);
+    let models_parsed: serde_json::Value =
+        serde_json::from_str(models_mcp["content"][0]["text"].as_str().expect("text"))
+            .expect("valid models json");
+    assert!(models_parsed
+        .get("data")
+        .and_then(|v| v.as_array())
+        .is_some());
+
+    let masked_next = handle_request(
+        serde_json::json!({
+            "method": "GET",
+            "path": "/proxies/next?mask_credentials=true",
+            "headers": {"Accept": "application/json"}
+        }),
+        &service,
+    );
+    let masked_body = masked_next["body"].as_str().expect("body");
+    assert!(
+        !masked_body.contains("secretpass"),
+        "mask_credentials=true leaked password: {masked_body}"
+    );
+
+    let har_opt = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/optimize-flow",
+            "body": {
+                "requests": [
+                    {
+                        "request": { "method": "GET", "url": "https://www.google-analytics.com/analytics.js" },
+                        "response": { "bodySize": 45000 }
+                    }
+                ]
+            }
+        }),
+        &service,
+    );
+    let har_parsed: serde_json::Value =
+        serde_json::from_str(har_opt["body"].as_str().expect("har body")).expect("har json");
+    assert_eq!(har_parsed["total_flow_requests"], 1);
+    assert_eq!(har_parsed["blocked_requests"], 1);
+
+    let mcp_via_upper_hdr = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/mcp",
+            "headers": {"X-MCP-Tool": "get_metrics"},
+            "body": {}
+        }),
+        &service,
+    );
+    assert_eq!(mcp_via_upper_hdr["status"], 200);
+
+    // Default probe-mode /proxies/range-check must also block loopback and trailing-dot internal hosts
+    for blocked_url in ["http://127.0.0.1:8080", "http://localhost.:8080"] {
+        let rc = handle_request(
+            serde_json::json!({
+                "method": "POST",
+                "path": "/proxies/range-check",
+                "body": { "url": blocked_url }
+            }),
+            &service,
+        );
+        assert_eq!(rc["status"], 200);
+        let rc_json: serde_json::Value =
+            serde_json::from_str(rc["body"].as_str().expect("rc body")).expect("rc json");
+        assert_eq!(
+            rc_json["healthy_count"], 0,
+            "{blocked_url} must be SSRF-blocked"
+        );
+        let err_str = rc_json["results"][0]["error"].as_str().unwrap_or("");
+        assert!(
+            err_str.contains("SSRF"),
+            "{blocked_url} expected SSRF error, got: {err_str}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

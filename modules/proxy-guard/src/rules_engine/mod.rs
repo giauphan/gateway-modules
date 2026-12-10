@@ -63,17 +63,19 @@ impl RulesEngine {
             let is_pool_rule = matches!(rule.action, RuleAction::RoutePool(_));
             match rule.pattern_type {
                 PatternType::ExactDomain if !rule.pattern.is_empty() => {
-                    exact_best.entry(rule.pattern.clone()).or_insert(idx);
+                    let key = rule.pattern.trim_end_matches('.').to_string();
+                    exact_best.entry(key.clone()).or_insert(idx);
                     if is_pool_rule {
-                        pool_exact_best.entry(rule.pattern.clone()).or_insert(idx);
+                        pool_exact_best.entry(key).or_insert(idx);
                     }
                 }
                 PatternType::DomainSuffix
                     if !rule.pattern.is_empty() && !rule.pattern.starts_with('.') =>
                 {
-                    suffix_best.entry(rule.pattern.clone()).or_insert(idx);
+                    let key = rule.pattern.trim_end_matches('.').to_string();
+                    suffix_best.entry(key.clone()).or_insert(idx);
                     if is_pool_rule {
-                        pool_suffix_best.entry(rule.pattern.clone()).or_insert(idx);
+                        pool_suffix_best.entry(key).or_insert(idx);
                     }
                 }
                 PatternType::Extension
@@ -95,7 +97,7 @@ impl RulesEngine {
 
         let normalized_whitelist: HashSet<String> = whitelist
             .into_iter()
-            .map(|wl| wl.trim().to_ascii_lowercase())
+            .map(|wl| wl.trim().trim_end_matches('.').to_ascii_lowercase())
             .filter(|wl| !wl.is_empty())
             .collect();
 
@@ -195,7 +197,10 @@ impl RulesEngine {
         } else {
             Cow::Borrowed(clean_url)
         };
-        let lower_path = lower_url.split('?').next().unwrap_or(lower_url.as_ref());
+        let lower_path = lower_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(lower_url.as_ref());
         let resource_type = ResourceType::infer(clean_url, resource_hint);
         let method_upper = method.to_ascii_uppercase();
 
@@ -350,15 +355,32 @@ fn extract_dotted_extension(lower_path: &str) -> Option<&str> {
     Some(&last_segment[dot_idx..])
 }
 
-/// Helper to parse host from full URL.
+/// Helper to parse normalized lowercase host from a URL or `host:port` authority.
+/// Strips scheme, query/fragment, userinfo (`user:pass@`), port, IPv6 brackets, and trailing FQDN dots.
 pub fn extract_host(url: &str) -> String {
-    let without_proto = if let Some(idx) = url.find("://") {
-        &url[idx + 3..]
+    let trimmed = url.trim();
+    let without_proto = if let Some(idx) = trimmed.find("://") {
+        &trimmed[idx + 3..]
     } else {
-        url
+        trimmed
     };
 
-    let host_part = without_proto.split('/').next().unwrap_or(without_proto);
-    let host_no_port = host_part.split(':').next().unwrap_or(host_part);
-    host_no_port.to_ascii_lowercase()
+    let authority = without_proto
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_proto);
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+
+    let host_no_port = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else if host_port.matches(':').count() > 1 {
+        // Unbracketed IPv6 literal
+        host_port
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+
+    host_no_port.trim_end_matches('.').to_ascii_lowercase()
 }

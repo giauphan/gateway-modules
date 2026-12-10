@@ -3,6 +3,7 @@
 //! Clean Architecture: Infrastructure Adapter Submodule (`http_cache`).
 
 use super::HttpCacheConfig;
+use sha2::{Digest, Sha256};
 
 const SENSITIVE_PATH_KEYWORDS: &[&str] = &[
     "login", "signin", "signup", "auth", "oauth", "token", "verify", "submit", "checkout",
@@ -38,13 +39,18 @@ pub(super) fn is_never_cache_host(host: &str) -> bool {
 }
 
 pub(super) fn host_matches_domain(host: &str, domain: &str) -> bool {
-    let clean = domain.trim().trim_start_matches("*.").to_ascii_lowercase();
-    if clean.is_empty() {
+    let clean_host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let clean = domain
+        .trim()
+        .trim_start_matches("*.")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean_host.is_empty() || clean.is_empty() {
         return false;
     }
-    host.eq_ignore_ascii_case(&clean)
-        || (host.ends_with(&clean)
-            && host
+    clean_host == clean
+        || (clean_host.ends_with(&clean)
+            && clean_host
                 .strip_suffix(&clean)
                 .is_some_and(|prefix| prefix.ends_with('.')))
 }
@@ -56,7 +62,7 @@ pub(super) fn has_sensitive_path(url: &str) -> bool {
         .map(|idx| &without_proto[idx..])
         .unwrap_or("");
     let path_only = path_and_query
-        .split('?')
+        .split(['?', '#'])
         .next()
         .unwrap_or(path_and_query)
         .to_ascii_lowercase();
@@ -81,14 +87,82 @@ pub(super) fn has_auth_or_cookie_header(request_headers: &[u8]) -> bool {
     false
 }
 
+/// Computes an optional credential/encoding scope suffix for `cache_key_for_request` so
+/// `auth_whitelisted_domains` entries never leak responses across distinct `Authorization`
+/// or `Cookie` principals, and explicit non-gzip `Accept-Encoding` (e.g. `identity`) does
+/// not collide with gzip-compressed entries.
+pub(super) fn extract_request_cache_scope(request_headers: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(request_headers).ok()?;
+    let mut auth_vals: Vec<&str> = Vec::new();
+    let mut cookie_vals: Vec<&str> = Vec::new();
+    let mut custom_encoding: Option<String> = None;
+
+    for line in s.lines().skip(1) {
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let lower = name.trim().to_ascii_lowercase();
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match lower.as_str() {
+            "authorization" => auth_vals.push(trimmed),
+            "cookie" => cookie_vals.push(trimmed),
+            "accept-encoding" => {
+                let ae_lower = trimmed.to_ascii_lowercase();
+                if !ae_lower.contains("gzip") || ae_lower.contains("gzip;q=0") {
+                    custom_encoding = Some(ae_lower);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if auth_vals.is_empty() && cookie_vals.is_empty() && custom_encoding.is_none() {
+        return None;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"auth:");
+    for a in auth_vals {
+        hasher.update(a.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.update(b"cookie:");
+    for c in cookie_vals {
+        hasher.update(c.as_bytes());
+        hasher.update(b"\0");
+    }
+    if let Some(ae) = custom_encoding {
+        hasher.update(b"ae:");
+        hasher.update(ae.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
 pub(super) fn request_has_no_store(request_headers: &[u8]) -> bool {
     let Ok(s) = std::str::from_utf8(request_headers) else {
         return true;
     };
     for line in s.lines().skip(1) {
         if let Some((name, val)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("cache-control")
-                && val.to_ascii_lowercase().contains("no-store")
+            let trimmed_name = name.trim();
+            if trimmed_name.eq_ignore_ascii_case("cache-control") {
+                for directive in val.to_ascii_lowercase().split(',') {
+                    let d = directive.trim();
+                    if d == "no-store" || d == "no-cache" || d == "max-age=0" {
+                        return true;
+                    }
+                }
+            } else if trimmed_name.eq_ignore_ascii_case("pragma")
+                && val.to_ascii_lowercase().contains("no-cache")
             {
                 return true;
             }
@@ -119,14 +193,17 @@ pub(super) fn parse_response_cache_headers(
                     let lower = val_trimmed.to_ascii_lowercase();
                     for directive in lower.split(',') {
                         let d = directive.trim();
-                        if d == "no-store" || d == "private" {
+                        if d == "no-store" || d == "private" || d == "no-cache" {
                             allow = false;
-                        } else if let Some(secs_str) = d.strip_prefix("max-age=") {
+                        } else if let Some(secs_str) = d
+                            .strip_prefix("s-maxage=")
+                            .or_else(|| d.strip_prefix("max-age="))
+                        {
                             if let Ok(secs) = secs_str.trim().parse::<u64>() {
                                 if secs == 0 {
                                     allow = false;
                                 } else {
-                                    max_age = Some(secs);
+                                    max_age = Some(max_age.map_or(secs, |prev| prev.min(secs)));
                                 }
                             }
                         }
@@ -135,6 +212,13 @@ pub(super) fn parse_response_cache_headers(
                 "pragma" => {
                     if val_trimmed.to_ascii_lowercase().contains("no-cache") {
                         allow = false;
+                    }
+                }
+                "vary" => {
+                    for token in val_trimmed.split(',') {
+                        if token.trim() == "*" {
+                            allow = false;
+                        }
                     }
                 }
                 "etag" => {
@@ -164,8 +248,16 @@ pub(super) fn resolve_ttl_secs(
         .iter()
         .filter(|(domain, _)| host_matches_domain(host, domain))
         .max_by(|(d1, _), (d2, _)| {
-            let norm1 = d1.trim().trim_start_matches("*.").to_ascii_lowercase();
-            let norm2 = d2.trim().trim_start_matches("*.").to_ascii_lowercase();
+            let norm1 = d1
+                .trim()
+                .trim_start_matches("*.")
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            let norm2 = d2
+                .trim()
+                .trim_start_matches("*.")
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
             norm1
                 .len()
                 .cmp(&norm2.len())
@@ -182,15 +274,18 @@ pub(super) fn resolve_ttl_secs(
     }
 }
 
-/// Checks if a raw HTTP response starts with status `304 Not Modified`.
+/// Checks if a raw HTTP response starts with status `304 Not Modified` without decoding binary body bytes.
 pub fn is_not_modified_response(raw_response: &[u8]) -> bool {
-    let Ok(s) = std::str::from_utf8(raw_response) else {
-        return false;
-    };
-    let Some(first_line) = s.lines().next() else {
+    let line_end = raw_response
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or_else(|| raw_response.len().min(128));
+    let Ok(first_line) = std::str::from_utf8(&raw_response[..line_end]) else {
         return false;
     };
     let mut parts = first_line.split_whitespace();
-    let _proto = parts.next();
-    matches!(parts.next(), Some("304"))
+    let Some(proto) = parts.next() else {
+        return false;
+    };
+    proto.starts_with("HTTP/") && matches!(parts.next(), Some("304"))
 }

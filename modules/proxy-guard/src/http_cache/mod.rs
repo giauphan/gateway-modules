@@ -9,8 +9,9 @@ mod headers;
 
 pub use headers::is_not_modified_response;
 use headers::{
-    has_auth_or_cookie_header, has_sensitive_path, host_matches_domain, is_cacheable_status,
-    is_never_cache_host, parse_response_cache_headers, request_has_no_store, resolve_ttl_secs,
+    extract_request_cache_scope, has_auth_or_cookie_header, has_sensitive_path,
+    host_matches_domain, is_cacheable_status, is_never_cache_host, parse_response_cache_headers,
+    request_has_no_store, resolve_ttl_secs,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -206,9 +207,20 @@ impl HttpResponseCache {
         !request_has_no_store(request_headers)
     }
 
-    /// Builds a deterministic cache key from method and normalized URL.
+    /// Builds a deterministic cache key from method and normalized URL (stripping `#fragment`).
     pub fn cache_key(method: &str, url: &str) -> String {
-        format!("{}:{}", method.to_ascii_uppercase(), url.trim())
+        let clean_url = url.trim().split('#').next().unwrap_or("").trim();
+        format!("{}:{}", method.to_ascii_uppercase(), clean_url)
+    }
+
+    /// Builds a request-scoped cache key that isolates `Authorization` / `Cookie` credentials
+    /// (for `auth_whitelisted_domains`) and non-gzip `Accept-Encoding` preferences.
+    pub fn cache_key_for_request(method: &str, url: &str, request_headers: &[u8]) -> String {
+        let base = Self::cache_key(method, url);
+        match extract_request_cache_scope(request_headers) {
+            Some(scope) => format!("{base}|scope={scope}"),
+            None => base,
+        }
     }
 
     /// Looks up a cached response, returning `Hit`, `Revalidate` (if expired with ETag), or `Miss`.
@@ -252,7 +264,7 @@ impl HttpResponseCache {
         CacheLookup::Miss
     }
 
-    /// Stores a raw HTTP response if it satisfies status, size, and `Cache-Control` safety rules.
+    /// Stores a raw HTTP response if it satisfies status, completeness, size, and `Cache-Control` safety rules.
     pub fn store(&self, key: &str, url: &str, raw_response: &[u8]) -> bool {
         let mut state = match self.state.write() {
             Ok(s) => s,
@@ -264,11 +276,27 @@ impl HttpResponseCache {
         let Some(header_end) = crate::proxy_server::utils::find_header_end(raw_response) else {
             return false;
         };
-        let body_len = raw_response.len().saturating_sub(header_end);
+        let header_bytes = &raw_response[..header_end];
+        let body_bytes = &raw_response[header_end..];
+        let body_len = body_bytes.len();
         if body_len > state.config.max_body_bytes {
             return false;
         }
-        let Ok(header_str) = std::str::from_utf8(&raw_response[..header_end]) else {
+        let is_head = key.starts_with("HEAD:");
+        if !is_head {
+            if let Some(expected_len) =
+                crate::proxy_server::utils::parse_content_length(header_bytes)
+            {
+                if body_len < expected_len {
+                    return false;
+                }
+            } else if crate::proxy_server::utils::is_chunked_transfer_encoding(header_bytes)
+                && !body_bytes.windows(5).any(|w| w == b"0\r\n\r\n")
+            {
+                return false;
+            }
+        }
+        let Ok(header_str) = std::str::from_utf8(header_bytes) else {
             return false;
         };
         let Some(status_line) = header_str.lines().next() else {
@@ -407,7 +435,6 @@ mod tests {
             other => panic!("expected cache hit, got {other:?}"),
         }
 
-        // Trigger multi-eviction down to max_entries=2 keeping the most recently accessed keys
         cache.update_config(HttpCacheConfig {
             enabled: true,
             max_entries: 2,

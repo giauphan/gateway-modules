@@ -41,7 +41,12 @@ pub fn handle_mcp_tool_request(
         "chat" => tool_chat(arguments, service),
         "list_models" => {
             let resp = crate::handlers::chat::handle_models();
-            make_mcp_success(&resp["body"])
+            let parsed = resp
+                .get("body")
+                .and_then(|b| b.as_str())
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or_else(|| resp["body"].clone());
+            make_mcp_success(&parsed)
         }
         _ => make_mcp_error(&format!("Unknown MCP tool '{tool_name}'")),
     }

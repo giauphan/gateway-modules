@@ -11,6 +11,7 @@ mod identity;
 mod lease_affinity;
 mod mutations;
 mod provider_distribution;
+mod runtime_settings;
 mod selection;
 mod sticky;
 mod strategy;
@@ -24,9 +25,9 @@ use crate::domain::{
 };
 use crate::ports::{ProxyPoolManagementPort, ProxyPoolStoragePort};
 use identity::{
-    now_epoch_secs, same_proxy_identity, AUTH_407_QUARANTINE_TTL_SECS,
-    RATE_LIMIT_COOLDOWN_TTL_SECS, UNHEALTHY_FAILURE_THRESHOLD,
+    now_epoch_secs, same_proxy_identity, AUTH_407_QUARANTINE_TTL_SECS, UNHEALTHY_FAILURE_THRESHOLD,
 };
+use runtime_settings::normalize_allowlist;
 use selection::{
     filter_candidates, is_proxy_saturated, select_fallback_candidate, FallbackContext,
 };
@@ -66,17 +67,6 @@ pub struct ProxyPool {
     client_ip_blocks: ClientIpBlockStore,
     provider_dist: ProviderDistributionStore,
     group_unhealthy_hosts: RwLock<HashMap<String, HashMap<String, u64>>>,
-}
-
-fn normalize_allowlist(entries: Vec<String>) -> Vec<String> {
-    let mut normalized = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let trimmed = entry.trim();
-        if !trimmed.is_empty() && !normalized.iter().any(|e: &String| e == trimmed) {
-            normalized.push(trimmed.to_string());
-        }
-    }
-    normalized
 }
 
 impl ProxyPool {
@@ -126,41 +116,12 @@ impl ProxyPool {
         }
     }
 
-    fn active_slots_snapshot(
-        &self,
-        max_concurrent: usize,
-        include_load: bool,
-    ) -> HashMap<String, usize> {
-        if max_concurrent == 0 && !include_load {
-            return HashMap::new();
-        }
-        self.active_slots
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
-    }
-
     /// Convenience helper to retrieve next proxy formatted directly for Playwright/Puppeteer tools.
     pub fn get_next_playwright_config(
         &self,
         query: &ProxySelectionQuery,
     ) -> Option<PlaywrightProxyConfig> {
         self.select_proxy(query).map(|p| p.to_playwright_config())
-    }
-
-    pub(super) fn persist_provider_health_if_due(&self, urgent: bool) {
-        let dirty = self.dirty_provider_health.fetch_add(1, Ordering::Relaxed) + 1;
-        let flush_now = urgent
-            || !self.batch_daemon_mode.load(Ordering::Relaxed)
-            || dirty >= DAEMON_HEALTH_PERSIST_BATCH;
-        if flush_now {
-            let records = self.provider_dist.export_health_records();
-            if let Err(e) = self.storage.save_provider_health(&records) {
-                eprintln!("[proxy-guard] Warning: Failed to persist provider health: {e}");
-            } else {
-                self.dirty_provider_health.store(0, Ordering::Relaxed);
-            }
-        }
     }
 }
 
@@ -236,20 +197,7 @@ impl ProxyPoolManagementPort for ProxyPool {
     }
 
     fn restore_unhealthy_proxies(&self) -> Result<usize, String> {
-        self.client_ip_blocks.clear_all();
-        self.provider_dist.clear_cooldowns();
-        self.dirty_provider_health.store(0, Ordering::Relaxed);
-        self.storage.clear_provider_cooldowns()?;
-        if let Ok(mut map) = self.group_unhealthy_hosts.write() {
-            map.clear();
-        }
-        let restored = self.restore_unhealthy_proxies_impl()?;
-        if restored == 0 {
-            if let Ok(seq) = self.storage.bump_health_reset_seq() {
-                self.last_health_reset_seq.store(seq, Ordering::Relaxed);
-            }
-        }
-        Ok(restored)
+        self.restore_all_unhealthy_impl()
     }
 
     fn list_proxies(&self) -> Vec<UpstreamProxy> {
@@ -457,7 +405,12 @@ impl ProxyPoolManagementPort for ProxyPool {
             self.provider_dist
                 .record_lease(&mat.id, query.provider.as_deref());
             self.record_active_lease_for_proxy(&caller_key, query, &mat);
-            return Some(mat);
+            let effective_session = self.resolve_effective_session_token(&mat, query, strategy);
+            return if let Some(token) = effective_session {
+                Some(mat.with_sticky_session_for(&token, query.country.as_deref()))
+            } else {
+                Some(mat)
+            };
         }
         // If no distinct proxy is available, rotate to another concrete host inside the same Group Proxy.
         let now_secs = now_epoch_secs();
@@ -480,7 +433,12 @@ impl ProxyPoolManagementPort for ProxyPool {
             self.materialize_selected_proxy(group_match, query, ProxyRotationStrategy::RoundRobin);
         self.provider_dist
             .record_lease(&mat.id, query.provider.as_deref());
-        Some(mat)
+        let effective_session = self.resolve_effective_session_token(&mat, query, strategy);
+        if let Some(token) = effective_session {
+            Some(mat.with_sticky_session_for(&token, query.country.as_deref()))
+        } else {
+            Some(mat)
+        }
     }
 
     fn record_proxy_result(&self, id: &str, success: bool) {
@@ -514,32 +472,7 @@ impl ProxyPoolManagementPort for ProxyPool {
     }
 
     fn record_proxy_rate_limit_cooldown(&self, id: &str, status_code: u16, reason: Option<&str>) {
-        let default_reason = match status_code {
-            429 => format!(
-                "HTTP 429 Too Many Requests (Cooldown {}s)",
-                RATE_LIMIT_COOLDOWN_TTL_SECS
-            ),
-            403 => format!(
-                "HTTP 403 Forbidden / Anti-Bot (Cooldown {}s)",
-                RATE_LIMIT_COOLDOWN_TTL_SECS
-            ),
-            code => format!(
-                "HTTP {code} Rate-Limited (Cooldown {}s)",
-                RATE_LIMIT_COOLDOWN_TTL_SECS
-            ),
-        };
-        let effective_reason = reason
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&default_reason);
-        self.apply_health_update(
-            id,
-            false,
-            1,
-            None,
-            Some(RATE_LIMIT_COOLDOWN_TTL_SECS),
-            Some(effective_reason),
-        );
+        self.record_rate_limit_cooldown_impl(id, status_code, reason);
     }
 
     fn record_proxy_client_failure(
@@ -608,22 +541,11 @@ impl ProxyPoolManagementPort for ProxyPool {
     }
 
     fn set_client_ip_allowlist(&self, entries: Vec<String>) -> Result<(), String> {
-        let normalized = normalize_allowlist(entries);
-        self.storage.save_client_ip_allowlist(&normalized)?;
-        self.allowlist_env_override.store(false, Ordering::Relaxed);
-        if let Ok(mut guard) = self.client_ip_allowlist.write() {
-            *guard = normalized;
-        }
-        Ok(())
+        self.set_client_ip_allowlist_impl(entries)
     }
 
     fn set_runtime_client_ip_allowlist(&self, entries: Vec<String>) {
-        let normalized = normalize_allowlist(entries);
-        self.allowlist_env_override
-            .store(!normalized.is_empty(), Ordering::Relaxed);
-        if let Ok(mut guard) = self.client_ip_allowlist.write() {
-            *guard = normalized;
-        }
+        self.set_runtime_client_ip_allowlist_impl(entries);
     }
 
     fn get_max_concurrent_per_proxy(&self) -> usize {
@@ -631,75 +553,27 @@ impl ProxyPoolManagementPort for ProxyPool {
     }
 
     fn set_max_concurrent_per_proxy(&self, limit: usize) -> Result<(), String> {
-        self.storage.save_max_concurrent_per_proxy(limit)?;
-        self.max_concurrent_env_override
-            .store(false, Ordering::Relaxed);
-        self.max_concurrent_per_proxy
-            .store(limit, Ordering::Relaxed);
-        Ok(())
+        self.set_max_concurrent_per_proxy_impl(limit)
     }
 
     fn set_runtime_max_concurrent_per_proxy(&self, limit: usize) {
-        self.max_concurrent_env_override
-            .store(true, Ordering::Relaxed);
-        self.max_concurrent_per_proxy
-            .store(limit, Ordering::Relaxed);
+        self.set_runtime_max_concurrent_per_proxy_impl(limit);
     }
 
     fn try_acquire_proxy_slot(&self, id: &str) -> bool {
-        let limit = self.max_concurrent_per_proxy.load(Ordering::Relaxed);
-        let Ok(mut slots) = self.active_slots.lock() else {
-            return true;
-        };
-        let entry = slots.entry(id.to_string()).or_insert(0);
-        if limit == 0 || *entry < limit {
-            *entry = entry.saturating_add(1);
-            true
-        } else {
-            false
-        }
+        self.try_acquire_proxy_slot_impl(id)
     }
 
     fn release_proxy_slot(&self, id: &str) {
-        if let Ok(mut slots) = self.active_slots.lock() {
-            if let Some(cur) = slots.get_mut(id) {
-                *cur = cur.saturating_sub(1);
-                if *cur == 0 {
-                    slots.remove(id);
-                }
-            }
-        }
+        self.release_proxy_slot_impl(id);
     }
 
     fn active_proxy_connections(&self, id: &str) -> usize {
-        self.active_slots
-            .lock()
-            .ok()
-            .and_then(|slots| slots.get(id).copied())
-            .unwrap_or(0)
+        self.active_proxy_connections_impl(id)
     }
 
     fn set_strategy(&self, strategy: ProxyRotationStrategy) -> Result<(), String> {
-        self.storage.save_strategy(strategy)?;
-        let mut changed = false;
-        {
-            let mut lock = self
-                .strategy
-                .write()
-                .map_err(|e| format!("Strategy lock acquisition error: {e}"))?;
-            if *lock != strategy {
-                *lock = strategy;
-                changed = true;
-            }
-        }
-        if changed {
-            if let Ok(mut sessions) = self.sticky_sessions.write() {
-                sessions.clear();
-            }
-        }
-        self.last_pool_sync_secs
-            .store(now_epoch_secs(), Ordering::Relaxed);
-        Ok(())
+        self.set_strategy_impl(strategy)
     }
 
     fn get_strategy(&self) -> ProxyRotationStrategy {
@@ -718,16 +592,7 @@ impl ProxyPoolManagementPort for ProxyPool {
     }
 
     fn sync_from_storage_if_due(&self) {
-        let now = now_epoch_secs();
-        let last = self.last_pool_sync_secs.load(Ordering::Relaxed);
-        if now.saturating_sub(last) >= 2
-            && self
-                .last_pool_sync_secs
-                .compare_exchange(last, now, Ordering::SeqCst, Ordering::Relaxed)
-                .is_ok()
-        {
-            self.sync_pool_state_from_storage();
-        }
+        self.sync_from_storage_if_due_impl();
     }
 
     fn get_proxy_listener_port(&self) -> u16 {
@@ -755,47 +620,14 @@ impl ProxyPoolManagementPort for ProxyPool {
     }
 
     fn get_proxy_auth_password(&self) -> Option<String> {
-        if !self.auth_pw_env_override.load(Ordering::Relaxed) {
-            let now = now_epoch_secs();
-            let last = self.last_auth_pw_sync_secs.load(Ordering::Relaxed);
-            if now.saturating_sub(last) >= 2
-                && self
-                    .last_auth_pw_sync_secs
-                    .compare_exchange(last, now, Ordering::SeqCst, Ordering::Relaxed)
-                    .is_ok()
-            {
-                let loaded = self.storage.load_proxy_auth_password();
-                if let Ok(mut guard) = self.proxy_auth_password.write() {
-                    *guard = loaded;
-                }
-            }
-        }
-        self.proxy_auth_password.read().ok().and_then(|g| g.clone())
+        self.get_proxy_auth_password_impl()
     }
 
     fn set_proxy_auth_password(&self, password: Option<String>) -> Result<(), String> {
-        let normalized = password
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        self.storage
-            .save_proxy_auth_password(normalized.as_deref())?;
-        self.auth_pw_env_override.store(false, Ordering::Relaxed);
-        self.last_auth_pw_sync_secs
-            .store(now_epoch_secs(), Ordering::Relaxed);
-        if let Ok(mut guard) = self.proxy_auth_password.write() {
-            *guard = normalized;
-        }
-        Ok(())
+        self.set_proxy_auth_password_impl(password)
     }
 
     fn set_runtime_proxy_auth_password(&self, password: Option<String>) {
-        let normalized = password
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        self.auth_pw_env_override
-            .store(normalized.is_some(), Ordering::Relaxed);
-        if let Ok(mut guard) = self.proxy_auth_password.write() {
-            *guard = normalized;
-        }
+        self.set_runtime_proxy_auth_password_impl(password);
     }
 }

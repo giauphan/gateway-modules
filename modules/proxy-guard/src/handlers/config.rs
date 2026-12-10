@@ -92,7 +92,7 @@ fn apply_default_country(
             return proxy.with_cc_username(cc);
         }
     } else if proxy.country.is_none() {
-        proxy.country = default_cc.map(|s| s.to_string());
+        proxy.country = default_cc.map(str::to_string);
     }
     proxy
 }
@@ -350,28 +350,6 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
 }
 
 fn wants_html(req: &Value) -> bool {
-    let headers = match req.get("headers") {
-        Some(h) => h,
-        None => return false,
-    };
-
-    if let Some(map) = headers.as_object() {
-        if let Some(accept) = map.get("accept").and_then(|v| v.as_str()) {
-            return accept.contains("text/html");
-        }
-    }
-
-    if let Some(arr) = headers.as_array() {
-        for entry in arr {
-            if let Some(pair) = entry.as_array() {
-                if pair.len() == 2 && pair[0].as_str() == Some("accept") {
-                    if let Some(val) = pair[1].as_str() {
-                        return val.contains("text/html");
-                    }
-                }
-            }
-        }
-    }
-
-    false
+    crate::rpc::extract_header_value(req, "accept")
+        .is_some_and(|accept| accept.to_ascii_lowercase().contains("text/html"))
 }

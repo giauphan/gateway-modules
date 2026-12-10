@@ -68,17 +68,45 @@ pub fn is_private_or_restricted(ip: &IpAddr) -> bool {
                 || v4.is_documentation()
                 || v4.is_multicast()
                 || octets[0] == 0
+                || octets[0] >= 240 // 240.0.0.0/4 reserved & 255.255.255.255
                 || (octets[0] == 100 && (octets[1] & 0xc0) == 64) // 100.64.0.0/10 (CG-NAT)
+                || (octets[0] == 198 && (octets[1] & 0xfe) == 18) // 198.18.0.0/15 (Benchmarking)
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_private_or_restricted(&IpAddr::V4(v4));
             }
+            let segs = v6.segments();
+            // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`, excluding `::` and `::1` handled below)
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                if is_private_or_restricted(&IpAddr::V4(v4)) {
+                    return true;
+                }
+            }
+            // RFC 6052 Well-Known NAT64 prefix (`64:ff9b::/96`)
+            if segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                if is_private_or_restricted(&IpAddr::V4(v4)) {
+                    return true;
+                }
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 documentation
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
         }
     }
 }
@@ -357,14 +385,25 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     };
 
     let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for chunk in cleaned.as_chunks::<4>().0 {
+    let chunks = cleaned.as_chunks::<4>().0;
+    let total_chunks = chunks.len();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
         let a = decode_val(chunk[0])?;
         let b = decode_val(chunk[1])?;
         out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return None;
+            }
+        } else {
             let c = decode_val(chunk[2])?;
             out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
+            if chunk[3] == b'=' {
+                if !is_last {
+                    return None;
+                }
+            } else {
                 let d = decode_val(chunk[3])?;
                 out.push((c << 6) | d);
             }

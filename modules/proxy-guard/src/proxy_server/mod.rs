@@ -19,8 +19,8 @@ pub mod utils;
 use http::handle_http_request;
 use tunnel::handle_https_connect;
 use utils::{
-    extract_host_from_headers, extract_proxy_query_from_headers, find_header_end,
-    is_client_ip_allowed, verify_proxy_auth_header,
+    extract_host_from_headers, extract_host_port, extract_proxy_query_from_headers,
+    find_header_end, is_client_ip_allowed, verify_proxy_auth_header,
 };
 
 use crate::ports::ProxyPoolManagementPort;
@@ -140,12 +140,22 @@ impl ProxyServer {
                         }
 
                         let _ = client_stream.set_nodelay(true);
-                        #[allow(deprecated)]
-                        let admitted =
-                            active_conns.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                                (cur < MAX_ACTIVE_CONNECTIONS).then_some(cur + 1)
-                            });
-                        if admitted.is_err() {
+                        let mut cur = active_conns.load(Ordering::Acquire);
+                        let admitted = loop {
+                            if cur >= MAX_ACTIVE_CONNECTIONS {
+                                break false;
+                            }
+                            match active_conns.compare_exchange_weak(
+                                cur,
+                                cur + 1,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => break true,
+                                Err(actual) => cur = actual,
+                            }
+                        };
+                        if !admitted {
                             let _ = client_stream.write_all(
                                 b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 24\r\nConnection: close\r\n\r\nProxy Guard at capacity\n",
                             );
@@ -270,11 +280,7 @@ fn handle_client_connection(
     };
 
     if method.eq_ignore_ascii_case("CONNECT") {
-        let connect_target = if target.contains(':') {
-            target
-        } else {
-            format!("{target}:443")
-        };
+        let connect_target = extract_host_port(&target, 443);
         handle_https_connect(
             &mut client,
             &connect_target,

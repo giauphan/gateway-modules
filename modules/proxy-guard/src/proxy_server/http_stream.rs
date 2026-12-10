@@ -76,7 +76,8 @@ fn forward_chunked_body<W: Write>(
     let mut chunk_buf = [0u8; 4096];
     loop {
         match client.read(&mut chunk_buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(_) => return Err(()),
             Ok(n) => {
                 if upstream.write_all(&chunk_buf[..n]).is_err() {
                     return Err(());
@@ -132,27 +133,28 @@ pub(super) fn forward_request_body<W: Write>(
     }
 }
 
-pub(super) fn is_http_407_prefix(chunk: &[u8]) -> bool {
-    let head_len = chunk.len().min(64);
-    if let Ok(s) = std::str::from_utf8(&chunk[..head_len]) {
-        if let Some(first_line) = s.lines().next() {
-            return first_line.starts_with("HTTP/") && first_line.contains(" 407");
-        }
+fn parse_status_token(chunk: &[u8]) -> Option<&str> {
+    let line_end = chunk
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or_else(|| chunk.len().min(128));
+    let first_line = std::str::from_utf8(&chunk[..line_end]).ok()?;
+    let mut parts = first_line.split_whitespace();
+    let proto = parts.next()?;
+    if !proto.starts_with("HTTP/") {
+        return None;
     }
-    false
+    parts.next()
+}
+
+pub(super) fn is_http_407_prefix(chunk: &[u8]) -> bool {
+    parse_status_token(chunk) == Some("407")
 }
 
 /// Detects HTTP 429 (Too Many Requests) or 403 (Forbidden) anti-bot/rate-limit responses
 /// from the initial status line of an upstream HTTP response chunk.
 pub(super) fn detect_http_rate_limit_status(chunk: &[u8]) -> Option<u16> {
-    let head_len = chunk.len().min(64);
-    let s = std::str::from_utf8(&chunk[..head_len]).ok()?;
-    let first_line = s.lines().next()?;
-    if !first_line.starts_with("HTTP/") {
-        return None;
-    }
-    let status_str = first_line.split_whitespace().nth(1)?;
-    match status_str {
+    match parse_status_token(chunk)? {
         "429" => Some(429),
         "403" => Some(403),
         _ => None,
@@ -188,7 +190,7 @@ pub(super) fn pipe_response_with_prefix<R: Read>(
         }
         if client.write_all(initial_chunk).is_err() {
             let _ = client.flush();
-            return (total_rx, captured, saw_407);
+            return (total_rx, None, saw_407);
         }
     }
 
@@ -208,10 +210,14 @@ pub(super) fn pipe_response_with_prefix<R: Read>(
                     }
                 }
                 if client.write_all(&resp_buf[..n]).is_err() {
+                    captured = None;
                     break;
                 }
             }
-            Err(_) => break,
+            Err(_) => {
+                captured = None;
+                break;
+            }
         }
     }
     let _ = client.flush();
@@ -233,7 +239,7 @@ pub(super) fn read_bounded_response<R: Read>(
                 }
                 buf.extend_from_slice(&chunk[..n]);
             }
-            Err(_) => break,
+            Err(_) => return None,
         }
     }
     Some(buf)

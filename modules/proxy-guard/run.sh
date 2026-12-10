@@ -1,25 +1,47 @@
 #!/bin/sh
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-
-# 1. Prefer precompiled standalone native Rust binary
-if [ -f "$SCRIPT_DIR/proxy-guard" ] && [ ! -x "$SCRIPT_DIR/proxy-guard" ]; then
-    chmod +x "$SCRIPT_DIR/proxy-guard" 2>/dev/null
+PRE_BIN="$SCRIPT_DIR/proxy-guard"
+if [ -f "$SCRIPT_DIR/target/release/proxy-guard" ]; then
+    REL_BIN="$SCRIPT_DIR/target/release/proxy-guard"
+elif [ -n "${CARGO_TARGET_DIR:-}" ] && [ -f "$CARGO_TARGET_DIR/release/proxy-guard" ]; then
+    REL_BIN="$CARGO_TARGET_DIR/release/proxy-guard"
+else
+    REL_BIN="$SCRIPT_DIR/target/release/proxy-guard"
 fi
 
-if [ -x "$SCRIPT_DIR/proxy-guard" ]; then
-    exec "$SCRIPT_DIR/proxy-guard" "$@"
+if [ -f "$PRE_BIN" ] && [ ! -x "$PRE_BIN" ]; then
+    chmod +x "$PRE_BIN" 2>/dev/null
+fi
+if [ -f "$REL_BIN" ] && [ ! -x "$REL_BIN" ]; then
+    chmod +x "$REL_BIN" 2>/dev/null
 fi
 
-# 2. Prefer target/release binary
-if [ -f "$SCRIPT_DIR/target/release/proxy-guard" ] && [ ! -x "$SCRIPT_DIR/target/release/proxy-guard" ]; then
-    chmod +x "$SCRIPT_DIR/target/release/proxy-guard" 2>/dev/null
+HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
+case "$HOST_ARCH" in
+    aarch64|arm64) PRE_ARCH_OK=1 ;;
+    *) PRE_ARCH_OK=0 ;;
+esac
+
+# 1. Prefer target/release binary when newer than precompiled binary or on non-ARM64 hosts
+if [ -x "$REL_BIN" ]; then
+    if [ "$PRE_ARCH_OK" -eq 0 ] || [ ! -x "$PRE_BIN" ] || [ -n "$(find "$REL_BIN" -prune -newer "$PRE_BIN" 2>/dev/null)" ]; then
+        exec "$REL_BIN" "$@"
+    fi
 fi
 
-if [ -x "$SCRIPT_DIR/target/release/proxy-guard" ]; then
-    exec "$SCRIPT_DIR/target/release/proxy-guard" "$@"
+# 2. Execute precompiled standalone ARM64 binary on matching host architecture (or if binary executes natively)
+if [ -x "$PRE_BIN" ]; then
+    if [ "$PRE_ARCH_OK" -eq 1 ] || "$PRE_BIN" --version >/dev/null 2>&1; then
+        exec "$PRE_BIN" "$@"
+    fi
 fi
 
-# 3. Build and execute via cargo if available
+# 3. Fallback to target/release binary if available
+if [ -x "$REL_BIN" ]; then
+    exec "$REL_BIN" "$@"
+fi
+
+# 4. Build and execute via cargo if available
 if command -v cargo >/dev/null 2>&1; then
     exec cargo run --release --manifest-path "$SCRIPT_DIR/Cargo.toml" -- "$@"
 fi

@@ -405,9 +405,13 @@ pub(super) fn tool_test_proxy(arguments: &Value, service: &ProxyGuardService) ->
 
 pub(super) fn tool_chat(arguments: &Value, service: &ProxyGuardService) -> Value {
     let resp = crate::handlers::chat::handle_chat_completions(arguments, service);
-    if let Some(content) = resp
+    let body_json = resp
         .get("body")
-        .and_then(|b| b.get("choices"))
+        .and_then(|b| b.as_str())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or_else(|| resp["body"].clone());
+    if let Some(content) = body_json
+        .get("choices")
         .and_then(|c| c.as_array())
         .and_then(|arr| arr.first())
         .and_then(|ch| ch.get("message"))
@@ -416,6 +420,6 @@ pub(super) fn tool_chat(arguments: &Value, service: &ProxyGuardService) -> Value
     {
         make_mcp_success(&json!({ "reply": content }))
     } else {
-        make_mcp_success(&resp["body"])
+        make_mcp_success(&body_json)
     }
 }

@@ -57,6 +57,23 @@ impl ProxyPool {
                         );
                         if success {
                             p.success_count = p.success_count.saturating_add(1);
+                            if !flush_now {
+                                let dirty =
+                                    self.dirty_health_count.fetch_add(1, Ordering::Relaxed) + 1;
+                                if dirty >= DAEMON_HEALTH_PERSIST_BATCH {
+                                    flush_now = true;
+                                }
+                            }
+                            if flush_now {
+                                self.dirty_health_count.store(0, Ordering::Relaxed);
+                                let snapshot = list.clone();
+                                drop(list);
+                                if let Err(e) = self.storage.save_proxy_health(&snapshot) {
+                                    eprintln!(
+                                        "[proxy-guard] Warning: Failed to persist proxy health result: {e}"
+                                    );
+                                }
+                            }
                         }
                         return;
                     }

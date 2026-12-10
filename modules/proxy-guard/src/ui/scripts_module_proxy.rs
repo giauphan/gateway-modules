@@ -4,7 +4,15 @@
 
 pub const MODULE_PROXY_JS: &str = r#"
 function encodeProxyUserinfo(s) {
-  return String(s || '').replace(/:/g, '%3A');
+  return encodeURIComponent(String(s || '')).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
+function escapeSnippetSingle(s) {
+  return String(s || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r/g, '\\r').replace(/\n/g, '\\n');
+}
+
+function escapeSnippetDouble(s) {
+  return String(s || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '\\r').replace(/\n/g, '\\n');
 }
 
 function onQuickSelectChange(selectId, inputId, onChangeCb) {
@@ -98,27 +106,34 @@ function renderToolSnippet(tool) {
   const browserNotePy = s.protocol === 'socks5'
     ? '# Browser engines reject authenticated socks5://; port ' + s.port + ' bridges HTTP & SOCKS5 to the same pool\n'
     : '';
+  const bSrv1 = escapeSnippetSingle(browserServer);
+  const bSrv2 = escapeSnippetDouble(browserServer);
+  const acc1 = escapeSnippetSingle(s.account);
+  const acc2 = escapeSnippetDouble(s.account);
+  const pw1 = escapeSnippetSingle(s.password);
+  const pw2 = escapeSnippetDouble(s.password);
+  const url2 = escapeSnippetDouble(s.url);
   if (tool === 'playwright_ts') {
-    return browserNoteTs + "const browser = await chromium.launch({\n  proxy: { server: '" + browserServer + "', username: '" + s.account + "', password: '" + s.password + "' }\n});";
+    return browserNoteTs + "const browser = await chromium.launch({\n  proxy: { server: '" + bSrv1 + "', username: '" + acc1 + "', password: '" + pw1 + "' }\n});";
   }
   if (tool === 'playwright_py') {
-    return browserNotePy + 'browser = p.chromium.launch(\n  proxy={"server": "' + browserServer + '", "username": "' + s.account + '", "password": "' + s.password + '"}\n)';
+    return browserNotePy + 'browser = p.chromium.launch(\n  proxy={"server": "' + bSrv2 + '", "username": "' + acc2 + '", "password": "' + pw2 + '"}\n)';
   }
   if (tool === 'puppeteer') {
-    return browserNoteTs + "const browser = await puppeteer.launch({ args: ['--proxy-server=" + browserServer + "'] });\nconst page = await browser.newPage();\nawait page.authenticate({ username: '" + s.account + "', password: '" + s.password + "' });";
+    return browserNoteTs + "const browser = await puppeteer.launch({ args: ['--proxy-server=" + bSrv1 + "'] });\nconst page = await browser.newPage();\nawait page.authenticate({ username: '" + acc1 + "', password: '" + pw1 + "' });";
   }
   if (tool === 'camoufox') {
-    return browserNotePy + 'with Camoufox(\n  proxy={"server": "' + browserServer + '", "username": "' + s.account + '", "password": "' + s.password + '"},\n  firefox_user_prefs={"media.gmp-provider.enabled": False, "media.gmp-gmpopenh264.enabled": False, "app.update.auto": False}\n) as browser:\n  page = browser.new_page()';
+    return browserNotePy + 'with Camoufox(\n  proxy={"server": "' + bSrv2 + '", "username": "' + acc2 + '", "password": "' + pw2 + '"},\n  firefox_user_prefs={"media.gmp-provider.enabled": False, "media.gmp-gmpopenh264.enabled": False, "app.update.auto": False}\n) as browser:\n  page = browser.new_page()';
   }
   if (tool === 'python_http') {
-    return 'import httpx\nproxies = {"http://": "' + s.url + '", "https://": "' + s.url + '"}\nresp = httpx.get("https://api.ipify.org?format=json", proxies=proxies, timeout=15)';
+    return 'import httpx\nproxies = {"http://": "' + url2 + '", "https://": "' + url2 + '"}\nresp = httpx.get("https://api.ipify.org?format=json", proxies=proxies, timeout=15)';
   }
   if (tool === 'curl') {
     if (s.protocol === 'socks5') {
-      const socks5hUrl = s.url.replace(/^socks5:\/\//, 'socks5h://');
+      const socks5hUrl = escapeSnippetDouble(s.url.replace(/^socks5:\/\//, 'socks5h://'));
       return 'export ALL_PROXY="' + socks5hUrl + '"\ncurl -x "' + socks5hUrl + '" https://api.ipify.org?format=json';
     }
-    return 'export HTTP_PROXY="' + s.url + '"\nexport HTTPS_PROXY="' + s.url + '"\ncurl -x "' + s.url + '" https://api.ipify.org?format=json';
+    return 'export HTTP_PROXY="' + url2 + '"\nexport HTTPS_PROXY="' + url2 + '"\ncurl -x "' + url2 + '" https://api.ipify.org?format=json';
   }
   return 'Type: ' + s.protocol.toUpperCase() + '\nServer address: ' + s.host + '\nPort: ' + s.port + '\nAccount: ' + s.account + '\nPassword: ' + s.password;
 }

@@ -288,18 +288,7 @@ impl ProxyGuardService {
 
         self.record_decision(&decision, None);
 
-        let host_candidate = url
-            .split("://")
-            .nth(1)
-            .unwrap_or(url)
-            .split('/')
-            .next()
-            .unwrap_or(url);
-        let host = host_candidate
-            .split('?')
-            .next()
-            .unwrap_or(host_candidate)
-            .to_string();
+        let host = crate::rules_engine::extract_host(url);
 
         let action_str = if decision.is_blocked() {
             match decision.action {

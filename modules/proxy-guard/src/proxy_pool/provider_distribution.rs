@@ -408,12 +408,18 @@ impl ProviderDistributionStore {
                 }
             }
         }
-        #[allow(deprecated)]
-        let _ = self
-            .lease_seq
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                (max_seq > cur).then_some(max_seq)
-            });
+        let mut cur = self.lease_seq.load(Ordering::Relaxed);
+        while max_seq > cur {
+            match self.lease_seq.compare_exchange_weak(
+                cur,
+                max_seq,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 }
 

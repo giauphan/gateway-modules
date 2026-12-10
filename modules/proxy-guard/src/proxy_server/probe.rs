@@ -46,22 +46,23 @@ pub fn validate_probe_target_url(target_url: &str) -> Result<(bool, String, u16,
     if trimmed.is_empty() {
         return Err("Target URL cannot be empty".to_string());
     }
-    if trimmed.contains('\r') || trimmed.contains('\n') {
-        return Err("Target URL contains invalid control characters".to_string());
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Target URL contains invalid whitespace or control characters".to_string());
     }
 
-    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+    let rest_no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let (is_https, rest) = if let Some(r) = rest_no_frag.strip_prefix("https://") {
         (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
+    } else if let Some(r) = rest_no_frag.strip_prefix("http://") {
         (false, r)
     } else {
         return Err("Target URL must start with http:// or https://".to_string());
     };
 
     let default_port = if is_https { 443 } else { 80 };
-    let host_port = extract_host_port(trimmed, default_port);
+    let host_port = extract_host_port(rest_no_frag, default_port);
     let (host, port) = split_host_port(&host_port, default_port);
-    let host_clean = host.trim().trim_matches(['[', ']']);
+    let host_clean = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
     if host_clean.is_empty() {
         return Err("Target URL is missing a valid host".to_string());
     }
@@ -92,12 +93,14 @@ pub fn validate_probe_target_url(target_url: &str) -> Result<(bool, String, u16,
         }
     }
 
-    let path_and_query = match rest.find('/') {
-        Some(idx) => rest[idx..].to_string(),
-        None => match rest.find('?') {
-            Some(q_idx) => format!("/{}", &rest[q_idx..]),
-            None => "/".to_string(),
-        },
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let tail = &rest[authority_end..];
+    let path_and_query = if tail.is_empty() {
+        "/".to_string()
+    } else if tail.starts_with('?') {
+        format!("/{tail}")
+    } else {
+        tail.to_string()
     };
 
     Ok((is_https, host.to_string(), port, path_and_query))
@@ -127,7 +130,11 @@ fn connect_proxy_with_timeout(
 }
 
 fn parse_http_status_code(raw: &[u8]) -> Option<u16> {
-    let first_line = std::str::from_utf8(raw).ok()?.lines().next()?;
+    let line_end = raw
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or_else(|| raw.len().min(128));
+    let first_line = std::str::from_utf8(&raw[..line_end]).ok()?;
     let mut parts = first_line.split_whitespace();
     let version = parts.next()?;
     if !version.starts_with("HTTP/") {

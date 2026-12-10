@@ -39,6 +39,7 @@ document.addEventListener('keydown', (e) => {
     const menu = document.getElementById('actionMenu');
     if (menu) menu.classList.remove('open');
     closeEditProxyModal();
+    if (typeof closeBatchEditModal === 'function') closeBatchEditModal();
   }
 });
 
@@ -572,7 +573,8 @@ function initAutoRefresh() {
   if (enabled) {
     window.__autoRefreshTimer = setInterval(() => {
       const activeTag = document.activeElement?.tagName;
-      const modalOpen = document.getElementById('editProxyModal')?.style.display === 'block';
+      const modalOpen = document.getElementById('editProxyModal')?.style.display === 'block'
+        || document.getElementById('batchEditProxyModal')?.style.display === 'block';
       if (!modalOpen && activeTag !== 'INPUT' && activeTag !== 'TEXTAREA' && activeTag !== 'SELECT') {
         location.reload();
       }

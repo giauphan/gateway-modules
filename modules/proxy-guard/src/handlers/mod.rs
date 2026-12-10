@@ -387,19 +387,5 @@ fn handle_proxy_subroutes(
 }
 
 fn extract_header_tool(req: &Value) -> Option<&str> {
-    let h = req.get("headers")?;
-    if let Some(arr) = h.as_array() {
-        for entry in arr {
-            if let Some(pair) = entry.as_array() {
-                if pair.len() == 2 && pair[0].as_str() == Some("x-mcp-tool") {
-                    return pair[1].as_str();
-                }
-            }
-        }
-    } else if let Some(map) = h.as_object() {
-        if let Some(v) = map.get("x-mcp-tool").and_then(|v| v.as_str()) {
-            return Some(v);
-        }
-    }
-    None
+    crate::rpc::extract_header_value(req, "x-mcp-tool")
 }

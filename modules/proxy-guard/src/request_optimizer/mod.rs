@@ -144,11 +144,12 @@ fn to_origin_form_request_line(request_line: &str) -> (String, Option<String>) {
         return (cleaned, None);
     };
 
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => match rest.find('?') {
-            Some(q_idx) => (&rest[..q_idx], &rest[q_idx..]),
-            None => (rest, "/"),
+    let rest_no_frag = rest.split('#').next().unwrap_or(rest);
+    let (authority, path) = match rest_no_frag.find('/') {
+        Some(idx) => (&rest_no_frag[..idx], &rest_no_frag[idx..]),
+        None => match rest_no_frag.find('?') {
+            Some(q_idx) => (&rest_no_frag[..q_idx], &rest_no_frag[q_idx..]),
+            None => (rest_no_frag, "/"),
         },
     };
     let origin_path = if path.starts_with('?') {
@@ -270,14 +271,19 @@ pub fn strip_tracking_params_from_request_line(request_line: &str) -> String {
 ///
 /// Handles both relative paths (`/page?utm=x`) and absolute URLs (`http://host/page?utm=x`).
 pub fn strip_tracking_params_from_url(url: &str) -> String {
-    let (path_part, query_part) = match url.find('?') {
-        Some(idx) => (&url[..idx], Some(&url[idx + 1..])),
+    let (without_frag, frag_opt) = match url.find('#') {
+        Some(f_idx) => (&url[..f_idx], Some(&url[f_idx..])),
         None => (url, None),
     };
+    let (path_part, query_part) = match without_frag.find('?') {
+        Some(idx) => (&without_frag[..idx], Some(&without_frag[idx + 1..])),
+        None => (without_frag, None),
+    };
 
+    let suffix = frag_opt.unwrap_or("");
     let query = match query_part {
         None => return url.to_string(),
-        Some("") => return path_part.to_string(),
+        Some("") => return format!("{path_part}{suffix}"),
         Some(q) => q,
     };
 
@@ -292,17 +298,18 @@ pub fn strip_tracking_params_from_url(url: &str) -> String {
         .collect();
 
     if kept.is_empty() {
-        path_part.to_string()
+        format!("{path_part}{suffix}")
     } else {
-        format!("{}?{}", path_part, kept.join("&"))
+        format!("{path_part}?{}{suffix}", kept.join("&"))
     }
 }
 
 /// Returns the domain cost savings estimate from stripping tracking parameters.
 /// Each stripped parameter saves approximately 20–80 bytes on the wire.
 pub fn count_stripped_params(url: &str) -> usize {
-    let query = match url.find('?') {
-        Some(idx) => &url[idx + 1..],
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let query = match without_frag.find('?') {
+        Some(idx) => &without_frag[idx + 1..],
         None => return 0,
     };
 

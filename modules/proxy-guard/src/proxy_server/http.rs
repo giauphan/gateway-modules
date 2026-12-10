@@ -56,6 +56,14 @@ fn inject_header_before_end(mut headers: Vec<u8>, header_line: &str) -> Vec<u8> 
         new_hdr.extend_from_slice(header_line.as_bytes());
         new_hdr.extend_from_slice(b"\r\n");
         headers = new_hdr;
+    } else if headers.ends_with(b"\n\n") {
+        let insert_pos = headers.len() - 1;
+        let clean_line = header_line.trim_end_matches(['\r', '\n']);
+        let mut new_hdr = Vec::with_capacity(headers.len() + clean_line.len() + 1);
+        new_hdr.extend_from_slice(&headers[..insert_pos]);
+        new_hdr.extend_from_slice(clean_line.as_bytes());
+        new_hdr.extend_from_slice(b"\n\n");
+        headers = new_hdr;
     }
     headers
 }
@@ -125,7 +133,11 @@ pub fn handle_http_request(
     let cache = service.http_cache();
     let cacheable = cache.is_request_cacheable(method, target, header_bytes);
     let cache_key = if cacheable {
-        Some(HttpResponseCache::cache_key(method, target))
+        Some(HttpResponseCache::cache_key_for_request(
+            method,
+            target,
+            header_bytes,
+        ))
     } else {
         None
     };

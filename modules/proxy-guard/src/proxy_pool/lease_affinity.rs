@@ -7,7 +7,10 @@ use super::identity::{now_epoch_secs, same_proxy_identity};
 use super::provider_distribution::ProviderDistributionSnapshot;
 use super::selection::is_proxy_saturated;
 use super::ProxyPool;
-use crate::domain::{countries_match, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy};
+use crate::domain::{
+    countries_match, extract_country_from_username, normalize_iso_country, ProxyRotationStrategy,
+    ProxySelectionQuery, UpstreamProxy,
+};
 use std::collections::HashMap;
 
 impl ProxyPool {
@@ -37,8 +40,9 @@ impl ProxyPool {
             query.pool.as_deref(),
         )?;
         let now_secs = now_epoch_secs();
-        if let Some(found) = guard.iter().find(|p| {
-            (p.id == leased_id || same_proxy_identity(p, &leased_id))
+        let target_cc = query.country.as_deref().map(normalize_iso_country);
+        if let Some(base_proxy) = guard.iter().find_map(|p| {
+            let base_ok = (p.id == leased_id || same_proxy_identity(p, &leased_id))
                 && p.enabled
                 && !p.has_malformed_auth_username()
                 && !p.is_auth_quarantined(now_secs)
@@ -51,26 +55,44 @@ impl ProxyPool {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .is_none_or(|pool| p.matches_pool(pool))
-                && query.country.as_deref().is_none_or(|c| {
-                    p.country
+                    .is_none_or(|pool| p.matches_pool(pool));
+            if !base_ok {
+                return None;
+            }
+            match target_cc.as_deref() {
+                None => Some(p.clone()),
+                Some(cc) => {
+                    if p.country
                         .as_deref()
-                        .is_some_and(|pc| countries_match(pc, c))
-                })
+                        .is_some_and(|pc| countries_match(pc, cc))
+                    {
+                        let username_mismatch = p
+                            .auth
+                            .as_ref()
+                            .and_then(|a| extract_country_from_username(&a.username))
+                            .is_some_and(|u_cc| !countries_match(&u_cc, cc));
+                        if username_mismatch {
+                            p.adapt_country(cc)
+                        } else {
+                            Some(p.clone())
+                        }
+                    } else {
+                        p.adapt_country(cc)
+                    }
+                }
+            }
         }) {
-            let leased_proxy = if found.group_size() > 1 {
-                found
+            let leased_proxy = if base_proxy.group_size() > 1 {
+                base_proxy
                     .concrete_hosts()
                     .into_iter()
                     .find_map(|h| {
-                        let mat = found.materialize_host(&h);
+                        let mat = base_proxy.materialize_host(&h);
                         (mat.id == leased_id || mat.concrete_id() == leased_id).then_some(mat)
                     })
-                    .unwrap_or_else(|| {
-                        self.materialize_selected_proxy(found.clone(), query, strategy)
-                    })
+                    .unwrap_or_else(|| self.materialize_selected_proxy(base_proxy, query, strategy))
             } else {
-                found.clone()
+                base_proxy
             };
             self.record_active_lease_for_proxy(caller_key, query, &leased_proxy);
             return Some(leased_proxy);

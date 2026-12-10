@@ -358,10 +358,16 @@ impl UpstreamProxyUpdate {
             }
         }
 
-        updated.id = match &updated.auth {
-            Some(a) => format!("{}:{}:{}", updated.host, updated.port, a.username),
-            None => format!("{}:{}", updated.host, updated.port),
-        };
+        if let Some(ref cc) = self.country {
+            updated.country.clone_from(cc);
+        }
+
+        updated.id = super::proxy_parser::compute_proxy_id(
+            &updated.host,
+            updated.port,
+            updated.auth.as_ref(),
+            updated.country.as_deref(),
+        );
         updated.url = match &updated.auth {
             Some(a) => format!(
                 "{}://{}:{}@{}:{}",
@@ -383,10 +389,6 @@ impl UpstreamProxyUpdate {
             updated.name.clone_from(name);
         } else if existing.name == existing.id {
             updated.name.clone_from(&updated.id);
-        }
-
-        if let Some(ref cc) = self.country {
-            updated.country.clone_from(cc);
         }
         if let Some(ref pool) = self.pool_name {
             updated.pool_name.clone_from(pool);

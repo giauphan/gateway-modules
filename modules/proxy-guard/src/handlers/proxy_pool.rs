@@ -230,10 +230,29 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
         .or_else(|| query_val.get("interceptor").and_then(|v| v.as_bool()))
         .unwrap_or(false);
 
+    let mask_credentials = query_val
+        .get("mask_credentials")
+        .and_then(|v| {
+            v.as_bool().or_else(|| {
+                v.as_str().map(|s| {
+                    matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+            })
+        })
+        .unwrap_or(false);
+
     match service.select_proxy(&query) {
         Some(proxy) => {
             let proxy = proxy.with_concrete_lease_id();
-            let mut playwright_cfg = proxy.to_playwright_config();
+            let output_proxy = if mask_credentials {
+                proxy.to_masked()
+            } else {
+                proxy.clone()
+            };
+            let mut playwright_cfg = output_proxy.to_playwright_config();
             let applied_strategy = if query.dynamic_clean {
                 ProxyRotationStrategy::DynamicClean.as_str()
             } else {
@@ -248,7 +267,9 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             let (module_username, _) = build_module_proxy_credentials(&proxy, &query);
             let auth_password = service.get_proxy_auth_password();
             let password_required = auth_password.is_some();
-            let module_password = if password_required {
+            let module_password = if mask_credentials && password_required {
+                "***"
+            } else if password_required {
                 "<PROXY_PASSWORD>"
             } else {
                 "x"
@@ -282,7 +303,11 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             } else if auto_socks5_http_bridge {
                 playwright_cfg.server = force_http_bridge_scheme(&interceptor_server);
                 playwright_cfg.username = Some(module_username.clone());
-                playwright_cfg.password = Some(auth_password.unwrap_or_else(|| "x".to_string()));
+                playwright_cfg.password = Some(if mask_credentials && password_required {
+                    "***".to_string()
+                } else {
+                    auth_password.unwrap_or_else(|| "x".to_string())
+                });
             }
 
             let pool_label = proxy
@@ -333,7 +358,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                     "status": "ok",
                     "strategy_applied": applied_strategy,
                     "playwright_socks5_bridged": auto_socks5_http_bridge,
-                    "proxy": proxy,
+                    "proxy": output_proxy,
                     "playwright_config": playwright_cfg,
                     "interceptor_server": interceptor_server,
                     "module_proxy": build_module_proxy_json(

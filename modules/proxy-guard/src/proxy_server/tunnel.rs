@@ -309,10 +309,16 @@ fn perform_connect_handshake(
     let resp_end = resp_header_end.ok_or(ConnectError::Other)?;
     let header_str = String::from_utf8_lossy(&resp_header_buf[..resp_end]);
     let first_line = header_str.lines().next().unwrap_or("");
-    if first_line.contains(" 407") {
+    let mut status_parts = first_line.split_whitespace();
+    let proto = status_parts.next().unwrap_or("");
+    let status_code = status_parts.next().unwrap_or("");
+    if !proto.starts_with("HTTP/") {
+        return Err(ConnectError::Other);
+    }
+    if status_code == "407" {
         return Err(ConnectError::Auth407);
     }
-    if !first_line.contains(" 200") {
+    if status_code != "200" {
         return Err(ConnectError::Other);
     }
 

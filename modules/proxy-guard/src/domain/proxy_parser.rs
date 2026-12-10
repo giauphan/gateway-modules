@@ -626,7 +626,7 @@ pub(crate) fn extract_country_from_username(username: &str) -> Option<String> {
             let after = &u[pos + pattern.len()..];
             let code: String = after
                 .chars()
-                .take_while(|c| c.is_ascii_alphabetic())
+                .take_while(char::is_ascii_alphabetic)
                 .collect();
             if code.len() == 2 {
                 return Some(code.to_ascii_uppercase());
@@ -648,7 +648,7 @@ pub(crate) fn replace_existing_country_marker(input: &str, target_country: &str)
             let remainder = &input[pos + pattern.len()..];
             let code_len = remainder
                 .chars()
-                .take_while(|c| c.is_ascii_alphabetic())
+                .take_while(char::is_ascii_alphabetic)
                 .count();
             if code_len == 2 {
                 let existing_code = &remainder[..code_len];

@@ -102,6 +102,12 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let session_id = body
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let provider = body
         .get("provider")
         .or_else(|| body.get("service"))
@@ -159,7 +165,17 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         }
     } else if !success {
         service.record_proxy_failure_with_reason(id, failure_reason.as_deref());
-    } else {
+    }
+    if !success {
+        if let Some(ref prov) = provider {
+            service.invalidate_client_provider_lease(
+                client_ip.as_deref(),
+                session_id.as_deref(),
+                prov,
+            );
+        }
+    }
+    if success {
         if let Some(ref cip) = client_ip {
             service.clear_proxy_client_failure(id, cip, provider.as_deref());
         }

@@ -121,7 +121,7 @@ impl RuleManagementPort for ProxyGuardService {
 
         let _guard = self.rule_edit_lock.lock().map_err(|e| e.to_string())?;
         let rule_name = name
-            .map(|n| n.to_string())
+            .map(str::to_string)
             .unwrap_or_else(|| format!("{clean} -> {trimmed_pool}"));
         let rule_id = format!(
             "pool:{}:{}",

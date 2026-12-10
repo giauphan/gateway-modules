@@ -158,7 +158,7 @@ impl ResourceType {
             }
         }
 
-        let clean_path = url.split('?').next().unwrap_or(url);
+        let clean_path = url.split(['?', '#']).next().unwrap_or(url);
         let lower = clean_path.to_ascii_lowercase();
 
         if lower.ends_with(".js") || lower.ends_with(".mjs") {
@@ -244,12 +244,19 @@ impl Rule {
         priority: u32,
         description: impl Into<String>,
     ) -> Self {
+        let mut pat = pattern.into().to_ascii_lowercase();
+        if matches!(
+            pattern_type,
+            PatternType::ExactDomain | PatternType::DomainSuffix
+        ) {
+            pat = pat.trim_end_matches('.').to_string();
+        }
         Self {
             id: id.into(),
             name: name.into(),
             category,
             pattern_type,
-            pattern: pattern.into().to_ascii_lowercase(),
+            pattern: pat,
             action,
             enabled: true,
             priority,
@@ -263,17 +270,24 @@ impl Rule {
             return false;
         }
 
+        let pat = match self.pattern_type {
+            PatternType::ExactDomain | PatternType::DomainSuffix => {
+                self.pattern.trim_end_matches('.')
+            }
+            _ => self.pattern.as_str(),
+        };
+
         match self.pattern_type {
-            PatternType::ExactDomain => lower_host == self.pattern,
+            PatternType::ExactDomain => lower_host == pat,
             PatternType::DomainSuffix => {
-                lower_host == self.pattern
-                    || (lower_host.ends_with(&self.pattern)
+                lower_host == pat
+                    || (lower_host.ends_with(pat)
                         && lower_host
-                            .strip_suffix(&self.pattern)
+                            .strip_suffix(pat)
                             .is_some_and(|prefix| prefix.ends_with('.')))
             }
-            PatternType::UrlContains => lower_url.contains(&self.pattern),
-            PatternType::Extension => lower_path.ends_with(&self.pattern),
+            PatternType::UrlContains => lower_url.contains(pat),
+            PatternType::Extension => lower_path.ends_with(pat),
         }
     }
 
@@ -283,9 +297,23 @@ impl Rule {
             return false;
         }
 
-        let clean_host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+        let host_trimmed = host.trim();
+        let without_userinfo = host_trimmed
+            .rsplit_once('@')
+            .map_or(host_trimmed, |(_, h)| h);
+        let host_no_port = if let Some(rest) = without_userinfo.strip_prefix('[') {
+            rest.split(']').next().unwrap_or(rest)
+        } else if without_userinfo.matches(':').count() > 1 {
+            without_userinfo
+        } else {
+            without_userinfo
+                .split(':')
+                .next()
+                .unwrap_or(without_userinfo)
+        };
+        let clean_host = host_no_port.trim_end_matches('.').to_ascii_lowercase();
         let lower_url = full_url.to_ascii_lowercase();
-        let lower_path = lower_url.split('?').next().unwrap_or(&lower_url);
+        let lower_path = lower_url.split(['?', '#']).next().unwrap_or(&lower_url);
         self.matches_normalized(&clean_host, &lower_url, lower_path)
     }
 }

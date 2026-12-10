@@ -33,18 +33,39 @@ pub fn handle_optimize_flow(body: &Value, service: &ProxyGuardService) -> Value 
 
     let mut req_dtos = Vec::with_capacity(requests_val.len());
     for item in requests_val {
-        if let Some(url) = item.get("url").and_then(|v| v.as_str()) {
+        let url_opt = item.get("url").and_then(|v| v.as_str()).or_else(|| {
+            item.get("request")
+                .and_then(|r| r.get("url"))
+                .and_then(|v| v.as_str())
+        });
+        if let Some(url) = url_opt {
+            let method = item
+                .get("method")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    item.get("request")
+                        .and_then(|r| r.get("method"))
+                        .and_then(|v| v.as_str())
+                })
+                .map(str::to_string);
+            let resource_type = item
+                .get("resource_type")
+                .or_else(|| item.get("_resourceType"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let size_bytes = item.get("size_bytes").and_then(|v| v.as_u64()).or_else(|| {
+                item.get("response")
+                    .and_then(|resp| {
+                        resp.get("bodySize")
+                            .or_else(|| resp.get("content").and_then(|c| c.get("size")))
+                    })
+                    .and_then(|v| v.as_u64())
+            });
             req_dtos.push(FlowRequestDto {
                 url: url.to_string(),
-                method: item
-                    .get("method")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                resource_type: item
-                    .get("resource_type")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                size_bytes: item.get("size_bytes").and_then(|v| v.as_u64()),
+                method,
+                resource_type,
+                size_bytes,
             });
         }
     }
