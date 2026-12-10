@@ -34,11 +34,11 @@ Architecture, language, and quality standards for every module in this repositor
 ## 2. Clean Architecture & Domain-Driven Design (DDD)
 
 - **Layer Separation**:
-  - `domain.rs`: pure domain entities, value objects, deterministic business rules. Zero transport/framework dependencies.
+  - `domain.rs` (or `domain/`): pure domain entities, value objects, deterministic business rules. Zero transport/framework dependencies.
   - `ports.rs`: inbound and outbound trait definitions (`FeedProvider`, `StorageAdapter`, ...).
-  - `service.rs`: domain orchestrator / application service.
-  - `fetcher.rs` / `redis.rs` / `storage.rs`: infrastructure adapters implementing the port traits.
-  - `main.rs`: stdio-stream / JSON-RPC framing adapter and entrypoint.
+  - `service.rs` (or `service/`): domain orchestrator / application service.
+  - `fetcher.rs` / `redis.rs` / `storage/`: infrastructure adapters implementing the port traits.
+  - `main.rs` & `handlers/`: stdio-stream / JSON-RPC framing adapter and entrypoint.
 - **Strict File-Size Ceilings**: target **under 450 lines** per source file; hard ceiling **800 lines**. Larger files must be split into cohesive submodules.
 - **Boundary Validation**: validate and sanitize all external inputs, URLs, and JSON payloads at system entry boundaries. Fail closed on unexpected or malformed input.
 - **SSRF protection**: block private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`) and strip tracking parameters (`utm_*`, `fbclid`).
@@ -52,7 +52,7 @@ Architecture, language, and quality standards for every module in this repositor
   - filtering and validation logic (dates, topics, limits);
   - out-of-process protocol framing (`stdio-stream` JSON-RPC);
   - failure modes and offline resilience.
-- `cargo test` must pass with zero warnings before committing.
+- Refresh the precompiled release binary first (`cargo build --release --locked && cp target/release/<module-id> ./<module-id>`), then verify `cargo test --locked --all-targets --all-features` passes with zero warnings before committing.
 
 ---
 
@@ -77,7 +77,7 @@ Toolcase Gateway is an extensible MCP gateway: modules contribute domain capabil
   {"name":"my-module","tools":[{"name":"query_items","description":"Search the module catalog","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Search keyword"}},"required":["query"]}}]}
   ```
 - **Capability-driven synthesis**: without an explicit `tools` array, the gateway synthesizes tools from `capabilities`: `chat_completions`/`chat` → `<id>__chat`, `models` → `<id>__list_models`, `decisions` → `<id>__evaluate`, `image` → `<id>__generate_image`.
-- **Namespacing & isolation**: module tools are exposed as `<module_id>__<tool_name>` (e.g. `daily-news__fetch_latest_candidates`); built-in admin tools keep canonical names (`gateway_list_modules`, `gateway_get_module_info`, ...).
+- **Namespacing & isolation**: module tools are exposed as `<module_id>__<tool_name>` (e.g. `daily-news__discover_candidates`); built-in admin tools keep canonical names (`gateway_list_modules`, `gateway_get_module_info`, ...).
 - **Lifecycle & timeouts**: stdio tool execution has a strict 30-second timeout. Disabled or uninstalled modules fail closed — excluded from `tools/list` and `resources/list`, direct calls rejected.
 - **Adapter handling**: modules handle tool execution via `POST /tools/call` over stdio-stream framing. Adapters deserialize `{"name":"<action>","arguments":{...}}`, validate strictly, delegate to domain use cases, and return `{"content":[{"type":"text","text":"..."}]}`.
 
@@ -88,7 +88,7 @@ Toolcase Gateway is an extensible MCP gateway: modules contribute domain capabil
 Non-negotiable rules — full decision tables and worked examples in [`docs/RUST_SAFETY_RULES.md`](docs/RUST_SAFETY_RULES.md):
 
 - **Error Safety**: No `unwrap()` / `expect` in production code: use `?`, `unwrap_or`, `unwrap_or_else`, `unwrap_or_default`, `match` / `if let`. `expect` only at startup or in tests.
-- **Anti-Patterns**: No `&String` / `&Vec` parameters; no index loops (use `.enumerate()`); no `+` concatenation in loops (use `.join`); no silent error swallowing via `let _ =`; no `unsafe` to bypass borrow/lifetime errors. Gate: `cargo clippy --all-targets --all-features -- -D warnings`.
+- **Anti-Patterns**: No `&String` / `&Vec` parameters; no index loops (use `.enumerate()`); no `+` concatenation in loops (use `.join`); no silent error swallowing via `let _ =`; no `unsafe` to bypass borrow/lifetime errors. Gate: `cargo clippy --locked --all-targets --all-features -- -D warnings`.
 - **Borrowing & Lifetimes**: No `.clone()` to silence the borrow checker: borrow with Lifetimes (`'a`, `LogEntry<'a>`) for zero-copy views, `#[serde(borrow)]`, and `Cow<'a, B>` (`Cow::Borrowed`, `Cow::Owned`, avoid premature `.to_mut()`) for read-mostly data.
 - **Type-Driven Design & Architecture**: "Parse, Don't Validate" with private newtypes (e.g. `EmailAddress`), Typestate pattern for illegal states, `thiserror` in domain/application, `anyhow` in adapters/bin.
 - **Memory & Concurrency**: Preallocate with `with_capacity`; never hold synchronous `MutexGuard` across an `.await`.

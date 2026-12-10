@@ -1,6 +1,6 @@
 # Toolcase Gateway Modules — Native Model Context Protocol (MCP) Feature Design
 
-This document establishes the official architectural specification, Clean Architecture layer separation, and implementation blueprint for native **Model Context Protocol (MCP)** tool and resource support across Toolcase Gateway modules, featuring the primary implementation reference for [`modules/daily-news`](file:///home/ubuntu/gateway-modules/modules/daily-news).
+This document establishes the official architectural specification, Clean Architecture layer separation, and implementation blueprint for native **Model Context Protocol (MCP)** tool and resource support across Toolcase Gateway modules, featuring the primary implementation reference for [`modules/daily-news`](../modules/daily-news).
 
 ---
 
@@ -22,25 +22,25 @@ Adhering strictly to Clean Architecture (Inward Dependency Rule) and DDD, MCP to
 ```mermaid
 flowchart TD
     subgraph L4["Frameworks & Drivers (External / Wire)"]
-        A["Toolcase Gateway (Host Process)"] -->|"stdio JSON-RPC (POST /tools/call)"| B["main.rs (Process Event Loop)"]
+        A["Toolcase Gateway (Host Process)"] -->|"stdio JSON-RPC (POST /tools/call)"| B["main.rs & handlers/mod.rs (Process Event Loop)"]
         C["AI Agent Client (Stdio / HTTP / SSE)"] --> A
     end
 
     subgraph L3["Interface Adapters"]
-        B --> D["mcp.rs (MCP Tool Dispatcher & Presenter)"]
-        D --> E["rpc.rs (Request Parsing & Response Serialization)"]
-        D --> F["storage.rs (Persistent State & Snapshot I/O)"]
+        B --> D["mcp/mod.rs & mcp/tools.rs (MCP Tool Dispatcher & Presenter)"]
+        D --> E["mcp_schema.rs & rpc.rs (Schema Catalog & Serialization)"]
+        D --> F["storage/ (SQLite gateway.db & File Snapshot I/O)"]
     end
 
     subgraph L2["Application Business Rules (Use Cases)"]
-        D --> G["service.rs (DailyNewsService / Use Case Orchestrator)"]
+        D --> G["service.rs & service/ (DailyNewsService Orchestrator)"]
         G --> H["discovery.rs (Cascading Discovery & Date/Topic Filtering)"]
         G --> I["enrichment.rs (Source Capture & Claim Extraction)"]
-        G --> J["research_readiness.rs (Verification & Readiness Scoring)"]
+        G --> J["research_readiness/ (Verification & Readiness Scoring)"]
     end
 
     subgraph L1["Enterprise Business Rules (Domain Core)"]
-        G --> K["domain.rs (NormalizedCandidate, GroundingEvidence)"]
+        G --> K["domain.rs & domain/ (NormalizedCandidate, GroundingEvidence)"]
         K --> L["url.rs (SSRF Protection & Deterministic Hashes)"]
         K --> M["date.rs (Publication Freshness & UTC Epochs)"]
         G --> N["ports.rs (Inbound/Outbound Port Traits)"]
@@ -49,20 +49,22 @@ flowchart TD
 
 ### 2.1. Layer Responsibilities
 
-1. **Domain Core Layer (`domain.rs`, `ports.rs`)**:
+1. **Domain Core Layer (`domain.rs`, `domain/`, `ports.rs`)**:
    - Pure domain entities (`NormalizedCandidate`, `ClaimEvidence`, `VisualEvidence`, `ResearchReadiness`).
    - Domain port traits (`FeedProvider`, `StoragePort`, `DiscussionPort`, `SourceCapturePort`).
    - Zero awareness of MCP, HTTP headers, JSON-RPC envelopes, or stdio framing.
-2. **Application / Use Cases Layer (`service.rs`, `enrichment.rs`, `research_readiness.rs`)**:
+2. **Application / Use Cases Layer (`service.rs`, `service/`, `enrichment.rs`, `research_readiness/`)**:
    - Executes domain business operations:
      - `discover(topics, date_range, limit, curated)`
      - `get_candidate(candidate_id)`
      - `enrich_candidate(candidate_id, override_url, claims, visuals)`
      - `evaluate_readiness_with_snapshot_store(...)`
+     - `verify_production_handoff(...)` / `release_production_handoff(...)` / `commit_production_handoff(...)`
+     - `check_publish_idempotency(...)` / `register_publish_idempotency(...)`
      - `get_evidence_snapshot(sha256)`
    - Pure business logic, independent of whether the caller is a REST client, HTML UI, or an AI Agent calling an MCP tool.
-3. **Interface Adapter Layer (`mcp.rs`, `rpc.rs`)**:
-   - **Inbound MCP Adapter**: Deserializes incoming `POST /tools/call` JSON payloads:
+3. **Interface Adapter Layer (`mcp/mod.rs`, `mcp/tools.rs`, `mcp_schema.rs`, `rpc.rs`)**:
+   - **Inbound MCP Adapter**: Deserializes incoming `POST /tools/call` or JSON-RPC 2.0 `tools/call` payloads:
      ```json
      {
        "name": "discover_candidates",
@@ -82,7 +84,7 @@ flowchart TD
        ]
      }
      ```
-4. **Frameworks & Drivers Layer (`main.rs`, `run.sh`)**:
+4. **Frameworks & Drivers Layer (`main.rs`, `handlers/mod.rs`, `run.sh`)**:
    - Stdio event loop reading one JSON request per line from stdin and flushing formatted JSON responses to stdout.
    - Bounded execution with immediate fail-closed error propagation.
 
@@ -97,7 +99,7 @@ Modules declare their explicit MCP toolset in `module.json` via the `tools` arra
   "id": "daily-news",
   "name": "Daily News & Content Discovery Service",
   "short_name": "Daily News",
-  "version": "1.10.1",
+  "version": "1.22.1",
   "namespace": "/custom/daily-news",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -111,7 +113,8 @@ Modules declare their explicit MCP toolset in `module.json` via the `tools` arra
     "discussion",
     "source_capture",
     "research_readiness",
-    "enrichment"
+    "enrichment",
+    "mcp"
   ],
   "tools": [
     {
@@ -168,58 +171,18 @@ Modules declare their explicit MCP toolset in `module.json` via the `tools` arra
       "inputSchema": {
         "type": "object",
         "properties": {
-          "candidate_id": {
-            "type": "string",
-            "description": "Candidate ID to enrich"
-          },
+          "candidate_id": { "type": "string", "description": "Candidate ID to enrich" },
           "override_url": {
             "type": "string",
             "description": "Optional explicit primary source URL if different from discovery canonical URL"
           },
           "claims": {
             "type": "array",
-            "description": "List of grounded factual claims extracted from the article",
-            "items": {
-              "type": "object",
-              "properties": {
-                "claim_id": { "type": "string" },
-                "statement": { "type": "string" },
-                "verification_status": {
-                  "type": "string",
-                  "enum": ["UNVERIFIED", "SOURCE_SUPPORTED", "INDEPENDENTLY_VERIFIED"]
-                },
-                "evidence_refs": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "source_ref": { "type": "string", "description": "SHA-256 hash of source snapshot" },
-                      "excerpt": { "type": "string", "description": "Verbatim quote from snapshot text" },
-                      "locator": { "type": "string", "description": "Section or paragraph locator" }
-                    },
-                    "required": ["source_ref", "excerpt", "locator"]
-                  }
-                }
-              },
-              "required": ["claim_id", "statement", "verification_status", "evidence_refs"]
-            }
+            "description": "List of grounded factual claims extracted from the article"
           },
           "visual_evidence": {
             "type": "array",
-            "description": "List of validated visual assets (charts, diagrams, code blocks)",
-            "items": {
-              "type": "object",
-              "properties": {
-                "asset_id": { "type": "string" },
-                "kind": { "type": "string" },
-                "url": { "type": "string" },
-                "checksum_sha256": { "type": "string" },
-                "license": { "type": "string" },
-                "verified_rights": { "type": "boolean" },
-                "license_evidence_ref": { "type": "string" }
-              },
-              "required": ["asset_id", "kind", "url", "checksum_sha256", "license", "verified_rights", "license_evidence_ref"]
-            }
+            "description": "List of validated visual assets (charts, diagrams, code blocks)"
           }
         },
         "required": ["candidate_id"]
@@ -237,6 +200,70 @@ Modules declare their explicit MCP toolset in `module.json` via the `tools` arra
           }
         },
         "required": ["candidate_id"]
+      }
+    },
+    {
+      "name": "verify_production_handoff",
+      "description": "Verify candidate VIDEO_READY readiness, freshness, and perform atomic claim for production handoff.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "candidate_id": {
+            "type": "string",
+            "description": "Unique candidate identifier to verify and claim for production handoff"
+          }
+        },
+        "required": ["candidate_id"]
+      }
+    },
+    {
+      "name": "release_production_handoff",
+      "description": "Release an active production handoff reservation using its secret reservation token, returning the candidate to the available pool.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "candidate_id": { "type": "string" },
+          "token": { "type": "string" },
+          "reason": { "type": "string" }
+        },
+        "required": ["candidate_id", "token"]
+      }
+    },
+    {
+      "name": "commit_production_handoff",
+      "description": "Commit an active production handoff reservation as PUBLISHED using its secret reservation token, permanently completing the handoff lifecycle.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "candidate_id": { "type": "string" },
+          "token": { "type": "string" },
+          "idempotency_key": { "type": "string" }
+        },
+        "required": ["candidate_id", "token"]
+      }
+    },
+    {
+      "name": "check_publish_idempotency",
+      "description": "Check if an idempotency key was previously recorded for a candidate and publishing action.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "key": { "type": "string" }
+        },
+        "required": ["key"]
+      }
+    },
+    {
+      "name": "register_publish_idempotency",
+      "description": "Record an idempotency key before initiating an external publish/upload action, guaranteeing exactly-once execution.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "key": { "type": "string" },
+          "candidate_id": { "type": "string" },
+          "action": { "type": "string" }
+        },
+        "required": ["key", "candidate_id"]
       }
     },
     {
@@ -329,13 +356,13 @@ The module responds on standard output with a single line JSON response:
   "headers": [
     ["content-type", "application/json"]
   ],
-  "body": "{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"count\\\":1,\\\"items\\\":[...]\\\"}\"}]}"
+  "body": "{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"count\\\":1,\\\"items\\\":[...]}\"}]}"
 }
 ```
 
 ### 4.4. Error Handling & Fail-Closed Semantics
 
-When validation fails or an unknown tool is invoked, the module returns an MCP-compliant error response within a 200/400 envelope:
+When validation fails or an unknown tool is invoked, the module returns an MCP-compliant error response within a `400` (or `200` JSON-RPC 2.0 `result.isError: true`) envelope:
 
 ```json
 {
@@ -343,7 +370,7 @@ When validation fails or an unknown tool is invoked, the module returns an MCP-c
   "headers": [
     ["content-type", "application/json"]
   ],
-  "body": "{\"content\":[{\"type\":\"text\",\"text\":\"Error: Unknown or unsupported tool 'invalid_tool'\"}],\"isError\":true}"
+  "body": "{\"content\":[{\"type\":\"text\",\"text\":\"Error: Unknown or unsupported tool 'invalid_tool'\"}],\"isError\":true,\"is_error\":true}"
 }
 ```
 
@@ -354,9 +381,9 @@ When validation fails or an unknown tool is invoked, the module returns an MCP-c
 1. **SSRF Mitigation (`url.rs`)**:
    - Any external URL provided in tool arguments (`override_url`, `url`) is verified via `is_safe_url()`.
    - Blocks private IP spaces (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`), loopback addresses (`127.0.0.0/8`, `::1`), and non-HTTP/HTTPS schemes.
-2. **Path Traversal Protection (`storage.rs`)**:
+2. **Path Traversal Protection (`storage/`)**:
    - Snapshots requested via `get_evidence_snapshot` must strictly match a 64-character alphanumeric hex pattern.
-   - Files are resolved exclusively within `.state/evidence/{sha256}.txt`; relative directory traversal (`../`) is strictly rejected.
+   - Evidence records are resolved strictly from SQLite (`gateway.db`) or bounded `.state/evidence/{sha256}.txt` fallback paths; relative directory traversal (`../`) is strictly rejected.
 3. **Bounded Timeout & CPU Safety**:
    - Out-of-process execution is bounded to 30 seconds by the gateway host.
    - Processing is synchronous and memory-bounded without background thread leaks.
@@ -368,18 +395,23 @@ When validation fails or an unknown tool is invoked, the module returns an MCP-c
 ### 6.1. File Layout
 ```text
 modules/daily-news/
-├── module.json                  # Manifest with explicit tools array
+├── module.json                  # Manifest with explicit 11-tool MCP catalog
 ├── src/
-│   ├── mcp.rs                   # Clean Architecture MCP tool adapter (under 250 lines)
-│   ├── main.rs                  # Wire router dispatching "/tools/call" -> mcp.rs
-│   ├── service.rs               # Pure application orchestrator
-│   ├── domain.rs                # Pure domain entities
+│   ├── mcp/
+│   │   ├── mod.rs               # JSON-RPC 2.0 & /tools/call MCP envelope adapter
+│   │   └── tools.rs             # Clean Architecture MCP tool dispatcher
+│   ├── mcp_schema.rs            # Declarative MCP inputSchema definitions
+│   ├── handlers/
+│   │   └── mod.rs               # Wire router dispatching "/tools/call" -> mcp
+│   ├── main.rs                  # Composition root & stdio-stream loop
+│   ├── service.rs               # Pure application orchestrator (+ service/ submodules)
+│   ├── domain.rs                # Pure domain entities (+ domain/ submodules)
 │   └── ports.rs                 # Inbound & outbound traits
 └── tests/
     └── test_mcp_tools.rs        # Automated MCP end-to-end integration tests
 ```
 
 ### 6.2. Sizing Compliance
-- `src/mcp.rs`: ~220 lines (well under the 450-line target).
-- `src/main.rs`: Adds a 15-line route arm (`"/tools/call" => handle_mcp_tool(...)`), keeping `main.rs` comfortably within ceilings.
-- Preserves 100% backward compatibility for all existing HTTP endpoints.
+- `src/mcp/mod.rs` & `src/mcp/tools.rs`: modularized below the 450-line file-size target.
+- `src/handlers/mod.rs`: dispatches `"/tools/call"` and `"/tools/list"` cleanly while keeping `main.rs` focused on process composition.
+- Preserves 100% backward compatibility for all existing HTTP and JSON-RPC endpoints.

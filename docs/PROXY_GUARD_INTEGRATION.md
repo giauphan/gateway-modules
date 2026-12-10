@@ -16,11 +16,11 @@ Proxy Guard sits between your automation tools and the paid proxy providers as a
 │                      AUTOMATION TOOLS                       │
 │  Playwright (TS/Py) │ Puppeteer │ cURL │ Python Requests    │
 └──────────────────────────────┬──────────────────────────────┘
-                               │ HTTP / HTTPS CONNECT traffic
+                               │ HTTP / HTTPS CONNECT / SOCKS5 (:3128)
                                ▼
 ┌─────────────────────────────────────────────────────────────┐
 │             TOOLCASE GATEWAY / PROXY GUARD                  │
-│                   (127.0.0.1:3128)                          │
+│     Proxy Listener (:3128)  │  REST & UI (:28130)           │
 │                                                             │
 │  1. Request Classifier & 3-Way Domain Split Router          │
 │     ├── REJECT / Mock (0 Bytes sent upstream):              │
@@ -39,21 +39,21 @@ Proxy Guard sits between your automation tools and the paid proxy providers as a
 │         └── RFC 9110 Safe Compression Rewriter              │
 │                                                             │
 │  2. Multi-Upstream Proxy Pool & Health Manager              │
-│     ├── Round-Robin / Random / Lowest-Failures              │
-│     ├── Sticky Session Routing (per session_id)             │
+│     ├── Dynamic Clean (Static IP -> High-Success Resi RR)   │
+│     ├── Round-Robin / Random / Lowest-Failures / Sticky 10m │
 │     └── SOCKS5 & HTTP/HTTPS Upstream Tunneling              │
 └──────────────────────────────┬──────────────────────────────┘
                                │ Forwarding allowed traffic only
                                ▼
 ┌─────────────────────────────────────────────────────────────┐
 │               PAID UPSTREAM PROXY POOL                      │
-│   Oxylabs │ BrightData │ Smartproxy │ SOCKS5 / IPv6 Nodes   │
+│  Surfshark │ Oxylabs │ Bifrost │ DataImpulse │ SOCKS5/IPv6  │
 └──────────────────────────────┬──────────────────────────────┘
-                               │ Residential IP
+                               │ Clean Static / Residential IP
                                ▼
 ┌─────────────────────────────────────────────────────────────┐
 │                     TARGET WEBSITES                         │
-│             Domain Example │ E-Commerce │ SaaS APIs                │
+│             Domain Example │ E-Commerce │ SaaS APIs         │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -76,16 +76,19 @@ Proxy Guard supports managing multiple upstream proxies with automatic rotation,
 | Format | Example | Protocol |
 | :--- | :--- | :--- |
 | **Standard URL with Auth** | `http://user:pass@proxy.example.com:7777` | HTTP / HTTPS |
-| **SOCKS5 URL with Auth** | `socks5://user:pass@127.0.0.1:1080` | SOCKS5 (RFC 1928/1929) |
-| **Compact Vendor Format** | `192.168.1.50:9000:myuser:mypass` | HTTP |
+| **SOCKS5 URL with Auth** | `socks5://user:pass@198.51.100.10:1080` | SOCKS5 (RFC 1928/1929) |
+| **Group / Host Range Expression** | `https://user:pass@jp-tok-v150-159.prod.surfshark.com:443` | Group Proxy (`Group · 10 IPs`) |
+| **Compact Vendor Format** | `198.51.100.50:9000:myuser:mypass` | HTTP |
 | **Bracketed IPv6** | `http://user:pass@[2001:db8::1]:8080` | Dual-Stack IPv6 |
 | **URL-Encoded Passwords** | `http://user:pass%2Bword%2F123@proxy.io:8080` | Preserves `+`, `/`, `@` |
 
-### 2.2 Adding Proxies via JSON-RPC / HTTP
+### 2.2 Adding Proxies via Toolcase Gateway HTTP API
+
+*(Note: Send REST API requests to Toolcase Gateway on `:28130`; `:3128` is the forward proxy listener.)*
 
 ```bash
 # Add an Oxylabs residential proxy tagged for US traffic
-curl -X POST http://127.0.0.1:3128/custom/proxy-guard/proxies/add \
+curl -X POST http://127.0.0.1:28130/custom/proxy-guard/proxies/add \
   -H "Content-Type: application/json" \
   -d '{
     "url": "http://customer-xyz:pass123@proxy.example.com:7777",
@@ -95,10 +98,10 @@ curl -X POST http://127.0.0.1:3128/custom/proxy-guard/proxies/add \
   }'
 
 # Add a backup SOCKS5 proxy
-curl -X POST http://127.0.0.1:3128/custom/proxy-guard/proxies/add \
+curl -X POST http://127.0.0.1:28130/custom/proxy-guard/proxies/add \
   -H "Content-Type: application/json" \
   -d '{
-    "url": "socks5://res-user:res-pass@10.10.1.20:1080",
+    "url": "socks5://res-user:res-pass@198.51.100.20:1080",
     "name": "backup-socks5",
     "country": "DE",
     "tags": ["backup", "socks5"]
@@ -111,56 +114,61 @@ curl -X POST http://127.0.0.1:3128/custom/proxy-guard/proxies/add \
 You can configure the pool's default rotation strategy on the fly:
 
 ```bash
-curl -X POST http://127.0.0.1:3128/custom/proxy-guard/proxies/strategy \
+curl -X POST http://127.0.0.1:28130/custom/proxy-guard/proxies/strategy \
   -H "Content-Type: application/json" \
-  -d '{"strategy": "lowest_failures"}'
+  -d '{"strategy": "dynamic_clean"}'
 ```
 
 Available strategies:
 - `round_robin` (Default): Distributes requests equally across all enabled, healthy proxies.
-- `sticky_session`: Routes requests with the same session identifier (`X-Proxy-Session-Id`) to the same proxy IP. Automatically fails over if that proxy encounters consecutive errors.
-- `lowest_failures`: Prioritizes proxies with the highest success rate and lowest error counts.
+- `dynamic_clean`: Cleanliness-first tiered load balancer — prioritizes clean high-success-rate `static_ip` proxies first, then overflows to high-success-rate `residential` proxies via strict round-robin.
+- `sticky_session` (`sticky_10m`): Pins traffic (per `session_id` or pool/country slot) to 1 proxy IP for a 10-minute (600s) window, then rotates automatically or fails over immediately on consecutive errors / HTTP 407.
+- `lowest_failures`: Prioritizes proxies with the lowest error counts and highest success counts.
 - `random`: Random selection from healthy proxies in the pool.
 
-#### Per-Request Strategy & Country Selection (v1.5.1+)
+#### Per-Request Strategy & Country Selection
 Instead of changing the global strategy for all workers, individual requests or browser contexts can override the rotation strategy and filter by country on the fly:
 
 > 📘 **Full API Reference**: For exhaustive field schemas, JSON response payloads, and error codes, see [**API Payload Reference Guide**](./PROXY_GUARD_API_PAYLOAD_REFERENCE.md).
 
-1. **Via HTTP Header (`X-Proxy-Strategy` & `X-Proxy-Country`)**:
-   Pass `X-Proxy-Strategy: lowest_failures` and `X-Proxy-Country: VN` in your request or Playwright `extraHTTPHeaders`. Proxy Guard routes the request using that strategy and country filter, then automatically strips the headers before forwarding upstream.
+1. **Via `:3128` Proxy Username Routing (`Proxy-Authorization` / SOCKS5 Auth — Recommended for Browsers & HTTPS)**:
+   Pass `<pool>~<CC>~<session>[~<provider>][~clean]`, `clean-<CC>`, or a 2-letter ISO code (`us`, `vn`) as the proxy username on `http://127.0.0.1:3128` or `socks5h://127.0.0.1:3128` (with `PROXY_GUARD_PROXY_PASSWORD` or `x` as password). Proxy Guard applies the routing at `HTTP CONNECT` / SOCKS5 handshake time without leaking custom headers to target HTTPS servers.
 
 2. **Via REST API (`/proxies/next`)**:
    Query parameters or request body take immediate precedence:
    ```bash
    # POST JSON Body (Recommended)
-   curl -s -X POST http://127.0.0.1:3128/custom/proxy-guard/proxies/next \
+   curl -s -X POST http://127.0.0.1:28130/custom/proxy-guard/proxies/next \
      -H "Content-Type: application/json" \
      -d '{
        "country": "VN",
-       "strategy": "lowest_failures",
+       "strategy": "dynamic_clean",
        "session_id": "profile-99"
      }'
 
    # Query parameter (GET)
-   curl -s "http://127.0.0.1:3128/custom/proxy-guard/proxies/next?country=VN&strategy=lowest_failures"
+   curl -s "http://127.0.0.1:28130/custom/proxy-guard/proxies/next?country=VN&strategy=lowest_failures"
    ```
 
    **Payload Fields for `POST /proxies/next`**:
    | Field | Type | Description |
    | :--- | :--- | :--- |
-   | `country` | `string` (Optional) | Two-letter ISO country code (`"VN"`, `"US"`, etc.). Case-insensitive. |
-   | `strategy` | `string` (Optional) | Balancing mode: `"round_robin"`, `"sticky_session"`, `"lowest_failures"`, `"random"`. |
+   | `country` | `string` (Optional) | Two-letter ISO country code (`"VN"`, `"US"`, etc.). Case-insensitive; fails closed (`404`) if no proxy matches/adapts. |
+   | `strategy` | `string` (Optional) | Balancing mode: `"round_robin"`, `"dynamic_clean"`, `"sticky_session"`, `"lowest_failures"`, `"random"`. |
+   | `dynamic_clean` | `boolean` (Optional) | Shortcut to enable `"dynamic_clean"` tiered load balancing for this lease. |
    | `session_id` | `string` (Optional) | Sticky session key. Binds consecutive requests to the same proxy IP. |
+   | `pool` | `string` (Optional) | Named pool filter (`"residential"`, `"static_ip"`). Fail-closed (`404`) on mismatch. |
+   | `provider` | `string` (Optional) | Target service scope (e.g. `"meta"`, `"muse"`) for per-`(client_ip, provider)` failure isolation. |
    | `tag` | `string` (Optional) | Tag filter (e.g. `"residential"`, `"mobile"`). |
-   | `preferred_id` | `string` (Optional) | Preferred proxy ID (`host:port`) if healthy. |
+   | `preferred_id` | `string` (Optional) | Preferred proxy ID (`host:port` or `host:port:username`) if healthy. |
+   | `exclude_ids` | `string[]` (Optional) | Failed proxy IDs to skip on retry. |
 
 3. **Via MCP Tool**:
    Call `proxy-guard__get_next_proxy` with arguments:
    ```json
    {
      "country": "VN",
-     "strategy": "lowest_failures",
+     "strategy": "dynamic_clean",
      "session_id": "profile-99"
    }
    ```
@@ -172,25 +180,25 @@ Instead of changing the global strategy for all workers, individual requests or 
 You can manage and save multi-proxies in two places within the user interface:
 
 #### Method A: Toolcase Gateway Settings UI (Configuration Page)
-- **Path**: Navigate to **Modules** > **proxy-guard** > **Configuration** (or open `http://<host>:<port>/modules/proxy-guard/config`).
+- **Path**: Navigate to **Modules** > **proxy-guard** > **Configuration** (or open `http://127.0.0.1:28130/modules/proxy-guard/config`).
 - **Field**: In the **"Upstream Multi-Proxy Pool (1 per line)"** textarea, paste clean unique proxies (`http://username:password@host:port` or `socks5://username:password@host:port`, one per line — duplicates are automatically deduplicated).
 - **Country Acronym & `-cc-<country>`**: Set **"Country Acronym (2-Letter ISO or -cc-XX)"** (`default_country`, e.g. `VN` or `-cc-vn`). Enable **"Append `-cc-<country>` to Username"** (or enter `-cc-vn` directly) to automatically inject `-cc-<country>` into each proxy's username without modifying every line.
-- **Rotation Strategy**: Set the default strategy in the **"Proxy Rotation Strategy"** input (`round_robin`, `sticky_session`, `lowest_failures`, `random`).
-- **Save**: Click **Save Settings**. Proxy Guard saves the pool to disk (`data/proxies.json`) and instantly reloads the pool into memory.
+- **Rotation Strategy**: Set the default strategy in the **"Proxy Rotation Strategy"** input (`round_robin`, `dynamic_clean`, `sticky_session`, `lowest_failures`, `random`).
+- **Save**: Click **Save Settings**. Proxy Guard persists the pool to `gateway.db` (`mod_proxy_guard__proxies`) or `.state/proxies.json` and instantly reloads the pool into memory.
 
 #### Method B: Interactive Proxy Guard Dashboard
-- **Path**: Open `http://<host>:<port>/custom/proxy-guard/ui` in your browser.
+- **Path**: Open `http://127.0.0.1:28130/custom/proxy-guard/ui` in your browser.
 - **Features**:
   - Live metrics: Total active proxies, current rotation strategy, Request Reduction %, **Data Optimized (GB Saved)**, **Upstream Used (GB)**, **Data Optimization Efficiency** progress bar, and estimated cost savings in USD.
-  - Proxy health table: Protocol, masked auth, host:port, country, tags, success/failure counts, and real-time status badges (`Healthy`, `Recovering`, `Failing`).
-  - **➕ Add Multiple Upstream Proxies**: Enter clean `http://username:password@host:port` lines in the multi-line textarea, set the **Country** field (e.g. `VN`, `US`, or `-cc-vn`), optionally check **Append `-cc-<country>` to username**, and click **Add to Proxy Pool**.
-  - One-click removal via the **Remove** button on any table row.
+  - Proxy health table: Collapsible country groups, protocol, masked auth, host:port, country, tags, success/failure counts, and real-time status badges (`Healthy`, `Cooldown`, `Quarantined 407`, `Failing`).
+  - **➕ Add Upstream Proxies / Group Range Check**: Register single 4-field proxies, multi-line batches, or host ranges (`jp-tok-v150-159.prod.surfshark.com:443`) stored as compact Group Proxy rows.
+  - Per-row **Edit**, **Use Module**, **Restore**, and multi-select bulk **Remove**.
 
 ---
 
 ### 2.5 Empty Pool Handling & Client Fallback (`No healthy upstream proxy available in pool`)
 
-When a fresh gateway instance is deployed, or before upstream proxies have been added, the pool in `data/proxies.json` contains 0 proxies. Calling `GET /custom/proxy-guard/proxies/next` or `POST /custom/proxy-guard/proxies/next` will return HTTP 404:
+When a fresh gateway instance is deployed, or before upstream proxies have been added, the proxy table (`mod_proxy_guard__proxies` / `.state/proxies.json`) contains 0 proxies. Calling `GET /custom/proxy-guard/proxies/next` or `POST /custom/proxy-guard/proxies/next` returns HTTP 404:
 
 ```json
 {
@@ -200,15 +208,15 @@ When a fresh gateway instance is deployed, or before upstream proxies have been 
 
 #### Causes
 1. **Empty Pool**: No upstream proxies have been registered via the UI dashboard, Settings config, or API yet.
-2. **All Proxies Failing**: Proxies were added, but all of them exceeded consecutive failure thresholds during health probes.
-3. **Filter Mismatch**: Requesting a specific country (e.g. `?country=VN`) when no proxies in the pool match that country code.
+2. **All Proxies Quarantined / Cooldown / Failing**: Proxies were added, but all eligible candidates are currently in 407 quarantine, 429/403 cooldown, or unhealthy.
+3. **Strict Country / Pool Mismatch**: Requesting a specific `country` (e.g. `?country=VN`) or `pool` when no healthy proxies in the pool match or can dynamically adapt to that country/pool.
 
 #### Recommended Solutions & Best Practices
 1. **Populate Upstream Proxies**:
-   - Add your paid proxy credentials (e.g. Oxylabs, BrightData, Smartproxy, or custom SOCKS5 nodes) using the UI at `http://<gateway-host>/custom/proxy-guard/ui` or `/modules/proxy-guard/config`.
+   - Add your paid proxy credentials (e.g. Surfshark, Oxylabs, Bifrost, DataImpulse, or custom SOCKS5 nodes) using the UI at `http://127.0.0.1:28130/custom/proxy-guard/ui` or `/modules/proxy-guard/config`.
    - Alternatively, register proxies dynamically via API:
      ```bash
-     curl -X POST http://127.0.0.1:3128/custom/proxy-guard/proxies/add \
+     curl -X POST http://127.0.0.1:28130/custom/proxy-guard/proxies/add \
        -H "Content-Type: application/json" \
        -d '{"url":"http://user:pass@proxy.example.com:7777","country":"US"}'
      ```
@@ -218,8 +226,8 @@ When a fresh gateway instance is deployed, or before upstream proxies have been 
    # Python Requests / Playwright Client Example
    try:
        resp = requests.post(
-           "https://gateway.example.com/custom/proxy-guard/proxies/next",
-           json={"country": "VN", "strategy": "lowest_failures"},
+           "http://127.0.0.1:28130/custom/proxy-guard/proxies/next",
+           json={"country": "VN", "strategy": "dynamic_clean"},
            timeout=5,
        )
        if resp.status_code == 200:
@@ -251,7 +259,7 @@ When a client encounters a blocked, rate-limited, or unreachable IP, choose the 
 ```python
 import requests
 
-BASE = "http://127.0.0.1:3128/custom/proxy-guard"
+BASE = "http://127.0.0.1:28130/custom/proxy-guard"
 CLIENT_IP = "203.0.113.10"
 exclude_ids = []
 
@@ -321,119 +329,126 @@ for attempt in range(3):
 #### Option B: Direct `:3128` Proxy Listener Failover
 When routing traffic directly through `http://<host>:3128` or `socks5h://<host>:3128`:
 - **Automatic Tunnel Failover**: Proxy Guard automatically retries up to **5** upstream proxies if dialing, TLS handshake, or `407` proxy authentication fails, and puts `429`/`403` upstream responses into 60s cooldown.
-- **Avoid Pinning**: Do not use `id-<proxy_id>` or `X-Proxy-Id` if you want automatic failover; use `auto`, `<CC>`, or `dynamic_clean` (`clean`, `clean-<CC>`, `~<CC>~<session>~<provider>~clean`, or `X-Proxy-Dynamic-Clean: true` + `X-Proxy-Provider: <provider>`).
-- **Rotate `session_id` on Target Blocks**: If a target website blocks or challenges a request *inside* an established HTTPS tunnel, rotate your `session_id` (e.g., `~US~worker1-retry2~meta~clean` or `X-Proxy-Session: worker1-retry2`) and/or report the proxy via `POST /proxies/report` so the next request gets a fresh exit IP.
+- **Avoid Pinning**: Do not use `id-<proxy_id>` or `X-Proxy-Id` if you want automatic failover; use `auto`, `<CC>`, or `dynamic_clean` (`clean`, `clean-<CC>`, `~<CC>~<session>~<provider>~clean`).
+- **Rotate `session_id` on Target Blocks**: If a target website blocks or challenges a request *inside* an established HTTPS tunnel, rotate your `session_id` (e.g., `~US~worker1-retry2~meta~clean`) and/or report the proxy via `POST /proxies/report` so the next request gets a fresh exit IP.
 
 ---
 
 ## 3. Bandwidth Optimization & Website Compatibility
 
-Unlike crude blockers that return `403 Forbidden` or drop sockets (causing client-side JavaScript to crash with `Uncaught TypeError: window.dataLayer is undefined`), Proxy Guard uses **Synthetic Mock Generation**:
+Unlike crude blockers that return `403 Forbidden` on plain HTTP scripts or drop sockets unexpectedly (causing client-side JavaScript to crash with `Uncaught TypeError: window.dataLayer is undefined`), Proxy Guard uses early `CONNECT` rejection for bloat domains and **Synthetic Mock Generation** for plain-HTTP scripts:
 
 ### 3.1 Decision Breakdown
 
 | Traffic Category | Domains / Patterns | Proxy Guard Action | Bandwidth Saved | Compatibility Impact |
 | :--- | :--- | :--- | :---: | :--- |
-| **Browser Background Bloat** | `*.gvt1.com`, `ciscobinary.openh264.org`, `update.googleapis.com` | **Block (204 No Content)** | **9.67 MB** | **0% impact**: Internal to browser, websites never call these. |
-| **Analytics & Tag Managers** | `googletagmanager.com`, `google-analytics.com` | **Mock JS Stub (200 OK)** | **0.20 MB** | **0% impact**: Provides `dataLayer`, `gtag()`, `ga()` stubs; page scripts run error-free. |
+| **Browser Background Bloat** | `*.gvt1.com`, `ciscobinary.openh264.org`, `update.googleapis.com` | **Block (204 / 403 CONNECT)** | **9.67 MB** | **0% impact**: Internal to browser, websites never call these. |
+| **Analytics & Tag Managers** | `googletagmanager.com`, `google-analytics.com` | **Mock JS Stub / Early Block** | **0.20 MB** | **0% impact**: Provides `dataLayer`, `gtag()`, `ga()` stubs on plain HTTP; blocks upstream waste. |
 | **Pixels & Error Telemetry** | `connect.facebook.net`, `js-agent.newrelic.com`, `sentry.io` | **Mock JS Stub / Empty JSON** | **0.07 MB** | **0% impact**: Provides `fbq()`, `Sentry.captureException()` stubs. |
-| **Web Fonts** | `fonts.gstatic.com`, `fonts.googleapis.com` | **Block (204 No Content)** | **0.11 MB** | **0% impact**: Browser falls back to system fonts (Arial, Roboto); buttons and DOM selectors are identical. |
+| **Web Fonts** | `fonts.gstatic.com`, `fonts.googleapis.com` | **Block (204 / 403 CONNECT)** | **0.11 MB** | **0% impact**: Browser falls back to system fonts (Arial, Roboto); buttons and DOM selectors are identical. |
 | **Anti-Fraud Profiling** | `online-metrix.net` (LexisNexis ThreatMetrix) | **Forwarded (Allowed)** | 0 KB | **Preserved**: Required by sensitive identity platforms (e.g. Domain Example) to prevent fraud rejection. |
 | **Cloudflare Turnstile** | `challenges.cloudflare.com` | **Forwarded (Allowed)** | 0 KB | **Preserved**: Allows bot / automation tools to render and solve Turnstile Captchas cleanly. |
 
-### 3.2 Live Request Audit Logs & Reduction Monitoring (v1.5.0+)
+### 3.2 Live Request Audit Logs & Reduction Monitoring
 
-Proxy Guard maintains an in-memory bounded ring buffer (latest 100 entries) capturing real-time network interception events. This enables live debugging, audit compliance, and immediate verification that bloat traffic is being stopped before hitting upstream proxies.
+Proxy Guard maintains a bounded request log buffer (latest 100 entries) capturing real-time network interception and lease events. This enables live debugging, audit compliance, and immediate verification that bloat traffic is stopped before hitting upstream proxies.
 
 #### Real-Time Metric & Request Reduction Calculation
 The system calculates request reduction percentage dynamically:
-$$\text{Request Reduction \%} = \frac{\text{Blocked Requests}}{\text{Blocked Requests} + \text{Forwarded Requests}} \times 100$$
+$$\text{Request Reduction \%} = \frac{\text{Blocked Requests}}{\text{Total Requests}} \times 100$$
 
 #### REST Endpoints for Logs
 - **Retrieve Request Logs (`GET /custom/proxy-guard/logs`)**:
   ```bash
-  curl -s "http://127.0.0.1:3128/custom/proxy-guard/logs?limit=50"
+  curl -s "http://127.0.0.1:28130/custom/proxy-guard/logs?limit=50"
   ```
   **Response Payload**:
   ```json
   {
-    "status": "success",
+    "status": "ok",
     "request_reduction_percentage": 78.5,
+    "total_requests": 200,
     "blocked_requests": 157,
     "forwarded_requests": 43,
-    "total_requests": 200,
+    "bytes_saved": 142606336,
+    "estimated_cost_saved_usd": 0.4648,
+    "logs_count": 3,
     "logs": [
       {
-        "id": 200,
-        "timestamp": 1700923050,
-        "method": "GET",
+        "id": "req_200",
+        "timestamp": "2026-12-10T14:05:10Z",
+        "method": "CONNECT",
+        "url": "https://ciscobinary.openh264.org:443",
         "host": "ciscobinary.openh264.org",
-        "path": "/openh264-win64-2e17de1.zip",
-        "action": "Blocked (204 No Content)",
-        "category": "Browser Bloat (Codecs)",
+        "action": "Block204",
+        "category": "Telemetry",
+        "reason": "Cisco OpenH264 codec download bloat",
         "bytes_saved": 535552,
-        "is_blocked": true
+        "client_ip": "127.0.0.1"
       },
       {
-        "id": 199,
-        "timestamp": 1700923049,
+        "id": "req_199",
+        "timestamp": "2026-12-10T14:05:09Z",
         "method": "GET",
+        "url": "http://www.google-analytics.com/analytics.js",
         "host": "www.google-analytics.com",
-        "path": "/analytics.js",
-        "action": "Mocked (JS Stub)",
-        "category": "Analytics & Trackers",
-        "bytes_saved": 47104,
-        "is_blocked": true
+        "action": "MockScript",
+        "category": "Analytics",
+        "reason": "Google Analytics tracker mocked with safe JS stub",
+        "bytes_saved": 45000,
+        "client_ip": "127.0.0.1"
       },
       {
-        "id": 198,
-        "timestamp": 1700923048,
-        "method": "POST",
+        "id": "req_198",
+        "timestamp": "2026-12-10T14:05:08Z",
+        "method": "CONNECT",
+        "url": "https://api.targetservice.com:443",
         "host": "api.targetservice.com",
-        "path": "/v1/checkout",
-        "action": "Forwarded (Upstream)",
-        "category": "Core Application Traffic",
+        "action": "ForwardUpstream",
+        "category": "Custom",
+        "reason": "Allowed core application traffic",
         "bytes_saved": 0,
-        "is_blocked": false
+        "client_ip": "127.0.0.1",
+        "upstream_proxy": "proxy.example.com:7777:customer-xyz"
       }
     ]
   }
   ```
 
-- **Clear In-Memory Audit Logs (`POST /custom/proxy-guard/logs/clear`)**:
+- **Clear Audit Logs (`POST /custom/proxy-guard/logs/clear`)**:
   ```bash
-  curl -s -X POST http://127.0.0.1:3128/custom/proxy-guard/logs/clear
+  curl -s -X POST http://127.0.0.1:28130/custom/proxy-guard/logs/clear
   ```
   **Response**:
   ```json
   {
-    "status": "success",
-    "message": "Request logs cleared successfully"
+    "status": "ok",
+    "message": "Request logs cleared"
   }
   ```
 
 #### Live UI Dashboard (`/custom/proxy-guard/ui`)
 The interactive web dashboard displays:
 1. **Request Reduction % Card**: Real-time percentage badge showing how much traffic was filtered out before reaching paid proxies.
-2. **Bandwidth & Upstream Usage Cards**: Instant readout of total MB saved vs. upstream data used, alongside USD cost savings.
+2. **Bandwidth & Upstream Usage Cards**: Instant readout of total GB saved vs. upstream data used, alongside USD cost savings.
 3. **Live Intercepted Request Logs Table**:
-   - Status badges with distinct color-coding: `Blocked (204)` (red/amber), `Mocked (JS Stub)` (purple/indigo), and `Forwarded (Upstream)` (green).
-   - Domain, route path, category badge, timestamp, and bytes saved per entry.
+   - Status badges with distinct color-coding for blocked, mocked, direct-bypassed, and upstream-forwarded events.
+   - Domain, URL, category badge, timestamp, client IP, and bytes saved per entry.
    - **One-click "Clear Logs" button** with automatic host/path resolution for reverse proxy environments.
 
 ### 3.3 Domain Split Routing, Caching & TLS Fingerprint Strategy (v1.15.0+)
 
 For strict anti-bot platforms such as **`services.domain.example`** and **`app.example`**, the most effective way to cut paid residential proxy GB consumption is **not just caching**, but **domain-based split routing** so heavy non-sensitive assets never traverse pay-per-GB proxies while sensitive hosts retain their exact original browser TLS fingerprint.
 
-#### Built-In v1.15.0 Split Routing, Sticky Sessions & Safe HTTP Cache
+#### Built-In Split Routing, Sticky Sessions & Safe HTTP Cache
 - **3-Way Split Routing (`Reject` / `Direct` / `Pool(name)`)**:
   - `Reject`: dropped early at `HTTP CONNECT` with `403 Forbidden` (**0 upstream connections, 0 upstream bytes**).
   - `Direct`: dials target directly with mandatory SSRF protection (blocks loopback, RFC1918, ULA, and `169.254.169.254`).
   - `Pool(name)`: fail-closed routing to a named upstream pool (e.g. `services.domain.example` & `*.domain.example` → `Pool("residential")`; `app.example` & `*.app.example` → `Pool("static_isp_us")`).
   - Deterministic precedence: **explicit user rules (exact > wildcard/suffix) → built-in catalog (`Reject`) → configurable `default_route` (`direct` / `forward_upstream` / `pool`)**.
 - **Sticky Sessions for Rotating Residential Proxies**:
-  - Configure `sticky_session: { enabled: true, ttl_secs: 600, username_template: "{base_user}_cr.{country}_sid.{session_id}_ttl.{ttl_mins}m" }` per upstream proxy (compatible with DataImpulse, Oxylabs, Evomi, IPRoyal).
-  - Session key resolution priority: `Proxy-Authorization` (`<pool>:<session_id>` or `session-<id>`) → `X-Proxy-Session` header → auto-generated TTL-pinned internal session ID.
+  - Configure `sticky_session: { enabled: true, ttl_secs: 600, username_template: "{base_user}_cr.{country}_sid.{session_id}_ttl.{ttl_mins}m" }` per upstream proxy (compatible with DataImpulse, Oxylabs, Bifrost, Evomi, IPRoyal).
+  - Session key resolution priority: `Proxy-Authorization` (`<pool>~<CC>~<session>` or `<pool>:<session_id>` or `session-<id>`) → `X-Proxy-Session` header → auto-generated TTL-pinned internal session ID.
 - **Safe Bounded HTTP Response Cache (Opt-In, No MITM)**:
   - Bounded LRU cache for repeatable plain-HTTP `GET`/`HEAD` API reads with `ETag`/`If-None-Match` revalidation and per-domain TTL overrides.
   - Mandatory bypass for write methods (`POST`/`PUT`/`PATCH`/`DELETE`), `Cookie`/`Authorization` headers, `Cache-Control: no-store`/`private`, and sensitive paths (`login`, `auth`, `token`, `oauth`, `verify`, `submit`).
@@ -462,16 +477,16 @@ Route only sensitive domains through paid upstream proxies; **reject** trackers/
 
 | Domain / Host Pattern | Recommended Route | Proxy Guard Action | Paid Proxy GB |
 | :--- | :--- | :--- | :---: |
-| `services.domain.example` | Paid Residential Proxy (e.g. DataImpulse / Oxylabs) | `ForwardUpstream` | Minimal (API/HTML only) |
-| `app.example`, `auth.app.example`, `api.app.example` | Static US ISP / Residential Proxy | `ForwardUpstream` | Minimal (API/HTML only) |
-| `auth.meta.com`, `m.stripe.com`, `challenges.cloudflare.com` | Paid Upstream Proxy | `ForwardUpstream` | Minimal |
+| `services.domain.example` | Paid Residential Proxy (e.g. DataImpulse / Oxylabs) | `ForwardUpstream` / `RoutePool` | Minimal (API/HTML only) |
+| `app.example`, `auth.app.example`, `api.app.example` | Static US ISP / Residential Proxy | `ForwardUpstream` / `RoutePool` | Minimal (API/HTML only) |
+| `auth.meta.com`, `m.stripe.com`, `challenges.cloudflare.com` | Paid Upstream Proxy | `ForwardUpstream` / `RoutePool` | Minimal |
 | `static.xx.fbcdn.net`, `js.stripe.com`, public JS/CSS CDNs | **`DIRECT`** (Local network, SSRF-checked) | `BypassDirect` | **0 GB** |
-| `scontent*.fbcdn.net`, `*.gvt1.com`, `fonts.gstatic.com`, trackers/ads | **`REJECT`** (204 / Harmless JS Stub) | `Block204` / `MockScript` | **0 GB** |
+| `scontent*.fbcdn.net`, `*.gvt1.com`, `fonts.gstatic.com`, trackers/ads | **`REJECT`** (204 / 403 CONNECT / Stub) | `Block204` / `MockScript` | **0 GB** |
 
-**Dynamic Split Routing in Proxy Guard (v1.14.0+):**
+**Dynamic Split Routing in Proxy Guard:**
 Add custom `DIRECT` bypass domains dynamically via REST API or MCP (`proxy-guard__configure_rules`):
 ```bash
-curl -X POST http://127.0.0.1:3128/custom/proxy-guard/rules \
+curl -X POST http://127.0.0.1:28130/custom/proxy-guard/rules \
   -H "Content-Type: application/json" \
   -d '{
     "add_direct_bypass_domains": ["cdn.jsdelivr.net", "cdnjs.cloudflare.com", "unpkg.com"]
@@ -513,7 +528,7 @@ When a language-agnostic caching proxy is needed in front of an upstream proxy t
 
 ### 4.1 Playwright (TypeScript / Node.js)
 
-Configure Playwright to route all browser traffic through Proxy Guard on `http://127.0.0.1:3128`:
+Configure Playwright to route all browser traffic through Proxy Guard on `http://127.0.0.1:3128` using `proxy.username` routing (never `extraHTTPHeaders`, which leaks custom headers to HTTPS targets):
 
 ```typescript
 import { chromium } from 'playwright';
@@ -523,30 +538,26 @@ async function run() {
     headless: true,
     proxy: {
       server: 'http://127.0.0.1:3128',
+      username: '~US~session-worker-42~clean',
+      password: process.env.PROXY_GUARD_PROXY_PASSWORD || 'x',
     },
     args: [
-      // Recommended flags to disable internal browser noise at launch
+      // Recommended flags to disable internal browser noise & WebRTC leaks at launch
       '--disable-background-networking',
       '--disable-component-update',
       '--disable-default-apps',
       '--no-default-browser-check',
       '--disable-sync',
       '--disable-features=OptimizationHints,TranslateUI,MediaRouter',
+      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--enforce-webrtc-ip-permission-check',
     ],
   });
 
-  const context = await browser.newContext({
-    // Optional: Pass session and per-request strategy headers
-    extraHTTPHeaders: {
-      'X-Proxy-Strategy': 'lowest_failures', // or 'sticky_session', 'round_robin', 'random'
-      'X-Proxy-Session-Id': 'session-worker-42',
-      'X-Proxy-Country': 'US',
-    },
-  });
-
+  const context = await browser.newContext();
   const page = await context.newPage();
   await page.goto('https://content.domain.example/verify');
-  
+
   console.log('Page loaded with zero wasted bandwidth!');
   await browser.close();
 }
@@ -557,12 +568,17 @@ run();
 ### 4.2 Playwright (Python)
 
 ```python
+import os
 from playwright.sync_api import sync_playwright
 
 with sync_playwright() as p:
     browser = p.chromium.launch(
         headless=True,
-        proxy={"server": "http://127.0.0.1:3128"},
+        proxy={
+            "server": "http://127.0.0.1:3128",
+            "username": "~~profile-01~clean",
+            "password": os.environ.get("PROXY_GUARD_PROXY_PASSWORD", "x"),
+        },
         args=[
             "--disable-background-networking",
             "--disable-component-update",
@@ -571,9 +587,7 @@ with sync_playwright() as p:
             "--disable-sync",
         ],
     )
-    context = browser.new_context(
-        extra_http_headers={"X-Proxy-Session-Id": "profile-01"}
-    )
+    context = browser.new_context()
     page = context.new_page()
     page.goto("https://quotes.toscrape.com")
     print(page.title())
@@ -596,6 +610,10 @@ const puppeteer = require('puppeteer');
   });
 
   const page = await browser.newPage();
+  await page.authenticate({
+    username: 'auto',
+    password: process.env.PROXY_GUARD_PROXY_PASSWORD || 'x',
+  });
   await page.goto('https://example.com');
   await browser.close();
 })();
@@ -604,18 +622,18 @@ const puppeteer = require('puppeteer');
 ### 4.4 cURL / Direct Scraping (Python Requests)
 
 ```python
+import os
+from urllib.parse import quote
 import requests
 
+pw = quote(os.environ.get("PROXY_GUARD_PROXY_PASSWORD", "x"), safe="")
+proxy_url = f"http://~~scraper-001~clean:{pw}@127.0.0.1:3128"
 proxies = {
-    "http": "http://127.0.0.1:3128",
-    "https": "http://127.0.0.1:3128",
+    "http": proxy_url,
+    "https": proxy_url,
 }
 
-response = requests.get(
-    "https://quotes.toscrape.com",
-    proxies=proxies,
-    headers={"X-Proxy-Session-Id": "scraper-001"}
-)
+response = requests.get("https://quotes.toscrape.com", proxies=proxies, timeout=15)
 print("Status:", response.status_code)
 ```
 
@@ -627,17 +645,21 @@ When interacting with AI agents (e.g. Gemini, Antigravity, Claude), Proxy Guard 
 
 | Tool Name | Purpose | Key Arguments |
 | :--- | :--- | :--- |
-| `proxy-guard__evaluate_url` | Evaluates a single URL and reports whether it will be mocked, blocked, or forwarded. | `url`, `method`, `resource_type` |
-| `proxy-guard__optimize_flow` | Analyzes a complete batch of HTTP requests or HAR 1.2 log entries and computes exact MB and dollar savings. | `requests` (Array of objects or HAR entries) |
-| `proxy-guard__add_upstream_proxy` | Dynamically registers a paid upstream proxy into the rotation pool. | `url`, `name`, `country`, `tags` |
+| `proxy-guard__evaluate_url` | Evaluates a single URL and reports whether it will be mocked, blocked, direct-bypassed, or forwarded. | `url`, `method`, `resource_type` |
+| `proxy-guard__optimize_flow` | Analyzes a complete batch of HTTP requests or HAR 1.2 log entries and computes exact MB and dollar savings. | `requests` (Array of `{url, size_bytes}` or HAR entries) |
+| `proxy-guard__add_upstream_proxy` | Dynamically registers one or multiple paid upstream proxies into the rotation pool. | `url`, `name`, `country`, `tags`, `proxies` |
 | `proxy-guard__list_upstream_proxies` | Lists all registered upstream proxies with credentials securely masked. | *(none)* |
-| `proxy-guard__remove_upstream_proxy` | Unregisters a proxy from the pool by ID or URL. | `id` |
-| `proxy-guard__set_rotation_strategy` | Updates rotation strategy (`round_robin`, `sticky_session`, etc.). | `strategy` |
-| `proxy-guard__get_next_proxy` | Selects the next healthy upstream proxy according to strategy and filters. | `country`, `session_id`, `strategy` |
-| `proxy-guard__get_metrics` | Returns cumulative metrics on bytes saved, blocked requests, and USD saved. | *(none)* |
+| `proxy-guard__remove_upstream_proxy` | Unregisters one (`id`) or multiple (`ids`) proxies from the pool. | `id`, `ids` |
+| `proxy-guard__update_upstream_proxy` | Edits an existing upstream proxy record while preserving health counters. | `id`, `name`, `pool_name`, `country`, `enabled`, `reset_health` |
+| `proxy-guard__batch_update_proxies` | Bulk-updates pool, country, tags, enabled state, or health across multiple proxies. | `ids`, `pool_name`, `country`, `enabled`, `reset_health` |
+| `proxy-guard__range_check_proxies` | Expands a host/IP range, probes reachability/exit IPs concurrently, and registers healthy hosts. | `server_address` / `url`, `add_healthy`, `round_robin` |
+| `proxy-guard__set_rotation_strategy` | Updates rotation strategy (`round_robin`, `dynamic_clean`, `sticky_session`, `lowest_failures`, `random`). | `strategy` |
+| `proxy-guard__get_next_proxy` | Selects the next healthy upstream proxy according to strategy and filters. | `country`, `session_id`, `strategy`, `dynamic_clean`, `pool`, `provider` |
+| `proxy-guard__test_proxy` | Sends a live SSRF-protected probe through a proxy ID, ad-hoc URL, or next Round-Robin proxy. | `id`, `url`, `target_url`, `timeout_secs` |
+| `proxy-guard__get_metrics` | Returns cumulative metrics on bytes saved, blocked requests, per-pool bytes, and USD saved. | *(none)* |
 | `proxy-guard__get_request_logs` | Retrieves live ring-buffer logs of intercepted requests and cumulative request reduction percentage. | `limit` (optional integer, default 50) |
-| `proxy-guard__configure_rules` | Toggles rule categories or configures custom domain whitelists. | `block_analytics`, `block_ads`, `whitelist` |
-| `proxy-guard__generate_script` | Outputs ready-to-use interceptor code for Playwright, Puppeteer, or mitmproxy. | `target` (`playwright_ts`, `playwright_py`, etc.) |
+| `proxy-guard__configure_rules` | Toggles rule categories or configures custom whitelist, block, direct-bypass, pool-route, and cache rules. | `block_analytics`, `block_ads`, `add_whitelist_domains`, `add_blocked_domains`, `add_direct_bypass_domains`, `add_pool_routes`, `default_route`, `cache` |
+| `proxy-guard__generate_script` | Outputs ready-to-use interceptor code for Playwright, Puppeteer, or mitmproxy. | `target` (`playwright_ts`, `playwright_py`, `puppeteer_ts`, `mitmproxy_py`) |
 
 ---
 
@@ -654,32 +676,32 @@ Execute `run.sh` with `--proxy-port`:
 
 ### 6.2 Verifying Interception
 
-1. **Verify Analytics Mocking**:
+1. **Verify Analytics Mocking (Plain HTTP)**:
    ```bash
-   curl -i -x http://127.0.0.1:3128 http://www.google-analytics.com/analytics.js
+   curl -i -x "http://auto:${PROXY_GUARD_PROXY_PASSWORD:-x}@127.0.0.1:3128" http://www.google-analytics.com/analytics.js
    ```
-   *Expected Response: HTTP 200 OK with `window.dataLayer = window.dataLayer || [];` and 0 bytes forwarded upstream.*
+   *Expected Response: HTTP 200 OK with harmless `window.ga` / `window.gtag` / `window.dataLayer` stub and 0 bytes forwarded upstream.*
 
 2. **Verify Browser Bloat Blocking**:
    ```bash
-   curl -i -x http://127.0.0.1:3128 http://edgedl.me.gvt1.com/update
+   curl -i -x "http://auto:${PROXY_GUARD_PROXY_PASSWORD:-x}@127.0.0.1:3128" http://edgedl.me.gvt1.com/update
    ```
-   *Expected Response: HTTP 204 No Content.*
+   *Expected Response: HTTP 204 No Content (or HTTP 403 Forbidden at `CONNECT` for HTTPS bloat hosts).*
 
 3. **Verify Upstream Forwarding for Core Sites**:
    ```bash
-   curl -i -x http://127.0.0.1:3128 https://quotes.toscrape.com
+   curl -i -x "http://auto:${PROXY_GUARD_PROXY_PASSWORD:-x}@127.0.0.1:3128" https://quotes.toscrape.com
    ```
    *Expected Response: HTTP 200 OK forwarded through the selected healthy proxy in the pool.*
 
-4. **Verify Real-Time Metrics & Reduction Logs**:
+4. **Verify Real-Time Metrics & Reduction Logs (via Toolcase Gateway `:28130`)**:
    ```bash
    # Cumulative counters
-   curl http://127.0.0.1:3128/custom/proxy-guard/metrics
+   curl -s http://127.0.0.1:28130/custom/proxy-guard/metrics
 
    # Live intercepted request logs & reduction percentage
-   curl -s "http://127.0.0.1:3128/custom/proxy-guard/logs?limit=10"
+   curl -s "http://127.0.0.1:28130/custom/proxy-guard/logs?limit=10"
 
    # Clear logs buffer
-   curl -s -X POST http://127.0.0.1:3128/custom/proxy-guard/logs/clear
+   curl -s -X POST http://127.0.0.1:28130/custom/proxy-guard/logs/clear
    ```

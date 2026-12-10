@@ -8,12 +8,15 @@ This repository serves as the centralized storage and distribution catalog for m
 
 ## 1. Repository Structure
 
-All standalone feature modules reside under the [`modules/`](modules/) directory. Following the **Rust-first top-priority architecture**, each module is a self-contained, native Rust crate with its own manifest, prebuilt binary, clean architecture source layout, and test suite:
+All standalone feature modules reside under the [`modules/`](modules/) directory. Following the **Rust-first top-priority architecture**, primary modules are self-contained, native Rust crates with their own manifest, prebuilt binary, clean architecture source layout, and test suite (alongside legacy Python 3 stdlib adapters where applicable):
 
 ```text
 gateway-modules/
 ├── README.md                 # Repository overview and module index
 ├── AGENTS.md                 # Architecture, Rust priority, and quality guidelines
+├── GEMINI.md                 # Agent rules mirror for Gemini / AI assistants
+├── .github/workflows/ci.yml  # Pin-hardened ARM64 Rust & Python CI pipeline
+├── docs/                     # Architecture, MCP, Playwright, and Proxy Guard specs
 ├── .gitignore
 └── modules/                  # Feature modules directory
     ├── daily-news/           # Daily News & Content Discovery Service (Native Rust)
@@ -31,11 +34,11 @@ gateway-modules/
     │   │   ├── fetcher.rs    # Multi-source live feed adapter
     │   │   ├── redis.rs      # Redis stream / queue adapter
     │   │   ├── scoring.rs    # 6-axis scoring engine
-    │   │   └── ui.rs         # Embedded dashboard renderer
+    │   │   └── ui/           # Embedded dashboard renderer
     │   └── tests/            # Automated integration tests
     │
     ├── proxy-guard/          # Proxy Guard & Traffic Optimizer (Native Rust)
-    ├── facebook-suite/       # Meta Business Suite / Creator Studio Adapter (Native Rust)
+    ├── facebook-suite/       # Meta Business Suite / Creator Studio Adapter (Python 3)
     ├── colab-cron/           # Self-Hosted Multi-Colab CI/CD & Cron Orchestrator (Native Rust)
     └── <future-module>/      # Future feature modules (native Rust)
         ├── Cargo.toml
@@ -51,9 +54,9 @@ gateway-modules/
 
 | Module ID | Name | Version | Namespace | Capabilities | Path |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`daily-news`** | **Daily News & Content Discovery Service** | `1.22.0` | `/custom/daily-news` | `news`, `content_discovery`, `chat_completions`, `models`, `redis` | [`modules/daily-news`](modules/daily-news) |
-| **`facebook-suite`** | **Meta Business Suite / Facebook Creator Studio Adapter** | `1.1.0` | `/custom/facebook` | `studio`, `composer`, `upload`, `publish`, `reels`, `stories`, `auto_translate`, `mcp` | [`modules/facebook-suite`](modules/facebook-suite) |
-| **`proxy-guard`** | **Proxy Guard & Traffic Optimizer** | `1.44.2` | `/custom/proxy-guard` | `traffic_optimization`, `adblock`, `proxy_interception`, `analytics_filtering`, `bandwidth_saving`, `mcp` | [`modules/proxy-guard`](modules/proxy-guard) |
+| **`daily-news`** | **Daily News & Content Discovery Service** | `1.22.1` | `/custom/daily-news` | `news`, `content_discovery`, `chat_completions`, `models`, `redis`, `mcp` | [`modules/daily-news`](modules/daily-news) |
+| **`facebook-suite`** | **Meta Business Suite / Facebook Creator Studio Adapter** | `1.1.1` | `/custom/facebook` | `studio`, `composer`, `upload`, `publish`, `reels`, `stories`, `auto_translate`, `mcp` | [`modules/facebook-suite`](modules/facebook-suite) |
+| **`proxy-guard`** | **Proxy Guard & Traffic Optimizer** | `1.49.3` | `/custom/proxy-guard` | `traffic_optimization`, `adblock`, `proxy_interception`, `analytics_filtering`, `bandwidth_saving`, `mcp` | [`modules/proxy-guard`](modules/proxy-guard) |
 | **`colab-cron`** | **Colab CI/CD & Cron Orchestrator** | `1.2.0` | `/custom/colab-cron` | `cron`, `cicd`, `colab_cluster`, `mcp`, `persistent_stdio`, `models`, `chat_completions` | [`modules/colab-cron`](modules/colab-cron) |
 
 ### Module Highlights: `colab-cron`
@@ -64,8 +67,8 @@ gateway-modules/
 
 ### Module Highlights: `proxy-guard`
 - **Native Rust Proxy Bandwidth Saver**: Cuts paid proxy traffic by 70%–95% per flow by intercepting heavy media, tracking beacons, ads, and telemetry at the early `HTTP CONNECT` stage (zero MITM, preserving client TLS JA3/JA4 fingerprints).
-- **Local HTTP/CONNECT Gateway Proxy (`:3128`) & Public Auth**: Exposes an HTTP/HTTPS proxy listener with optional `HTTP 407` public password protection (`proxy_password` / `PROXY_GUARD_PROXY_PASSWORD`), dynamic pool/country/session routing (`auto`, bare 2-letter `US`/`JP`/`VN`, `<pool>~<CC>~<session>`, or `id-<proxy_id>`), and Cloudflare-aware origin/SSH-tunnel guidance.
-- **Domain Split Routing & Sticky Sessions**: Routes traffic cleanly across `Reject`, `Direct` (0 GB paid proxy), and named upstream proxy pools (`residential`, `static_isp_us`, etc.) with TTL sticky sessions and HTTP 407 quarantine caching.
+- **Local HTTP/CONNECT & SOCKS5 Gateway Proxy (`:3128`) & Access Hardening**: Exposes a dual-protocol HTTP/HTTPS + inbound SOCKS5 listener with optional `HTTP 407` public password protection (`proxy_password` / `PROXY_GUARD_PROXY_PASSWORD`), TCP-level `client_ip_allowlist`, per-proxy concurrency limits (`max_concurrent_per_proxy`), dynamic pool/country/session/provider/`dynamic_clean` routing (`auto`, `clean`, bare 2-letter `US`/`JP`/`VN`, `<pool>~<CC>~<session>[~<provider>][~clean]`, or `id-<proxy_id>`), and Cloudflare-aware origin/SSH-tunnel guidance.
+- **Domain Split Routing, `Dynamic Clean` Tiered Balancing & Sticky Sessions**: Routes traffic cleanly across `Reject`, `Direct` (0 GB paid proxy), and named upstream proxy pools (`residential`, `static_isp_us`, etc.) with cleanliness-first `dynamic_clean` tiering (`StaticIp` → high-success-rate `Residential` Round-Robin), 10-minute TTL sticky sessions, 60s `429`/`403` cooldowns, and 300s HTTP `407` quarantine caching.
 - **Interactive Dashboard UI (`/custom/proxy-guard/ui`)**: Self-contained zero-CDN web dashboard featuring a `🔌 Module Proxy Connection & Tool Setup` panel (4-field copy, 1-click setup tabs for 4-Field Apps / Playwright / Puppeteer / Camoufox / Python / cURL, `🧪 Test Module Proxy`, `🔒 Set Password`, and per-row `Use Module` binding), per-row `Edit` modal (`name`, `pool`, `protocol`, `server_address`, `port`, `account`, `password`, `country`, `tags`, `enabled`, `reset_health`), **Group Proxy & Range Check** (stores `jp-tok-v150-159.prod.surfshark.com:443`, `us-nyc-v{050-059}.prod.surfshark.com`, `node[1-10].example.com`, or `150..159` as **1 Group Proxy row** with `Group · N IPs` badge and auto round-robin across concrete hosts), sticky `⚡ Actions ▾` menu, 4 inline SVG charts, one-click proxy quarantine restore, 4-field Quick Add form, and live split-routing rule controls.
 - **Non-Crashing Synthetic Mocks & Script Generators**: Injects harmless stub JavaScript for Google Analytics, GTM, Meta Pixel, and TikTok so client automation scripts never crash, and generates persistent-context Playwright, Puppeteer, and mitmproxy interceptors.
 
@@ -124,13 +127,13 @@ All new feature modules MUST top-prioritize Rust as their implementation languag
    exec cargo run --release --manifest-path "$SCRIPT_DIR/Cargo.toml" -- "$@"
    ```
 4. Implement the `stdio-stream` JSON-RPC handler in Rust reading requests from `stdin` and returning responses on `stdout`.
-5. Precompile the release binary:
+5. Precompile and refresh the release binary (before running binary-verifying integration tests):
    ```bash
-   cargo build --release
+   cargo build --release --locked
    cp target/release/my-feature-module ./my-feature-module
    chmod +x ./my-feature-module
    ```
-6. Add unit tests under `tests/` and verify that all tests pass (`cargo test`).
+6. Add unit and integration tests under `tests/` and verify that all checks pass (`cargo clippy --locked --all-targets --all-features -- -D warnings` and `cargo test --locked --all-targets --all-features`).
 7. Commit and push your changes to this repository.
 
 ---
@@ -158,4 +161,3 @@ curl -X POST http://127.0.0.1:28130/api/v1/dashboard/modules/upgrade \
     "source": "https://github.com/giauphan/gateway-modules/tree/main/modules/facebook-suite"
   }'
 ```
-

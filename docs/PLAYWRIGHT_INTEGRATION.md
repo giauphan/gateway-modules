@@ -10,11 +10,11 @@ When running automated browser workflows through paid residential, mobile, or da
 
 | Resource Type | Real-World Traffic | Proxy Guard Action | Bandwidth Saved | Impact on Automation |
 | :--- | :--- | :--- | :---: | :--- |
-| **Browser Background Bloat** | `edgedl.me.gvt1.com`, `ciscobinary.openh264.org`, `update.googleapis.com` | **Blocked (204 No Content)** | **~9.67 MB** | **0% impact**: Internal Chromium update blobs, websites never invoke them. |
+| **Browser Background Bloat** | `edgedl.me.gvt1.com`, `ciscobinary.openh264.org`, `update.googleapis.com` | **Blocked (204 / 403 CONNECT)** | **~9.67 MB** | **0% impact**: Internal Chromium update blobs, websites never invoke them. |
 | **Heavy Video & Audio** | `*.mp4`, `*.webm`, `*.m3u8`, `*.ts`, `*.mp3` | **Blocked (204 No Content)** | **~5.00 MB – 20 MB** | **0% impact**: Scrapers extracting text, prices, or forms do not need video rendering. |
-| **Web Fonts** | `fonts.gstatic.com`, `fonts.googleapis.com` | **Blocked (204 No Content)** | **~0.15 MB** | **0% impact**: Browser cleanly falls back to system fonts (Arial, sans-serif); DOM selectors & clicks are unchanged. |
-| **Analytics & Tag Managers** | `googletagmanager.com`, `google-analytics.com` | **Synthetic JS Mock (200 OK)** | **~0.20 MB** | **0% impact**: Provides harmless `window.dataLayer`, `gtag()`, `ga()` stubs so client scripts do not throw runtime exceptions. |
-| **Pixels & Error Telemetry** | `connect.facebook.net`, `sentry.io`, `newrelic.com` | **Synthetic JS Mock / Empty JSON** | **~0.08 MB** | **0% impact**: Provides `window.fbq()`, `Sentry.captureException()` stubs. |
+| **Web Fonts** | `fonts.gstatic.com`, `fonts.googleapis.com` | **Blocked (204 / 403 CONNECT)** | **~0.15 MB** | **0% impact**: Browser cleanly falls back to system fonts (Arial, sans-serif); DOM selectors & clicks are unchanged. |
+| **Analytics & Tag Managers** | `googletagmanager.com`, `google-analytics.com` | **Synthetic JS Mock / Early Block** | **~0.20 MB** | **0% impact**: Prevents analytics network waste without crashing client scripts. |
+| **Pixels & Error Telemetry** | `connect.facebook.net`, `sentry.io`, `newrelic.com` | **Synthetic JS Mock / Empty JSON** | **~0.08 MB** | **0% impact**: Suppresses telemetry upload overhead cleanly. |
 | **Anti-Fraud & Verification** | `online-metrix.net` (ThreatMetrix), `domain.example` | **Forwarded (Allowed)** | 0 KB | **Preserved**: Required by sensitive identity and verification platforms. |
 | **Cloudflare Turnstile** | `challenges.cloudflare.com` | **Forwarded (Allowed)** | 0 KB | **Preserved**: Allows bot / automation tools to render and solve Turnstile Captchas cleanly. |
 
@@ -42,11 +42,11 @@ flowchart TD
     end
 
     subgraph External ["Upstream Proxy Networks & Target Websites"]
-        Upstream["Residential / Mobile Proxy (Oxylabs, BrightData, Smartproxy)"]
+        Upstream["Residential / Static ISP Proxy (Surfshark, Oxylabs, Bifrost, DataImpulse)"]
         Target["Target Website (e-Commerce, Travel, Domain Example)"]
     end
 
-    PW_Browser -->|"Mode 1: proxy: { server: 'http://127.0.0.1:3128' }"| PG_Server
+    PW_Browser -->|"Mode 1: proxy: { server: 'http://127.0.0.1:3128', username, password }"| PG_Server
     PG_Server --> PG_Rules
     PG_Rules -->|"Blocked / Mocked (0 GB)"| PW_Browser
     PG_Rules -->|"BypassDirect / DIRECT (0 GB paid proxy)"| Target
@@ -57,16 +57,20 @@ flowchart TD
     PW_Route -->|204 No Content / Mock Stub| PW_Context
 ```
 
-- **Mode 1: Native Proxy Forwarding & Domain Split Routing (`127.0.0.1:3128`) *(Recommended)***: Zero code changes. Playwright points its proxy server to Proxy Guard. Proxy Guard blocks heavy bloat (`REJECT`), routes public static CDNs `DIRECT` (`BypassDirect`), and forwards only sensitive domains (`services.domain.example`, `app.example`, `auth.meta.com`) to the upstream proxy pool — **preserving both the browser's HTTP cache AND original TLS fingerprint**.
+- **Mode 1: Native Proxy Forwarding & Domain Split Routing (`127.0.0.1:3128`) *(Recommended)***: Zero MITM. Playwright points its proxy server to Proxy Guard and passes pool, country, sticky session, provider, and `dynamic_clean` routing via `proxy.username` (`Proxy-Authorization`). Proxy Guard blocks heavy bloat (`REJECT`), routes public static CDNs `DIRECT` (`BypassDirect`), and forwards only sensitive domains (`services.domain.example`, `app.example`, `auth.meta.com`) to the upstream proxy pool — **preserving both the browser's HTTP cache AND original TLS fingerprint**.
 - **Mode 2: In-Browser Route Interception (`page.route()`) *(Fallback Only)***: Blocks or mocks requests inside the browser process when you cannot run a local proxy. **Note:** Enabling `page.route()` disables Chromium's HTTP cache (see [Section 4](#4-mode-2-in-browser-route-interception-pageroute--http-cache-trap)).
-- **Mode 3: Dynamic Multi-Proxy Rotation**: Query Proxy Guard's `/proxies/next` endpoint to receive a Playwright-ready proxy dictionary (`{ server, username, password }`).
+- **Mode 3: Dynamic Multi-Proxy Rotation**: Query Proxy Guard's `/proxies/next` REST endpoint (`http://127.0.0.1:28130/custom/proxy-guard/proxies/next`) to receive a Playwright-ready proxy dictionary (`{ server, username, password }`).
 
 ---
 
 ## 3. Mode 1: Native Proxy Forwarding (Recommended)
 
+> [!IMPORTANT]
+> **Security & Anti-Bot Rule — Route via `proxy.username`, NOT `extraHTTPHeaders`:**
+> On `https://` navigations, Playwright sends `extraHTTPHeaders` inside the encrypted TLS tunnel **directly to the target website** rather than in the `HTTP CONNECT` handshake to `:3128`. Putting `X-Proxy-Strategy`, `X-Proxy-Session-Id`, or `X-Proxy-Country` in `extraHTTPHeaders` leaks automation headers to target anti-bot systems and is invisible during `CONNECT`. Always encode routing in `proxy.username` (e.g. `~US~worker-profile-42~clean` or `residential~US~worker-profile-42`) and supply `PROXY_GUARD_PROXY_PASSWORD` (or `'x'` when public auth is disabled) in `proxy.password`.
+
 ### 3.1 Launch Arguments & Configuration
-Always pass recommended Chromium flags to prevent background update downloads before navigation begins:
+Always pass recommended Chromium flags to prevent background update downloads and WebRTC IP leaks before navigation begins:
 
 ```text
 --disable-background-networking
@@ -75,6 +79,8 @@ Always pass recommended Chromium flags to prevent background update downloads be
 --no-default-browser-check
 --disable-sync
 --disable-features=OptimizationHints,TranslateUI,MediaRouter
+--force-webrtc-ip-handling-policy=disable_non_proxied_udp
+--enforce-webrtc-ip-permission-check
 ```
 
 ### 3.2 TypeScript / Node.js Implementation
@@ -83,10 +89,15 @@ Always pass recommended Chromium flags to prevent background update downloads be
 import { chromium, Browser, BrowserContext, Page } from 'playwright';
 
 async function main() {
+  const proxyPassword = process.env.PROXY_GUARD_PROXY_PASSWORD || 'x';
+
   const browser: Browser = await chromium.launch({
     headless: true,
     proxy: {
       server: 'http://127.0.0.1:3128',
+      // <pool>~<CC>~<session>[~<provider>][~clean] — sent only to Proxy Guard in HTTP CONNECT!
+      username: '~US~worker-profile-42~clean',
+      password: proxyPassword,
     },
     args: [
       '--disable-background-networking',
@@ -95,31 +106,24 @@ async function main() {
       '--no-default-browser-check',
       '--disable-sync',
       '--disable-features=OptimizationHints,TranslateUI,MediaRouter',
+      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--enforce-webrtc-ip-permission-check',
     ],
   });
 
-  // Create isolated context with session headers for sticky rotation
   const context: BrowserContext = await browser.newContext({
     viewport: { width: 1920, height: 1080 },
     userAgent:
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
-    extraHTTPHeaders: {
-      // Per-request rotation strategy: round_robin, sticky_session, lowest_failures, or random
-      'X-Proxy-Strategy': 'lowest_failures',
-      // Pin session to a consistent upstream IP in Proxy Guard's multi-proxy pool
-      'X-Proxy-Session-Id': 'worker-profile-42',
-      // Optional: Filter proxy pool by ISO country code
-      'X-Proxy-Country': 'US',
-    },
   });
 
   const page: Page = await context.newPage();
-  
+
   console.log('Navigating to target with Proxy Guard active...');
   await page.goto('https://quotes.toscrape.com', { waitUntil: 'domcontentloaded' });
-  
+
   console.log('Title:', await page.title());
-  
+
   await context.close();
   await browser.close();
 }
@@ -131,29 +135,31 @@ main().catch(console.error);
 
 #### Synchronous Python (`sync_playwright`)
 ```python
+import os
 from playwright.sync_api import sync_playwright
 
 def scrape_with_proxy_guard():
+    proxy_password = os.environ.get("PROXY_GUARD_PROXY_PASSWORD", "x")
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,
-            proxy={"server": "http://127.0.0.1:3128"},
+            proxy={
+                "server": "http://127.0.0.1:3128",
+                "username": "~US~python-worker-01~clean",
+                "password": proxy_password,
+            },
             args=[
                 "--disable-background-networking",
                 "--disable-component-update",
                 "--disable-default-apps",
                 "--no-default-browser-check",
                 "--disable-sync",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--enforce-webrtc-ip-permission-check",
             ],
         )
 
-        context = browser.new_context(
-            extra_http_headers={
-                "X-Proxy-Strategy": "lowest_failures",
-                "X-Proxy-Session-Id": "python-worker-01",
-                "X-Proxy-Country": "US",
-            }
-        )
+        context = browser.new_context()
         page = context.new_page()
 
         page.goto("https://quotes.toscrape.com", wait_until="domcontentloaded")
@@ -169,18 +175,22 @@ if __name__ == "__main__":
 #### Asynchronous Python (`async_playwright`)
 ```python
 import asyncio
+import os
 from playwright.async_api import async_playwright
 
 async def async_scrape():
+    proxy_password = os.environ.get("PROXY_GUARD_PROXY_PASSWORD", "x")
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True,
-            proxy={"server": "http://127.0.0.1:3128"},
+            proxy={
+                "server": "http://127.0.0.1:3128",
+                "username": "~~async-worker-99~clean",
+                "password": proxy_password,
+            },
             args=["--disable-background-networking", "--disable-component-update"],
         )
-        context = await browser.new_context(
-            extra_http_headers={"X-Proxy-Session-Id": "async-worker-99"}
-        )
+        context = await browser.new_context()
         page = await context.new_page()
 
         await page.goto("https://quotes.toscrape.com")
@@ -217,12 +227,12 @@ To achieve maximum GB savings **without** triggering the `page.route()` cache tr
      timezoneId: 'America/New_York',
      locale: 'en-US',
      // Block ads/fonts/media & split-route static CDNs DIRECT at the local proxy layer
-     // Pass `<pool>:<session_id>` via username to pin a sticky residential IP!
+     // Pass `<pool>~<CC>~<session>[~<provider>][~clean]` via username to pin a sticky IP!
      // (NO page.route() needed — HTTP disk cache and TLS fingerprint stay 100% intact!)
      proxy: {
        server: 'http://127.0.0.1:3128',
-       username: 'residential:domain-session-01',
-       password: 'x',
+       username: 'residential~US~domain-session-01',
+       password: process.env.PROXY_GUARD_PROXY_PASSWORD || 'x',
      },
      args: [
        '--disable-background-networking',
@@ -238,6 +248,7 @@ To achieve maximum GB savings **without** triggering the `page.route()` cache tr
 
    **Python (`launch_persistent_context` + Proxy Guard Split Routing + Sticky Session + WebRTC Protection):**
    ```python
+   import os
    from playwright.sync_api import sync_playwright
 
    with sync_playwright() as p:
@@ -248,8 +259,8 @@ To achieve maximum GB savings **without** triggering the `page.route()` cache tr
            locale="en-US",
            proxy={
                "server": "http://127.0.0.1:3128",
-               "username": "residential:domain-session-01",
-               "password": "x",
+               "username": "residential~US~domain-session-01",
+               "password": os.environ.get("PROXY_GUARD_PROXY_PASSWORD", "x"),
            },
            args=[
                "--disable-background-networking",
@@ -365,7 +376,7 @@ export async function attachProxyGuardInterceptor(context: BrowserContext): Prom
 
 ## 5. Mode 3: Dynamic Multi-Proxy Rotation via API / MCP
 
-When your Playwright script needs to rotate residential proxies per worker or account:
+When your Playwright script needs to lease upstream proxies per worker or account (Note: authenticated SOCKS5 upstream proxies are automatically bridged via `http://` when the local Proxy Guard listener is active because Chromium/Firefox reject authenticated `socks5://` proxy URLs):
 
 ```typescript
 import { chromium } from 'playwright';
@@ -383,24 +394,32 @@ const LOCAL_FALLBACK_PROXY: PlaywrightProxyConfig = {
   password: process.env.FALLBACK_PROXY_PASSWORD,
 };
 
-async function getNextProxy(country = 'US', sessionId = 'session-1', strategy = 'lowest_failures'): Promise<PlaywrightProxyConfig> {
+async function getNextProxy(
+  country = 'US',
+  sessionId = 'session-1',
+  strategy = 'dynamic_clean'
+): Promise<PlaywrightProxyConfig> {
   try {
-    // Both POST with JSON body and GET with query params are supported
+    // Both POST with JSON body and GET with query params are supported on Gateway port 28130
     const response = await fetch('http://127.0.0.1:28130/custom/proxy-guard/proxies/next', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ country, session_id: sessionId, strategy }),
+      signal: AbortSignal.timeout(10_000),
     });
 
     if (!response.ok) {
-      // Handles HTTP 404: {"error":"No healthy upstream proxy available in pool"}
+      // Handles HTTP 404: {"error":"No healthy upstream proxy available for country 'US' in pool"}
       const err = await response.json().catch(() => ({ error: response.statusText }));
-      console.warn(`[ProxyGuard] Upstream pool warning (${response.status}): ${err.error}. Falling back to default proxy.`);
+      console.warn(
+        `[ProxyGuard] Upstream pool warning (${response.status}): ${err.error}. Falling back to default proxy.`
+      );
       return LOCAL_FALLBACK_PROXY;
     }
 
     const data = await response.json();
-    if (data.status === 'success' && data.playwright_config) {
+    // /proxies/next returns {"status": "ok", "playwright_config": {...}}
+    if (data.status === 'ok' && data.playwright_config) {
       return data.playwright_config;
     }
   } catch (err) {
@@ -411,7 +430,7 @@ async function getNextProxy(country = 'US', sessionId = 'session-1', strategy = 
 
 async function runSession() {
   // Retrieve balanced proxy config from Proxy Guard pool (or fallback)
-  const proxyConfig = await getNextProxy('US', 'account-user-123', 'lowest_failures');
+  const proxyConfig = await getNextProxy('US', 'account-user-123', 'dynamic_clean');
 
   const browser = await chromium.launch({
     headless: true,
@@ -439,12 +458,11 @@ export default defineConfig({
   testDir: './tests',
   fullyParallel: true,
   use: {
-    /* Route all network requests through Proxy Guard */
+    /* Route all network requests through Proxy Guard without leaking headers to origin servers */
     proxy: {
       server: 'http://127.0.0.1:3128',
-    },
-    extraHTTPHeaders: {
-      'X-Proxy-Session-Id': 'ci-test-suite',
+      username: '~~ci-test-suite~clean',
+      password: process.env.PROXY_GUARD_PROXY_PASSWORD || 'x',
     },
     launchOptions: {
       args: [
@@ -474,7 +492,7 @@ Comparison of bandwidth consumed by Playwright navigating real-world target flow
 +------------------------------------+------------------+---------------------+-------------------+
 | Target Platform Flow               | Direct Upstream  | With Proxy Guard    | Bandwidth Saved   |
 +------------------------------------+------------------+---------------------+-------------------+
-| Domain Verification Flow       | 15.68 MB         | 0.82 MB             | 94.7% ($ saved)   |
+| Domain Verification Flow           | 15.68 MB         | 0.82 MB             | 94.7% ($ saved)   |
 | High-Traffic E-Commerce Search     | 24.30 MB         | 1.45 MB             | 94.0% ($ saved)   |
 | Cloudflare Turnstile Challenge Page|  6.80 MB         | 5.10 MB (Protected) | 25.0% (Turnstile) |
 | Travel / Hotel Booking Aggregator  | 32.10 MB         | 2.80 MB             | 91.3% ($ saved)   |
@@ -488,41 +506,45 @@ Comparison of bandwidth consumed by Playwright navigating real-world target flow
 
 1. **Verify Connectivity**:
    ```bash
-   curl -x http://127.0.0.1:3128 https://api.ipify.org
+   curl -x "http://auto:${PROXY_GUARD_PROXY_PASSWORD:-x}@127.0.0.1:3128" https://api.ipify.org
    ```
 
 2. **Verify Header Stripping & Compression**:
    Run your Playwright script and monitor Proxy Guard logs:
    ```bash
    # Terminal / Journal logs
-   [proxy-guard] Local intercepting proxy listening on 127.0.0.1:3128
+   [proxy-guard] Intercepting traffic optimizer proxy listening on 0.0.0.0:3128
    ```
 
-3. **Inspect Live Request Audit Logs & Reduction % (v1.5.0+)**:
+3. **Inspect Live Request Audit Logs & Reduction %**:
    While Playwright tests run, monitor exactly which background bloat and telemetry requests are blocked vs. forwarded upstream:
    ```bash
-   # Query recent 20 intercepted requests & reduction rate
+   # Query recent 20 intercepted requests & reduction rate via Toolcase Gateway
    curl -s "http://127.0.0.1:28130/custom/proxy-guard/logs?limit=20"
    ```
    Sample output:
    ```json
    {
-     "status": "success",
+     "status": "ok",
      "request_reduction_percentage": 82.4,
+     "total_requests": 170,
      "blocked_requests": 140,
      "forwarded_requests": 30,
-     "total_requests": 170,
+     "bytes_saved": 14680064,
+     "estimated_cost_saved_usd": 0.0478,
+     "logs_count": 1,
      "logs": [
        {
-         "id": 170,
-         "timestamp": 1700923200,
-         "method": "GET",
+         "id": "req_170",
+         "timestamp": "2026-12-10T14:00:00Z",
+         "method": "CONNECT",
+         "url": "https://ciscobinary.openh264.org:443",
          "host": "ciscobinary.openh264.org",
-         "path": "/openh264-win64-2e17de1.zip",
-         "action": "Blocked (204 No Content)",
-         "category": "Browser Bloat (Codecs)",
+         "action": "Block204",
+         "category": "Telemetry",
+         "reason": "Cisco OpenH264 codec download bloat",
          "bytes_saved": 535552,
-         "is_blocked": true
+         "client_ip": "127.0.0.1"
        }
      ]
    }
