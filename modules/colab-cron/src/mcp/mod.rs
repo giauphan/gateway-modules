@@ -154,10 +154,7 @@ fn dispatch_cron_and_run_tools(
         },
         "set_secret" => {
             let name = arguments.get("name").and_then(Value::as_str).unwrap_or("");
-            let value = arguments
-                .get("value")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let value = arguments.get("value").and_then(Value::as_str).unwrap_or("");
             match service.set_secret(name, value) {
                 Ok(meta) => make_mcp_ok(&json!({ "secret": meta })),
                 Err(e) => make_mcp_err(&e.to_string()),

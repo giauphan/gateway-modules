@@ -114,7 +114,10 @@ impl ColabCronService {
         Ok(dispatches)
     }
 
-    pub(crate) fn dispatch_push_tunnel_jobs(&self, now: u64) -> Result<(usize, usize), DomainError> {
+    pub(crate) fn dispatch_push_tunnel_jobs(
+        &self,
+        now: u64,
+    ) -> Result<(usize, usize), DomainError> {
         let pending_pushes = self.collect_push_dispatches(now)?;
         let mut succeeded = 0_usize;
         let mut failed_over = 0_usize;

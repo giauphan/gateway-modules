@@ -71,8 +71,8 @@ pub fn register_worker_from_json(
                 .collect()
         })
         .unwrap_or_default();
-    let priority = u32::try_from(body.get("priority").and_then(Value::as_u64).unwrap_or(10))
-        .unwrap_or(10);
+    let priority =
+        u32::try_from(body.get("priority").and_then(Value::as_u64).unwrap_or(10)).unwrap_or(10);
     let max_concurrent_jobs = u32::try_from(
         body.get("max_concurrent_jobs")
             .and_then(Value::as_u64)

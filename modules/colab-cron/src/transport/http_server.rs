@@ -58,18 +58,19 @@ fn handle_http_connection(mut stream: TcpStream, service: &ColabCronService) {
     let req_val = match parse_http_request(&mut stream) {
         Ok(v) => v,
         Err(msg) => {
-            write_http_response(&mut stream, 400, "application/json", &json!({"error": msg}).to_string());
+            write_http_response(
+                &mut stream,
+                400,
+                "application/json",
+                &json!({"error": msg}).to_string(),
+            );
             return;
         }
     };
 
     let resp = handle_request(&req_val, service);
-    let status = u16::try_from(
-        resp.get("status")
-            .and_then(Value::as_u64)
-            .unwrap_or(200),
-    )
-    .unwrap_or(200);
+    let status =
+        u16::try_from(resp.get("status").and_then(Value::as_u64).unwrap_or(200)).unwrap_or(200);
     let content_type = resp
         .get("headers")
         .and_then(|h| h.get("content-type"))
@@ -90,7 +91,10 @@ fn parse_http_request(stream: &mut TcpStream) -> Result<Value, String> {
         return Err("empty request".to_string());
     }
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().ok_or("missing HTTP method")?.to_ascii_uppercase();
+    let method = parts
+        .next()
+        .ok_or("missing HTTP method")?
+        .to_ascii_uppercase();
     let path = parts.next().ok_or("missing HTTP path")?.to_string();
 
     let mut headers = serde_json::Map::new();

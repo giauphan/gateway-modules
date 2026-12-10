@@ -83,7 +83,9 @@ fn build_storage(base_dir: &std::path::Path) -> Result<Arc<dyn ClusterStoragePor
         match SqliteClusterStorage::open(&db_path, base_dir) {
             Ok(sqlite) => return Ok(Arc::new(sqlite)),
             Err(e) => {
-                eprintln!("[colab-cron] Warning: SQLite open failed ({e}); falling back to file storage");
+                eprintln!(
+                    "[colab-cron] Warning: SQLite open failed ({e}); falling back to file storage"
+                );
             }
         }
     }
@@ -130,7 +132,9 @@ fn main() -> Result<()> {
     if effective_port > 0 {
         match start_http_listener(effective_port, Arc::clone(&service)) {
             Ok(_handle) => {
-                eprintln!("[colab-cron] Direct HTTP/1.1 listener active on 0.0.0.0:{effective_port}");
+                eprintln!(
+                    "[colab-cron] Direct HTTP/1.1 listener active on 0.0.0.0:{effective_port}"
+                );
             }
             Err(e) => {
                 eprintln!("[colab-cron] Warning: could not bind HTTP port {effective_port}: {e}");

@@ -224,7 +224,9 @@ impl ColabWorker {
 
     #[must_use]
     pub fn remaining_session_secs(&self, now_secs: u64) -> u64 {
-        let expires_at = self.session_started_at.saturating_add(self.max_session_secs);
+        let expires_at = self
+            .session_started_at
+            .saturating_add(self.max_session_secs);
         expires_at.saturating_sub(now_secs)
     }
 
@@ -381,7 +383,11 @@ pub fn select_worker<'a>(
                 if *req_gpu == GpuType::Cpu {
                     // Save GPUs for GPU jobs: prefer lower GPU tier for CPU jobs
                     return eligible.into_iter().min_by_key(|w| {
-                        (w.gpu_type.tier_rank(), w.active_jobs, w.consecutive_failures)
+                        (
+                            w.gpu_type.tier_rank(),
+                            w.active_jobs,
+                            w.consecutive_failures,
+                        )
                     });
                 }
             }

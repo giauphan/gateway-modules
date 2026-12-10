@@ -64,10 +64,7 @@ fn stdio_stream_out_of_process_roundtrip() -> Result<(), Box<dyn Error>> {
         .ok_or("missing mcp text")?;
     let eval_json: Value = serde_json::from_str(text2)?;
     assert_eq!(eval_json["valid"], true);
-    assert_eq!(
-        eval_json["next_utc"].as_array().map(Vec::len),
-        Some(3)
-    );
+    assert_eq!(eval_json["next_utc"].as_array().map(Vec::len), Some(3));
 
     drop(stdin);
     let status = child.wait()?;

@@ -72,17 +72,12 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 /// # Errors
 /// Returns `DomainError::Validation` on invalid Base64 characters or length.
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, DomainError> {
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.is_empty() {
         return Ok(Vec::new());
     }
     if !cleaned.len().is_multiple_of(4) {
-        return Err(DomainError::Validation(
-            "invalid base64 length".to_string(),
-        ));
+        return Err(DomainError::Validation("invalid base64 length".to_string()));
     }
 
     let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);

@@ -58,11 +58,7 @@ fn extract_host_from_url(url: &str) -> Result<&str, DomainError> {
     // Strip optional userinfo (`user:pass@host`)
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     let host = if let Some(bracketed) = host_port.strip_prefix('[') {
-        bracketed
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim()
+        bracketed.split(']').next().unwrap_or("").trim()
     } else {
         host_port.split(':').next().unwrap_or("").trim()
     };

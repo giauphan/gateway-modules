@@ -157,7 +157,10 @@ impl PipelineRun {
             let any_started = self.job_executions.iter().any(|j| {
                 matches!(
                     j.status,
-                    JobStatus::Dispatched | JobStatus::Running | JobStatus::Succeeded | JobStatus::Failed
+                    JobStatus::Dispatched
+                        | JobStatus::Running
+                        | JobStatus::Succeeded
+                        | JobStatus::Failed
                 )
             });
             self.status = if any_started {

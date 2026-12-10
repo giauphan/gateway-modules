@@ -97,8 +97,14 @@ fn dag_validation_and_cycle_rejection() -> Result<(), Box<dyn Error>> {
 #[test]
 fn matrix_expansion_cartesian_product() {
     let mut matrix = BTreeMap::new();
-    matrix.insert("arch".to_string(), vec!["x86_64".to_string(), "aarch64".to_string()]);
-    matrix.insert("python".to_string(), vec!["3.11".to_string(), "3.12".to_string()]);
+    matrix.insert(
+        "arch".to_string(),
+        vec!["x86_64".to_string(), "aarch64".to_string()],
+    );
+    matrix.insert(
+        "python".to_string(),
+        vec!["3.11".to_string(), "3.12".to_string()],
+    );
 
     let expanded = expand_matrix(&matrix);
     assert_eq!(expanded.len(), 4);

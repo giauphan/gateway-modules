@@ -167,7 +167,12 @@ fn push_tunnel_failover_and_dag_on_failure_step() -> Result<(), Box<dyn Error>> 
     )?;
 
     register_push_worker(&svc, "colab-push-bad", "https://bad-tunnel.example.com", 1)?;
-    register_push_worker(&svc, "colab-push-good", "https://good-tunnel.example.com", 2)?;
+    register_push_worker(
+        &svc,
+        "colab-push-good",
+        "https://good-tunnel.example.com",
+        2,
+    )?;
     svc.upsert_pipeline(make_push_dag_pipeline()?)?;
 
     let run = svc.trigger_pipeline(

@@ -86,8 +86,13 @@ pub fn handle_trigger_pipeline(req: &Value, service: &ColabCronService) -> Value
         .unwrap_or("api")
         .to_string();
 
-    match service.trigger_pipeline(pid, TriggerSource::Manual { actor }, branch, commit_sha, inputs)
-    {
+    match service.trigger_pipeline(
+        pid,
+        TriggerSource::Manual { actor },
+        branch,
+        commit_sha,
+        inputs,
+    ) {
         Ok(run) => make_json_resp(200, &json!({ "status": "triggered", "run": run })),
         Err(e) => domain_error_resp(&e),
     }
@@ -132,10 +137,7 @@ pub fn upsert_cron_from_json(
             .and_then(Value::as_str)
             .ok_or_else(|| DomainError::Validation("missing 'schedule'".to_string()))?,
     )?;
-    let enabled = body
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     let overlap_policy = body
         .get("overlap_policy")
         .and_then(|v| serde_json::from_value::<OverlapPolicy>(v.clone()).ok())
@@ -175,10 +177,7 @@ pub fn handle_toggle_cron(req: &Value, service: &ColabCronService) -> Value {
         .or_else(|| body.get("id"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let enabled = body
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     match service.toggle_cron_job(cron_id, enabled) {
         Ok(job) => make_json_resp(200, &json!({ "status": "ok", "cron_job": job })),
         Err(e) => domain_error_resp(&e),
@@ -206,10 +205,7 @@ pub fn handle_evaluate_cron(req: &Value) -> Value {
         Ok(b) => b,
         Err(e) => return make_error_resp(400, &e),
     };
-    let expr_str = body
-        .get("expression")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let expr_str = body.get("expression").and_then(Value::as_str).unwrap_or("");
     let count = usize::try_from(body.get("count").and_then(Value::as_u64).unwrap_or(5))
         .unwrap_or(5)
         .clamp(1, 20);

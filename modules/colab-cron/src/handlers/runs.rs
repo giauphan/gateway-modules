@@ -122,8 +122,8 @@ pub fn handle_list_runs(req: &Value, query_str: &str, service: &ColabCronService
     }
     let pid = body.get("pipeline_id").and_then(Value::as_str);
     let status = body.get("status").and_then(Value::as_str);
-    let limit = usize::try_from(body.get("limit").and_then(Value::as_u64).unwrap_or(25))
-        .unwrap_or(25);
+    let limit =
+        usize::try_from(body.get("limit").and_then(Value::as_u64).unwrap_or(25)).unwrap_or(25);
     match service.list_runs(pid, status, limit) {
         Ok(runs) => make_json_resp(200, &json!({ "count": runs.len(), "runs": runs })),
         Err(e) => domain_error_resp(&e),

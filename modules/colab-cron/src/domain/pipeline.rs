@@ -268,7 +268,9 @@ pub fn validate_dag(jobs: &[PipelineJob]) -> Result<(), DomainError> {
 
 /// Expands a job's matrix configuration into a deterministic list of `(matrix_label, env_overrides)`.
 #[must_use]
-pub fn expand_matrix(matrix: &BTreeMap<String, Vec<String>>) -> Vec<(String, BTreeMap<String, String>)> {
+pub fn expand_matrix(
+    matrix: &BTreeMap<String, Vec<String>>,
+) -> Vec<(String, BTreeMap<String, String>)> {
     if matrix.is_empty() {
         return vec![("default".to_string(), BTreeMap::new())];
     }

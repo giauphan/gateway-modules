@@ -26,37 +26,36 @@ impl ColabCronService {
             }
 
             let new_worker = ColabWorker::register(effective, now)?;
-            let result_worker = if let Some(existing) =
-                guard.workers.iter_mut().find(|w| w.id == new_worker.id)
-            {
-                existing.name = new_worker.name;
-                existing.account_label = new_worker.account_label;
-                existing.gpu_type = new_worker.gpu_type;
-                existing.transport_mode = new_worker.transport_mode;
-                existing.endpoint_url = new_worker.endpoint_url;
-                existing.labels = new_worker.labels;
-                existing.priority = new_worker.priority;
-                existing.max_concurrent_jobs = new_worker.max_concurrent_jobs;
-                existing.max_session_secs = new_worker.max_session_secs;
-                existing.last_heartbeat_at = now;
-                existing.session_started_at = now;
-                existing.cooldown_until = None;
-                existing.consecutive_failures = 0;
-                existing.status = match existing.transport_mode {
-                    crate::domain::TransportMode::PushTunnel => WorkerStatus::Online,
-                    crate::domain::TransportMode::PullAgent => {
-                        if existing.active_jobs >= existing.max_concurrent_jobs {
-                            WorkerStatus::Busy
-                        } else {
-                            WorkerStatus::Online
+            let result_worker =
+                if let Some(existing) = guard.workers.iter_mut().find(|w| w.id == new_worker.id) {
+                    existing.name = new_worker.name;
+                    existing.account_label = new_worker.account_label;
+                    existing.gpu_type = new_worker.gpu_type;
+                    existing.transport_mode = new_worker.transport_mode;
+                    existing.endpoint_url = new_worker.endpoint_url;
+                    existing.labels = new_worker.labels;
+                    existing.priority = new_worker.priority;
+                    existing.max_concurrent_jobs = new_worker.max_concurrent_jobs;
+                    existing.max_session_secs = new_worker.max_session_secs;
+                    existing.last_heartbeat_at = now;
+                    existing.session_started_at = now;
+                    existing.cooldown_until = None;
+                    existing.consecutive_failures = 0;
+                    existing.status = match existing.transport_mode {
+                        crate::domain::TransportMode::PushTunnel => WorkerStatus::Online,
+                        crate::domain::TransportMode::PullAgent => {
+                            if existing.active_jobs >= existing.max_concurrent_jobs {
+                                WorkerStatus::Busy
+                            } else {
+                                WorkerStatus::Online
+                            }
                         }
-                    }
+                    };
+                    existing.clone()
+                } else {
+                    guard.workers.push(new_worker.clone());
+                    new_worker
                 };
-                existing.clone()
-            } else {
-                guard.workers.push(new_worker.clone());
-                new_worker
-            };
 
             (result_worker, guard.to_snapshot())
         };

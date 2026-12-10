@@ -154,10 +154,11 @@ fn parse_macro_or_interval(raw: &str) -> Result<ScheduleSpec, DomainError> {
     let lower = raw.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("@every ") {
         let dur_str = rest.trim();
-        let secs = parse_duration_secs(dur_str).ok_or_else(|| DomainError::InvalidCronExpression {
-            expression: raw.to_string(),
-            reason: "expected @every <N>s | <N>m | <N>h (min 5s)".to_string(),
-        })?;
+        let secs =
+            parse_duration_secs(dur_str).ok_or_else(|| DomainError::InvalidCronExpression {
+                expression: raw.to_string(),
+                reason: "expected @every <N>s | <N>m | <N>h (min 5s)".to_string(),
+            })?;
         if !(5..=86_400 * 365).contains(&secs) {
             return Err(DomainError::InvalidCronExpression {
                 expression: raw.to_string(),
@@ -293,12 +294,15 @@ fn parse_field(
             });
         }
         let (range_part, step) = if let Some((l, r)) = seg.split_once('/') {
-            let st = r.trim().parse::<u8>().ok().filter(|&s| s > 0).ok_or_else(|| {
-                DomainError::InvalidCronExpression {
+            let st = r
+                .trim()
+                .parse::<u8>()
+                .ok()
+                .filter(|&s| s > 0)
+                .ok_or_else(|| DomainError::InvalidCronExpression {
                     expression: full_expr.to_string(),
                     reason: format!("invalid step in '{seg}'"),
-                }
-            })?;
+                })?;
             (l.trim(), st)
         } else {
             (seg, 1)

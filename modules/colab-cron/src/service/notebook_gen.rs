@@ -30,7 +30,11 @@ fn bootstrap_header_and_probe(opts: &ColabBootstrapOptions<'_>) -> String {
     let labels_json =
         serde_json::to_string(opts.labels).unwrap_or_else(|_| "[\"colab\"]".to_string());
     let token_val = opts.auth_token.unwrap_or("");
-    let mount_flag = if opts.mount_drive_cache { "True" } else { "False" };
+    let mount_flag = if opts.mount_drive_cache {
+        "True"
+    } else {
+        "False"
+    };
     let max_sess = opts.max_session_secs.max(600);
 
     format!(

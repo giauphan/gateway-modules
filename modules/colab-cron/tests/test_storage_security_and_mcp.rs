@@ -54,7 +54,11 @@ fn github_hmac_signature_verification() {
     assert!(!verify_github_signature(secret, payload, "invalid"));
 }
 
-fn mcp_call(svc: &ColabCronService, name: &str, arguments: &Value) -> Result<Value, Box<dyn Error>> {
+fn mcp_call(
+    svc: &ColabCronService,
+    name: &str,
+    arguments: &Value,
+) -> Result<Value, Box<dyn Error>> {
     let req = json!({
         "method": "POST",
         "path": "/tools/call",
@@ -77,12 +81,8 @@ fn sqlite_roundtrip_and_secret_redaction_via_mcp() -> Result<(), Box<dyn Error>>
     {
         let storage = Arc::new(SqliteClusterStorage::open(&db_path, &dir)?);
         let noop = Arc::new(NoopDispatcher);
-        let svc = ColabCronService::new(
-            storage,
-            Arc::clone(&noop) as _,
-            noop,
-            Arc::new(SystemClock),
-        )?;
+        let svc =
+            ColabCronService::new(storage, Arc::clone(&noop) as _, noop, Arc::new(SystemClock))?;
 
         mcp_call(
             &svc,
@@ -114,7 +114,11 @@ fn sqlite_roundtrip_and_secret_redaction_via_mcp() -> Result<(), Box<dyn Error>>
             }),
         )?;
 
-        let trig_json = mcp_call(&svc, "trigger_pipeline", &json!({ "pipeline_id": "hf-train" }))?;
+        let trig_json = mcp_call(
+            &svc,
+            "trigger_pipeline",
+            &json!({ "pipeline_id": "hf-train" }),
+        )?;
         let run_id = trig_json["run"]["id"].as_str().ok_or("missing run id")?;
         let exec_id = trig_json["run"]["job_executions"][0]["exec_id"]
             .as_str()
@@ -167,12 +171,7 @@ fn artifact_traversal_notebook_gen_and_ui_render() -> Result<(), Box<dyn Error>>
     let db_path = dir.join("colab_cron.db");
     let storage = Arc::new(SqliteClusterStorage::open(&db_path, &dir)?);
     let noop = Arc::new(NoopDispatcher);
-    let svc = ColabCronService::new(
-        storage,
-        Arc::clone(&noop) as _,
-        noop,
-        Arc::new(SystemClock),
-    )?;
+    let svc = ColabCronService::new(storage, Arc::clone(&noop) as _, noop, Arc::new(SystemClock))?;
 
     let pipe_req = json!({
         "method": "POST",
@@ -204,7 +203,10 @@ fn artifact_traversal_notebook_gen_and_ui_render() -> Result<(), Box<dyn Error>>
 
     let art = svc.register_artifact(run_id, exec_id, "metrics.json", br#"{"acc":0.99}"#)?;
     assert_eq!(art.size_bytes, 12);
-    assert_eq!(svc.read_artifact(run_id, "metrics.json")?, br#"{"acc":0.99}"#);
+    assert_eq!(
+        svc.read_artifact(run_id, "metrics.json")?,
+        br#"{"acc":0.99}"#
+    );
 
     let bad_art = svc.register_artifact(run_id, exec_id, "../escape.txt", b"bad");
     assert!(matches!(bad_art, Err(DomainError::Validation(_))));

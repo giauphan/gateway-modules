@@ -8,7 +8,12 @@ use crate::service::ColabCronService;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 
-type PendingCronTrigger = (CronJobId, PipelineId, Option<String>, BTreeMap<String, String>);
+type PendingCronTrigger = (
+    CronJobId,
+    PipelineId,
+    Option<String>,
+    BTreeMap<String, String>,
+);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TickReport {
@@ -59,8 +64,7 @@ impl ColabCronService {
                 });
             }
 
-            let job = if let Some(existing) =
-                guard.cron_jobs.iter_mut().find(|c| c.id == input.id)
+            let job = if let Some(existing) = guard.cron_jobs.iter_mut().find(|c| c.id == input.id)
             {
                 existing.name = input.name.trim().to_string();
                 existing.pipeline_id = input.pipeline_id;
@@ -268,7 +272,9 @@ impl ColabCronService {
                 None,
                 inputs,
             ) {
-                eprintln!("[colab-cron] Warning: failed to trigger cron pipeline '{pipeline_id}': {e}");
+                eprintln!(
+                    "[colab-cron] Warning: failed to trigger cron pipeline '{pipeline_id}': {e}"
+                );
             }
         }
 
@@ -309,7 +315,10 @@ pub(crate) fn advance_run_dag(run: &mut PipelineRun, now: u64) -> usize {
                         all_done = false;
                         break;
                     }
-                    if st == JobStatus::Failed || st == JobStatus::Cancelled || st == JobStatus::Skipped {
+                    if st == JobStatus::Failed
+                        || st == JobStatus::Cancelled
+                        || st == JobStatus::Skipped
+                    {
                         any_failed = true;
                         if !allow_fail {
                             any_hard_failed = true;

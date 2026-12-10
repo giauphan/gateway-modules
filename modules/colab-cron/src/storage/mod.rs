@@ -95,9 +95,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), DomainError> {
 
     let tmp_name = format!(
         ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("state"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("state"),
         std::process::id()
     );
     let tmp_path = parent.join(tmp_name);
@@ -143,7 +141,9 @@ impl ClusterStoragePort for FileStorageAdapter {
             Ok(raw) => serde_json::from_str(&raw)
                 .map_err(|e| DomainError::Storage(format!("corrupted snapshot JSON: {e}"))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ClusterSnapshot::default()),
-            Err(e) => Err(DomainError::Storage(format!("failed to read snapshot: {e}"))),
+            Err(e) => Err(DomainError::Storage(format!(
+                "failed to read snapshot: {e}"
+            ))),
         }
     }
 

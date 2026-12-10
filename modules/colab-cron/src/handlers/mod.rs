@@ -129,7 +129,8 @@ fn handle_domain_routes(
     if clean_path.ends_with("/workers/register") {
         return Some(workers::handle_register_worker(req, service));
     }
-    if clean_path.ends_with("/workers/list") || (clean_path.ends_with("/workers") && method == "GET")
+    if clean_path.ends_with("/workers/list")
+        || (clean_path.ends_with("/workers") && method == "GET")
     {
         return Some(workers::handle_list_workers(service));
     }

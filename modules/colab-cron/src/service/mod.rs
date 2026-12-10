@@ -177,10 +177,7 @@ impl ColabCronService {
             {
                 guard.config.public_orchestrator_url = pub_url.trim().to_string();
             }
-            if let Some(proxy) = patch
-                .get("proxy_url")
-                .and_then(serde_json::Value::as_str)
-            {
+            if let Some(proxy) = patch.get("proxy_url").and_then(serde_json::Value::as_str) {
                 guard.config.proxy_url = proxy.trim().to_string();
             }
             if let Some(allow_priv) = patch
