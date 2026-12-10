@@ -1,0 +1,272 @@
+//! Embedded Zero-CDN Dashboard JavaScript Controller.
+
+pub const DASHBOARD_JS: &str = r#"
+const BASE = (() => {
+  const p = window.location.pathname;
+  if (p.endsWith('/ui')) return p.slice(0, -3);
+  if (p.endsWith('/')) return p.slice(0, -1);
+  return '';
+})();
+
+function apiUrl(sub) { return `${BASE}${sub}`; }
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  setTimeout(() => { el.style.display = 'none'; }, 3200);
+}
+async function postJson(path, payload) {
+  const res = await fetch(apiUrl(path), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {})
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || JSON.stringify(data));
+  return data;
+}
+async function getJson(path) {
+  const res = await fetch(apiUrl(path));
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || JSON.stringify(data));
+  return data;
+}
+
+const PRESET_PIPELINES = {
+  rust_ci: {
+    id: 'rust-multi-colab-ci',
+    name: 'Rust CI Build & Test',
+    repo_url: 'https://github.com/example/my-rust-repo',
+    default_branch: 'main',
+    jobs: [
+      { id: 'lint', name: 'Clippy & Fmt', runs_on: ['colab'], steps: [{ name: 'Checkout', kind: 'checkout' }, { name: 'Clippy', kind: 'shell', command: 'cargo clippy --all-targets -- -D warnings' }] },
+      { id: 'test', name: 'Unit & Integration Tests', needs: ['lint'], runs_on: ['colab'], matrix: { profile: ['dev', 'release'] }, steps: [{ name: 'Checkout', kind: 'checkout' }, { name: 'Test', kind: 'shell', command: 'cargo test' }] }
+    ]
+  },
+  gpu_ml: {
+    id: 'pytorch-gpu-ci',
+    name: 'PyTorch Multi-Colab GPU Eval',
+    repo_url: 'https://github.com/example/ml-pipeline',
+    default_branch: 'main',
+    jobs: [
+      { id: 'prepare', name: 'Prepare Dataset', runs_on: ['colab'], steps: [{ name: 'Checkout', kind: 'checkout' }, { name: 'Restore Cache', kind: 'cache_restore', params: { key: 'datasets', path: './data' } }] },
+      { id: 'train', name: 'Train & Eval on T4', needs: ['prepare'], runs_on: ['colab', 'gpu'], required_gpu: 'T4', steps: [{ name: 'Run GPU Bench', kind: 'shell', command: 'nvidia-smi && python3 -m pytest tests/' }] }
+    ]
+  }
+};
+
+function loadPreset(key) {
+  document.getElementById('pipeline-json').value = JSON.stringify(PRESET_PIPELINES[key], null, 2);
+}
+
+async function savePipeline() {
+  try {
+    const obj = JSON.parse(document.getElementById('pipeline-json').value);
+    await postJson('/pipelines/upsert', obj);
+    toast('Pipeline saved');
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function triggerPipeline(id) {
+  try {
+    const res = await postJson('/pipelines/trigger', { pipeline_id: id, actor: 'ui' });
+    toast('Triggered ' + res.run.id);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function deletePipeline(id) {
+  try {
+    await postJson('/pipelines/delete', { pipeline_id: id });
+    toast('Deleted pipeline ' + id);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function saveCronJob() {
+  try {
+    await postJson('/cron/upsert', {
+      id: document.getElementById('cron-id').value.trim(),
+      name: document.getElementById('cron-name').value.trim(),
+      pipeline_id: document.getElementById('cron-pipeline').value.trim(),
+      schedule: document.getElementById('cron-expr').value.trim(),
+      overlap_policy: document.getElementById('cron-overlap').value,
+      enabled: true
+    });
+    toast('Cronjob saved');
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function evaluateCron() {
+  try {
+    const res = await postJson('/cron/evaluate', {
+      expression: document.getElementById('cron-expr').value.trim(),
+      count: 5
+    });
+    document.getElementById('cron-preview').textContent = 'Next UTC runs: ' + res.next_utc.join(' | ');
+  } catch (e) {
+    document.getElementById('cron-preview').textContent = 'Invalid cron: ' + e.message;
+  }
+}
+
+async function toggleCron(id, enabled) {
+  try {
+    await postJson('/cron/toggle', { cron_id: id, enabled });
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function runTickNow() {
+  try {
+    const res = await postJson('/tick', {});
+    toast(`Tick: cron=${res.report.cron_triggered}, promoted=${res.report.jobs_promoted}, failovers=${res.report.stale_failovers}`);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function registerWorkerUi() {
+  try {
+    const labels = document.getElementById('wk-labels').value.split(',').map(s => s.trim()).filter(Boolean);
+    await postJson('/workers/register', {
+      id: document.getElementById('wk-id').value.trim(),
+      name: document.getElementById('wk-name').value.trim(),
+      account_label: document.getElementById('wk-acct').value.trim(),
+      gpu_type: document.getElementById('wk-gpu').value,
+      transport_mode: document.getElementById('wk-mode').value,
+      endpoint_url: document.getElementById('wk-url').value.trim() || null,
+      labels
+    });
+    toast('Colab worker registered');
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function removeWorker(id) {
+  try {
+    await postJson('/workers/remove', { worker_id: id });
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+function downloadNotebook() {
+  const wid = encodeURIComponent(document.getElementById('nb-worker-id').value.trim() || 'colab-worker-1');
+  const orch = encodeURIComponent(document.getElementById('nb-orch-url').value.trim() || window.location.origin + BASE);
+  const labels = encodeURIComponent(document.getElementById('nb-labels').value.trim() || 'colab,gpu');
+  window.open(apiUrl(`/notebooks/colab-worker.ipynb?worker_id=${wid}&orchestrator_url=${orch}&labels=${labels}`), '_blank');
+}
+
+async function previewBootstrap() {
+  const wid = encodeURIComponent(document.getElementById('nb-worker-id').value.trim() || 'colab-worker-1');
+  const orch = document.getElementById('nb-orch-url').value.trim() || (window.location.origin + BASE);
+  const labels = encodeURIComponent(document.getElementById('nb-labels').value.trim() || 'colab,gpu');
+  document.getElementById('colab-oneliner').textContent = `!curl -sSL "${orch.replace(/\/$/, '')}/bootstrap.py?worker_id=${wid}&orchestrator_url=${encodeURIComponent(orch)}&labels=${labels}" | python3 -`;
+}
+
+async function saveSecret() {
+  try {
+    await postJson('/secrets/set', {
+      name: document.getElementById('sec-name').value.trim(),
+      value: document.getElementById('sec-val').value
+    });
+    document.getElementById('sec-val').value = '';
+    toast('Secret saved (write-only)');
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function viewRunLogs(runId) {
+  try {
+    const res = await getJson('/runs/get?run_id=' + encodeURIComponent(runId));
+    const lines = [];
+    for (const j of res.run.job_executions) {
+      lines.push(`=== Job ${j.job_id} (${j.matrix_label}) | status=${j.status} | worker=${j.assigned_worker_id || '-'} ===`);
+      for (const l of j.logs) lines.push(`[${l.stream}] ${l.message}`);
+      if (j.failure_reason) lines.push(`FAILURE: ${j.failure_reason}`);
+    }
+    document.getElementById('run-logs-box').textContent = lines.join('\n') || '(No logs captured yet)';
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function cancelRun(runId) {
+  try {
+    await postJson('/runs/cancel', { run_id: runId });
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+function badgeClass(st) {
+  const s = String(st).toLowerCase();
+  if (['online','succeeded'].includes(s)) return 'b-ok';
+  if (['busy','running','dispatched','queued','draining','pending'].includes(s)) return 'b-info';
+  if (['cooldown','partially_failed'].includes(s)) return 'b-warn';
+  if (['failed','offline','cancelled'].includes(s)) return 'b-err';
+  return 'b-muted';
+}
+
+async function refreshAll() {
+  try {
+    const [mRes, wRes, pRes, cRes, rRes, sRes] = await Promise.all([
+      getJson('/metrics'), getJson('/workers/list'), getJson('/pipelines/list'),
+      getJson('/cron/list'), getJson('/runs/list?limit=15'), getJson('/secrets/list')
+    ]);
+    const m = mRes.metrics;
+    document.getElementById('kpi-workers').textContent = `${m.online_workers + m.busy_workers}/${m.total_workers}`;
+    document.getElementById('kpi-slots').textContent = `${m.used_slots}/${m.total_slots}`;
+    document.getElementById('kpi-cron').textContent = `${m.enabled_cron_jobs}/${m.total_cron_jobs}`;
+    document.getElementById('kpi-runs').textContent = `${m.active_runs} active / ${m.succeeded_runs} ok`;
+    document.getElementById('kpi-failovers').textContent = `${m.total_failovers}`;
+
+    document.getElementById('workers-tbody').innerHTML = wRes.workers.map(w => `
+      <tr>
+        <td><b>${w.id}</b><br><small>${w.account_label}</small></td>
+        <td><span class="badge b-info">${w.gpu_type}</span><br><small>${w.labels.join(', ')}</small></td>
+        <td>${w.transport_mode}</td>
+        <td><span class="badge ${badgeClass(w.status)}">${w.status}</span></td>
+        <td>${w.active_jobs}/${w.max_concurrent_jobs}</td>
+        <td><button class="danger" onclick="removeWorker('${w.id}')">Remove</button></td>
+      </tr>`).join('') || '<tr><td colspan="6">No Colab workers registered yet.</td></tr>';
+
+    document.getElementById('pipelines-tbody').innerHTML = pRes.pipelines.map(p => `
+      <tr>
+        <td><b>${p.id}</b><br><small>${p.name}</small></td>
+        <td>${p.default_branch}</td>
+        <td>${p.jobs.length} jobs</td>
+        <td>
+          <button class="ok" onclick="triggerPipeline('${p.id}')">Trigger</button>
+          <button class="danger" onclick="deletePipeline('${p.id}')">Del</button>
+        </td>
+      </tr>`).join('') || '<tr><td colspan="4">No pipelines configured.</td></tr>';
+
+    document.getElementById('cron-tbody').innerHTML = cRes.cron_jobs.map(c => `
+      <tr>
+        <td><b>${c.id}</b><br><small>${c.pipeline_id}</small></td>
+        <td><code>${c.schedule}</code><br><small>${c.overlap_policy}</small></td>
+        <td>${new Date(c.next_run_at * 1000).toISOString()}</td>
+        <td>${c.run_count} runs / ${c.failure_count} fail</td>
+        <td>
+          <button class="sec" onclick="toggleCron('${c.id}', ${!c.enabled})">${c.enabled ? 'Pause' : 'Enable'}</button>
+        </td>
+      </tr>`).join('') || '<tr><td colspan="5">No cronjobs configured.</td></tr>';
+
+    document.getElementById('runs-tbody').innerHTML = rRes.runs.map(r => `
+      <tr>
+        <td><code>${r.id}</code><br><small>${r.pipeline_id} (${r.branch})</small></td>
+        <td><span class="badge ${badgeClass(r.status)}">${r.status}</span></td>
+        <td>${r.job_executions.map(j => `${j.job_id}:${j.status}`).join(', ')}</td>
+        <td>
+          <button class="sec" onclick="viewRunLogs('${r.id}')">Logs</button>
+          <button class="danger" onclick="cancelRun('${r.id}')">Cancel</button>
+        </td>
+      </tr>`).join('') || '<tr><td colspan="4">No runs yet.</td></tr>';
+
+    document.getElementById('secrets-list').textContent = sRes.secrets.map(s => `${s.name} (len=${s.value_length})`).join(', ') || '(none)';
+  } catch (e) { console.error(e); }
+}
+
+loadPreset('rust_ci');
+previewBootstrap();
+refreshAll();
+setInterval(refreshAll, 8000);
+"#;

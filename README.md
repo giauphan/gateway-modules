@@ -36,6 +36,7 @@ gateway-modules/
     │
     ├── proxy-guard/          # Proxy Guard & Traffic Optimizer (Native Rust)
     ├── facebook-suite/       # Meta Business Suite / Creator Studio Adapter (Native Rust)
+    ├── colab-cron/           # Self-Hosted Multi-Colab CI/CD & Cron Orchestrator (Native Rust)
     └── <future-module>/      # Future feature modules (native Rust)
         ├── Cargo.toml
         ├── module.json
@@ -53,6 +54,13 @@ gateway-modules/
 | **`daily-news`** | **Daily News & Content Discovery Service** | `1.22.0` | `/custom/daily-news` | `news`, `content_discovery`, `chat_completions`, `models`, `redis` | [`modules/daily-news`](modules/daily-news) |
 | **`facebook-suite`** | **Meta Business Suite / Facebook Creator Studio Adapter** | `1.1.0` | `/custom/facebook` | `studio`, `composer`, `upload`, `publish`, `reels`, `stories`, `auto_translate`, `mcp` | [`modules/facebook-suite`](modules/facebook-suite) |
 | **`proxy-guard`** | **Proxy Guard & Traffic Optimizer** | `1.44.2` | `/custom/proxy-guard` | `traffic_optimization`, `adblock`, `proxy_interception`, `analytics_filtering`, `bandwidth_saving`, `mcp` | [`modules/proxy-guard`](modules/proxy-guard) |
+| **`colab-cron`** | **Colab CI/CD & Cron Orchestrator** | `1.0.0` | `/custom/colab-cron` | `cron`, `cicd`, `colab_cluster`, `mcp`, `persistent_stdio`, `models`, `chat_completions` | [`modules/colab-cron`](modules/colab-cron) |
+
+### Module Highlights: `colab-cron`
+- **Native Rust Cronjob & CI/CD Engine**: Full 5/6-field cron & `@every`/`@daily` UTC scheduler with overlap policies (`skip_if_running`, `allow`, `cancel_previous`, `queue`), acyclic DAG dependency resolution, and Cartesian matrix builds.
+- **Multi-Google Colab Fleet & Auto-Failover**: Orchestrates multiple Colab runtimes (across multiple Google accounts) in NAT-friendly `pull_agent` mode or `push_tunnel` mode, with GPU tier matching (`CPU`, `T4`, `L4`, `V100`, `A100`, `TPU_V2`), proactive pre-12h session TTL draining, heartbeat timeout reaping, and automatic job failover.
+- **1-Click `.ipynb` & Bootstrap Generator**: Generates ready-to-import Google Colab notebooks and 1-line Python workers with hardware auto-probing, Google Drive cache integration, and secret masking.
+- **Security & Persistence**: SQLite WAL + atomic JSON storage, zero-copy `Cow` secret redaction in logs, constant-time GitHub HMAC-SHA256 webhook verification, SSRF blocking, and an interactive zero-CDN web dashboard at `/custom/colab-cron/ui`.
 
 ### Module Highlights: `proxy-guard`
 - **Native Rust Proxy Bandwidth Saver**: Cuts paid proxy traffic by 70%–95% per flow by intercepting heavy media, tracking beacons, ads, and telemetry at the early `HTTP CONNECT` stage (zero MITM, preserving client TLS JA3/JA4 fingerprints).

@@ -1,0 +1,25 @@
+//! Domain Core Layer facade re-exports.
+
+pub mod cron;
+pub mod cron_calendar;
+pub mod error;
+pub mod ids;
+pub mod pipeline;
+pub mod run;
+pub mod url_guard;
+pub mod worker;
+
+pub use cron::{civil_from_days, format_utc_iso8601, weekday_from_days, CronExpression, OverlapPolicy};
+pub use error::DomainError;
+pub use ids::{CronJobId, PipelineId, RunId, SecretName, WorkerId};
+pub use pipeline::{expand_matrix, validate_dag, Pipeline, PipelineJob, PipelineStep, StepCondition, StepKind};
+pub use run::{
+    redact_secrets, ArtifactRef, ClusterMetrics, CronJob, JobExecution, JobStatus, LogLine,
+    PipelineRun, RunStatus, SecretEntry, SecretMetadata, TriggerSource,
+};
+pub use url_guard::{is_private_ipv4, is_private_ipv6, validate_external_url, validate_repo_url};
+pub use worker::{
+    select_worker, ColabWorker, GpuType, RegisterWorkerInput, TransportMode, WorkerHardwareStats,
+    WorkerSelectionStrategy, WorkerStatus, DEFAULT_COLAB_MAX_SESSION_SECS,
+    DEFAULT_HEARTBEAT_TIMEOUT_SECS,
+};

@@ -1,0 +1,298 @@
+//! Job Completion, Failover Retry, Run Cancellation, and Artifact Use Cases.
+
+use crate::domain::{
+    redact_secrets, ArtifactRef, DomainError, JobStatus, LogLine, PipelineRun, RunId, RunStatus,
+    TriggerSource, WorkerId, WorkerStatus,
+};
+use crate::service::scheduler_ops::advance_run_dag;
+use crate::service::{ColabCronService, MAX_LOGS_PER_JOB};
+
+impl ColabCronService {
+    /// Reports job completion or failure from a Colab worker, handling automatic failover retries and DAG advancement.
+    ///
+    /// # Errors
+    /// Returns `DomainError::NotFound` if run/exec is missing or storage fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_job(
+        &self,
+        raw_run_id: &str,
+        exec_id: &str,
+        raw_worker_id: Option<&str>,
+        succeeded: bool,
+        exit_code: Option<i32>,
+        lines: &[String],
+        failure_reason: Option<&str>,
+    ) -> Result<PipelineRun, DomainError> {
+        let run_id = RunId::parse(raw_run_id)?;
+        let now = self.now();
+        let (updated_run, notify_url, snapshot) = {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+
+            let secret_values: Vec<String> = guard
+                .secrets
+                .iter()
+                .map(|s| s.encrypted_or_stored_value.clone())
+                .collect();
+            let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+
+            if let Some(wid_str) = raw_worker_id {
+                if let Ok(wid) = WorkerId::parse(wid_str) {
+                    if let Some(w) = guard.workers.iter_mut().find(|w| w.id == wid) {
+                        w.record_completion(succeeded, now);
+                        w.last_heartbeat_at = now;
+                    }
+                }
+            }
+
+            let mut failed_cron_id: Option<crate::domain::CronJobId> = None;
+
+            let (updated_run, did_failover) = {
+                let run = guard
+                    .runs
+                    .iter_mut()
+                    .find(|r| r.id == run_id)
+                    .ok_or_else(|| DomainError::NotFound {
+                        kind: "run",
+                        id: run_id.to_string(),
+                    })?;
+
+                let did_failover = apply_job_completion_to_run(
+                    run,
+                    exec_id,
+                    succeeded,
+                    exit_code,
+                    lines,
+                    failure_reason,
+                    &secret_refs,
+                    now,
+                )?;
+                advance_run_dag(run, now);
+                run.recompute_status(now);
+                if matches!(run.status, RunStatus::Failed) {
+                    if let TriggerSource::Cron { ref cron_id } = run.trigger {
+                        failed_cron_id = Some(cron_id.clone());
+                    }
+                }
+                (run.clone(), did_failover)
+            };
+
+            if did_failover {
+                guard.total_failovers = guard.total_failovers.saturating_add(1);
+            }
+            if let Some(cid) = failed_cron_id {
+                if let Some(cron) = guard.cron_jobs.iter_mut().find(|c| c.id == cid) {
+                    cron.failure_count = cron.failure_count.saturating_add(1);
+                }
+            }
+
+            let notify_url = if updated_run.status.is_terminal() {
+                guard
+                    .pipelines
+                    .iter()
+                    .find(|p| p.id == updated_run.pipeline_id)
+                    .and_then(|p| p.notify_webhook_url.clone())
+            } else {
+                None
+            };
+
+            (updated_run, notify_url, guard.to_snapshot())
+        };
+
+        self.persist_snapshot(&snapshot)?;
+        if let Some(url) = notify_url {
+            let payload = serde_json::json!({
+                "event": "pipeline_run_completed",
+                "run_id": updated_run.id,
+                "pipeline_id": updated_run.pipeline_id,
+                "status": updated_run.status,
+                "branch": updated_run.branch,
+                "finished_at": updated_run.finished_at
+            });
+            if let Err(e) = self.notifier.send_webhook(&url, &payload.to_string()) {
+                eprintln!("[colab-cron] Warning: failed to send completion webhook: {e}");
+            }
+        }
+        Ok(updated_run)
+    }
+
+    /// Cancels an active or pending pipeline run and releases assigned worker slots.
+    ///
+    /// # Errors
+    /// Returns `DomainError::NotFound` if `run_id` doesn't exist.
+    pub fn cancel_run(&self, raw_run_id: &str) -> Result<PipelineRun, DomainError> {
+        let run_id = RunId::parse(raw_run_id)?;
+        let now = self.now();
+        let (run_copy, snapshot) = {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+
+            let mut workers_to_release: Vec<WorkerId> = Vec::new();
+            let run_idx = guard
+                .runs
+                .iter()
+                .position(|r| r.id == run_id)
+                .ok_or_else(|| DomainError::NotFound {
+                    kind: "run",
+                    id: run_id.to_string(),
+                })?;
+
+            {
+                let run = &mut guard.runs[run_idx];
+                if !run.status.is_terminal() {
+                    run.status = RunStatus::Cancelled;
+                    run.finished_at = Some(now);
+                    for job in &mut run.job_executions {
+                        if !job.status.is_terminal() {
+                            if matches!(job.status, JobStatus::Dispatched | JobStatus::Running) {
+                                if let Some(ref wid) = job.assigned_worker_id {
+                                    workers_to_release.push(wid.clone());
+                                }
+                            }
+                            job.status = JobStatus::Cancelled;
+                            job.finished_at = Some(now);
+                        }
+                    }
+                }
+            }
+
+            for wid in workers_to_release {
+                if let Some(w) = guard.workers.iter_mut().find(|w| w.id == wid) {
+                    w.active_jobs = w.active_jobs.saturating_sub(1);
+                    if w.status == WorkerStatus::Busy && w.active_jobs < w.max_concurrent_jobs {
+                        w.status = WorkerStatus::Online;
+                    }
+                }
+            }
+
+            let copy = guard.runs[run_idx].clone();
+            (copy, guard.to_snapshot())
+        };
+
+        self.persist_snapshot(&snapshot)?;
+        Ok(run_copy)
+    }
+
+    /// Registers and stores a build artifact produced by a Colab job.
+    ///
+    /// # Errors
+    /// Returns `DomainError` if validation or artifact storage fails.
+    pub fn register_artifact(
+        &self,
+        raw_run_id: &str,
+        exec_id: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<ArtifactRef, DomainError> {
+        let run_id = RunId::parse(raw_run_id)?;
+        let now = self.now();
+        let (sha256, rel_path) = self.storage.save_artifact(run_id.as_str(), name, bytes)?;
+        let artifact = ArtifactRef {
+            name: name.to_string(),
+            sha256,
+            size_bytes: u64::try_from(bytes.len()).unwrap_or(0),
+            path: rel_path,
+            created_at: now,
+        };
+
+        let snapshot = {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+            let run = guard
+                .runs
+                .iter_mut()
+                .find(|r| r.id == run_id)
+                .ok_or_else(|| DomainError::NotFound {
+                    kind: "run",
+                    id: run_id.to_string(),
+                })?;
+            let job = run
+                .job_executions
+                .iter_mut()
+                .find(|j| j.exec_id == exec_id)
+                .ok_or_else(|| DomainError::NotFound {
+                    kind: "job_execution",
+                    id: exec_id.to_string(),
+                })?;
+            job.artifacts.push(artifact.clone());
+            guard.to_snapshot()
+        };
+        self.persist_snapshot(&snapshot)?;
+        Ok(artifact)
+    }
+
+    /// Reads an artifact's raw bytes.
+    ///
+    /// # Errors
+    /// Returns `DomainError` if not found or invalid path.
+    pub fn read_artifact(&self, raw_run_id: &str, name: &str) -> Result<Vec<u8>, DomainError> {
+        let run_id = RunId::parse(raw_run_id)?;
+        self.storage.read_artifact(run_id.as_str(), name)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_job_completion_to_run(
+    run: &mut PipelineRun,
+    exec_id: &str,
+    succeeded: bool,
+    exit_code: Option<i32>,
+    lines: &[String],
+    failure_reason: Option<&str>,
+    secret_refs: &[&str],
+    now: u64,
+) -> Result<bool, DomainError> {
+    let job = run
+        .job_executions
+        .iter_mut()
+        .find(|j| j.exec_id == exec_id)
+        .ok_or_else(|| DomainError::NotFound {
+            kind: "job_execution",
+            id: exec_id.to_string(),
+        })?;
+
+    for line in lines {
+        if job.logs.len() >= MAX_LOGS_PER_JOB {
+            break;
+        }
+        let clean = redact_secrets(line, secret_refs);
+        job.logs.push(LogLine {
+            ts: now,
+            stream: if succeeded { "stdout" } else { "stderr" }.to_string(),
+            message: clean.into_owned(),
+        });
+    }
+
+    if succeeded {
+        job.status = JobStatus::Succeeded;
+        job.exit_code = exit_code.or(Some(0));
+        job.finished_at = Some(now);
+        job.failure_reason = None;
+        return Ok(false);
+    }
+
+    if job.attempt <= job.max_retries {
+        job.status = JobStatus::Queued;
+        job.assigned_worker_id = None;
+        job.dispatched_at = None;
+        job.started_at = None;
+        job.exit_code = exit_code;
+        job.failure_reason = Some(failure_reason.map_or_else(
+            || "job execution failed; re-queued for failover".to_string(),
+            |r| redact_secrets(r, secret_refs).into_owned(),
+        ));
+        return Ok(true);
+    }
+
+    job.status = JobStatus::Failed;
+    job.exit_code = exit_code.or(Some(1));
+    job.finished_at = Some(now);
+    job.failure_reason = failure_reason.map(|r| redact_secrets(r, secret_refs).into_owned());
+    Ok(false)
+}
