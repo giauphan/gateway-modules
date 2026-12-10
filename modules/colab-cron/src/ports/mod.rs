@@ -1,9 +1,9 @@
 //! Application Layer: Inbound & Outbound Port Traits and DTOs.
 
 use crate::domain::{
-    ColabWorker, CronJob, DomainError, Pipeline, PipelineRun, PipelineStep, SecretEntry,
-    WorkerHardwareStats, WorkerSelectionStrategy, DEFAULT_COLAB_MAX_SESSION_SECS,
-    DEFAULT_HEARTBEAT_TIMEOUT_SECS,
+    ColabAccount, ColabWorker, CronJob, DomainError, GitHubRepoLink, GpuType, Pipeline,
+    PipelineRun, PipelineStep, SecretEntry, WorkerHardwareStats, WorkerSelectionStrategy,
+    DEFAULT_COLAB_MAX_SESSION_SECS, DEFAULT_HEARTBEAT_TIMEOUT_SECS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -71,8 +71,54 @@ pub struct ClusterSnapshot {
     pub cron_jobs: Vec<CronJob>,
     pub runs: Vec<PipelineRun>,
     pub secrets: Vec<SecretEntry>,
+    #[serde(default)]
+    pub colab_accounts: Vec<ColabAccount>,
+    #[serde(default)]
+    pub github_links: Vec<GitHubRepoLink>,
     pub total_cron_triggers: u64,
     pub total_failovers: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColabRuntimeInfo {
+    pub name: String,
+    pub state: String,
+    pub machine_type: String,
+    pub accelerator: Option<String>,
+    pub proxy_url: Option<String>,
+    pub proxy_token: Option<String>,
+}
+
+pub trait ColabApiPort: Send + Sync {
+    /// Lists active Colab runtimes for `account` via Colab API (`v1beta/runtimes`) or `colab-cli`.
+    ///
+    /// # Errors
+    /// Returns `DomainError::Dispatch` or `DomainError::Unauthorized`.
+    fn list_runtimes(&self, account: &ColabAccount) -> Result<Vec<ColabRuntimeInfo>, DomainError>;
+
+    /// Provisions a new Colab runtime for `account` with the requested `gpu` tier.
+    ///
+    /// # Errors
+    /// Returns `DomainError::Dispatch` or `DomainError::Unauthorized`.
+    fn create_runtime(
+        &self,
+        account: &ColabAccount,
+        gpu: &GpuType,
+        request_id: &str,
+    ) -> Result<ColabRuntimeInfo, DomainError>;
+
+    /// Deletes/tears down a Colab runtime by resource `runtime_name` (e.g. `runtimes/abc`).
+    ///
+    /// # Errors
+    /// Returns `DomainError::Dispatch` or `DomainError::Unauthorized`.
+    fn delete_runtime(&self, account: &ColabAccount, runtime_name: &str)
+        -> Result<(), DomainError>;
+
+    /// Verifies authentication / subscription status for `account`.
+    ///
+    /// # Errors
+    /// Returns `DomainError::Unauthorized` or `DomainError::Dispatch`.
+    fn check_auth_status(&self, account: &ColabAccount) -> Result<String, DomainError>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,5 +230,37 @@ impl WorkerPushDispatchPort for NoopDispatcher {
 impl NotificationPort for NoopDispatcher {
     fn send_webhook(&self, _url: &str, _body_json: &str) -> Result<(), DomainError> {
         Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct NoopColabApiAdapter;
+
+impl ColabApiPort for NoopColabApiAdapter {
+    fn list_runtimes(&self, _account: &ColabAccount) -> Result<Vec<ColabRuntimeInfo>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    fn create_runtime(
+        &self,
+        _account: &ColabAccount,
+        _gpu: &GpuType,
+        _request_id: &str,
+    ) -> Result<ColabRuntimeInfo, DomainError> {
+        Err(DomainError::Dispatch(
+            "Colab API provisioning adapter is disabled".to_string(),
+        ))
+    }
+
+    fn delete_runtime(
+        &self,
+        _account: &ColabAccount,
+        _runtime_name: &str,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    fn check_auth_status(&self, _account: &ColabAccount) -> Result<String, DomainError> {
+        Ok("noop".to_string())
     }
 }

@@ -220,18 +220,52 @@ pub fn handle_github_webhook(req: &Value, query_str: &str, service: &ColabCronSe
         Err(e) => return make_error_resp(400, &format!("invalid webhook JSON: {e}")),
     };
 
+    let branch_opt = body
+        .get("ref")
+        .and_then(Value::as_str)
+        .and_then(|r| r.strip_prefix("refs/heads/"))
+        .map(str::to_string);
+    let repo_full_name = body
+        .get("repository")
+        .and_then(|r| r.get("full_name"))
+        .and_then(Value::as_str);
+
+    let matched_link = repo_full_name.and_then(|repo| {
+        let br = branch_opt.as_deref().unwrap_or("main");
+        service
+            .resolve_github_link_for_repo(repo, br)
+            .ok()
+            .flatten()
+    });
+
     let pipeline_id = q
         .get("pipeline_id")
         .or_else(|| body.get("pipeline_id"))
         .and_then(Value::as_str)
-        .unwrap_or("");
+        .map(str::to_string)
+        .or_else(|| {
+            matched_link
+                .as_ref()
+                .map(|l| l.pipeline_id.as_str().to_string())
+        })
+        .unwrap_or_default();
 
-    let pipeline = match service.get_pipeline(pipeline_id) {
+    let pipeline = match service.get_pipeline(&pipeline_id) {
         Ok(p) => p,
         Err(e) => return domain_error_resp(&e),
     };
 
-    if let Some(ref secret_ref) = pipeline.webhook_secret_ref {
+    let secret_from_link = matched_link
+        .as_ref()
+        .and_then(|l| l.webhook_secret_name.as_ref())
+        .and_then(|sn| service.get_secret_value(sn).ok().flatten());
+
+    if let Some(ref secret_val) = secret_from_link {
+        let sig = extract_header_value(req, "x-hub-signature-256").unwrap_or("");
+        if !verify_github_signature(secret_val, raw_body.as_bytes(), sig) {
+            return make_error_resp(401, "invalid or missing X-Hub-Signature-256");
+        }
+    } else if let Some(ref secret_ref) = pipeline.webhook_secret_ref {
         let sig = extract_header_value(req, "x-hub-signature-256").unwrap_or("");
         let secret_val = std::env::var(secret_ref).unwrap_or_default();
         if secret_val.is_empty() || !verify_github_signature(&secret_val, raw_body.as_bytes(), sig)
@@ -243,28 +277,34 @@ pub fn handle_github_webhook(req: &Value, query_str: &str, service: &ColabCronSe
     let event = extract_header_value(req, "x-github-event")
         .unwrap_or("push")
         .to_string();
-    let branch = body
-        .get("ref")
-        .and_then(Value::as_str)
-        .and_then(|r| r.strip_prefix("refs/heads/"))
-        .map(str::to_string);
     let commit_sha = body
         .get("after")
         .or_else(|| body.get("head_commit").and_then(|c| c.get("id")))
         .and_then(Value::as_str)
         .map(str::to_string);
 
+    let provisioned_runtime = matched_link
+        .as_ref()
+        .and_then(|link| service.auto_provision_for_github_link(link).ok().flatten());
+
     match service.trigger_pipeline(
-        pipeline_id,
+        &pipeline_id,
         TriggerSource::Webhook {
             provider: "github".to_string(),
             event,
         },
-        branch,
+        branch_opt,
         commit_sha,
         BTreeMap::new(),
     ) {
-        Ok(run) => make_json_resp(200, &json!({ "status": "triggered", "run": run })),
+        Ok(run) => make_json_resp(
+            200,
+            &json!({
+                "status": "triggered",
+                "run": run,
+                "auto_provisioned": provisioned_runtime.map(|(acc, rt)| json!({ "account_id": acc, "runtime": rt }))
+            }),
+        ),
         Err(e) => domain_error_resp(&e),
     }
 }

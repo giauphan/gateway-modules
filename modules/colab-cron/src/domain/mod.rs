@@ -1,5 +1,6 @@
 //! Domain Core Layer facade re-exports.
 
+pub mod colab_account;
 pub mod cron;
 pub mod cron_calendar;
 pub mod error;
@@ -8,6 +9,10 @@ pub mod pipeline;
 pub mod run;
 pub mod url_guard;
 pub mod worker;
+
+pub use colab_account::{
+    AccountId, ColabAccount, ColabAccountSummary, ColabAuthMode, GitHubRepoLink, GitHubRepoLinkId,
+};
 
 pub use cron::{
     civil_from_days, format_utc_iso8601, weekday_from_days, CronExpression, OverlapPolicy,

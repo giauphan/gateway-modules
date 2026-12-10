@@ -1,6 +1,7 @@
 //! Model Context Protocol (MCP) Tool Dispatcher.
 
-use crate::domain::{format_utc_iso8601, CronExpression, TriggerSource};
+use crate::domain::{format_utc_iso8601, CronExpression, GpuType, TriggerSource};
+use crate::handlers::colab_accounts::{upsert_account_from_json, upsert_github_link_from_json};
 use crate::handlers::pipelines::{upsert_cron_from_json, upsert_pipeline_from_json};
 use crate::handlers::workers::register_worker_from_json;
 use crate::service::notebook_gen::{
@@ -21,6 +22,9 @@ pub fn handle_mcp_tool_request(
         return res;
     }
     if let Some(res) = dispatch_cron_and_run_tools(clean_tool, arguments, service) {
+        return res;
+    }
+    if let Some(res) = dispatch_account_and_github_tools(clean_tool, arguments, service) {
         return res;
     }
     match clean_tool {
@@ -201,6 +205,11 @@ fn tool_generate_notebook(arguments: &Value, service: &ColabCronService) -> Valu
         })
         .filter(|v: &Vec<String>| !v.is_empty())
         .unwrap_or_else(|| vec!["colab".to_string(), "gpu".to_string()]);
+    let account_label = arguments
+        .get("account_label")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("google-acct");
     let mount_drive = arguments
         .get("mount_drive_cache")
         .and_then(Value::as_bool)
@@ -210,7 +219,7 @@ fn tool_generate_notebook(arguments: &Value, service: &ColabCronService) -> Valu
         worker_id,
         orchestrator_url: orch_url,
         auth_token: cfg.worker_registration_token.as_deref(),
-        account_label: "google-acct",
+        account_label,
         labels: &labels,
         mount_drive_cache: mount_drive,
         max_session_secs: cfg.default_max_session_secs,
@@ -292,6 +301,92 @@ fn tool_evaluate_cron(arguments: &Value) -> Value {
         }
         Err(e) => make_mcp_err(&e.to_string()),
     }
+}
+
+fn dispatch_account_and_github_tools(
+    clean_tool: &str,
+    arguments: &Value,
+    service: &ColabCronService,
+) -> Option<Value> {
+    Some(match clean_tool {
+        "upsert_colab_account" => match upsert_account_from_json(arguments, service) {
+            Ok(acc) => make_mcp_ok(&json!({ "account": acc })),
+            Err(e) => make_mcp_err(&e.to_string()),
+        },
+        "list_colab_accounts" => match service.list_colab_accounts() {
+            Ok(accounts) => make_mcp_ok(&json!({ "count": accounts.len(), "accounts": accounts })),
+            Err(e) => make_mcp_err(&e.to_string()),
+        },
+        "delete_colab_account" => {
+            let id = arguments
+                .get("account_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match service.delete_colab_account(id) {
+                Ok(()) => make_mcp_ok(&json!({ "deleted": id })),
+                Err(e) => make_mcp_err(&e.to_string()),
+            }
+        }
+        "provision_colab_runtime" => {
+            let account_id = arguments
+                .get("account_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let gpu = arguments
+                .get("gpu_type")
+                .and_then(Value::as_str)
+                .map(GpuType::parse_lossy);
+            match service.provision_runtime_for_account(account_id, gpu) {
+                Ok(rt) => make_mcp_ok(&json!({ "runtime": rt })),
+                Err(e) => make_mcp_err(&e.to_string()),
+            }
+        }
+        "list_colab_runtimes" => {
+            let account_id = arguments
+                .get("account_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match service.list_account_runtimes(account_id) {
+                Ok(runtimes) => {
+                    make_mcp_ok(&json!({ "count": runtimes.len(), "runtimes": runtimes }))
+                }
+                Err(e) => make_mcp_err(&e.to_string()),
+            }
+        }
+        "delete_colab_runtime" => {
+            let account_id = arguments
+                .get("account_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let runtime_name = arguments
+                .get("runtime_name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match service.delete_account_runtime(account_id, runtime_name) {
+                Ok(()) => make_mcp_ok(&json!({ "deleted": runtime_name })),
+                Err(e) => make_mcp_err(&e.to_string()),
+            }
+        }
+        "upsert_github_link" => match upsert_github_link_from_json(arguments, service) {
+            Ok(link) => make_mcp_ok(&json!({ "github_link": link })),
+            Err(e) => make_mcp_err(&e.to_string()),
+        },
+        "list_github_links" => match service.list_github_links() {
+            Ok(links) => make_mcp_ok(&json!({ "count": links.len(), "github_links": links })),
+            Err(e) => make_mcp_err(&e.to_string()),
+        },
+        "delete_github_link" => {
+            let id = arguments
+                .get("link_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match service.delete_github_link(id) {
+                Ok(()) => make_mcp_ok(&json!({ "deleted": id })),
+                Err(e) => make_mcp_err(&e.to_string()),
+            }
+        }
+        _ => return None,
+    })
 }
 
 fn make_mcp_ok(data: &Value) -> Value {

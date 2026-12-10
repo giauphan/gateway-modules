@@ -2,7 +2,7 @@
   "id": "colab-cron",
   "name": "Colab CI/CD & Cron Orchestrator",
   "short_name": "Colab Cron",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "namespace": "/custom/colab-cron",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -121,6 +121,7 @@
         "type": "object",
         "properties": {
           "worker_id": { "type": "string", "description": "Worker ID to bind in the notebook" },
+          "account_label": { "type": "string", "description": "Google account label / COLAB_PROFILE" },
           "orchestrator_url": { "type": "string", "description": "Public URL of the orchestrator (e.g. Cloudflare Tunnel URL)" },
           "labels": { "type": "array", "items": { "type": "string" } },
           "mount_drive_cache": { "type": "boolean", "default": true }
@@ -307,6 +308,105 @@
       "inputSchema": {
         "type": "object",
         "properties": {}
+      }
+    },
+    {
+      "name": "upsert_colab_account",
+      "description": "Register or update a logged-in Google Colab account (OAuth2 token for colaboratory.googleapis.com/v1beta or COLAB_PROFILE for google-colab-cli).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "email": { "type": "string" },
+          "colab_profile": { "type": "string", "description": "COLAB_PROFILE name or email" },
+          "auth_mode": { "type": "string", "enum": ["oauth_token", "colab_cli_profile"] },
+          "access_token": { "type": "string" },
+          "refresh_token": { "type": "string" },
+          "subscription_tier": { "type": "string", "enum": ["free", "pro", "pro_plus"] },
+          "preferred_gpu": { "type": "string", "enum": ["CPU", "T4", "L4", "V100", "A100", "TPU_V2"] },
+          "enabled": { "type": "boolean", "default": true }
+        },
+        "required": ["id"]
+      }
+    },
+    {
+      "name": "list_colab_accounts",
+      "description": "List all configured multi-login Google Colab accounts (tokens are never exposed).",
+      "inputSchema": { "type": "object", "properties": {} }
+    },
+    {
+      "name": "delete_colab_account",
+      "description": "Delete a configured Google Colab account.",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "account_id": { "type": "string" } },
+        "required": ["account_id"]
+      }
+    },
+    {
+      "name": "provision_colab_runtime",
+      "description": "Programmatically provision a Colab runtime via the Google Colab API (v1beta/runtimes) or google-colab-cli (COLAB_PROFILE).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "account_id": { "type": "string" },
+          "gpu_type": { "type": "string", "enum": ["CPU", "T4", "L4", "V100", "A100", "TPU_V2"] }
+        },
+        "required": ["account_id"]
+      }
+    },
+    {
+      "name": "list_colab_runtimes",
+      "description": "List active Colab runtimes for a logged-in Google Colab account via Colab API or Colab CLI.",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "account_id": { "type": "string" } },
+        "required": ["account_id"]
+      }
+    },
+    {
+      "name": "delete_colab_runtime",
+      "description": "Tear down a Colab runtime by resource name for a logged-in account.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "account_id": { "type": "string" },
+          "runtime_name": { "type": "string" }
+        },
+        "required": ["account_id", "runtime_name"]
+      }
+    },
+    {
+      "name": "upsert_github_link",
+      "description": "Link a GitHub repository (owner/repo) and CI pipeline to one or more logged-in Google Colab accounts with optional auto-provisioning.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "repo_full_name": { "type": "string", "description": "GitHub owner/repo (e.g. giauphan/gateway-modules)" },
+          "pipeline_id": { "type": "string" },
+          "colab_account_ids": { "type": "array", "items": { "type": "string" } },
+          "branch_filter": { "type": "string", "default": "*" },
+          "auto_provision_runtime": { "type": "boolean", "default": false },
+          "preferred_gpu": { "type": "string", "enum": ["CPU", "T4", "L4", "V100", "A100", "TPU_V2"] },
+          "webhook_secret_name": { "type": "string" },
+          "enabled": { "type": "boolean", "default": true }
+        },
+        "required": ["id", "repo_full_name", "pipeline_id", "colab_account_ids"]
+      }
+    },
+    {
+      "name": "list_github_links",
+      "description": "List all configured GitHub self-hosted repo <-> Google Colab account links.",
+      "inputSchema": { "type": "object", "properties": {} }
+    },
+    {
+      "name": "delete_github_link",
+      "description": "Delete a GitHub repo <-> Colab account link.",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "link_id": { "type": "string" } },
+        "required": ["link_id"]
       }
     }
   ]

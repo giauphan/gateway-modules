@@ -1,6 +1,7 @@
 //! Interface Adapters: Primary Request Router & Dispatcher.
 
 pub mod chat;
+pub mod colab_accounts;
 pub mod pipelines;
 pub mod runs;
 pub mod workers;
@@ -118,6 +119,49 @@ fn handle_core_route(
     None
 }
 
+fn handle_account_and_github_routes(
+    req: &Value,
+    clean_path: &str,
+    method: &str,
+    service: &ColabCronService,
+) -> Option<Value> {
+    if clean_path.ends_with("/accounts/upsert") {
+        return Some(colab_accounts::handle_upsert_account(req, service));
+    }
+    if clean_path.ends_with("/accounts/list")
+        || (clean_path.ends_with("/accounts") && method == "GET")
+    {
+        return Some(colab_accounts::handle_list_accounts(service));
+    }
+    if clean_path.ends_with("/accounts/delete") {
+        return Some(colab_accounts::handle_delete_account(req, service));
+    }
+    if clean_path.ends_with("/accounts/verify") {
+        return Some(colab_accounts::handle_verify_account(req, service));
+    }
+    if clean_path.ends_with("/accounts/runtimes/provision") {
+        return Some(colab_accounts::handle_provision_runtime(req, service));
+    }
+    if clean_path.ends_with("/accounts/runtimes/list") {
+        return Some(colab_accounts::handle_list_account_runtimes(req, service));
+    }
+    if clean_path.ends_with("/accounts/runtimes/delete") {
+        return Some(colab_accounts::handle_delete_account_runtime(req, service));
+    }
+    if clean_path.ends_with("/github-links/upsert") {
+        return Some(colab_accounts::handle_upsert_github_link(req, service));
+    }
+    if clean_path.ends_with("/github-links/list")
+        || (clean_path.ends_with("/github-links") && method == "GET")
+    {
+        return Some(colab_accounts::handle_list_github_links(service));
+    }
+    if clean_path.ends_with("/github-links/delete") {
+        return Some(colab_accounts::handle_delete_github_link(req, service));
+    }
+    None
+}
+
 fn handle_domain_routes(
     req: &Value,
     clean_path: &str,
@@ -125,6 +169,10 @@ fn handle_domain_routes(
     method: &str,
     service: &ColabCronService,
 ) -> Option<Value> {
+    if let Some(resp) = handle_account_and_github_routes(req, clean_path, method, service) {
+        return Some(resp);
+    }
+
     // Worker cluster endpoints
     if clean_path.ends_with("/workers/register") {
         return Some(workers::handle_register_worker(req, service));

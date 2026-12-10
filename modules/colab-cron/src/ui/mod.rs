@@ -18,7 +18,8 @@ pub fn render_dashboard_html(service: &ColabCronService) -> String {
     };
     let head = render_head_and_header(version);
     let body_sections = render_body_sections(&orch_placeholder);
-    format!("{head}\n{body_sections}\n<div class=\"toast\" id=\"toast\"></div>\n<script>{DASHBOARD_JS}</script>\n</body>\n</html>\n")
+    let account_sections = render_accounts_and_github_sections();
+    format!("{head}\n{body_sections}\n{account_sections}\n<div class=\"toast\" id=\"toast\"></div>\n<script>{DASHBOARD_JS}</script>\n</body>\n</html>\n")
 }
 
 fn render_head_and_header(version: &str) -> String {
@@ -60,7 +61,8 @@ fn render_body_sections(orch_placeholder: &str) -> String {
     <h2>1. Connect Multi-Google Colab Workers (.ipynb Generator &amp; 1-Line Bootstrap)</h2>
     <div class="row">
       <input id="nb-worker-id" value="colab-t4-1" placeholder="Worker ID (e.g. colab-t4-1)" oninput="previewBootstrap()">
-      <input id="nb-orch-url" value="{orch_placeholder}" style="min-width:340px" placeholder="Public Orchestrator URL" oninput="previewBootstrap()">
+      <input id="nb-account-label" value="google-acct-1" placeholder="Account / COLAB_PROFILE" oninput="previewBootstrap()">
+      <input id="nb-orch-url" value="{orch_placeholder}" style="min-width:300px" placeholder="Public Orchestrator URL" oninput="previewBootstrap()">
       <input id="nb-labels" value="colab,gpu,t4,rust,python" placeholder="Labels (comma-sep)" oninput="previewBootstrap()">
       <button onclick="downloadNotebook()">⬇ Download .ipynb</button>
     </div>
@@ -143,7 +145,50 @@ fn render_body_sections(orch_placeholder: &str) -> String {
       <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">Stored Secrets: <span id="secrets-list"></span></div>
       <pre id="run-logs-box">(Select a run and click "Logs" to inspect secret-redacted output)</pre>
     </div>
+  </div>"#
+    )
+}
+
+fn render_accounts_and_github_sections() -> &'static str {
+    r#"  <div class="grid-2">
+    <div class="card">
+      <h2>6. Multi-Account Google Colab Logins (Colab API / COLAB_PROFILE)</h2>
+      <div class="row">
+        <input id="acc-id" placeholder="Account ID (e.g. acct-1)">
+        <input id="acc-email" placeholder="Google Email (optional)">
+        <input id="acc-profile" placeholder="COLAB_PROFILE">
+        <select id="acc-mode"><option value="oauth_token">oauth_token (Colab API)</option><option value="colab_cli_profile">colab_cli_profile</option></select>
+      </div>
+      <div class="row">
+        <input id="acc-token" type="password" placeholder="OAuth Access Token (write-only)">
+        <select id="acc-gpu"><option>T4</option><option>L4</option><option>A100</option><option>V100</option><option>CPU</option><option>TPU_V2</option></select>
+        <button onclick="saveColabAccount()">Save Account</button>
+      </div>
+      <table>
+        <thead><tr><th>Account / Profile</th><th>Mode &amp; GPU</th><th>Tier / Runtimes</th><th>Actions</th></tr></thead>
+        <tbody id="accounts-tbody"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>7. GitHub Self-Hosted Repo ↔ Colab Account Links</h2>
+      <div class="row">
+        <input id="gh-link-id" placeholder="Link ID (e.g. gw-ci)">
+        <input id="gh-repo" placeholder="owner/repo">
+        <input id="gh-pipeline" placeholder="Pipeline ID">
+      </div>
+      <div class="row">
+        <input id="gh-accounts" placeholder="Account IDs (comma-sep, e.g. acct-1,acct-2)">
+        <input id="gh-branch" value="*" placeholder="Branch filter (*, main, feat/*)">
+        <input id="gh-secret" placeholder="Webhook Secret Name">
+        <label style="font-size:12px;"><input type="checkbox" id="gh-autoprov"> Auto-Provision</label>
+        <button onclick="saveGithubLink()">Save Link</button>
+      </div>
+      <table>
+        <thead><tr><th>Link / Repo</th><th>Pipeline &amp; Branch</th><th>Colab Accounts</th><th>Actions</th></tr></thead>
+        <tbody id="gh-links-tbody"></tbody>
+      </table>
+    </div>
   </div>
 </div>"#
-    )
 }

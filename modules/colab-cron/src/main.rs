@@ -6,6 +6,7 @@ use colab_cron::ports::{ClusterStoragePort, SystemClock};
 use colab_cron::rpc::make_json_resp;
 use colab_cron::service::ColabCronService;
 use colab_cron::storage::{resolve_gateway_db_path, FileStorageAdapter, SqliteClusterStorage};
+use colab_cron::transport::colab_api_client::LiveColabApiAdapter;
 use colab_cron::transport::http_client::UreqWorkerDispatcher;
 use colab_cron::transport::http_server::start_http_listener;
 use serde_json::{json, Value};
@@ -118,11 +119,16 @@ fn main() -> Result<()> {
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let proxy_url = std::env::var("COLAB_CRON_PROXY_URL").ok();
 
-    let dispatcher = Arc::new(UreqWorkerDispatcher::new(allow_priv, proxy_url));
+    let dispatcher = Arc::new(UreqWorkerDispatcher::new(allow_priv, proxy_url.clone()));
+    let colab_api = Arc::new(LiveColabApiAdapter::new(
+        std::env::var("COLAB_API_BASE_URL").ok(),
+        proxy_url,
+    ));
     let clock = Arc::new(SystemClock);
     let service = Arc::new(
         ColabCronService::new(storage, Arc::clone(&dispatcher) as _, dispatcher, clock)
-            .context("failed to initialize ColabCronService")?,
+            .context("failed to initialize ColabCronService")?
+            .with_colab_api(colab_api),
     );
 
     load_optional_config_json(&base_dir, &service);

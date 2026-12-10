@@ -1,5 +1,6 @@
 //! Application Layer: Service Orchestrator (`ColabCronService`).
 
+pub mod colab_account_ops;
 pub mod notebook_gen;
 pub mod pipeline_ops;
 pub mod push_dispatch;
@@ -9,12 +10,13 @@ pub mod scheduler_ops;
 pub mod worker_ops;
 
 use crate::domain::{
-    ClusterMetrics, ColabWorker, CronJob, DomainError, Pipeline, PipelineRun, RunStatus,
-    SecretEntry, SecretMetadata, SecretName, WorkerSelectionStrategy, WorkerStatus,
+    ClusterMetrics, ColabAccount, ColabWorker, CronJob, DomainError, GitHubRepoLink, Pipeline,
+    PipelineRun, RunStatus, SecretEntry, SecretMetadata, SecretName, WorkerSelectionStrategy,
+    WorkerStatus,
 };
 use crate::ports::{
-    ClockPort, ClusterConfig, ClusterSnapshot, ClusterStoragePort, NotificationPort,
-    WorkerPushDispatchPort,
+    ClockPort, ClusterConfig, ClusterSnapshot, ClusterStoragePort, ColabApiPort,
+    NoopColabApiAdapter, NotificationPort, WorkerPushDispatchPort,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -29,6 +31,8 @@ pub(crate) struct ClusterState {
     pub cron_jobs: Vec<CronJob>,
     pub runs: Vec<PipelineRun>,
     pub secrets: Vec<SecretEntry>,
+    pub colab_accounts: Vec<ColabAccount>,
+    pub github_links: Vec<GitHubRepoLink>,
     pub total_cron_triggers: u64,
     pub total_failovers: u64,
     pub rr_cursor: usize,
@@ -43,6 +47,8 @@ impl From<ClusterSnapshot> for ClusterState {
             cron_jobs: snap.cron_jobs,
             runs: snap.runs,
             secrets: snap.secrets,
+            colab_accounts: snap.colab_accounts,
+            github_links: snap.github_links,
             total_cron_triggers: snap.total_cron_triggers,
             total_failovers: snap.total_failovers,
             rr_cursor: 0,
@@ -59,6 +65,8 @@ impl ClusterState {
             cron_jobs: self.cron_jobs.clone(),
             runs: self.runs.clone(),
             secrets: self.secrets.clone(),
+            colab_accounts: self.colab_accounts.clone(),
+            github_links: self.github_links.clone(),
             total_cron_triggers: self.total_cron_triggers,
             total_failovers: self.total_failovers,
         }
@@ -81,6 +89,7 @@ pub struct ColabCronService {
     pub(crate) storage: Arc<dyn ClusterStoragePort>,
     pub(crate) dispatcher: Arc<dyn WorkerPushDispatchPort>,
     pub(crate) notifier: Arc<dyn NotificationPort>,
+    pub(crate) colab_api: Arc<dyn ColabApiPort>,
     pub(crate) clock: Arc<dyn ClockPort>,
 }
 
@@ -101,8 +110,15 @@ impl ColabCronService {
             storage,
             dispatcher,
             notifier,
+            colab_api: Arc::new(NoopColabApiAdapter),
             clock,
         })
+    }
+
+    #[must_use]
+    pub fn with_colab_api(mut self, colab_api: Arc<dyn ColabApiPort>) -> Self {
+        self.colab_api = colab_api;
+        self
     }
 
     pub(crate) fn now(&self) -> u64 {

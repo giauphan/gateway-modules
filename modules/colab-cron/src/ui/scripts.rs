@@ -152,16 +152,81 @@ async function removeWorker(id) {
 
 function downloadNotebook() {
   const wid = encodeURIComponent(document.getElementById('nb-worker-id').value.trim() || 'colab-worker-1');
+  const acct = encodeURIComponent(document.getElementById('nb-account-label').value.trim() || 'google-acct-1');
   const orch = encodeURIComponent(document.getElementById('nb-orch-url').value.trim() || window.location.origin + BASE);
   const labels = encodeURIComponent(document.getElementById('nb-labels').value.trim() || 'colab,gpu');
-  window.open(apiUrl(`/notebooks/colab-worker.ipynb?worker_id=${wid}&orchestrator_url=${orch}&labels=${labels}`), '_blank');
+  window.open(apiUrl(`/notebooks/colab-worker.ipynb?worker_id=${wid}&account_label=${acct}&orchestrator_url=${orch}&labels=${labels}`), '_blank');
 }
 
 async function previewBootstrap() {
   const wid = encodeURIComponent(document.getElementById('nb-worker-id').value.trim() || 'colab-worker-1');
+  const acct = encodeURIComponent(document.getElementById('nb-account-label').value.trim() || 'google-acct-1');
   const orch = document.getElementById('nb-orch-url').value.trim() || (window.location.origin + BASE);
   const labels = encodeURIComponent(document.getElementById('nb-labels').value.trim() || 'colab,gpu');
-  document.getElementById('colab-oneliner').textContent = `!curl -sSL "${orch.replace(/\/$/, '')}/bootstrap.py?worker_id=${wid}&orchestrator_url=${encodeURIComponent(orch)}&labels=${labels}" | python3 -`;
+  document.getElementById('colab-oneliner').textContent = `!curl -sSL "${orch.replace(/\/$/, '')}/bootstrap.py?worker_id=${wid}&account_label=${acct}&orchestrator_url=${encodeURIComponent(orch)}&labels=${labels}" | python3 -`;
+}
+
+async function saveColabAccount() {
+  try {
+    await postJson('/accounts/upsert', {
+      id: document.getElementById('acc-id').value.trim(),
+      email: document.getElementById('acc-email').value.trim() || null,
+      colab_profile: document.getElementById('acc-profile').value.trim(),
+      auth_mode: document.getElementById('acc-mode').value,
+      access_token: document.getElementById('acc-token').value || null,
+      preferred_gpu: document.getElementById('acc-gpu').value
+    });
+    document.getElementById('acc-token').value = '';
+    toast('Colab account saved');
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function verifyAccount(id) {
+  try {
+    const res = await postJson('/accounts/verify', { account_id: id });
+    toast(`Verified ${id}: ${res.account.subscription_tier}`);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function provisionRuntime(id) {
+  try {
+    const res = await postJson('/accounts/runtimes/provision', { account_id: id });
+    toast(`Provisioned ${res.runtime.name}`);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function deleteAccount(id) {
+  try {
+    await postJson('/accounts/delete', { account_id: id });
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function saveGithubLink() {
+  try {
+    const accounts = document.getElementById('gh-accounts').value.split(',').map(s => s.trim()).filter(Boolean);
+    await postJson('/github-links/upsert', {
+      id: document.getElementById('gh-link-id').value.trim(),
+      repo_full_name: document.getElementById('gh-repo').value.trim(),
+      pipeline_id: document.getElementById('gh-pipeline').value.trim(),
+      colab_account_ids: accounts,
+      branch_filter: document.getElementById('gh-branch').value.trim() || '*',
+      webhook_secret_name: document.getElementById('gh-secret').value.trim() || null,
+      auto_provision_runtime: document.getElementById('gh-autoprov').checked
+    });
+    toast('GitHub repo link saved');
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function deleteGithubLink(id) {
+  try {
+    await postJson('/github-links/delete', { link_id: id });
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
 }
 
 async function saveSecret() {
@@ -207,9 +272,10 @@ function badgeClass(st) {
 
 async function refreshAll() {
   try {
-    const [mRes, wRes, pRes, cRes, rRes, sRes] = await Promise.all([
+    const [mRes, wRes, pRes, cRes, rRes, sRes, aRes, gRes] = await Promise.all([
       getJson('/metrics'), getJson('/workers/list'), getJson('/pipelines/list'),
-      getJson('/cron/list'), getJson('/runs/list?limit=15'), getJson('/secrets/list')
+      getJson('/cron/list'), getJson('/runs/list?limit=15'), getJson('/secrets/list'),
+      getJson('/accounts/list'), getJson('/github-links/list')
     ]);
     const m = mRes.metrics;
     document.getElementById('kpi-workers').textContent = `${m.online_workers + m.busy_workers}/${m.total_workers}`;
@@ -262,6 +328,26 @@ async function refreshAll() {
       </tr>`).join('') || '<tr><td colspan="4">No runs yet.</td></tr>';
 
     document.getElementById('secrets-list').textContent = sRes.secrets.map(s => `${s.name} (len=${s.value_length})`).join(', ') || '(none)';
+
+    document.getElementById('accounts-tbody').innerHTML = aRes.accounts.map(a => `
+      <tr>
+        <td><b>${a.id}</b><br><small>${a.email || a.colab_profile}</small></td>
+        <td>${a.auth_mode} · <span class="badge b-info">${a.preferred_gpu}</span></td>
+        <td>${a.subscription_tier} (${a.active_runtime_names.length} rt)</td>
+        <td>
+          <button class="sec" onclick="verifyAccount('${a.id}')">Verify</button>
+          <button class="ok" onclick="provisionRuntime('${a.id}')">Provision</button>
+          <button class="danger" onclick="deleteAccount('${a.id}')">Del</button>
+        </td>
+      </tr>`).join('') || '<tr><td colspan="4">No Google Colab accounts configured.</td></tr>';
+
+    document.getElementById('gh-links-tbody').innerHTML = gRes.github_links.map(g => `
+      <tr>
+        <td><b>${g.id}</b><br><small>${g.repo_full_name}</small></td>
+        <td>${g.pipeline_id} (${g.branch_filter})</td>
+        <td>${g.colab_account_ids.join(', ')}${g.auto_provision_runtime ? ' · <span class="badge b-ok">auto</span>' : ''}</td>
+        <td><button class="danger" onclick="deleteGithubLink('${g.id}')">Del</button></td>
+      </tr>`).join('') || '<tr><td colspan="4">No GitHub repo links configured.</td></tr>';
   } catch (e) { console.error(e); }
 }
 
