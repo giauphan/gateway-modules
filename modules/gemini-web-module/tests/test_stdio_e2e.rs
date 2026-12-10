@@ -25,6 +25,14 @@ fn stdio_binary_e2e_har_import_task_crud_and_mcp() {
                 "seed_tasks": true
             }).to_string()
         }),
+        json!({
+            "method": "POST",
+            "path": "/custom/gemini-web/har/import",
+            "body": json!({
+                "har_path": fixture_har.to_string_lossy(),
+                "seed_tasks": true
+            }).to_string()
+        }),
         json!({ "method": "GET", "path": "/custom/gemini-web/tasks" }),
         json!({
             "method": "POST",
@@ -88,9 +96,10 @@ fn stdio_binary_e2e_har_import_task_crud_and_mcp() {
     assert_eq!(lines[0]["status"], 200);
     let health_body: Value = serde_json::from_str(lines[0]["body"].as_str().unwrap()).unwrap();
     assert_eq!(health_body["status"], "healthy");
+    assert_eq!(health_body["version"], "0.1.1");
     assert_eq!(health_body["table"], "mod_gemini_web_module__task");
 
-    // 2. /har/import
+    // 2. First /har/import seeds 1 task
     assert_eq!(lines[1]["status"], 200);
     let har_body: Value = serde_json::from_str(lines[1]["body"].as_str().unwrap()).unwrap();
     assert_eq!(har_body["authuser"], 2);
@@ -99,25 +108,30 @@ fn stdio_binary_e2e_har_import_task_crud_and_mcp() {
     assert_eq!(har_body["api_key_present"], true);
     assert_eq!(har_body["seeded_task_ids"].as_array().unwrap().len(), 1);
 
-    // 3. /tasks
+    // 3. Second /har/import is idempotent (0 new duplicate tasks)
     assert_eq!(lines[2]["status"], 200);
-    let tasks_body: Value = serde_json::from_str(lines[2]["body"].as_str().unwrap()).unwrap();
+    let har_body_2: Value = serde_json::from_str(lines[2]["body"].as_str().unwrap()).unwrap();
+    assert!(har_body_2["seeded_task_ids"].as_array().unwrap().is_empty());
+
+    // 4. /tasks still has exactly 1 task
+    assert_eq!(lines[3]["status"], 200);
+    let tasks_body: Value = serde_json::from_str(lines[3]["body"].as_str().unwrap()).unwrap();
     assert_eq!(tasks_body["count"], 1);
     assert_eq!(tasks_body["tasks"][0]["title"], "Fixture Greeting");
     assert_eq!(tasks_body["tasks"][0]["result_text"], "Hello from fixture!");
 
-    // 4. /tasks/create
-    assert_eq!(lines[3]["status"], 200);
-    let create_body: Value = serde_json::from_str(lines[3]["body"].as_str().unwrap()).unwrap();
+    // 5. /tasks/create
+    assert_eq!(lines[4]["status"], 200);
+    let create_body: Value = serde_json::from_str(lines[4]["body"].as_str().unwrap()).unwrap();
     assert_eq!(create_body["status"], "pending");
     assert_eq!(create_body["authuser"], 2);
 
-    // 5. MCP notifications/initialized
-    assert_eq!(lines[4]["status"], 200);
-
-    // 6. MCP tools/list
+    // 6. MCP notifications/initialized
     assert_eq!(lines[5]["status"], 200);
-    let mcp_body: Value = serde_json::from_str(lines[5]["body"].as_str().unwrap()).unwrap();
+
+    // 7. MCP tools/list
+    assert_eq!(lines[6]["status"], 200);
+    let mcp_body: Value = serde_json::from_str(lines[6]["body"].as_str().unwrap()).unwrap();
     assert!(mcp_body["result"]["tools"].as_array().unwrap().len() >= 10);
 
     let _ = std::fs::remove_file(&tmp_db);

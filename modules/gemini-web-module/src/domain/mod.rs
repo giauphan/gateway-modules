@@ -1,12 +1,19 @@
-//! Pure Domain Layer: Entities, Value Objects, Validation, and Deterministic Rules.
+//! Pure Domain Layer: Entities, Value Objects, and Deterministic Lifecycle Rules.
 //!
 //! Zero framework, HTTP, or SQLite dependencies.
 
+mod validation;
+
+pub use validation::{
+    compute_sapisidhash, compute_turn_fingerprint, derive_title_from_prompt,
+    extract_candidate_id_from_metadata, extract_sapisid_from_cookie,
+    merge_candidate_id_into_metadata, normalize_opt_str, now_iso_or_epoch, truncate_chars,
+    validate_header_safe, validate_metadata_json, validate_upstream_url,
+};
+
 use serde::{Deserialize, Serialize};
-use sha1::{Digest, Sha1};
 use std::fmt;
-use std::net::IpAddr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 pub const MODULE_ID: &str = "gemini-web-module";
 pub const TABLE_TASK: &str = "task";
@@ -103,6 +110,29 @@ impl TaskStatus {
     }
 }
 
+/// Multi-turn conversation continuation tuple (`[conversation_id, response_id, candidate_id]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationContext {
+    pub conversation_id: String,
+    pub response_id: Option<String>,
+    pub candidate_id: Option<String>,
+}
+
+impl ConversationContext {
+    pub fn new(
+        conversation_id: &str,
+        response_id: Option<&str>,
+        candidate_id: Option<&str>,
+    ) -> Option<Self> {
+        let cid = normalize_opt_str(Some(conversation_id))?;
+        Some(Self {
+            conversation_id: cid,
+            response_id: normalize_opt_str(response_id),
+            candidate_id: normalize_opt_str(candidate_id),
+        })
+    }
+}
+
 /// Domain entity persisted in `mod_gemini_web_module__task`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeminiTask {
@@ -119,6 +149,73 @@ pub struct GeminiTask {
     pub metadata_json: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl GeminiTask {
+    /// Constructs a validated `Pending` task entity from creation input and defaults.
+    pub fn from_create_input(
+        input: &CreateTaskInput,
+        default_model: &str,
+        default_authuser: i64,
+    ) -> Result<Self, DomainError> {
+        let prompt = input.prompt.trim();
+        if prompt.is_empty() {
+            return Err(DomainError::Validation(
+                "Prompt cannot be empty".to_string(),
+            ));
+        }
+        let fallback_model = if default_model.trim().is_empty() {
+            DEFAULT_MODEL
+        } else {
+            default_model.trim()
+        };
+        let metadata_json = validate_metadata_json(input.metadata_json.as_deref())?;
+        let now = now_iso_or_epoch();
+        Ok(Self {
+            id: format!("task_{}", Uuid::new_v4().simple()),
+            title: normalize_opt_str(input.title.as_deref())
+                .unwrap_or_else(|| derive_title_from_prompt(prompt)),
+            prompt: prompt.to_string(),
+            model: normalize_opt_str(input.model.as_deref())
+                .unwrap_or_else(|| fallback_model.to_string()),
+            status: TaskStatus::Pending,
+            conversation_id: normalize_opt_str(input.conversation_id.as_deref()),
+            response_id: None,
+            result_text: None,
+            error_message: None,
+            authuser: input.authuser.unwrap_or(default_authuser),
+            metadata_json,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    /// Applies an `UpdateTaskInput` patch cleanly, clearing `result_text`/`error_message` when empty.
+    pub fn apply_patch(&mut self, patch: &UpdateTaskInput) -> Result<(), DomainError> {
+        if let Some(ref st) = patch.status {
+            self.status = TaskStatus::parse(st)?;
+        }
+        if let Some(title) = normalize_opt_str(patch.title.as_deref()) {
+            self.title = title;
+        }
+        if let Some(ref cid) = patch.conversation_id {
+            self.conversation_id = normalize_opt_str(Some(cid.as_str()));
+        }
+        if let Some(ref rid) = patch.response_id {
+            self.response_id = normalize_opt_str(Some(rid.as_str()));
+        }
+        if let Some(ref res) = patch.result_text {
+            self.result_text = (!res.is_empty()).then(|| res.clone());
+        }
+        if let Some(ref err) = patch.error_message {
+            self.error_message = (!err.is_empty()).then(|| err.clone());
+        }
+        if let Some(ref meta) = patch.metadata_json {
+            self.metadata_json = validate_metadata_json(Some(meta.as_str()))?;
+        }
+        self.updated_at = now_iso_or_epoch();
+        Ok(())
+    }
 }
 
 /// Input payload for creating a new task.
@@ -172,23 +269,18 @@ pub struct GeminiConfig {
 const fn default_authuser() -> i64 {
     2
 }
-
 fn default_model_str() -> String {
     DEFAULT_MODEL.to_string()
 }
-
 fn default_base_url_str() -> String {
     DEFAULT_BASE_URL.to_string()
 }
-
 fn default_process_session_url_str() -> String {
     DEFAULT_PROCESS_SESSION_URL.to_string()
 }
-
 fn default_build_label_str() -> String {
     DEFAULT_BUILD_LABEL.to_string()
 }
-
 const fn default_timeout_secs() -> u64 {
     30
 }
@@ -207,6 +299,20 @@ impl Default for GeminiConfig {
             api_key: String::new(),
             timeout_secs: default_timeout_secs(),
         }
+    }
+}
+
+impl GeminiConfig {
+    /// Validates upstream URLs against SSRF and ensures header/cookie tokens contain no CRLF bytes.
+    pub fn validate(&self) -> Result<(), DomainError> {
+        validate_upstream_url(&self.base_url)?;
+        validate_upstream_url(&self.process_session_url)?;
+        validate_header_safe("cookie", &self.cookie)?;
+        validate_header_safe("api_key", &self.api_key)?;
+        validate_header_safe("at_token", &self.at_token)?;
+        validate_header_safe("build_label", &self.build_label)?;
+        validate_header_safe("sapisid", &self.sapisid)?;
+        Ok(())
     }
 }
 
@@ -256,113 +362,4 @@ pub struct HarImportSummary {
     pub rpcids_seen: Vec<String>,
     pub captured_turns: Vec<ConversationTurn>,
     pub seeded_task_ids: Vec<String>,
-}
-
-/// Returns current UNIX epoch seconds as a deterministic string timestamp.
-pub fn now_iso_or_epoch() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    secs.to_string()
-}
-
-/// Derives a concise task title from the prompt when no explicit title is supplied.
-pub fn derive_title_from_prompt(prompt: &str) -> String {
-    let first_line = prompt.lines().next().unwrap_or("").trim();
-    let mut out = String::with_capacity(64);
-    for (idx, ch) in first_line.chars().enumerate() {
-        if idx >= 60 {
-            out.push_str("...");
-            break;
-        }
-        out.push(ch);
-    }
-    if out.is_empty() {
-        "Untitled Gemini Task".to_string()
-    } else {
-        out
-    }
-}
-
-/// Computes Google's `SAPISIDHASH <ts>_<sha1(ts + " " + sapisid + " " + origin)>_u` value.
-pub fn compute_sapisidhash(sapisid: &str, origin: &str, timestamp_secs: u64) -> Option<String> {
-    let sid = sapisid.trim();
-    let orig = origin.trim().trim_end_matches('/');
-    if sid.is_empty() || orig.is_empty() {
-        return None;
-    }
-    let mut hasher = Sha1::new();
-    hasher.update(format!("{timestamp_secs} {sid} {orig}").as_bytes());
-    let digest = hasher.finalize();
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut hex = String::with_capacity(40);
-    for b in digest {
-        hex.push(HEX[(b >> 4) as usize] as char);
-        hex.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    Some(format!("SAPISIDHASH {timestamp_secs}_{hex}_u"))
-}
-
-/// Extracts `SAPISID` from a raw `Cookie:` header string if present.
-pub fn extract_sapisid_from_cookie(cookie: &str) -> Option<String> {
-    for part in cookie.split(';') {
-        let trimmed = part.trim();
-        if let Some(val) = trimmed.strip_prefix("SAPISID=") {
-            let v = val.trim();
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// SSRF validation: requires `https://` and blocks loopback, link-local, and RFC1918 hosts.
-pub fn validate_upstream_url(raw_url: &str) -> Result<String, DomainError> {
-    let trimmed = raw_url.trim();
-    let rest = trimmed.strip_prefix("https://").ok_or_else(|| {
-        DomainError::Validation(format!(
-            "Upstream URL must start with https://: '{trimmed}'"
-        ))
-    })?;
-    let host_port = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
-    let host = host_port
-        .split('@')
-        .next_back()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim_matches(['[', ']']);
-
-    if host.is_empty() {
-        return Err(DomainError::Validation(
-            "Upstream URL has an empty host".to_string(),
-        ));
-    }
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".internal") {
-        return Err(DomainError::Validation(format!(
-            "Blocked private/local upstream host: '{host}'"
-        )));
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        let blocked = match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-            }
-            IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
-        };
-        if blocked {
-            return Err(DomainError::Validation(format!(
-                "Blocked non-public IP upstream host: '{host}'"
-            )));
-        }
-    }
-    Ok(trimmed.to_string())
 }

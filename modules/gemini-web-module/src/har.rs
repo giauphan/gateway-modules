@@ -6,16 +6,43 @@
 use crate::domain::{
     extract_sapisid_from_cookie, ConversationTurn, DomainError, GeminiConfig, HarImportSummary,
 };
+use crate::wire::{extract_form_param, for_each_wrb_packet};
+pub use crate::wire::{extract_query_param, percent_decode};
 use base64::Engine as _;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+
+const MAX_HAR_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Parses a HAR file from disk and extracts a `GeminiConfig` patch + `HarImportSummary`.
 pub fn parse_har_file(
     path: &Path,
     base_cfg: &GeminiConfig,
 ) -> Result<(GeminiConfig, HarImportSummary), DomainError> {
+    if path.as_os_str().is_empty() {
+        return Err(DomainError::Validation(
+            "HAR file path cannot be empty".to_string(),
+        ));
+    }
+    let meta = std::fs::metadata(path).map_err(|e| {
+        DomainError::Validation(format!(
+            "Failed to inspect HAR file '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(DomainError::Validation(format!(
+            "HAR path '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_HAR_FILE_BYTES {
+        return Err(DomainError::Validation(format!(
+            "HAR file '{}' exceeds 128 MiB safety limit",
+            path.display()
+        )));
+    }
     let raw = std::fs::read_to_string(path).map_err(|e| {
         DomainError::Validation(format!("Failed to read HAR file '{}': {e}", path.display()))
     })?;
@@ -36,130 +63,211 @@ pub fn parse_har_str(
         .and_then(Value::as_array)
         .ok_or_else(|| DomainError::Validation("HAR missing log.entries array".to_string()))?;
 
-    let mut cfg = base_cfg.clone();
-    let mut replaced_cookie = false;
-    let mut batchexecute_count = 0usize;
-    let mut process_session_count = 0usize;
-    let mut detected_authuser: Option<i64> = None;
-    let mut detected_bl: Option<String> = None;
-    let mut rpcids_set = BTreeSet::new();
-    let mut models_set = BTreeSet::new();
-    let mut turns_by_conv: Vec<ConversationTurn> = Vec::new();
-    let mut titles_by_conv: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-
+    let mut acc = HarAccumulator::new(base_cfg.clone());
     for entry in entries {
-        let req = match entry.get("request") {
-            Some(r) => r,
-            None => continue,
+        acc.process_entry(entry);
+    }
+    Ok(acc.finalize(entries.len()))
+}
+
+struct HarAccumulator {
+    cfg: GeminiConfig,
+    replaced_cookie: bool,
+    batchexecute_count: usize,
+    process_session_count: usize,
+    detected_authuser: Option<i64>,
+    detected_bl: Option<String>,
+    rpcids_set: BTreeSet<String>,
+    models_ordered: Vec<String>,
+    turns: Vec<ConversationTurn>,
+    titles: HashMap<String, String>,
+}
+
+impl HarAccumulator {
+    fn new(cfg: GeminiConfig) -> Self {
+        Self {
+            cfg,
+            replaced_cookie: false,
+            batchexecute_count: 0,
+            process_session_count: 0,
+            detected_authuser: None,
+            detected_bl: None,
+            rpcids_set: BTreeSet::new(),
+            models_ordered: Vec::new(),
+            turns: Vec::new(),
+            titles: HashMap::new(),
+        }
+    }
+
+    fn process_entry(&mut self, entry: &Value) {
+        let Some(req) = entry.get("request") else {
+            return;
         };
         let url = req.get("url").and_then(Value::as_str).unwrap_or("");
-        if url.is_empty() || !is_gemini_origin(url) {
-            continue;
+        if !is_gemini_origin(url) {
+            return;
         }
-
-        extract_cookies_and_headers(req, &mut cfg, &mut replaced_cookie, &mut detected_authuser);
-
+        self.extract_cookies_and_headers(req);
         if url.contains("/_/BardChatUi/data/batchexecute") {
-            batchexecute_count += 1;
-            if detected_authuser.is_none() {
-                if let Some(u) = extract_authuser_from_path(url) {
-                    detected_authuser = Some(u);
-                }
-            }
-            if detected_bl.is_none() {
-                if let Some(bl) = extract_query_param(url, "bl") {
-                    detected_bl = Some(bl);
-                }
-            }
-            if let Some(rpc_param) = extract_query_param(url, "rpcids") {
-                for r in rpc_param.split(',').filter(|s| !s.trim().is_empty()) {
-                    rpcids_set.insert(r.trim().to_string());
-                }
-            }
-            if let Some(post_text) = req
-                .get("postData")
-                .and_then(|p| p.get("text"))
-                .and_then(Value::as_str)
-            {
-                if let Some(at) = extract_form_param(post_text, "at") {
-                    if !at.is_empty() {
-                        cfg.at_token = at;
-                    }
-                }
-                extract_models_from_freq(post_text, &mut models_set);
-            }
-            if let Some(content) = entry.get("response").and_then(|r| r.get("content")) {
-                if let Some(res_text) = decode_har_content_text(content) {
-                    extract_batchexecute_response(
-                        &res_text,
-                        &mut turns_by_conv,
-                        &mut titles_by_conv,
-                    );
-                }
-            }
+            self.process_batchexecute(url, req, entry);
         } else if url.contains("/v1/processSession") {
-            process_session_count += 1;
-            if let Some(http_headers) = extract_query_param(url, "$httpHeaders") {
-                for line in http_headers.lines() {
-                    let trimmed = line.trim();
-                    if let Some(val) = trimmed.strip_prefix("X-Goog-Api-Key:") {
-                        let k = val.trim();
-                        if !k.is_empty() {
-                            cfg.api_key = k.to_string();
-                        }
-                    } else if let Some(val) = trimmed.strip_prefix("X-Goog-AuthUser:") {
-                        if let Ok(u) = val.trim().parse::<i64>() {
-                            detected_authuser = Some(u);
-                        }
-                    }
+            self.process_session(url);
+        }
+    }
+
+    fn extract_cookies_and_headers(&mut self, req: &Value) {
+        if !self.replaced_cookie {
+            if let Some(cookie_str) = join_har_cookies(req) {
+                self.set_cookie(&cookie_str);
+            }
+        }
+        let Some(headers) = req.get("headers").and_then(Value::as_array) else {
+            return;
+        };
+        for h in headers {
+            let name = h.get("name").and_then(Value::as_str).unwrap_or("");
+            let value = sanitize_header_val(h.get("value").and_then(Value::as_str).unwrap_or(""));
+            if value.is_empty() {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("cookie") {
+                self.set_cookie(&value);
+            } else if name.eq_ignore_ascii_case("x-goog-authuser") {
+                if let Ok(u) = value.parse::<i64>() {
+                    self.detected_authuser = Some(u);
+                }
+            } else if name.eq_ignore_ascii_case("x-goog-api-key") {
+                self.cfg.api_key = value;
+            }
+        }
+    }
+
+    fn set_cookie(&mut self, cookie: &str) {
+        self.cfg.cookie = cookie.to_string();
+        self.cfg.sapisid = extract_sapisid_from_cookie(&self.cfg.cookie).unwrap_or_default();
+        self.replaced_cookie = true;
+    }
+
+    fn process_batchexecute(&mut self, url: &str, req: &Value, entry: &Value) {
+        self.batchexecute_count += 1;
+        if self.detected_authuser.is_none() {
+            self.detected_authuser = extract_authuser_from_path(url);
+        }
+        if self.detected_bl.is_none() {
+            self.detected_bl = extract_query_param(url, "bl")
+                .map(|s| sanitize_header_val(&s))
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(rpc_param) = extract_query_param(url, "rpcids") {
+            for r in rpc_param
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.rpcids_set.insert(r.to_string());
+            }
+        }
+        if let Some(post_text) = req
+            .get("postData")
+            .and_then(|p| p.get("text"))
+            .and_then(Value::as_str)
+        {
+            if let Some(at) = extract_form_param(post_text, "at")
+                .map(|s| sanitize_header_val(&s))
+                .filter(|s| !s.is_empty())
+            {
+                self.cfg.at_token = at;
+            }
+            extract_models_from_freq(post_text, &mut self.models_ordered);
+        }
+        if let Some(res_text) = entry
+            .get("response")
+            .and_then(|r| r.get("content"))
+            .and_then(decode_har_content_text)
+        {
+            extract_batchexecute_response(&res_text, &mut self.turns, &mut self.titles);
+        }
+    }
+
+    fn process_session(&mut self, url: &str) {
+        self.process_session_count += 1;
+        let Some(http_headers) = extract_query_param(url, "$httpHeaders") else {
+            return;
+        };
+        for line in http_headers.lines().map(str::trim) {
+            if let Some(val) = line.strip_prefix("X-Goog-Api-Key:") {
+                let k = sanitize_header_val(val);
+                if !k.is_empty() {
+                    self.cfg.api_key = k;
+                }
+            } else if let Some(val) = line.strip_prefix("X-Goog-AuthUser:") {
+                if let Ok(u) = val.trim().parse::<i64>() {
+                    self.detected_authuser = Some(u);
                 }
             }
         }
     }
 
-    if let Some(u) = detected_authuser {
-        cfg.authuser = u;
-    }
-    if let Some(ref bl) = detected_bl {
-        cfg.build_label = bl.clone();
-    }
-    if let Some(first_model) = models_set.iter().next() {
-        cfg.default_model = first_model.clone();
-    }
-    for turn in &mut turns_by_conv {
-        if turn.title.is_none() {
-            if let Some(t) = titles_by_conv.get(&turn.conversation_id) {
-                turn.title = Some(t.clone());
+    fn finalize(mut self, entries_total: usize) -> (GeminiConfig, HarImportSummary) {
+        if let Some(u) = self.detected_authuser {
+            self.cfg.authuser = u;
+        }
+        if let Some(ref bl) = self.detected_bl {
+            self.cfg.build_label = bl.clone();
+        }
+        if let Some(first_model) = self.models_ordered.first() {
+            self.cfg.default_model = first_model.clone();
+        }
+        for turn in &mut self.turns {
+            if turn.title.is_none() {
+                turn.title = self.titles.get(&turn.conversation_id).cloned();
+            }
+            if turn.model.is_none() && !self.cfg.default_model.is_empty() {
+                turn.model = Some(self.cfg.default_model.clone());
             }
         }
-        if turn.model.is_none() && !cfg.default_model.is_empty() {
-            turn.model = Some(cfg.default_model.clone());
-        }
+        let summary = HarImportSummary {
+            entries_total,
+            batchexecute_count: self.batchexecute_count,
+            process_session_count: self.process_session_count,
+            authuser: self.detected_authuser,
+            at_token_present: !self.cfg.at_token.is_empty(),
+            api_key_present: !self.cfg.api_key.is_empty(),
+            cookie_present: !self.cfg.cookie.is_empty(),
+            build_label: self.detected_bl,
+            models_detected: self.models_ordered,
+            rpcids_seen: self.rpcids_set.into_iter().collect(),
+            captured_turns: self.turns,
+            seeded_task_ids: Vec::new(),
+        };
+        (self.cfg, summary)
     }
+}
 
-    let summary = HarImportSummary {
-        entries_total: entries.len(),
-        batchexecute_count,
-        process_session_count,
-        authuser: detected_authuser,
-        at_token_present: !cfg.at_token.is_empty(),
-        api_key_present: !cfg.api_key.is_empty(),
-        cookie_present: !cfg.cookie.is_empty(),
-        build_label: detected_bl,
-        models_detected: models_set.into_iter().collect(),
-        rpcids_seen: rpcids_set.into_iter().collect(),
-        captured_turns: turns_by_conv,
-        seeded_task_ids: Vec::new(),
-    };
+fn sanitize_header_val(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
 
-    Ok((cfg, summary))
+fn join_har_cookies(req: &Value) -> Option<String> {
+    let cookies = req.get("cookies")?.as_array()?;
+    let pairs: Vec<String> = cookies
+        .iter()
+        .filter_map(|c| {
+            let name = sanitize_header_val(c.get("name")?.as_str()?);
+            let value = sanitize_header_val(c.get("value")?.as_str()?);
+            (!name.is_empty()).then(|| format!("{name}={value}"))
+        })
+        .collect();
+    (!pairs.is_empty()).then(|| pairs.join("; "))
 }
 
 fn is_gemini_origin(url: &str) -> bool {
-    let rest = match url.strip_prefix("https://") {
-        Some(r) => r,
-        None => return false,
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
     };
     let host = rest
         .split(['/', '?', '#', ':'])
@@ -185,111 +293,42 @@ fn decode_har_content_text(content: &Value) -> Option<String> {
     }
 }
 
-fn extract_cookies_and_headers(
-    req: &Value,
-    cfg: &mut GeminiConfig,
-    replaced_cookie: &mut bool,
-    detected_authuser: &mut Option<i64>,
-) {
-    if let Some(cookies) = req.get("cookies").and_then(Value::as_array) {
-        if !cookies.is_empty() && !*replaced_cookie {
-            let pairs: Vec<String> = cookies
-                .iter()
-                .filter_map(|c| {
-                    let name = c.get("name").and_then(Value::as_str)?;
-                    let value = c.get("value").and_then(Value::as_str)?;
-                    Some(format!("{name}={value}"))
-                })
-                .collect();
-            if !pairs.is_empty() {
-                cfg.cookie = pairs.join("; ");
-                *replaced_cookie = true;
-            }
-        }
-    }
-    if let Some(headers) = req.get("headers").and_then(Value::as_array) {
-        for h in headers {
-            let name = h.get("name").and_then(Value::as_str).unwrap_or("");
-            let value = h.get("value").and_then(Value::as_str).unwrap_or("");
-            if name.eq_ignore_ascii_case("cookie") && !value.trim().is_empty() {
-                cfg.cookie = value.trim().to_string();
-                *replaced_cookie = true;
-            } else if name.eq_ignore_ascii_case("x-goog-authuser") {
-                if let Ok(u) = value.trim().parse::<i64>() {
-                    *detected_authuser = Some(u);
-                }
-            } else if name.eq_ignore_ascii_case("x-goog-api-key") && !value.trim().is_empty() {
-                cfg.api_key = value.trim().to_string();
-            }
-        }
-    }
-    if !cfg.cookie.is_empty() {
-        if let Some(sid) = extract_sapisid_from_cookie(&cfg.cookie) {
-            cfg.sapisid = sid;
-        }
-    }
-}
-
 fn extract_authuser_from_path(url: &str) -> Option<i64> {
-    let idx = url.find("/u/")?;
-    let rest = &url[idx + 3..];
-    let seg = rest.split('/').next()?;
-    seg.parse::<i64>().ok()
+    let (_, rest) = url.split_once("/u/")?;
+    rest.split('/').next()?.parse::<i64>().ok()
 }
 
-pub fn extract_query_param(url: &str, key: &str) -> Option<String> {
-    let query = url.split('?').nth(1)?;
-    for pair in query.split('&') {
-        let mut parts = pair.splitn(2, '=');
-        let k = parts.next().unwrap_or("");
-        let v = parts.next().unwrap_or("");
-        if percent_decode(k) == key {
-            return Some(percent_decode(v));
-        }
-    }
-    None
-}
-
-fn extract_form_param(body: &str, key: &str) -> Option<String> {
-    for pair in body.split('&') {
-        let mut parts = pair.splitn(2, '=');
-        let k = parts.next().unwrap_or("");
-        let v = parts.next().unwrap_or("");
-        if percent_decode(k) == key {
-            return Some(percent_decode(v));
-        }
-    }
-    None
-}
-
-fn extract_models_from_freq(post_text: &str, models_set: &mut BTreeSet<String>) {
-    let freq_raw = match extract_form_param(post_text, "f.req") {
-        Some(v) => v,
-        None => return,
+fn extract_models_from_freq(post_text: &str, models: &mut Vec<String>) {
+    let Some(freq_raw) = extract_form_param(post_text, "f.req") else {
+        return;
     };
-    let parsed: Value = match serde_json::from_str(&freq_raw) {
-        Ok(v) => v,
-        Err(_) => return,
+    let Ok(parsed) = serde_json::from_str::<Value>(&freq_raw) else {
+        return;
     };
-    if let Some(outer) = parsed.as_array() {
-        for batch in outer {
-            if let Some(items) = batch.as_array() {
-                for item in items {
-                    let rpcid = item.get(0).and_then(Value::as_str).unwrap_or("");
-                    let payload_str = item.get(1).and_then(Value::as_str).unwrap_or("");
-                    if rpcid == "sJBwce" {
-                        if let Ok(inner) = serde_json::from_str::<Value>(payload_str) {
-                            if let Some(arr) = inner.get(2).and_then(Value::as_array) {
-                                for m in arr.iter().filter_map(Value::as_str) {
-                                    if !m.trim().is_empty() {
-                                        models_set.insert(m.trim().to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    let Some(outer) = parsed.as_array() else {
+        return;
+    };
+    for item in outer.iter().filter_map(Value::as_array).flatten() {
+        extract_models_from_batch_item(item, models);
+    }
+}
+
+fn extract_models_from_batch_item(item: &Value, models: &mut Vec<String>) {
+    if item.get(0).and_then(Value::as_str) != Some("sJBwce") {
+        return;
+    }
+    let Some(payload_str) = item.get(1).and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(inner) = serde_json::from_str::<Value>(payload_str) else {
+        return;
+    };
+    let Some(arr) = inner.get(2).and_then(Value::as_array) else {
+        return;
+    };
+    for m in arr.iter().filter_map(Value::as_str).map(str::trim) {
+        if !m.is_empty() && !models.iter().any(|existing| existing == m) {
+            models.push(m.to_string());
         }
     }
 }
@@ -298,152 +337,94 @@ fn extract_models_from_freq(post_text: &str, models_set: &mut BTreeSet<String>) 
 pub fn extract_batchexecute_response(
     res_text: &str,
     turns: &mut Vec<ConversationTurn>,
-    titles: &mut std::collections::HashMap<String, String>,
+    titles: &mut HashMap<String, String>,
 ) {
-    for line in res_text.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('[') {
-            continue;
-        }
-        let arr: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let packets = match arr.as_array() {
-            Some(a) => a,
-            None => continue,
-        };
-        for pkt in packets {
-            let tag = pkt.get(0).and_then(Value::as_str).unwrap_or("");
-            let rpcid = pkt.get(1).and_then(Value::as_str).unwrap_or("");
-            let inner_str = match pkt.get(2).and_then(Value::as_str) {
-                Some(s) => s,
-                None => continue,
-            };
-            if tag != "wrb.fr" {
-                continue;
-            }
-            let inner: Value = match serde_json::from_str(inner_str) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            if rpcid == "hNvQHb" {
-                parse_hnvqhb_turns(&inner, turns);
-            } else if rpcid == "mXV10b" {
-                if let Some(first) = inner.get(0).and_then(Value::as_array) {
-                    if let (Some(cid), Some(title)) = (
-                        first.first().and_then(Value::as_str),
-                        first.get(1).and_then(Value::as_str),
-                    ) {
-                        if !cid.is_empty() && !title.is_empty() {
-                            titles.insert(cid.to_string(), title.to_string());
-                        }
-                    }
-                }
-            }
-        }
+    for_each_wrb_packet(res_text, |rpcid, inner| match rpcid {
+        "hNvQHb" => parse_hnvqhb_turns(&inner, turns),
+        "mXV10b" => extract_mxv10b_title(&inner, titles),
+        _ => {}
+    });
+}
+
+fn extract_mxv10b_title(inner: &Value, titles: &mut HashMap<String, String>) {
+    let Some(first) = inner.get(0).and_then(Value::as_array) else {
+        return;
+    };
+    let cid = first.first().and_then(Value::as_str).unwrap_or("");
+    let title = first.get(1).and_then(Value::as_str).unwrap_or("");
+    if !cid.is_empty() && !title.is_empty() {
+        titles.insert(cid.to_string(), title.to_string());
     }
 }
 
 /// Extracts turns from `hNvQHb` payload structure.
 pub fn parse_hnvqhb_turns(inner: &Value, out: &mut Vec<ConversationTurn>) {
-    let list = match inner.get(0).and_then(Value::as_array) {
-        Some(a) => a,
-        None => return,
+    let Some(list) = inner.get(0).and_then(Value::as_array) else {
+        return;
     };
     for turn_val in list {
-        let ids = turn_val.get(0).and_then(Value::as_array);
-        let conv_id = ids
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if conv_id.is_empty() {
+        let Some(turn) = decode_single_hnvqhb_turn(turn_val) else {
             continue;
-        }
-        let resp_id = ids
-            .and_then(|a| a.get(1))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let prompt = turn_val
-            .get(2)
-            .and_then(|v| v.get(0))
-            .and_then(|v| v.get(0))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let candidate = turn_val
-            .get(3)
-            .and_then(|v| v.get(0))
-            .and_then(|v| v.get(0))
-            .and_then(Value::as_array);
-        let candidate_id = candidate
-            .and_then(|c| c.first())
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let response_text = candidate
-            .and_then(|c| c.get(1))
-            .and_then(|v| v.get(0))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-
-        if !prompt.is_empty() || !response_text.is_empty() {
-            let exists = out.iter().any(|t| {
-                t.conversation_id == conv_id
-                    && t.response_id == resp_id
-                    && t.prompt == prompt
-                    && t.response_text == response_text
-            });
-            if !exists {
-                out.push(ConversationTurn {
-                    conversation_id: conv_id,
-                    response_id: resp_id,
-                    candidate_id,
-                    prompt,
-                    response_text,
-                    title: None,
-                    model: None,
-                });
-            }
+        };
+        let duplicate = out.iter().any(|t| {
+            t.conversation_id == turn.conversation_id
+                && t.response_id == turn.response_id
+                && t.prompt == turn.prompt
+                && t.response_text == turn.response_text
+        });
+        if !duplicate {
+            out.push(turn);
         }
     }
 }
 
-/// Decodes `application/x-www-form-urlencoded` percent-encoded strings cleanly.
-pub fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                    out.push((hi << 4) | lo);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
+fn decode_single_hnvqhb_turn(turn_val: &Value) -> Option<ConversationTurn> {
+    let ids = turn_val.get(0).and_then(Value::as_array)?;
+    let conv_id = ids.first().and_then(Value::as_str).unwrap_or("").trim();
+    if conv_id.is_empty() {
+        return None;
     }
-    String::from_utf8_lossy(&out).into_owned()
-}
+    let resp_id = ids
+        .get(1)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let prompt = turn_val
+        .get(2)
+        .and_then(|v| v.get(0))
+        .and_then(|v| v.get(0))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let candidate = turn_val
+        .get(3)
+        .and_then(|v| v.get(0))
+        .and_then(|v| v.get(0))
+        .and_then(Value::as_array);
+    let candidate_id = candidate
+        .and_then(|c| c.first())
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let response_text = candidate
+        .and_then(|c| c.get(1))
+        .and_then(|v| v.get(0))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
 
-const fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+    if prompt.is_empty() && response_text.is_empty() {
+        return None;
     }
+    Some(ConversationTurn {
+        conversation_id: conv_id.to_string(),
+        response_id: resp_id,
+        candidate_id,
+        prompt,
+        response_text,
+        title: None,
+        model: None,
+    })
 }

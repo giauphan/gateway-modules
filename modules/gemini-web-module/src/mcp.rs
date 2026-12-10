@@ -1,10 +1,13 @@
 //! Interface Adapters: MCP Tool Registry & Dispatch (`tools/list`, `tools/call`).
 
-use crate::domain::{CreateTaskInput, DomainError, UpdateTaskInput, MODULE_ID};
-use crate::rpc::make_json_resp;
+use crate::domain::{DomainError, MODULE_ID};
+use crate::rpc::{
+    execute_create_task_op, execute_delete_task_op, execute_get_conversation_op,
+    execute_import_har_op, execute_list_conversations_op, execute_list_tasks_op,
+    execute_update_task_op, make_json_resp, to_json_val,
+};
 use crate::service::GeminiWebService;
 use serde_json::{json, Value};
-use std::path::Path;
 
 pub fn get_mcp_tools_list() -> Value {
     json!([
@@ -200,159 +203,40 @@ fn execute_tool(service: &GeminiWebService, raw_name: &str, args: &Value) -> Val
         .unwrap_or(raw_name)
         .trim();
 
+    let id_arg = || args.get("id").and_then(Value::as_str).unwrap_or("");
     let res: Result<Value, DomainError> = match tool {
-        "create_task" => {
-            let prompt = args
-                .get("prompt")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let input = CreateTaskInput {
-                title: args
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                prompt,
-                model: args
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                conversation_id: args
-                    .get("conversation_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                authuser: args.get("authuser").and_then(Value::as_i64),
-                metadata_json: args
-                    .get("metadata_json")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            };
-            let run_now = args
-                .get("run_immediately")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            service.create_task(&input).and_then(|t| {
-                let final_task = if run_now { service.run_task(&t.id)? } else { t };
-                serde_json::to_value(final_task)
-                    .map_err(|e| DomainError::Storage(format!("Serialize error: {e}")))
-            })
-        }
-        "list_tasks" => {
-            let status = args.get("status").and_then(Value::as_str);
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(50);
-            service
-                .list_tasks(status, limit)
-                .map(|tasks| json!({ "tasks": tasks, "count": tasks.len() }))
-        }
-        "get_task" => {
-            let id = args.get("id").and_then(Value::as_str).unwrap_or("");
-            service.get_task(id).and_then(|t| {
-                serde_json::to_value(t)
-                    .map_err(|e| DomainError::Storage(format!("Serialize error: {e}")))
-            })
-        }
-        "update_task_status" => {
-            let id = args.get("id").and_then(Value::as_str).unwrap_or("");
-            let patch = UpdateTaskInput {
-                status: args
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                title: args
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                conversation_id: args
-                    .get("conversation_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                response_id: args
-                    .get("response_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                result_text: args
-                    .get("result_text")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                error_message: args
-                    .get("error_message")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                metadata_json: None,
-            };
-            service.update_task(id, &patch).and_then(|t| {
-                serde_json::to_value(t)
-                    .map_err(|e| DomainError::Storage(format!("Serialize error: {e}")))
-            })
-        }
-        "delete_task" => {
-            let id = args.get("id").and_then(Value::as_str).unwrap_or("");
-            service
-                .delete_task(id)
-                .map(|deleted| json!({ "id": id, "deleted": deleted }))
-        }
-        "run_task" => {
-            let id = args.get("id").and_then(Value::as_str).unwrap_or("");
-            service.run_task(id).and_then(|t| {
-                serde_json::to_value(t)
-                    .map_err(|e| DomainError::Storage(format!("Serialize error: {e}")))
-            })
-        }
+        "create_task" => execute_create_task_op(service, args).and_then(to_json_val),
+        "list_tasks" => execute_list_tasks_op(service, args),
+        "get_task" => service.get_task(id_arg()).and_then(to_json_val),
+        "update_task_status" => execute_update_task_op(service, args).and_then(to_json_val),
+        "delete_task" => execute_delete_task_op(service, args),
+        "run_task" => service.run_task(id_arg()).and_then(to_json_val),
         "send_prompt" => {
             let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("");
-            let model = args.get("model").and_then(Value::as_str);
-            let conv_id = args.get("conversation_id").and_then(Value::as_str);
-            service.send_prompt(prompt, model, conv_id).and_then(|t| {
-                serde_json::to_value(t)
-                    .map_err(|e| DomainError::Storage(format!("Serialize error: {e}")))
-            })
-        }
-        "import_har_session" => {
-            let har_path = args.get("har_path").and_then(Value::as_str).unwrap_or("");
-            let seed_tasks = args
-                .get("seed_tasks")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            service
-                .import_har(Path::new(har_path), seed_tasks)
-                .and_then(|s| {
-                    serde_json::to_value(s)
-                        .map_err(|e| DomainError::Storage(format!("Serialize error: {e}")))
-                })
-        }
-        "list_conversations" => {
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(26);
-            service
-                .list_conversations(limit)
-                .map(|items| json!({ "conversations": items, "count": items.len() }))
-        }
-        "get_conversation" => {
-            let cid = args
+            let model = args
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let conv_id = args
                 .get("conversation_id")
                 .and_then(Value::as_str)
-                .unwrap_or("");
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(10);
-            service.get_conversation(cid, limit).map(
-                |turns| json!({ "conversation_id": cid, "turns": turns, "count": turns.len() }),
-            )
+                .filter(|s| !s.trim().is_empty());
+            service
+                .send_prompt(prompt, model, conv_id)
+                .and_then(to_json_val)
         }
+        "import_har_session" => execute_import_har_op(service, args).and_then(to_json_val),
+        "list_conversations" => execute_list_conversations_op(service, args),
+        "get_conversation" => execute_get_conversation_op(service, args),
         _ => Err(DomainError::Validation(format!(
             "Unknown MCP tool '{raw_name}'"
         ))),
     };
 
+    format_mcp_outcome(res)
+}
+
+fn format_mcp_outcome(res: Result<Value, DomainError>) -> Value {
     match res {
         Ok(val) => {
             let is_failed_task = val

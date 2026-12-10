@@ -10,3 +10,4 @@ pub mod rpc;
 pub mod service;
 pub mod storage;
 pub mod ui;
+pub mod wire;

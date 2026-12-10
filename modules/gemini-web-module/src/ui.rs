@@ -1,6 +1,6 @@
 //! Embedded Zero-CDN Dashboard UI for `gemini-web-module`.
 
-use crate::domain::{GeminiConfig, GeminiTask, PHYSICAL_TABLE_TASK};
+use crate::domain::{truncate_chars, GeminiConfig, GeminiTask, TaskStatus, PHYSICAL_TABLE_TASK};
 
 pub fn render_dashboard_html(mount: &str, cfg: &GeminiConfig, tasks: &[GeminiTask]) -> String {
     let version = env!("CARGO_PKG_VERSION");
@@ -17,32 +17,28 @@ pub fn render_dashboard_html(mount: &str, cfg: &GeminiConfig, tasks: &[GeminiTas
 
     let mut rows = String::with_capacity(tasks.len() * 256);
     for t in tasks {
-        let result_preview = t
-            .result_text
-            .as_deref()
-            .or(t.error_message.as_deref())
-            .unwrap_or("-");
+        let result_preview = select_task_preview(t);
+        let id_esc = escape_html(&t.id);
         rows.push_str(&format!(
             "<tr>
-                <td><code>{}</code></td>
+                <td><code>{id_esc}</code></td>
                 <td>{}</td>
                 <td><span class='badge'>{}</span></td>
                 <td><code>{}</code></td>
                 <td>{}</td>
-                <td><button onclick=\"runTask('{}')\">Run</button> <button onclick=\"delTask('{}')\">Delete</button></td>
+                <td><button data-id=\"{id_esc}\" onclick=\"runTask(this.dataset.id)\">Run</button> <button data-id=\"{id_esc}\" onclick=\"delTask(this.dataset.id)\">Delete</button></td>
             </tr>",
-            escape_html(&t.id),
             escape_html(&t.title),
             escape_html(t.status.as_str()),
             escape_html(t.conversation_id.as_deref().unwrap_or("-")),
             escape_html(&truncate_chars(result_preview, 90)),
-            escape_html(&t.id),
-            escape_html(&t.id),
         ));
     }
     if rows.is_empty() {
         rows.push_str("<tr><td colspan='6'>No tasks in table yet.</td></tr>");
     }
+
+    let safe_base_js = escape_js_string(mount);
 
     format!(
         r#"<!doctype html>
@@ -71,7 +67,7 @@ th,td{{border-bottom:1px solid #334155;padding:8px;text-align:left;vertical-alig
   </div>
   <div class="card">
     <h2>Import HAR Capture</h2>
-    <input id="harPath" value="/home/ubuntu/Downloads/gemini.google.com.har" />
+    <input id="harPath" placeholder="Path to gemini.google.com.har" />
     <button onclick="importHar()">Import HAR &amp; Seed Tasks</button>
     <pre id="harOut"></pre>
   </div>
@@ -89,7 +85,7 @@ th,td{{border-bottom:1px solid #334155;padding:8px;text-align:left;vertical-alig
     </table>
   </div>
 <script>
-const BASE = "{mount}";
+const BASE = {safe_base_js};
 function showErr(msg) {{
   document.getElementById('harOut').textContent = msg;
 }}
@@ -123,6 +119,16 @@ async function delTask(id) {{
     )
 }
 
+fn select_task_preview(t: &GeminiTask) -> &str {
+    let non_empty_res = t.result_text.as_deref().filter(|s| !s.is_empty());
+    let non_empty_err = t.error_message.as_deref().filter(|s| !s.is_empty());
+    if t.status == TaskStatus::Failed {
+        non_empty_err.or(non_empty_res).unwrap_or("-")
+    } else {
+        non_empty_res.or(non_empty_err).unwrap_or("-")
+    }
+}
+
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -131,14 +137,12 @@ fn escape_html(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut out = String::with_capacity(max_chars + 3);
-    for (i, ch) in s.chars().enumerate() {
-        if i >= max_chars {
-            out.push_str("...");
-            break;
-        }
-        out.push(ch);
-    }
-    out
+fn escape_js_string(s: &str) -> String {
+    let encoded = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+    encoded
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }

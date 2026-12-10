@@ -2,29 +2,128 @@
 
 use crate::domain::{
     compute_sapisidhash, extract_sapisid_from_cookie, validate_upstream_url, ChatReply,
-    ConversationSummary, ConversationTurn, DomainError, GeminiConfig,
+    ConversationContext, ConversationSummary, ConversationTurn, DomainError, GeminiConfig,
 };
 use crate::har::parse_hnvqhb_turns;
 use crate::ports::GeminiClientPort;
+pub use crate::wire::{decode_process_session_response, decode_prompt_frame, encode_prompt_frame};
+use crate::wire::{extract_wrb_json, parse_webchannel_sid, url_encode};
 use base64::Engine as _;
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Live `ureq`-based Gemini Web client.
-#[derive(Default)]
-pub struct LiveGeminiClient;
+/// Outbound HTTP response captured by `HttpTransport`.
+#[derive(Debug, Clone)]
+pub struct RawHttpResponse {
+    pub headers: HashMap<String, String>,
+    pub body: String,
+}
 
-impl LiveGeminiClient {
-    pub fn new() -> Self {
-        Self
-    }
+/// Pluggable HTTP transport enabling deterministic offline unit tests of `LiveGeminiClient`.
+pub trait HttpTransport: Send + Sync {
+    fn post(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        timeout_secs: u64,
+    ) -> Result<RawHttpResponse, DomainError>;
 
+    fn get(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout_secs: u64,
+    ) -> Result<RawHttpResponse, DomainError>;
+}
+
+struct UreqTransport;
+
+impl UreqTransport {
     fn build_agent(timeout_secs: u64) -> ureq::Agent {
         let secs = timeout_secs.clamp(5, 120);
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(secs)))
             .build()
             .into()
+    }
+}
+
+impl HttpTransport for UreqTransport {
+    fn post(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        timeout_secs: u64,
+    ) -> Result<RawHttpResponse, DomainError> {
+        let agent = Self::build_agent(timeout_secs);
+        let mut req = agent.post(url);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let mut resp = req
+            .send(body)
+            .map_err(|e| DomainError::Upstream(format!("HTTP POST failed: {e}")))?;
+        read_ureq_response(&mut resp)
+    }
+
+    fn get(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout_secs: u64,
+    ) -> Result<RawHttpResponse, DomainError> {
+        let agent = Self::build_agent(timeout_secs);
+        let mut req = agent.get(url);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let mut resp = req
+            .call()
+            .map_err(|e| DomainError::Upstream(format!("HTTP GET failed: {e}")))?;
+        read_ureq_response(&mut resp)
+    }
+}
+
+fn read_ureq_response(
+    resp: &mut ureq::http::Response<ureq::Body>,
+) -> Result<RawHttpResponse, DomainError> {
+    let mut headers = HashMap::new();
+    for (name, val) in resp.headers() {
+        if let Ok(v) = val.to_str() {
+            headers.insert(name.as_str().to_ascii_lowercase(), v.to_string());
+        }
+    }
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| DomainError::Upstream(format!("Failed reading HTTP response body: {e}")))?;
+    Ok(RawHttpResponse { headers, body })
+}
+
+/// Live `ureq`-based Gemini Web client (`batchexecute` + `processSession`).
+pub struct LiveGeminiClient {
+    transport: Arc<dyn HttpTransport>,
+}
+
+impl Default for LiveGeminiClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveGeminiClient {
+    pub fn new() -> Self {
+        Self {
+            transport: Arc::new(UreqTransport),
+        }
+    }
+
+    pub fn with_transport(transport: Arc<dyn HttpTransport>) -> Self {
+        Self { transport }
     }
 
     fn auth_header(cfg: &GeminiConfig, origin: &str) -> Option<String> {
@@ -40,20 +139,49 @@ impl LiveGeminiClient {
         sid.and_then(|s| compute_sapisidhash(&s, origin, ts))
     }
 
-    fn call_batchexecute(
-        &self,
-        cfg: &GeminiConfig,
-        rpcid: &str,
-        payload_json: &str,
-    ) -> Result<Value, DomainError> {
+    fn validate_ready_config(cfg: &GeminiConfig) -> Result<(String, String), DomainError> {
         if cfg.cookie.trim().is_empty() {
             return Err(DomainError::Validation(
                 "Gemini Web session cookie is not configured. Import a HAR or configure 'cookie'."
                     .to_string(),
             ));
         }
+        cfg.validate()?;
         let base_url = validate_upstream_url(&cfg.base_url)?;
-        let origin = base_url.trim_end_matches('/');
+        let ps_url = validate_upstream_url(&cfg.process_session_url)?;
+        Ok((base_url.trim_end_matches('/').to_string(), ps_url))
+    }
+
+    fn build_headers(
+        cfg: &GeminiConfig,
+        origin: &str,
+        content_type: Option<&str>,
+        include_api_key: bool,
+    ) -> Vec<(String, String)> {
+        let mut headers = Vec::with_capacity(7);
+        if let Some(ct) = content_type {
+            headers.push(("content-type".to_string(), ct.to_string()));
+        }
+        headers.push(("origin".to_string(), origin.to_string()));
+        headers.push(("referer".to_string(), format!("{origin}/")));
+        headers.push(("cookie".to_string(), cfg.cookie.trim().to_string()));
+        headers.push(("x-goog-authuser".to_string(), cfg.authuser.to_string()));
+        if include_api_key && !cfg.api_key.trim().is_empty() {
+            headers.push(("x-goog-api-key".to_string(), cfg.api_key.trim().to_string()));
+        }
+        if let Some(auth) = Self::auth_header(cfg, origin) {
+            headers.push(("authorization".to_string(), auth));
+        }
+        headers
+    }
+
+    fn call_batchexecute(
+        &self,
+        cfg: &GeminiConfig,
+        rpcid: &str,
+        payload_json: &str,
+    ) -> Result<Value, DomainError> {
+        let (origin, _) = Self::validate_ready_config(cfg)?;
         let url = format!(
             "{origin}/u/{}/_/BardChatUi/data/batchexecute?rpcids={rpcid}&bl={}&hl=en&_reqid=100001&rt=c",
             cfg.authuser,
@@ -67,30 +195,18 @@ impl LiveGeminiClient {
         }
         form.push('&');
 
-        let agent = Self::build_agent(cfg.timeout_secs);
-        let mut req = agent
-            .post(&url)
-            .header(
-                "content-type",
-                "application/x-www-form-urlencoded;charset=UTF-8",
-            )
-            .header("origin", origin)
-            .header("referer", &format!("{origin}/"))
-            .header("cookie", cfg.cookie.trim())
-            .header("x-goog-authuser", &cfg.authuser.to_string());
-        if let Some(auth) = Self::auth_header(cfg, origin) {
-            req = req.header("authorization", &auth);
-        }
-
-        let mut resp = req
-            .send(form.as_bytes())
+        let headers = Self::build_headers(
+            cfg,
+            &origin,
+            Some("application/x-www-form-urlencoded;charset=UTF-8"),
+            false,
+        );
+        let resp = self
+            .transport
+            .post(&url, &headers, form.as_bytes(), cfg.timeout_secs)
             .map_err(|e| DomainError::Upstream(format!("batchexecute '{rpcid}' failed: {e}")))?;
-        let text = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| DomainError::Upstream(format!("Failed reading batchexecute body: {e}")))?;
 
-        extract_wrb_json(&text, rpcid).ok_or_else(|| {
+        extract_wrb_json(&resp.body, rpcid).ok_or_else(|| {
             DomainError::Upstream(format!(
                 "No valid wrb.fr payload returned for rpcid '{rpcid}' (session may be expired)"
             ))
@@ -104,7 +220,7 @@ impl GeminiClientPort for LiveGeminiClient {
         cfg: &GeminiConfig,
         prompt: &str,
         model: &str,
-        _conversation_id: Option<&str>,
+        continuation: Option<&ConversationContext>,
     ) -> Result<ChatReply, DomainError> {
         let trimmed = prompt.trim();
         if trimmed.is_empty() {
@@ -112,17 +228,7 @@ impl GeminiClientPort for LiveGeminiClient {
                 "Prompt cannot be empty".to_string(),
             ));
         }
-        if cfg.cookie.trim().is_empty() {
-            return Err(DomainError::Validation(
-                "Gemini Web session cookie is not configured. Import a HAR or configure 'cookie'."
-                    .to_string(),
-            ));
-        }
-
-        let ps_url = validate_upstream_url(&cfg.process_session_url)?;
-        let origin = validate_upstream_url(&cfg.base_url)?;
-        let origin_clean = origin.trim_end_matches('/');
-        let agent = Self::build_agent(cfg.timeout_secs);
+        let (origin, ps_url) = Self::validate_ready_config(cfg)?;
         let rid = 81835u64;
 
         // Step 1: WebChannel handshake (count=0)
@@ -130,41 +236,29 @@ impl GeminiClientPort for LiveGeminiClient {
             "{ps_url}?VER=8&authuser={}&RID={rid}&CVER=22&X-HTTP-Session-Id=gsessionid&t=1",
             cfg.authuser
         );
-        let mut hs_req = agent
-            .post(&handshake_url)
-            .header("content-type", "application/x-www-form-urlencoded")
-            .header("origin", origin_clean)
-            .header("referer", &format!("{origin_clean}/"))
-            .header("cookie", cfg.cookie.trim())
-            .header("x-goog-authuser", &cfg.authuser.to_string());
-        if !cfg.api_key.trim().is_empty() {
-            hs_req = hs_req.header("x-goog-api-key", cfg.api_key.trim());
-        }
-        if let Some(auth) = Self::auth_header(cfg, origin_clean) {
-            hs_req = hs_req.header("authorization", &auth);
-        }
-
-        let mut hs_resp = hs_req
-            .send("count=0".as_bytes())
+        let hs_headers = Self::build_headers(
+            cfg,
+            &origin,
+            Some("application/x-www-form-urlencoded"),
+            true,
+        );
+        let hs_resp = self
+            .transport
+            .post(&handshake_url, &hs_headers, b"count=0", cfg.timeout_secs)
             .map_err(|e| DomainError::Upstream(format!("processSession handshake failed: {e}")))?;
         let gsessionid = hs_resp
-            .headers()
+            .headers
             .get("x-http-session-id")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let hs_body = hs_resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| DomainError::Upstream(format!("Failed reading handshake body: {e}")))?;
-        let sid = parse_webchannel_sid(&hs_body).ok_or_else(|| {
+            .cloned()
+            .unwrap_or_default();
+        let sid = parse_webchannel_sid(&hs_resp.body).ok_or_else(|| {
             DomainError::Upstream(
                 "processSession handshake did not return a WebChannel SID".to_string(),
             )
         })?;
 
-        // Step 2: Send prompt protobuf frame (ofs=0)
-        let frame_bytes = encode_prompt_frame(trimmed);
+        // Step 2: Send prompt + optional conversation continuation protobuf frame (ofs=0)
+        let frame_bytes = encode_prompt_frame(trimmed, continuation);
         let frame_b64 = base64::engine::general_purpose::STANDARD.encode(frame_bytes);
         let send_url = format!(
             "{ps_url}?VER=8&authuser={}&gsessionid={}&SID={}&RID={}&AID=0&t=1",
@@ -174,19 +268,22 @@ impl GeminiClientPort for LiveGeminiClient {
             rid + 1
         );
         let send_body = format!("count=1&ofs=0&req0___data__={}", url_encode(&frame_b64));
-        let mut send_req = agent
-            .post(&send_url)
-            .header("content-type", "application/x-www-form-urlencoded")
-            .header("origin", origin_clean)
-            .header("referer", &format!("{origin_clean}/"))
-            .header("cookie", cfg.cookie.trim())
-            .header("x-goog-authuser", &cfg.authuser.to_string());
-        if let Some(auth) = Self::auth_header(cfg, origin_clean) {
-            send_req = send_req.header("authorization", &auth);
-        }
-        send_req.send(send_body.as_bytes()).map_err(|e| {
-            DomainError::Upstream(format!("processSession prompt send failed: {e}"))
-        })?;
+        let send_headers = Self::build_headers(
+            cfg,
+            &origin,
+            Some("application/x-www-form-urlencoded"),
+            false,
+        );
+        self.transport
+            .post(
+                &send_url,
+                &send_headers,
+                send_body.as_bytes(),
+                cfg.timeout_secs,
+            )
+            .map_err(|e| {
+                DomainError::Upstream(format!("processSession prompt send failed: {e}"))
+            })?;
 
         // Step 3: Poll WebChannel stream (GET)
         let poll_url = format!(
@@ -195,24 +292,20 @@ impl GeminiClientPort for LiveGeminiClient {
             cfg.authuser,
             url_encode(&sid)
         );
-        let mut poll_req = agent
-            .get(&poll_url)
-            .header("origin", origin_clean)
-            .header("referer", &format!("{origin_clean}/"))
-            .header("cookie", cfg.cookie.trim())
-            .header("x-goog-authuser", &cfg.authuser.to_string());
-        if let Some(auth) = Self::auth_header(cfg, origin_clean) {
-            poll_req = poll_req.header("authorization", &auth);
-        }
-        let mut poll_resp = poll_req.call().map_err(|e| {
-            DomainError::Upstream(format!("processSession stream read failed: {e}"))
-        })?;
-        let stream_body = poll_resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| DomainError::Upstream(format!("Failed reading stream body: {e}")))?;
+        let poll_headers = Self::build_headers(cfg, &origin, None, false);
+        let poll_resp = self
+            .transport
+            .get(&poll_url, &poll_headers, cfg.timeout_secs)
+            .map_err(|e| {
+                DomainError::Upstream(format!("processSession stream read failed: {e}"))
+            })?;
 
-        let decoded = decode_process_session_response(&stream_body, model);
+        let mut decoded = decode_process_session_response(&poll_resp.body, model);
+        if decoded.conversation_id.is_none() {
+            if let Some(ctx) = continuation.filter(|c| !c.conversation_id.trim().is_empty()) {
+                decoded.conversation_id = Some(ctx.conversation_id.trim().to_string());
+            }
+        }
         if decoded.text.is_empty() {
             return Err(DomainError::Upstream(
                 "Gemini Web stream completed without a text response".to_string(),
@@ -273,167 +366,4 @@ impl GeminiClientPort for LiveGeminiClient {
         parse_hnvqhb_turns(&inner, &mut turns);
         Ok(turns)
     }
-}
-
-fn extract_wrb_json(raw: &str, expected_rpcid: &str) -> Option<Value> {
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('[') {
-            continue;
-        }
-        let arr: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let packets = match arr.as_array() {
-            Some(a) => a,
-            None => continue,
-        };
-        for pkt in packets {
-            if pkt.get(0).and_then(Value::as_str) == Some("wrb.fr")
-                && pkt.get(1).and_then(Value::as_str) == Some(expected_rpcid)
-            {
-                if let Some(inner_str) = pkt.get(2).and_then(Value::as_str) {
-                    if let Ok(parsed) = serde_json::from_str::<Value>(inner_str) {
-                        return Some(parsed);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn parse_webchannel_sid(body: &str) -> Option<String> {
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('[') {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            if let Some(sid) = val
-                .get(0)
-                .and_then(|v| v.get(1))
-                .and_then(|v| v.get(1))
-                .and_then(Value::as_str)
-            {
-                return Some(sid.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// Encodes a prompt string into the `processSession` protobuf wire message (`field 2 -> field 9 -> field 1`).
-pub fn encode_prompt_frame(prompt: &str) -> Vec<u8> {
-    let prompt_bytes = prompt.as_bytes();
-    let mut inner = Vec::with_capacity(prompt_bytes.len() + 4);
-    inner.push(0x0a);
-    push_varint(&mut inner, prompt_bytes.len());
-    inner.extend_from_slice(prompt_bytes);
-
-    let mut wrapper = Vec::with_capacity(inner.len() + 4);
-    wrapper.push(0x4a);
-    push_varint(&mut wrapper, inner.len());
-    wrapper.extend_from_slice(&inner);
-
-    let mut outer = Vec::with_capacity(wrapper.len() + 6);
-    outer.push(0x08);
-    outer.push(0x01);
-    outer.push(0x12);
-    push_varint(&mut outer, wrapper.len());
-    outer.extend_from_slice(&wrapper);
-    outer
-}
-
-fn push_varint(buf: &mut Vec<u8>, mut val: usize) {
-    loop {
-        let byte = (val & 0x7f) as u8;
-        val >>= 7;
-        if val == 0 {
-            buf.push(byte);
-            break;
-        }
-        buf.push(byte | 0x80);
-    }
-}
-
-/// Extracts `conversation_id`, `response_id`, `candidate_id`, and readable text from WebChannel chunks.
-pub fn decode_process_session_response(stream_body: &str, model: &str) -> ChatReply {
-    let mut conversation_id: Option<String> = None;
-    let mut response_id: Option<String> = None;
-    let mut candidate_id: Option<String> = None;
-    let mut best_text = String::new();
-
-    for token in stream_body.split("[[") {
-        let chunk = format!("[[{token}");
-        let end = match chunk.find("]]]") {
-            Some(pos) => pos + 3,
-            None => continue,
-        };
-        let slice = &chunk[..end];
-        let val: Value = match serde_json::from_str(slice) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let b64 = match val
-            .get(0)
-            .and_then(|v| v.get(1))
-            .and_then(|v| v.get(0))
-            .and_then(Value::as_str)
-        {
-            Some(s) if s != "noop" => s,
-            _ => continue,
-        };
-        let raw = match base64::engine::general_purpose::STANDARD.decode(b64) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        let ascii = String::from_utf8_lossy(&raw);
-        for word in ascii.split(|c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
-            let w = word.trim();
-            if w.starts_with("c_") && w.len() > 8 && conversation_id.is_none() {
-                conversation_id = Some(w.to_string());
-            } else if w.starts_with("r_") && w.len() > 8 && response_id.is_none() {
-                response_id = Some(w.to_string());
-            } else if w.starts_with("rc_") && w.len() > 8 && candidate_id.is_none() {
-                candidate_id = Some(w.to_string());
-            } else if is_candidate_reply_text(w) && w.len() > best_text.len() {
-                best_text = w.to_string();
-            }
-        }
-    }
-
-    ChatReply {
-        text: best_text,
-        model: model.to_string(),
-        conversation_id,
-        response_id,
-        candidate_id,
-    }
-}
-
-fn is_candidate_reply_text(w: &str) -> bool {
-    w.len() >= 2
-        && !w.starts_with("boq_")
-        && !w.contains("response_committed")
-        && !w.starts_with("c_")
-        && !w.starts_with("r_")
-        && !w.starts_with("rc_")
-        && w.chars().any(|c| c.is_alphanumeric())
-}
-
-fn url_encode(input: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(input.len() * 2);
-    for &b in input.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
 }

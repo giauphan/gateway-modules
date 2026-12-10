@@ -5,4 +5,4 @@ mod memory;
 mod sqlite;
 
 pub use memory::InMemoryTaskRepository;
-pub use sqlite::SqliteTaskRepository;
+pub use sqlite::{resolve_db_path, resolve_db_path_with_env, SqliteTaskRepository};

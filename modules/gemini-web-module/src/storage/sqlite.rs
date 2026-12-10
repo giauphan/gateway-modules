@@ -1,18 +1,24 @@
-//! Infrastructure Persistence Layer: SQLite (`gateway.db` `mod_gemini_web_module__task`)
-//! and In-Memory Test Repository.
+//! Infrastructure Persistence Layer: SQLite (`gateway.db` `mod_gemini_web_module__task`).
 
 use crate::domain::{
-    derive_title_from_prompt, now_iso_or_epoch, CreateTaskInput, DomainError, GeminiConfig,
-    GeminiTask, TaskId, TaskStatus, UpdateTaskInput, MODULE_ID, PHYSICAL_TABLE_TASK, TABLE_TASK,
+    extract_candidate_id_from_metadata, normalize_opt_str, now_iso_or_epoch, ConversationContext,
+    CreateTaskInput, DomainError, GeminiConfig, GeminiTask, TaskId, TaskStatus, UpdateTaskInput,
+    MODULE_ID, PHYSICAL_TABLE_TASK, TABLE_TASK,
 };
 use crate::ports::TaskRepository;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use uuid::Uuid;
+use std::time::Duration;
 
 const TBL_SETTINGS: &str = "mod_gemini_web_module__settings";
+const TASK_SELECT_COLS: &str = "id, title, prompt, model, status, conversation_id, response_id, result_text, error_message, authuser, metadata_json, created_at, updated_at";
+const DB_ENV_KEYS: [&str; 3] = [
+    "GEMINI_WEB_DB_PATH",
+    "GATEWAY_DB_PATH",
+    "TOOLCASE_GATEWAY_DB",
+];
 
 /// SQLite-backed repository persisting tasks into `mod_gemini_web_module__task`
 /// and registering the schema in `module_tables`.
@@ -22,35 +28,15 @@ pub struct SqliteTaskRepository {
 }
 
 impl SqliteTaskRepository {
-    /// Opens (or creates) the SQLite database and provisions `mod_gemini_web_module__task`.
+    /// Opens (or creates) the SQLite database resolved from env/config/`base_dir`.
     pub fn new(base_dir: &Path) -> Result<Self, DomainError> {
         let db_path = resolve_db_path(base_dir);
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                DomainError::Storage(format!(
-                    "Failed to create database directory '{}': {e}",
-                    parent.display()
-                ))
-            })?;
-        }
-        let conn = Connection::open(&db_path).map_err(|e| {
-            DomainError::Storage(format!(
-                "Failed to open SQLite database '{}': {e}",
-                db_path.display()
-            ))
-        })?;
-        conn.busy_timeout(std::time::Duration::from_millis(5000))
-            .map_err(|e| DomainError::Storage(format!("Failed to set SQLite busy_timeout: {e}")))?;
-        init_schema(&conn)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-            db_path,
-        })
+        Self::open_path(&db_path)
     }
 
-    /// Opens a repository at an explicit SQLite path (useful for integration tests).
+    /// Opens a repository at an explicit SQLite path.
     pub fn open_path(db_path: &Path) -> Result<Self, DomainError> {
-        if let Some(parent) = db_path.parent() {
+        if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| {
                 DomainError::Storage(format!(
                     "Failed to create database directory '{}': {e}",
@@ -64,6 +50,8 @@ impl SqliteTaskRepository {
                 db_path.display()
             ))
         })?;
+        conn.busy_timeout(Duration::from_millis(5000))
+            .map_err(|e| DomainError::Storage(format!("Failed to set SQLite busy_timeout: {e}")))?;
         init_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -74,24 +62,49 @@ impl SqliteTaskRepository {
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
+
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, DomainError> {
+        self.conn
+            .lock()
+            .map_err(|_| DomainError::Storage("SQLite mutex poisoned".to_string()))
+    }
 }
 
-fn resolve_db_path(base_dir: &Path) -> PathBuf {
-    if let Ok(explicit) = std::env::var("GEMINI_WEB_DB_PATH") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+/// Resolves the SQLite database path from environment variables, `config.json`, or `base_dir/.state/gemini-web.db`.
+pub fn resolve_db_path(base_dir: &Path) -> PathBuf {
+    resolve_db_path_with_env(base_dir, |k| std::env::var(k).ok())
+}
+
+/// Pure helper for testing database path resolution without mutating process-wide environment variables.
+pub fn resolve_db_path_with_env(
+    base_dir: &Path,
+    mut get_env: impl FnMut(&str) -> Option<String>,
+) -> PathBuf {
+    for key in DB_ENV_KEYS {
+        if let Some(val) = get_env(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
         }
     }
-    if let Ok(gw_db) = std::env::var("GATEWAY_DB_PATH") {
-        let trimmed = gw_db.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+    let cfg_file = base_dir.join("config.json");
+    if let Ok(raw) = std::fs::read_to_string(&cfg_file) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+            if let Some(cfg_db) = parsed
+                .get("db_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let path = PathBuf::from(cfg_db);
+                return if path.is_absolute() {
+                    path
+                } else {
+                    base_dir.join(path)
+                };
+            }
         }
-    }
-    let default_gw = PathBuf::from("/home/ubuntu/toolcase-gateway-rs/.gw_state/gateway.db");
-    if default_gw.exists() {
-        return default_gw;
     }
     base_dir.join(".state").join("gemini-web.db")
 }
@@ -129,6 +142,7 @@ fn init_schema(conn: &Connection) -> Result<(), DomainError> {
             updated_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_gemini_web_task_status ON \"{PHYSICAL_TABLE_TASK}\"(status);
+        CREATE INDEX IF NOT EXISTS idx_gemini_web_task_conv ON \"{PHYSICAL_TABLE_TASK}\"(conversation_id);
         CREATE TABLE IF NOT EXISTS \"{TBL_SETTINGS}\" (
             key TEXT PRIMARY KEY NOT NULL,
             value_json TEXT NOT NULL,
@@ -189,6 +203,28 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<GeminiTask> {
     })
 }
 
+fn query_task_by_id(conn: &Connection, valid: &TaskId) -> Result<GeminiTask, DomainError> {
+    let sql = format!("SELECT {TASK_SELECT_COLS} FROM \"{PHYSICAL_TABLE_TASK}\" WHERE id = ?1");
+    conn.query_row(&sql, params![valid.as_str()], row_to_task)
+        .optional()
+        .map_err(|e| DomainError::Storage(format!("Failed to query task: {e}")))?
+        .ok_or_else(|| DomainError::NotFound(format!("Task '{}' not found", valid.as_str())))
+}
+
+fn collect_mapped_tasks(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
+) -> Result<Vec<GeminiTask>, DomainError> {
+    let rows = stmt
+        .query_map(params, row_to_task)
+        .map_err(|e| DomainError::Storage(format!("Failed to query tasks: {e}")))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| DomainError::Storage(format!("Row decode error: {e}")))?);
+    }
+    Ok(out)
+}
+
 impl TaskRepository for SqliteTaskRepository {
     fn create_task(
         &self,
@@ -196,60 +232,11 @@ impl TaskRepository for SqliteTaskRepository {
         default_model: &str,
         default_authuser: i64,
     ) -> Result<GeminiTask, DomainError> {
-        let prompt = input.prompt.trim();
-        if prompt.is_empty() {
-            return Err(DomainError::Validation(
-                "Prompt cannot be empty".to_string(),
-            ));
-        }
-        let id = format!("task_{}", Uuid::new_v4().simple());
-        let title = input
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| derive_title_from_prompt(prompt));
-        let model = input
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(default_model)
-            .to_string();
-        let authuser = input.authuser.unwrap_or(default_authuser);
-        let metadata_json = input
-            .metadata_json
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("{}")
-            .to_string();
-        let now = now_iso_or_epoch();
-
-        let task = GeminiTask {
-            id,
-            title,
-            prompt: prompt.to_string(),
-            model,
-            status: TaskStatus::Pending,
-            conversation_id: input.conversation_id.clone(),
-            response_id: None,
-            result_text: None,
-            error_message: None,
-            authuser,
-            metadata_json,
-            created_at: now.clone(),
-            updated_at: now,
-        };
-
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| DomainError::Storage("SQLite mutex poisoned".to_string()))?;
+        let task = GeminiTask::from_create_input(input, default_model, default_authuser)?;
+        let conn = self.lock_conn()?;
         conn.execute(
             &format!(
-                "INSERT INTO \"{PHYSICAL_TABLE_TASK}\"
-                 (id, title, prompt, model, status, conversation_id, response_id, result_text, error_message, authuser, metadata_json, created_at, updated_at)
+                "INSERT INTO \"{PHYSICAL_TABLE_TASK}\" ({TASK_SELECT_COLS})
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
             ),
             params![
@@ -269,27 +256,13 @@ impl TaskRepository for SqliteTaskRepository {
             ],
         )
         .map_err(|e| DomainError::Storage(format!("Failed to insert task: {e}")))?;
-
         Ok(task)
     }
 
     fn get_task(&self, id: &str) -> Result<GeminiTask, DomainError> {
         let valid = TaskId::parse(id)?;
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| DomainError::Storage("SQLite mutex poisoned".to_string()))?;
-        conn.query_row(
-            &format!(
-                "SELECT id, title, prompt, model, status, conversation_id, response_id, result_text, error_message, authuser, metadata_json, created_at, updated_at
-                 FROM \"{PHYSICAL_TABLE_TASK}\" WHERE id = ?1"
-            ),
-            params![valid.as_str()],
-            row_to_task,
-        )
-        .optional()
-        .map_err(|e| DomainError::Storage(format!("Failed to query task: {e}")))?
-        .ok_or_else(|| DomainError::NotFound(format!("Task '{}' not found", valid.as_str())))
+        let conn = self.lock_conn()?;
+        query_task_by_id(&conn, &valid)
     }
 
     fn list_tasks(
@@ -298,88 +271,36 @@ impl TaskRepository for SqliteTaskRepository {
         limit: usize,
     ) -> Result<Vec<GeminiTask>, DomainError> {
         let capped = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| DomainError::Storage("SQLite mutex poisoned".to_string()))?;
-        let mut out = Vec::new();
+        let conn = self.lock_conn()?;
         if let Some(st) = status {
+            let sql = format!(
+                "SELECT {TASK_SELECT_COLS} FROM \"{PHYSICAL_TABLE_TASK}\" WHERE status = ?1 ORDER BY rowid DESC LIMIT ?2"
+            );
             let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT id, title, prompt, model, status, conversation_id, response_id, result_text, error_message, authuser, metadata_json, created_at, updated_at
-                     FROM \"{PHYSICAL_TABLE_TASK}\" WHERE status = ?1 ORDER BY rowid DESC LIMIT ?2"
-                ))
+                .prepare(&sql)
                 .map_err(|e| DomainError::Storage(format!("Failed to prepare list_tasks: {e}")))?;
-            let rows = stmt
-                .query_map(params![st.as_str(), capped], row_to_task)
-                .map_err(|e| DomainError::Storage(format!("Failed to query tasks: {e}")))?;
-            for r in rows {
-                out.push(r.map_err(|e| DomainError::Storage(format!("Row decode error: {e}")))?);
-            }
+            collect_mapped_tasks(&mut stmt, params![st.as_str(), capped])
         } else {
+            let sql = format!(
+                "SELECT {TASK_SELECT_COLS} FROM \"{PHYSICAL_TABLE_TASK}\" ORDER BY rowid DESC LIMIT ?1"
+            );
             let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT id, title, prompt, model, status, conversation_id, response_id, result_text, error_message, authuser, metadata_json, created_at, updated_at
-                     FROM \"{PHYSICAL_TABLE_TASK}\" ORDER BY rowid DESC LIMIT ?1"
-                ))
+                .prepare(&sql)
                 .map_err(|e| DomainError::Storage(format!("Failed to prepare list_tasks: {e}")))?;
-            let rows = stmt
-                .query_map(params![capped], row_to_task)
-                .map_err(|e| DomainError::Storage(format!("Failed to query tasks: {e}")))?;
-            for r in rows {
-                out.push(r.map_err(|e| DomainError::Storage(format!("Row decode error: {e}")))?);
-            }
+            collect_mapped_tasks(&mut stmt, params![capped])
         }
-        Ok(out)
     }
 
     fn update_task(&self, id: &str, patch: &UpdateTaskInput) -> Result<GeminiTask, DomainError> {
         let valid = TaskId::parse(id)?;
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| DomainError::Storage("SQLite mutex poisoned".to_string()))?;
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction().map_err(|e| {
+            DomainError::Storage(format!("Failed to begin SQLite transaction: {e}"))
+        })?;
+        let mut current = query_task_by_id(&tx, &valid)?;
+        current.apply_patch(patch)?;
 
-        let mut current = conn
-            .query_row(
-                &format!(
-                    "SELECT id, title, prompt, model, status, conversation_id, response_id, result_text, error_message, authuser, metadata_json, created_at, updated_at
-                     FROM \"{PHYSICAL_TABLE_TASK}\" WHERE id = ?1"
-                ),
-                params![valid.as_str()],
-                row_to_task,
-            )
-            .optional()
-            .map_err(|e| DomainError::Storage(format!("Failed to query task: {e}")))?
-            .ok_or_else(|| DomainError::NotFound(format!("Task '{}' not found", valid.as_str())))?;
-
-        if let Some(ref st) = patch.status {
-            current.status = TaskStatus::parse(st)?;
-        }
-        if let Some(ref t) = patch.title {
-            let trimmed = t.trim();
-            if !trimmed.is_empty() {
-                current.title = trimmed.to_string();
-            }
-        }
-        if let Some(ref cid) = patch.conversation_id {
-            current.conversation_id = Some(cid.clone());
-        }
-        if let Some(ref rid) = patch.response_id {
-            current.response_id = Some(rid.clone());
-        }
-        if let Some(ref res) = patch.result_text {
-            current.result_text = Some(res.clone());
-        }
-        if let Some(ref err) = patch.error_message {
-            current.error_message = Some(err.clone());
-        }
-        if let Some(ref meta) = patch.metadata_json {
-            current.metadata_json = meta.clone();
-        }
-        current.updated_at = now_iso_or_epoch();
-
-        conn.execute(
+        tx.execute(
             &format!(
                 "UPDATE \"{PHYSICAL_TABLE_TASK}\"
                  SET title = ?1, status = ?2, conversation_id = ?3, response_id = ?4, result_text = ?5, error_message = ?6, metadata_json = ?7, updated_at = ?8
@@ -398,16 +319,14 @@ impl TaskRepository for SqliteTaskRepository {
             ],
         )
         .map_err(|e| DomainError::Storage(format!("Failed to update task: {e}")))?;
-
+        tx.commit()
+            .map_err(|e| DomainError::Storage(format!("Failed to commit task update: {e}")))?;
         Ok(current)
     }
 
     fn delete_task(&self, id: &str) -> Result<bool, DomainError> {
         let valid = TaskId::parse(id)?;
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| DomainError::Storage("SQLite mutex poisoned".to_string()))?;
+        let conn = self.lock_conn()?;
         let affected = conn
             .execute(
                 &format!("DELETE FROM \"{PHYSICAL_TABLE_TASK}\" WHERE id = ?1"),
@@ -418,10 +337,7 @@ impl TaskRepository for SqliteTaskRepository {
     }
 
     fn count_tasks(&self) -> Result<usize, DomainError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| DomainError::Storage("SQLite mutex poisoned".to_string()))?;
+        let conn = self.lock_conn()?;
         let count: i64 = conn
             .query_row(
                 &format!("SELECT COUNT(*) FROM \"{PHYSICAL_TABLE_TASK}\""),
@@ -432,10 +348,69 @@ impl TaskRepository for SqliteTaskRepository {
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
+    fn has_matching_turn(
+        &self,
+        conversation_id: &str,
+        response_id: Option<&str>,
+        prompt: &str,
+    ) -> Result<bool, DomainError> {
+        let Some(cid) = normalize_opt_str(Some(conversation_id)) else {
+            return Ok(false);
+        };
+        let conn = self.lock_conn()?;
+        let found: i64 = if let Some(rid) = normalize_opt_str(response_id) {
+            conn.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM \"{PHYSICAL_TABLE_TASK}\" WHERE conversation_id = ?1 AND response_id = ?2)"
+                ),
+                params![cid, rid],
+                |r| r.get(0),
+            )
+            .map_err(|e| DomainError::Storage(format!("Failed checking turn duplicate: {e}")))?
+        } else {
+            conn.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM \"{PHYSICAL_TABLE_TASK}\" WHERE conversation_id = ?1 AND prompt = ?2)"
+                ),
+                params![cid, prompt.trim()],
+                |r| r.get(0),
+            )
+            .map_err(|e| DomainError::Storage(format!("Failed checking turn duplicate: {e}")))?
+        };
+        Ok(found != 0)
+    }
+
+    fn find_latest_conversation_context(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<ConversationContext>, DomainError> {
+        let Some(cid) = normalize_opt_str(Some(conversation_id)) else {
+            return Ok(None);
+        };
+        let conn = self.lock_conn()?;
+        let row: Option<(Option<String>, String)> = conn
+            .query_row(
+                &format!(
+                    "SELECT response_id, metadata_json FROM \"{PHYSICAL_TABLE_TASK}\"
+                     WHERE conversation_id = ?1 AND status = 'completed'
+                     ORDER BY rowid DESC LIMIT 1"
+                ),
+                params![cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                DomainError::Storage(format!("Failed querying conversation context: {e}"))
+            })?;
+        Ok(row.and_then(|(resp_id, meta)| {
+            let cand = extract_candidate_id_from_metadata(&meta);
+            ConversationContext::new(&cid, resp_id.as_deref(), cand.as_deref())
+        }))
+    }
+
     fn load_config(&self) -> GeminiConfig {
-        let conn = match self.conn.lock() {
-            Ok(c) => c,
-            Err(_) => return GeminiConfig::default(),
+        let Ok(conn) = self.conn.lock() else {
+            return GeminiConfig::default();
         };
         let raw: Option<String> = conn
             .query_row(
@@ -451,13 +426,11 @@ impl TaskRepository for SqliteTaskRepository {
     }
 
     fn save_config(&self, cfg: &GeminiConfig) -> Result<(), DomainError> {
+        cfg.validate()?;
         let json_str = serde_json::to_string(cfg)
             .map_err(|e| DomainError::Storage(format!("Failed to serialize config: {e}")))?;
         let now = now_iso_or_epoch();
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| DomainError::Storage("SQLite mutex poisoned".to_string()))?;
+        let conn = self.lock_conn()?;
         conn.execute(
             &format!(
                 "INSERT INTO \"{TBL_SETTINGS}\" (key, value_json, updated_at)

@@ -1,20 +1,29 @@
 #!/bin/sh
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REL="$SCRIPT_DIR/target/release/gemini-web-module"
+PRE="$SCRIPT_DIR/gemini-web-module"
+HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
 
-if [ -f "$SCRIPT_DIR/gemini-web-module" ] && [ ! -x "$SCRIPT_DIR/gemini-web-module" ]; then
-    chmod +x "$SCRIPT_DIR/gemini-web-module" 2>/dev/null
+is_arm64() {
+    [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]
+}
+
+if [ -f "$REL" ] && [ ! -x "$REL" ]; then
+    chmod +x "$REL" 2>/dev/null
 fi
 
-if [ -x "$SCRIPT_DIR/gemini-web-module" ]; then
-    exec "$SCRIPT_DIR/gemini-web-module" "$@"
+if [ -x "$REL" ]; then
+    if [ ! -e "$PRE" ] || [ "$REL" -nt "$PRE" ] || ! is_arm64; then
+        exec "$REL" "$@"
+    fi
 fi
 
-if [ -f "$SCRIPT_DIR/target/release/gemini-web-module" ] && [ ! -x "$SCRIPT_DIR/target/release/gemini-web-module" ]; then
-    chmod +x "$SCRIPT_DIR/target/release/gemini-web-module" 2>/dev/null
+if [ -f "$PRE" ] && [ ! -x "$PRE" ]; then
+    chmod +x "$PRE" 2>/dev/null
 fi
 
-if [ -x "$SCRIPT_DIR/target/release/gemini-web-module" ]; then
-    exec "$SCRIPT_DIR/target/release/gemini-web-module" "$@"
+if [ -x "$PRE" ] && is_arm64; then
+    exec "$PRE" "$@"
 fi
 
 if command -v cargo >/dev/null 2>&1; then

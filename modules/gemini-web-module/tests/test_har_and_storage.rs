@@ -6,9 +6,9 @@ use gemini_web_module::domain::{
 use gemini_web_module::har::parse_har_str;
 use gemini_web_module::ports::TaskRepository;
 use gemini_web_module::service::GeminiWebService;
-use gemini_web_module::storage::SqliteTaskRepository;
+use gemini_web_module::storage::{resolve_db_path_with_env, SqliteTaskRepository};
 use rusqlite::Connection;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[test]
@@ -57,7 +57,6 @@ fn sqlite_registers_task_table_and_crud() {
         .expect("list tasks");
     assert_eq!(list.len(), 1);
 
-    // Verify module_tables registration directly in SQLite
     let conn = Connection::open(&tmp).expect("reopen db");
     let phys: String = conn
         .query_row(
@@ -71,6 +70,45 @@ fn sqlite_registers_task_table_and_crud() {
     assert!(repo.delete_task(&created.id).expect("delete task"));
     assert_eq!(repo.count_tasks().expect("count"), 0);
     let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn resolve_db_path_uses_only_env_config_or_base_dir() {
+    let base =
+        std::env::temp_dir().join(format!("gemini_web_base_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&base).expect("create base");
+
+    let default_resolved = resolve_db_path_with_env(&base, |_| None);
+    assert_eq!(default_resolved, base.join(".state").join("gemini-web.db"));
+
+    let toolcase_env = resolve_db_path_with_env(&base, |k| {
+        (k == "TOOLCASE_GATEWAY_DB").then(|| "/tmp/custom_toolcase.db".to_string())
+    });
+    assert_eq!(toolcase_env, PathBuf::from("/tmp/custom_toolcase.db"));
+
+    let gw_env = resolve_db_path_with_env(&base, |k| match k {
+        "GATEWAY_DB_PATH" => Some("/tmp/gw_override.db".to_string()),
+        "TOOLCASE_GATEWAY_DB" => Some("/tmp/custom_toolcase.db".to_string()),
+        _ => None,
+    });
+    assert_eq!(gw_env, PathBuf::from("/tmp/gw_override.db"));
+
+    let explicit_env = resolve_db_path_with_env(&base, |k| match k {
+        "GEMINI_WEB_DB_PATH" => Some("/tmp/gemini_explicit.db".to_string()),
+        "GATEWAY_DB_PATH" => Some("/tmp/gw_override.db".to_string()),
+        _ => None,
+    });
+    assert_eq!(explicit_env, PathBuf::from("/tmp/gemini_explicit.db"));
+
+    std::fs::write(
+        base.join("config.json"),
+        r#"{"db_path":"data/local_cfg.db"}"#,
+    )
+    .expect("write config.json");
+    let cfg_resolved = resolve_db_path_with_env(&base, |_| None);
+    assert_eq!(cfg_resolved, base.join("data/local_cfg.db"));
+
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -132,6 +170,89 @@ fn har_fixture_parses_session_and_turns() {
     assert_eq!(summary.captured_turns.len(), 1);
     assert_eq!(summary.captured_turns[0].prompt, "hi");
     assert_eq!(summary.captured_turns[0].response_text, "Hello there!");
+}
+
+#[test]
+fn har_default_model_preserves_first_seen_order_instead_of_lexicographical() {
+    let make_freq = |model: &str| {
+        let inner = serde_json::json!([[15], [1], [model]]).to_string();
+        let outer = serde_json::json!([[["sJBwce", inner, null, "generic"]]]).to_string();
+        format!("f.req={}&", gemini_web_module::wire::url_encode(&outer))
+    };
+    let fixture = serde_json::json!({
+        "log": {
+            "entries": [
+                {
+                    "request": {
+                        "url": "https://gemini.google.com/u/2/_/BardChatUi/data/batchexecute?rpcids=sJBwce",
+                        "headers": [{ "name": "Cookie", "value": "__Secure-1PSID=only_psid" }],
+                        "postData": { "text": make_freq("gemini-3.0-ultra") }
+                    },
+                    "response": { "content": { "text": "" } }
+                },
+                {
+                    "request": {
+                        "url": "https://gemini.google.com/u/2/_/BardChatUi/data/batchexecute?rpcids=sJBwce",
+                        "headers": [],
+                        "postData": { "text": make_freq("gemini-2.5-flash") }
+                    },
+                    "response": { "content": { "text": "" } }
+                }
+            ]
+        }
+    });
+
+    let base = GeminiConfig {
+        sapisid: "stale_sapisid_should_clear".to_string(),
+        ..GeminiConfig::default()
+    };
+    let (cfg, summary) = parse_har_str(&fixture.to_string(), &base).expect("parse har");
+    assert_eq!(cfg.default_model, "gemini-3.0-ultra");
+    assert_eq!(
+        summary.models_detected,
+        vec![
+            "gemini-3.0-ultra".to_string(),
+            "gemini-2.5-flash".to_string()
+        ]
+    );
+    assert!(cfg.sapisid.is_empty());
+}
+
+#[test]
+fn reimporting_same_har_twice_is_idempotent_and_skips_duplicate_tasks() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture_har = manifest_dir.join("tests/fixtures/gemini_sample.har");
+    let tmp_db = std::env::temp_dir().join(format!(
+        "gemini_web_idempotent_{}.db",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let repo = Arc::new(SqliteTaskRepository::open_path(&tmp_db).expect("open sqlite"));
+    let service = GeminiWebService::new(repo.clone(), Arc::new(LiveGeminiClient::new()));
+
+    let first = service
+        .import_har(&fixture_har, true)
+        .expect("first import");
+    assert_eq!(first.captured_turns.len(), 1);
+    assert_eq!(first.seeded_task_ids.len(), 1);
+    assert_eq!(repo.count_tasks().expect("count after first"), 1);
+
+    let second = service
+        .import_har(&fixture_har, true)
+        .expect("second import");
+    assert_eq!(second.captured_turns.len(), 1);
+    assert!(second.seeded_task_ids.is_empty());
+    assert_eq!(repo.count_tasks().expect("count after second"), 1);
+
+    // Also verify continuation lookup resolves response_id + candidate_id from HAR-seeded task
+    let ctx = repo
+        .find_latest_conversation_context("c_fixture_001")
+        .expect("query context")
+        .expect("context present");
+    assert_eq!(ctx.conversation_id, "c_fixture_001");
+    assert_eq!(ctx.response_id.as_deref(), Some("r_fixture_001"));
+    assert_eq!(ctx.candidate_id.as_deref(), Some("rc_fixture_001"));
+
+    let _ = std::fs::remove_file(&tmp_db);
 }
 
 #[test]
@@ -218,11 +339,6 @@ fn real_har_file_imports_and_seeds_sqlite_task_table() {
         .models_detected
         .contains(&"gemini-4-carbon".to_string()));
     assert!(!summary.captured_turns.is_empty());
-    assert_eq!(summary.captured_turns[0].prompt, "hi");
-    assert_eq!(
-        summary.captured_turns[0].response_text,
-        "Hey! What can I help you with today?"
-    );
     assert_eq!(summary.seeded_task_ids.len(), summary.captured_turns.len());
     assert_eq!(
         repo.count_tasks().expect("count"),

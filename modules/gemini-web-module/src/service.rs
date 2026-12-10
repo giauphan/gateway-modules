@@ -1,6 +1,7 @@
 //! Application Layer: `GeminiWebService` Use-Cases & Orchestration.
 
 use crate::domain::{
+    extract_candidate_id_from_metadata, merge_candidate_id_into_metadata, ConversationContext,
     ConversationSummary, ConversationTurn, CreateTaskInput, DomainError, GeminiConfig, GeminiTask,
     HarImportSummary, TaskStatus, UpdateTaskInput, DEFAULT_MODEL,
 };
@@ -70,47 +71,76 @@ impl GeminiWebService {
         self.repo.count_tasks()
     }
 
+    fn resolve_continuation(
+        &self,
+        task: &GeminiTask,
+    ) -> Result<Option<ConversationContext>, DomainError> {
+        let Some(cid) = task
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        if let Some(ctx) = self.repo.find_latest_conversation_context(cid)? {
+            return Ok(Some(ctx));
+        }
+        let meta_cand = extract_candidate_id_from_metadata(&task.metadata_json);
+        Ok(ConversationContext::new(
+            cid,
+            task.response_id.as_deref(),
+            meta_cand.as_deref(),
+        ))
+    }
+
     /// Executes an existing task by ID against `GeminiClientPort` and updates its row in `task`.
     pub fn run_task(&self, id: &str) -> Result<GeminiTask, DomainError> {
         let task = self.repo.get_task(id)?;
-        let _ = self.repo.update_task(
+        let continuation = self.resolve_continuation(&task)?;
+        self.repo.update_task(
             &task.id,
             &UpdateTaskInput {
                 status: Some(TaskStatus::Running.as_str().to_string()),
+                result_text: Some(String::new()),
+                error_message: Some(String::new()),
                 ..Default::default()
             },
         )?;
 
         let mut cfg = self.repo.load_config();
         cfg.authuser = task.authuser;
-        match self.client.send_prompt(
-            &cfg,
-            &task.prompt,
-            &task.model,
-            task.conversation_id.as_deref(),
-        ) {
-            Ok(reply) => self.repo.update_task(
+        match self
+            .client
+            .send_prompt(&cfg, &task.prompt, &task.model, continuation.as_ref())
+        {
+            Ok(reply) => {
+                let metadata_json = merge_candidate_id_into_metadata(
+                    &task.metadata_json,
+                    reply.candidate_id.as_deref(),
+                );
+                self.repo.update_task(
+                    &task.id,
+                    &UpdateTaskInput {
+                        status: Some(TaskStatus::Completed.as_str().to_string()),
+                        conversation_id: reply.conversation_id.or(task.conversation_id),
+                        response_id: reply.response_id,
+                        result_text: Some(reply.text),
+                        error_message: Some(String::new()),
+                        metadata_json: Some(metadata_json),
+                        ..Default::default()
+                    },
+                )
+            }
+            Err(err) => self.repo.update_task(
                 &task.id,
                 &UpdateTaskInput {
-                    status: Some(TaskStatus::Completed.as_str().to_string()),
-                    conversation_id: reply.conversation_id.or(task.conversation_id),
-                    response_id: reply.response_id,
-                    result_text: Some(reply.text),
-                    error_message: Some(String::new()),
+                    status: Some(TaskStatus::Failed.as_str().to_string()),
+                    result_text: Some(String::new()),
+                    error_message: Some(err.to_string()),
                     ..Default::default()
                 },
             ),
-            Err(err) => {
-                let updated = self.repo.update_task(
-                    &task.id,
-                    &UpdateTaskInput {
-                        status: Some(TaskStatus::Failed.as_str().to_string()),
-                        error_message: Some(err.to_string()),
-                        ..Default::default()
-                    },
-                )?;
-                Ok(updated)
-            }
         }
     }
 
@@ -132,7 +162,7 @@ impl GeminiWebService {
         self.run_task(&created.id)
     }
 
-    /// Imports a `.har` file, persists extracted session config, and optionally seeds `task` rows.
+    /// Imports a `.har` file, persists extracted session config, and idempotently seeds `task` rows.
     pub fn import_har(
         &self,
         har_path: &Path,
@@ -147,8 +177,19 @@ impl GeminiWebService {
                 let prompt = if turn.prompt.trim().is_empty() {
                     format!("HAR turn {}", turn.conversation_id)
                 } else {
-                    turn.prompt.clone()
+                    turn.prompt.trim().to_string()
                 };
+                if self.repo.has_matching_turn(
+                    &turn.conversation_id,
+                    turn.response_id.as_deref(),
+                    &prompt,
+                )? {
+                    continue;
+                }
+                let metadata_json = merge_candidate_id_into_metadata(
+                    "{\"source\":\"har_import\"}",
+                    turn.candidate_id.as_deref(),
+                );
                 let created = self.repo.create_task(
                     &CreateTaskInput {
                         title: turn.title.clone(),
@@ -156,7 +197,7 @@ impl GeminiWebService {
                         model: turn.model.clone(),
                         conversation_id: Some(turn.conversation_id.clone()),
                         authuser: Some(new_cfg.authuser),
-                        metadata_json: Some("{\"source\":\"har_import\"}".to_string()),
+                        metadata_json: Some(metadata_json),
                     },
                     &new_cfg.default_model,
                     new_cfg.authuser,

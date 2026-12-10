@@ -1,8 +1,8 @@
 //! Clean Architecture Ports (Inbound & Outbound Trait Boundaries).
 
 use crate::domain::{
-    ChatReply, ConversationSummary, ConversationTurn, CreateTaskInput, DomainError, GeminiConfig,
-    GeminiTask, TaskStatus, UpdateTaskInput,
+    ChatReply, ConversationContext, ConversationSummary, ConversationTurn, CreateTaskInput,
+    DomainError, GeminiConfig, GeminiTask, TaskStatus, UpdateTaskInput,
 };
 
 /// Outbound persistence port for the module's `task` table and runtime config.
@@ -23,6 +23,20 @@ pub trait TaskRepository: Send + Sync {
     fn delete_task(&self, id: &str) -> Result<bool, DomainError>;
     fn count_tasks(&self) -> Result<usize, DomainError>;
 
+    /// Checks whether a captured turn already exists in the `task` table for idempotent HAR seeding.
+    fn has_matching_turn(
+        &self,
+        conversation_id: &str,
+        response_id: Option<&str>,
+        prompt: &str,
+    ) -> Result<bool, DomainError>;
+
+    /// Looks up the most recent completed `(conversation_id, response_id, candidate_id)` tuple for continuation.
+    fn find_latest_conversation_context(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<ConversationContext>, DomainError>;
+
     fn load_config(&self) -> GeminiConfig;
     fn save_config(&self, cfg: &GeminiConfig) -> Result<(), DomainError>;
 }
@@ -34,7 +48,7 @@ pub trait GeminiClientPort: Send + Sync {
         cfg: &GeminiConfig,
         prompt: &str,
         model: &str,
-        conversation_id: Option<&str>,
+        continuation: Option<&ConversationContext>,
     ) -> Result<ChatReply, DomainError>;
 
     fn list_conversations(
