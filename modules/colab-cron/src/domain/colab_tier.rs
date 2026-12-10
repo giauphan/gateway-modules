@@ -4,6 +4,8 @@ use crate::domain::error::DomainError;
 use crate::domain::worker::GpuType;
 use serde::{Deserialize, Serialize};
 
+pub const PRO_PLUS_MAX_SESSIONS: u32 = 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ColabSubscriptionTier {
@@ -14,7 +16,7 @@ pub enum ColabSubscriptionTier {
     PayAsYouGo,
     /// Colab Pro: 3-5 standard CPU sessions; drops to 2-3 if High-RAM on CPU is selected.
     Pro,
-    /// Colab Pro+: 5+ sessions with Background execution supported for headless CPU tabs.
+    /// Colab Pro+: 5-8 sessions with Background execution supported for headless CPU tabs.
     ProPlus,
 }
 
@@ -126,10 +128,10 @@ impl ColabSessionPolicy {
             }
             ColabSubscriptionTier::ProPlus => (
                 5,
-                8,
+                PRO_PLUS_MAX_SESSIONS,
                 None,
                 None,
-                "Colab Pro+: 5+ sessions; Background execution supported for headless CPU tabs"
+                "Colab Pro+: 5-8 sessions; Background execution supported for headless CPU tabs"
                     .to_string(),
             ),
         };
@@ -165,35 +167,10 @@ impl ColabSessionPolicy {
     ) -> Result<(), DomainError> {
         match tier {
             ColabSubscriptionTier::Free => {
-                if !gpu.is_cpu() && active_gpu_sessions >= 1 {
-                    return Err(DomainError::Conflict(format!(
-                        "Free account '{account_id}' already has an active GPU session; GPU throttles concurrent tabs"
-                    )));
-                }
-                let cap = if !gpu.is_cpu() || active_gpu_sessions > 0 {
-                    2
-                } else {
-                    4
-                };
-                if active_sessions >= cap {
-                    return Err(DomainError::Conflict(format!(
-                        "Free account '{account_id}' reached session cap ({active_sessions}/{cap})"
-                    )));
-                }
+                check_free_tier_provision(account_id, active_sessions, active_gpu_sessions, gpu)
             }
             ColabSubscriptionTier::PayAsYouGo => {
-                if let Some(units) = compute_units {
-                    if units <= 0.0 {
-                        return Err(DomainError::Conflict(format!(
-                            "Pay As You Go account '{account_id}' has 0 compute units remaining"
-                        )));
-                    }
-                }
-                if active_sessions >= 5 {
-                    return Err(DomainError::Conflict(format!(
-                        "Pay As You Go account '{account_id}' reached max sessions ({active_sessions}/5)"
-                    )));
-                }
+                check_payg_provision(account_id, active_sessions, compute_units)
             }
             ColabSubscriptionTier::Pro => {
                 let cap = if high_ram && gpu.is_cpu() { 3 } else { 5 };
@@ -202,15 +179,58 @@ impl ColabSessionPolicy {
                         "Colab Pro account '{account_id}' reached session cap ({active_sessions}/{cap}, high_ram={high_ram})"
                     )));
                 }
+                Ok(())
             }
             ColabSubscriptionTier::ProPlus => {
-                if active_sessions >= 8 {
+                if active_sessions >= PRO_PLUS_MAX_SESSIONS {
                     return Err(DomainError::Conflict(format!(
-                        "Colab Pro+ account '{account_id}' reached max sessions ({active_sessions}/8)"
+                        "Colab Pro+ account '{account_id}' reached session cap ({active_sessions}/{PRO_PLUS_MAX_SESSIONS})"
                     )));
                 }
+                Ok(())
             }
         }
-        Ok(())
     }
+}
+
+fn check_free_tier_provision(
+    account_id: &str,
+    active_sessions: u32,
+    active_gpu_sessions: u32,
+    gpu: &GpuType,
+) -> Result<(), DomainError> {
+    if !gpu.is_cpu() && active_gpu_sessions >= 1 {
+        return Err(DomainError::Conflict(format!(
+            "Free account '{account_id}' already has an active GPU session; GPU throttles concurrent tabs"
+        )));
+    }
+    let cap = if !gpu.is_cpu() || active_gpu_sessions > 0 {
+        2
+    } else {
+        4
+    };
+    if active_sessions >= cap {
+        return Err(DomainError::Conflict(format!(
+            "Free account '{account_id}' reached session cap ({active_sessions}/{cap})"
+        )));
+    }
+    Ok(())
+}
+
+fn check_payg_provision(
+    account_id: &str,
+    active_sessions: u32,
+    compute_units: Option<f64>,
+) -> Result<(), DomainError> {
+    if compute_units.is_some_and(|u| u <= 0.0) {
+        return Err(DomainError::Conflict(format!(
+            "Pay As You Go account '{account_id}' has 0 compute units remaining"
+        )));
+    }
+    if active_sessions >= 5 {
+        return Err(DomainError::Conflict(format!(
+            "Pay As You Go account '{account_id}' reached max sessions ({active_sessions}/5)"
+        )));
+    }
+    Ok(())
 }

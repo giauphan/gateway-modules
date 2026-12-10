@@ -2,6 +2,7 @@
 
 use crate::domain::{ColabAccount, ColabAuthMode, DomainError, GpuType};
 use crate::ports::{ColabApiPort, ColabRuntimeInfo};
+use crate::transport::oauth::url_encode_component;
 use serde_json::{json, Value};
 use std::process::Command;
 use std::time::Duration;
@@ -112,7 +113,8 @@ impl ColabApiPort for LiveColabApiAdapter {
         match account.auth_mode {
             ColabAuthMode::OAuthToken => {
                 let token = Self::require_bearer(account)?;
-                let url = format!("{}/runtimes?requestId={request_id}", self.api_base_url);
+                let encoded_req = url_encode_component(request_id);
+                let url = format!("{}/runtimes?requestId={encoded_req}", self.api_base_url);
                 let machine_type = gpu_to_colab_machine_type(gpu);
                 let payload = json!({
                     "runtimeSpec": {
@@ -156,7 +158,13 @@ impl ColabApiPort for LiveColabApiAdapter {
         runtime_name: &str,
     ) -> Result<(), DomainError> {
         let clean_name = runtime_name.trim().trim_start_matches('/');
-        if clean_name.is_empty() || clean_name.contains("..") {
+        if clean_name.is_empty()
+            || clean_name.contains("..")
+            || clean_name.starts_with('-')
+            || clean_name
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\'))
+        {
             return Err(DomainError::Validation(format!(
                 "invalid runtime_name '{runtime_name}'"
             )));
@@ -179,7 +187,10 @@ impl ColabApiPort for LiveColabApiAdapter {
                 Ok(())
             }
             ColabAuthMode::ColabCliProfile => {
-                let _ = Self::run_colab_cli(&account.colab_profile, &["rm", clean_name])?;
+                let _ = Self::run_colab_cli(&account.colab_profile, &["rm", "--", clean_name])
+                    .or_else(|_| {
+                        Self::run_colab_cli(&account.colab_profile, &["rm", clean_name])
+                    })?;
                 Ok(())
             }
         }
@@ -264,9 +275,18 @@ fn parse_single_runtime(body: &Value, default_machine: &str) -> ColabRuntimeInfo
     let machine_type = root
         .get("runtimeSpec")
         .and_then(|s| s.get("machineType"))
+        .or_else(|| root.get("machine_type"))
         .and_then(Value::as_str)
         .unwrap_or(default_machine)
         .to_string();
+    let accelerator = root
+        .get("accelerator")
+        .or_else(|| {
+            root.get("runtimeSpec")
+                .and_then(|s| s.get("acceleratorType").or_else(|| s.get("accelerator")))
+        })
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let conn = root.get("connectionInfo");
     let proxy_url = conn
         .and_then(|c| c.get("url").or_else(|| c.get("proxyUrl")))
@@ -281,7 +301,7 @@ fn parse_single_runtime(body: &Value, default_machine: &str) -> ColabRuntimeInfo
         name,
         state,
         machine_type,
-        accelerator: None,
+        accelerator,
         proxy_url,
         proxy_token,
     }

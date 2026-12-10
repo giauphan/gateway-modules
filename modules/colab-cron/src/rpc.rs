@@ -1,4 +1,4 @@
-//! JSON-RPC / stdio-stream protocol framing helpers.
+//! JSON-RPC / stdio-stream protocol framing, header extraction, and HTML escaping helpers.
 
 use crate::domain::DomainError;
 use serde_json::{json, Value};
@@ -56,20 +56,20 @@ pub fn domain_error_resp(err: &DomainError) -> Value {
 /// # Errors
 /// Returns an error message when the `body` string is invalid JSON.
 pub fn extract_request_body(req: &Value) -> Result<Value, String> {
-    if let Some(body_val) = req.get("body") {
-        if body_val.is_object() || body_val.is_array() {
-            return Ok(body_val.clone());
-        }
-        if let Some(s) = body_val.as_str() {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return Ok(json!({}));
-            }
-            return serde_json::from_str(trimmed)
-                .map_err(|e| format!("Failed to parse request JSON body: {e}"));
-        }
+    let Some(body_val) = req.get("body") else {
+        return Ok(json!({}));
+    };
+    if body_val.is_object() || body_val.is_array() {
+        return Ok(body_val.clone());
     }
-    Ok(json!({}))
+    let Some(s) = body_val.as_str() else {
+        return Ok(json!({}));
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(trimmed).map_err(|e| format!("Failed to parse request JSON body: {e}"))
 }
 
 #[must_use]
@@ -85,27 +85,30 @@ pub fn extract_raw_body_str(req: &Value) -> String {
 pub fn extract_header_value<'a>(req: &'a Value, target_lower: &str) -> Option<&'a str> {
     let headers = req.get("headers")?;
     if let Some(map) = headers.as_object() {
-        for (k, v) in map {
-            if k.eq_ignore_ascii_case(target_lower) {
-                if let Some(s) = v.as_str() {
-                    return Some(s);
-                }
-            }
-        }
-    } else if let Some(arr) = headers.as_array() {
-        for entry in arr {
-            if let Some(pair) = entry.as_array() {
-                if pair.len() == 2 {
-                    if let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str()) {
-                        if k.eq_ignore_ascii_case(target_lower) {
-                            return Some(v);
-                        }
-                    }
-                }
-            }
-        }
+        return find_header_in_map(map, target_lower);
     }
-    None
+    headers
+        .as_array()
+        .and_then(|arr| find_header_in_pairs(arr, target_lower))
+}
+
+fn find_header_in_map<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    target_lower: &str,
+) -> Option<&'a str> {
+    map.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(target_lower))
+        .and_then(|(_, v)| v.as_str())
+}
+
+fn find_header_in_pairs<'a>(arr: &'a [Value], target_lower: &str) -> Option<&'a str> {
+    arr.iter().find_map(|entry| {
+        let pair = entry.as_array().filter(|p| p.len() == 2)?;
+        let key = pair[0].as_str()?;
+        key.eq_ignore_ascii_case(target_lower)
+            .then(|| pair[1].as_str())
+            .flatten()
+    })
 }
 
 #[must_use]
@@ -115,6 +118,39 @@ pub fn extract_bearer_token(req: &Value) -> Option<&str> {
         .or_else(|| auth.strip_prefix("bearer "))
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+#[must_use]
+pub fn extract_worker_token(req: &Value) -> Option<&str> {
+    extract_bearer_token(req).or_else(|| {
+        extract_header_value(req, "x-worker-token")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+#[must_use]
+pub fn extract_admin_token(req: &Value) -> Option<&str> {
+    extract_header_value(req, "x-admin-token")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| extract_bearer_token(req))
+}
+
+#[must_use]
+pub fn html_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 #[must_use]

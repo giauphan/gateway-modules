@@ -8,7 +8,7 @@ use colab_cron::service::ColabCronService;
 use colab_cron::storage::{resolve_gateway_db_path, FileStorageAdapter, SqliteClusterStorage};
 use colab_cron::transport::colab_api_client::LiveColabApiAdapter;
 use colab_cron::transport::http_client::UreqWorkerDispatcher;
-use colab_cron::transport::http_server::start_http_listener;
+use colab_cron::transport::http_server::start_http_listener_on;
 use colab_cron::transport::oauth::LiveOAuthAdapter;
 use serde_json::{json, Value};
 use std::io::{self, BufRead};
@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 struct CliOptions {
+    http_host: Option<String>,
     http_port: Option<u16>,
     tick_interval_secs: Option<u64>,
 }
@@ -35,11 +36,16 @@ fn parse_cli(args: &[String]) -> Option<CliOptions> {
         println!("Usage: colab-cron [options]");
         println!("  -V, --version              Print version information");
         println!("  -h, --help                 Print help information");
+        println!("  --http-host <HOST>         Bind direct HTTP/1.1 host (default: 127.0.0.1)");
         println!("  --http-port <PORT>         Bind direct HTTP/1.1 listener (0 disables)");
         println!("  --tick-interval <SECS>     Background cron/DAG tick interval (default: 5)");
         return None;
     }
 
+    let mut http_host = std::env::var("COLAB_CRON_HTTP_HOST")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
     let mut http_port = std::env::var("COLAB_CRON_HTTP_PORT")
         .ok()
         .and_then(|v| v.parse::<u16>().ok());
@@ -49,7 +55,13 @@ fn parse_cli(args: &[String]) -> Option<CliOptions> {
 
     let mut idx = 1;
     while idx < args.len() {
-        if args[idx] == "--http-port" && idx + 1 < args.len() {
+        if args[idx] == "--http-host" && idx + 1 < args.len() {
+            let candidate = args[idx + 1].trim();
+            if !candidate.is_empty() {
+                http_host = Some(candidate.to_string());
+            }
+            idx += 2;
+        } else if args[idx] == "--http-port" && idx + 1 < args.len() {
             http_port = args[idx + 1].parse::<u16>().ok();
             idx += 2;
         } else if args[idx] == "--tick-interval" && idx + 1 < args.len() {
@@ -61,6 +73,7 @@ fn parse_cli(args: &[String]) -> Option<CliOptions> {
     }
 
     Some(CliOptions {
+        http_host,
         http_port,
         tick_interval_secs,
     })
@@ -142,16 +155,19 @@ fn main() -> Result<()> {
     load_optional_config_json(&base_dir, &service);
     let cfg = service.get_config().unwrap_or_default();
 
+    let effective_host = cli.http_host.unwrap_or(cfg.http_bind_host);
     let effective_port = cli.http_port.unwrap_or(cfg.http_port);
     if effective_port > 0 {
-        match start_http_listener(effective_port, Arc::clone(&service)) {
+        match start_http_listener_on(&effective_host, effective_port, Arc::clone(&service)) {
             Ok(_handle) => {
                 eprintln!(
-                    "[colab-cron] Direct HTTP/1.1 listener active on 0.0.0.0:{effective_port}"
+                    "[colab-cron] Direct HTTP/1.1 listener active on {effective_host}:{effective_port}"
                 );
             }
             Err(e) => {
-                eprintln!("[colab-cron] Warning: could not bind HTTP port {effective_port}: {e}");
+                eprintln!(
+                    "[colab-cron] Warning: could not bind HTTP {effective_host}:{effective_port}: {e}"
+                );
             }
         }
     }

@@ -11,6 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterConfig {
+    #[serde(default = "default_http_bind_host")]
+    pub http_bind_host: String,
     #[serde(default = "default_http_port")]
     pub http_port: u16,
     #[serde(default = "default_tick_interval")]
@@ -30,9 +32,64 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub worker_registration_token: Option<String>,
     #[serde(default)]
+    pub admin_api_token: Option<String>,
+    #[serde(default)]
     pub oauth_client_id: Option<String>,
     #[serde(default)]
     pub oauth_client_secret: Option<String>,
+}
+
+/// Redacted API view of `ClusterConfig` that never serializes secret/token values.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicClusterConfig {
+    pub http_bind_host: String,
+    pub http_port: u16,
+    pub tick_interval_secs: u64,
+    pub heartbeat_timeout_secs: u64,
+    pub default_max_session_secs: u64,
+    pub worker_selection_strategy: WorkerSelectionStrategy,
+    pub public_orchestrator_url: String,
+    pub proxy_url: String,
+    pub allow_private_endpoints: bool,
+    pub oauth_client_id: Option<String>,
+    pub has_worker_registration_token: bool,
+    pub has_admin_api_token: bool,
+    pub has_oauth_client_secret: bool,
+}
+
+impl ClusterConfig {
+    #[must_use]
+    pub fn to_public_view(&self) -> PublicClusterConfig {
+        PublicClusterConfig {
+            http_bind_host: self.http_bind_host.clone(),
+            http_port: self.http_port,
+            tick_interval_secs: self.tick_interval_secs,
+            heartbeat_timeout_secs: self.heartbeat_timeout_secs,
+            default_max_session_secs: self.default_max_session_secs,
+            worker_selection_strategy: self.worker_selection_strategy,
+            public_orchestrator_url: self.public_orchestrator_url.clone(),
+            proxy_url: self.proxy_url.clone(),
+            allow_private_endpoints: self.allow_private_endpoints,
+            oauth_client_id: self.oauth_client_id.clone(),
+            has_worker_registration_token: self
+                .worker_registration_token
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            has_admin_api_token: self
+                .admin_api_token
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            has_oauth_client_secret: self
+                .oauth_client_secret
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+        }
+    }
+}
+
+fn default_http_bind_host() -> String {
+    "127.0.0.1".to_string()
 }
 
 const fn default_http_port() -> u16 {
@@ -54,6 +111,7 @@ const fn default_max_session() -> u64 {
 impl Default for ClusterConfig {
     fn default() -> Self {
         Self {
+            http_bind_host: default_http_bind_host(),
             http_port: default_http_port(),
             tick_interval_secs: default_tick_interval(),
             heartbeat_timeout_secs: default_heartbeat_timeout(),
@@ -63,6 +121,7 @@ impl Default for ClusterConfig {
             proxy_url: String::new(),
             allow_private_endpoints: false,
             worker_registration_token: None,
+            admin_api_token: None,
             oauth_client_id: None,
             oauth_client_secret: None,
         }
@@ -93,6 +152,33 @@ pub struct ColabRuntimeInfo {
     pub accelerator: Option<String>,
     pub proxy_url: Option<String>,
     pub proxy_token: Option<String>,
+}
+
+impl ColabRuntimeInfo {
+    /// Classifies whether this runtime uses a GPU/TPU accelerator (`Some(true)`), CPU (`Some(false)`),
+    /// or `None` when the upstream descriptor omitted hardware fields.
+    #[must_use]
+    pub fn classify_is_gpu(&self) -> Option<bool> {
+        if let Some(ref acc) = self.accelerator {
+            let trimmed = acc.trim();
+            if !trimmed.is_empty() {
+                return Some(!GpuType::parse_lossy(trimmed).is_cpu());
+            }
+        }
+        let mt = self.machine_type.trim().to_ascii_uppercase();
+        if mt.is_empty() || mt == "UNKNOWN" {
+            return None;
+        }
+        let has_accel = mt.contains("NVIDIA")
+            || mt.contains("TESLA")
+            || mt.contains("GPU")
+            || mt.contains("TPU")
+            || mt.contains("A100")
+            || mt.contains("V100")
+            || mt.contains("L4")
+            || mt.contains("T4");
+        Some(has_accel)
+    }
 }
 
 pub trait ColabApiPort: Send + Sync {

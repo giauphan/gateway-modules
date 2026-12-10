@@ -1,25 +1,44 @@
 #!/bin/sh
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
+RELEASE_BIN="$SCRIPT_DIR/target/release/colab-cron"
+PREBUILT_BIN="$SCRIPT_DIR/colab-cron"
 
-if [ -f "$SCRIPT_DIR/colab-cron" ] && [ ! -x "$SCRIPT_DIR/colab-cron" ]; then
-    chmod +x "$SCRIPT_DIR/colab-cron" 2>/dev/null
+if [ -f "$RELEASE_BIN" ] && [ ! -x "$RELEASE_BIN" ]; then
+    chmod +x "$RELEASE_BIN" 2>/dev/null
 fi
 
-if [ -x "$SCRIPT_DIR/colab-cron" ]; then
-    exec "$SCRIPT_DIR/colab-cron" "$@"
+if [ -x "$RELEASE_BIN" ]; then
+    case "$HOST_ARCH" in
+        aarch64|arm64)
+            if [ ! -f "$PREBUILT_BIN" ] || [ "$RELEASE_BIN" -nt "$PREBUILT_BIN" ]; then
+                exec "$RELEASE_BIN" "$@"
+            fi
+            ;;
+        *)
+            exec "$RELEASE_BIN" "$@"
+            ;;
+    esac
 fi
 
-if [ -f "$SCRIPT_DIR/target/release/colab-cron" ] && [ ! -x "$SCRIPT_DIR/target/release/colab-cron" ]; then
-    chmod +x "$SCRIPT_DIR/target/release/colab-cron" 2>/dev/null
-fi
+case "$HOST_ARCH" in
+    aarch64|arm64)
+        if [ -f "$PREBUILT_BIN" ] && [ ! -x "$PREBUILT_BIN" ]; then
+            chmod +x "$PREBUILT_BIN" 2>/dev/null
+        fi
+        if [ -x "$PREBUILT_BIN" ]; then
+            exec "$PREBUILT_BIN" "$@"
+        fi
+        ;;
+esac
 
-if [ -x "$SCRIPT_DIR/target/release/colab-cron" ]; then
-    exec "$SCRIPT_DIR/target/release/colab-cron" "$@"
+if [ -x "$RELEASE_BIN" ]; then
+    exec "$RELEASE_BIN" "$@"
 fi
 
 if command -v cargo >/dev/null 2>&1; then
-    exec cargo run --release --manifest-path "$SCRIPT_DIR/Cargo.toml" -- "$@"
+    exec cargo run --release --locked --manifest-path "$SCRIPT_DIR/Cargo.toml" -- "$@"
 fi
 
-echo '{"status": 500, "body": "{\"error\": \"Colab Cron native Rust binary (colab-cron) not found and cargo is not installed\"}"}' >&2
+echo '{"status": 500, "body": "{\"error\": \"Colab Cron native Rust binary (colab-cron) not found for architecture and cargo is not installed\"}"}' >&2
 exit 1

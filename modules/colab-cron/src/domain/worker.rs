@@ -349,7 +349,6 @@ impl ColabWorker {
         } else {
             self.total_jobs_failed = self.total_jobs_failed.saturating_add(1);
             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-            // Exponential cooldown after >= 2 consecutive failures (30s, 60s, 120s, max 600s)
             if self.consecutive_failures >= 2 {
                 let shift = (self.consecutive_failures - 2).min(4);
                 let backoff = 30_u64.saturating_mul(1_u64 << shift).min(600);
@@ -397,7 +396,6 @@ pub fn select_worker<'a>(
         WorkerSelectionStrategy::GpuPriority => {
             if let Some(req_gpu) = required_gpu {
                 if *req_gpu == GpuType::Cpu {
-                    // Save GPUs for GPU jobs: prefer lower GPU tier for CPU jobs
                     return eligible.into_iter().min_by_key(|w| {
                         (
                             w.gpu_type.tier_rank(),

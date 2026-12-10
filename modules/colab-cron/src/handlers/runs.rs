@@ -1,9 +1,9 @@
 //! Interface Adapters: Worker Job Polling, Logs, Completion, Runs, Secrets, Artifacts & GitHub Webhooks.
 
-use crate::domain::{TriggerSource, WorkerHardwareStats};
+use crate::domain::{GitHubRepoLink, Pipeline, SecretName, TriggerSource, WorkerHardwareStats};
 use crate::rpc::{
-    domain_error_resp, extract_bearer_token, extract_header_value, extract_raw_body_str,
-    extract_request_body, make_error_resp, make_json_resp, parse_query_params,
+    domain_error_resp, extract_header_value, extract_raw_body_str, extract_request_body,
+    extract_worker_token, make_error_resp, make_json_resp, parse_query_params,
 };
 use crate::service::ColabCronService;
 use crate::transport::crypto::{decode_base64, verify_github_signature};
@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 pub fn handle_poll_job(req: &Value, service: &ColabCronService) -> Value {
-    if let Err(e) = service.authorize_worker_token(extract_bearer_token(req)) {
+    if let Err(e) = service.authorize_worker_token(extract_worker_token(req)) {
         return domain_error_resp(&e);
     }
     let body = match extract_request_body(req) {
@@ -35,7 +35,7 @@ pub fn handle_poll_job(req: &Value, service: &ColabCronService) -> Value {
 }
 
 pub fn handle_ingest_logs(req: &Value, service: &ColabCronService) -> Value {
-    if let Err(e) = service.authorize_worker_token(extract_bearer_token(req)) {
+    if let Err(e) = service.authorize_worker_token(extract_worker_token(req)) {
         return domain_error_resp(&e);
     }
     let body = match extract_request_body(req) {
@@ -65,7 +65,7 @@ pub fn handle_ingest_logs(req: &Value, service: &ColabCronService) -> Value {
 }
 
 pub fn handle_complete_job(req: &Value, service: &ColabCronService) -> Value {
-    if let Err(e) = service.authorize_worker_token(extract_bearer_token(req)) {
+    if let Err(e) = service.authorize_worker_token(extract_worker_token(req)) {
         return domain_error_resp(&e);
     }
     let body = match extract_request_body(req) {
@@ -155,7 +155,7 @@ pub fn handle_cancel_run(req: &Value, service: &ColabCronService) -> Value {
 }
 
 pub fn handle_upload_artifact(req: &Value, service: &ColabCronService) -> Value {
-    if let Err(e) = service.authorize_worker_token(extract_bearer_token(req)) {
+    if let Err(e) = service.authorize_worker_token(extract_worker_token(req)) {
         return domain_error_resp(&e);
     }
     let body = match extract_request_body(req) {
@@ -220,101 +220,205 @@ pub fn handle_github_webhook(req: &Value, query_str: &str, service: &ColabCronSe
         Err(e) => return make_error_resp(400, &format!("invalid webhook JSON: {e}")),
     };
 
+    let event = extract_header_value(req, "x-github-event")
+        .unwrap_or("push")
+        .trim()
+        .to_ascii_lowercase();
+    let explicit_pid = q
+        .get("pipeline_id")
+        .or_else(|| body.get("pipeline_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let repo_full_name = body
+        .get("repository")
+        .and_then(|r| r.get("full_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let branch_opt = body
         .get("ref")
         .and_then(Value::as_str)
         .and_then(|r| r.strip_prefix("refs/heads/"))
-        .map(str::to_string);
-    let repo_full_name = body
-        .get("repository")
-        .and_then(|r| r.get("full_name"))
-        .and_then(Value::as_str);
+        .filter(|b| !b.is_empty());
 
-    let matched_link = branch_opt.as_deref().and_then(|br| {
-        repo_full_name.and_then(|repo| {
-            service
-                .resolve_github_link_for_repo(repo, br)
-                .ok()
-                .flatten()
-        })
-    });
-
-    let pipeline_id = q
-        .get("pipeline_id")
-        .or_else(|| body.get("pipeline_id"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            matched_link
-                .as_ref()
-                .map(|l| l.pipeline_id.as_str().to_string())
-        })
-        .unwrap_or_default();
-
-    let bound_link = matched_link
-        .as_ref()
-        .filter(|l| l.pipeline_id.as_str() == pipeline_id);
-
-    let pipeline = match service.get_pipeline(&pipeline_id) {
-        Ok(p) => p,
-        Err(e) => return domain_error_resp(&e),
-    };
-
-    if let Some(sn) = bound_link.and_then(|l| l.webhook_secret_name.as_ref()) {
-        let Some(secret_val) = service.get_secret_value(sn).ok().flatten() else {
-            return make_error_resp(401, "linked webhook secret not configured");
+    let (pipeline, bound_link) =
+        match resolve_webhook_target(explicit_pid, repo_full_name, branch_opt, service) {
+            Ok(pair) => pair,
+            Err(resp) => return resp,
         };
-        let sig = extract_header_value(req, "x-hub-signature-256").unwrap_or("");
-        if !verify_github_signature(&secret_val, raw_body.as_bytes(), sig) {
-            return make_error_resp(401, "invalid or missing X-Hub-Signature-256");
-        }
-    } else if let Some(ref secret_ref) = pipeline.webhook_secret_ref {
-        let sig = extract_header_value(req, "x-hub-signature-256").unwrap_or("");
-        let secret_val = std::env::var(secret_ref).unwrap_or_default();
-        if secret_val.is_empty() || !verify_github_signature(&secret_val, raw_body.as_bytes(), sig)
-        {
-            return make_error_resp(401, "invalid or missing X-Hub-Signature-256");
-        }
+
+    let sig = extract_header_value(req, "x-hub-signature-256").unwrap_or("");
+    if let Err(err_msg) = verify_webhook_hmac(
+        &pipeline,
+        bound_link.as_ref(),
+        raw_body.as_bytes(),
+        sig,
+        service,
+    ) {
+        return make_error_resp(401, err_msg);
     }
 
-    let event = extract_header_value(req, "x-github-event")
-        .unwrap_or("push")
-        .to_string();
+    if let Some(skip_resp) = check_webhook_skip(&event, &body, branch_opt, bound_link.as_ref()) {
+        return skip_resp;
+    }
+    let Some(branch) = branch_opt else {
+        return make_json_resp(
+            200,
+            &json!({ "status": "skipped", "skipped": true, "reason": "non-branch ref" }),
+        );
+    };
+
     let commit_sha = body
         .get("after")
         .or_else(|| body.get("head_commit").and_then(|c| c.get("id")))
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && !s.bytes().all(|b| b == b'0'))
         .map(str::to_string);
 
-    match service.trigger_pipeline(
-        &pipeline_id,
+    let run = match service.trigger_pipeline(
+        pipeline.id.as_str(),
         TriggerSource::Webhook {
             provider: "github".to_string(),
             event,
         },
-        branch_opt,
+        Some(branch.to_string()),
         commit_sha,
         BTreeMap::new(),
     ) {
-        Ok(run) => {
-            let (provisioned, provision_err) = if let Some(link) = bound_link {
-                match service.auto_provision_for_github_link(link) {
-                    Ok(opt) => (opt, None),
-                    Err(e) => (None, Some(e.to_string())),
-                }
-            } else {
-                (None, None)
-            };
-            make_json_resp(
-                200,
-                &json!({
-                    "status": "triggered",
-                    "run": run,
-                    "auto_provisioned": provisioned.map(|(acc, rt)| json!({ "account_id": acc, "runtime": rt })),
-                    "auto_provision_error": provision_err
-                }),
-            )
-        }
-        Err(e) => domain_error_resp(&e),
+        Ok(r) => r,
+        Err(e) => return domain_error_resp(&e),
+    };
+
+    let (auto_provisioned, auto_provision_error) = match bound_link.as_ref() {
+        Some(link) => match service.auto_provision_for_github_link(link) {
+            Ok(Some((acc, rt))) => (Some(json!({ "account_id": acc, "runtime": rt })), None),
+            Ok(None) => (None, None),
+            Err(e) => (None, Some(e.to_string())),
+        },
+        None => (None, None),
+    };
+
+    make_json_resp(
+        200,
+        &json!({
+            "status": "triggered",
+            "run": run,
+            "auto_provisioned": auto_provisioned,
+            "auto_provision_error": auto_provision_error
+        }),
+    )
+}
+
+fn resolve_webhook_target(
+    explicit_pid: Option<&str>,
+    repo_full_name: Option<&str>,
+    branch_opt: Option<&str>,
+    service: &ColabCronService,
+) -> Result<(Pipeline, Option<GitHubRepoLink>), Value> {
+    let repo_links = repo_full_name
+        .and_then(|repo| service.find_github_links_for_repo(repo).ok())
+        .unwrap_or_default();
+
+    if let Some(req_pid) = explicit_pid {
+        let pipeline = service
+            .get_pipeline(req_pid)
+            .map_err(|e| domain_error_resp(&e))?;
+        let matching_link = repo_links
+            .iter()
+            .find(|l| {
+                l.pipeline_id == pipeline.id && branch_opt.is_none_or(|br| l.matches_branch(br))
+            })
+            .or_else(|| repo_links.iter().find(|l| l.pipeline_id == pipeline.id))
+            .cloned();
+        return Ok((pipeline, matching_link));
     }
+
+    let candidate_link = branch_opt
+        .and_then(|br| repo_links.iter().find(|l| l.matches_branch(br)).cloned())
+        .or_else(|| repo_links.into_iter().next())
+        .ok_or_else(|| make_error_resp(401, "missing pipeline_id or matching GitHub repo link"))?;
+
+    let pipeline = service
+        .get_pipeline(candidate_link.pipeline_id.as_str())
+        .map_err(|e| domain_error_resp(&e))?;
+    Ok((pipeline, Some(candidate_link)))
+}
+
+fn verify_webhook_hmac<'a>(
+    pipeline: &Pipeline,
+    bound_link: Option<&GitHubRepoLink>,
+    raw_body: &[u8],
+    sig_header: &str,
+    service: &ColabCronService,
+) -> Result<(), &'a str> {
+    let expected_secret =
+        if let Some(secret_name) = bound_link.and_then(|l| l.webhook_secret_name.as_ref()) {
+            service
+                .get_secret_value(secret_name)
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .ok_or("linked webhook secret not configured")?
+        } else if let Some(secret_ref) = pipeline
+            .webhook_secret_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            SecretName::parse(secret_ref)
+                .ok()
+                .and_then(|sn| service.get_secret_value(&sn).ok().flatten())
+                .or_else(|| std::env::var(secret_ref).ok())
+                .filter(|s| !s.is_empty())
+                .ok_or("pipeline webhook secret not configured")?
+        } else {
+            return Err("webhook secret is required but not configured");
+        };
+
+    if !verify_github_signature(&expected_secret, raw_body, sig_header) {
+        return Err("invalid or missing X-Hub-Signature-256");
+    }
+    Ok(())
+}
+
+fn check_webhook_skip(
+    event: &str,
+    body: &Value,
+    branch_opt: Option<&str>,
+    bound_link: Option<&GitHubRepoLink>,
+) -> Option<Value> {
+    if event == "ping" {
+        return Some(make_json_resp(
+            200,
+            &json!({ "status": "pong", "skipped": true, "reason": "ping event" }),
+        ));
+    }
+    if event != "push" {
+        return Some(make_json_resp(
+            200,
+            &json!({ "status": "skipped", "skipped": true, "reason": format!("unsupported event '{event}'") }),
+        ));
+    }
+    if body.get("deleted").and_then(Value::as_bool) == Some(true) {
+        return Some(make_json_resp(
+            200,
+            &json!({ "status": "skipped", "skipped": true, "reason": "branch deletion event" }),
+        ));
+    }
+    let Some(branch) = branch_opt else {
+        return Some(make_json_resp(
+            200,
+            &json!({ "status": "skipped", "skipped": true, "reason": "non-branch ref" }),
+        ));
+    };
+    if let Some(link) = bound_link {
+        if !link.matches_branch(branch) {
+            return Some(make_json_resp(
+                200,
+                &json!({ "status": "skipped", "skipped": true, "reason": "branch filtered out" }),
+            ));
+        }
+    }
+    None
 }

@@ -2,8 +2,8 @@
 
 use crate::domain::GpuType;
 use crate::rpc::{
-    domain_error_resp, extract_bearer_token, extract_header_value, extract_request_body,
-    make_error_resp, make_json_resp, make_text_resp, parse_query_params,
+    domain_error_resp, extract_admin_token, extract_header_value, extract_request_body,
+    html_escape, make_error_resp, make_json_resp, make_text_resp, parse_query_params,
 };
 use crate::service::ColabCronService;
 use serde_json::{json, Value};
@@ -36,29 +36,16 @@ pub fn handle_oauth_start(req: &Value, service: &ColabCronService) -> Value {
     }
 }
 
-fn escape_html(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 pub fn handle_oauth_callback(query_str: &str, service: &ColabCronService) -> Value {
     let q = parse_query_params(query_str);
     if let Some(err) = q.get("error").and_then(Value::as_str) {
-        let safe_err = escape_html(err);
+        let safe_err = html_escape(err);
         return make_text_resp(
             400,
             "text/html; charset=utf-8",
-            &format!("<html><body><h3>Google OAuth Error</h3><p>{safe_err}</p></body></html>"),
+            &format!(
+                "<!DOCTYPE html><html><body><h3>Google OAuth Error</h3><p>{safe_err}</p></body></html>"
+            ),
         );
     }
     let state = q.get("state").and_then(Value::as_str).unwrap_or("");
@@ -69,17 +56,19 @@ pub fn handle_oauth_callback(query_str: &str, service: &ColabCronService) -> Val
 
     match service.complete_oauth_callback(state, code) {
         Ok(acc) => {
-            let safe_id = escape_html(acc.id.as_str());
-            let safe_label = escape_html(acc.email.as_deref().unwrap_or(&acc.colab_profile));
+            let safe_id = html_escape(acc.id.as_str());
+            let safe_label = html_escape(acc.email.as_deref().unwrap_or(&acc.colab_profile));
+            let js_account_id =
+                serde_json::to_string(acc.id.as_str()).unwrap_or_else(|_| "\"\"".to_string());
             let html = format!(
                 r#"<!DOCTYPE html><html><body style="font-family:sans-serif;background:#0b0f17;color:#e6edf7;padding:24px;">
 <h2>✅ Google Colab Account Connected</h2>
 <p>Account <b>{safe_id}</b> ({safe_label}) saved.</p>
 <script>
-if (window.opener) {{ window.opener.postMessage({{ type: 'colab_oauth_done', account_id: '{safe_id}' }}, '*'); }}
+if (window.opener) {{ window.opener.postMessage({{ type: 'colab_oauth_done', account_id: {js_account_id} }}, window.location.origin); }}
 setTimeout(() => window.close(), 1200);
 </script>
-</body></html>"#,
+</body></html>"#
             );
             make_text_resp(200, "text/html; charset=utf-8", &html)
         }
@@ -110,7 +99,7 @@ pub fn handle_import_cli_profiles(service: &ColabCronService) -> Value {
 }
 
 pub fn handle_export_account_token(req: &Value, service: &ColabCronService) -> Value {
-    if let Err(e) = service.authorize_worker_token(extract_bearer_token(req)) {
+    if let Err(e) = service.authorize_admin_token(extract_admin_token(req), true) {
         return domain_error_resp(&e);
     }
     let body = match extract_request_body(req) {

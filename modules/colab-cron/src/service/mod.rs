@@ -1,6 +1,8 @@
 //! Application Layer: Service Orchestrator (`ColabCronService`).
 
+pub mod auth_config_ops;
 pub mod colab_account_ops;
+pub mod github_link_ops;
 pub mod notebook_gen;
 pub mod oauth_ops;
 pub mod pipeline_ops;
@@ -9,11 +11,11 @@ pub mod runner_completion;
 pub mod runner_ops;
 pub mod scheduler_ops;
 pub mod worker_ops;
+pub mod worker_reaper;
 
 use crate::domain::{
-    ClusterMetrics, ColabAccount, ColabWorker, CronJob, DomainError, GitHubRepoLink, Pipeline,
-    PipelineRun, RunStatus, SecretEntry, SecretMetadata, SecretName, WorkerSelectionStrategy,
-    WorkerStatus,
+    ClusterMetrics, ColabAccount, ColabWorker, CronJob, DomainError, GitHubRepoLink, JobStatus,
+    Pipeline, PipelineRun, RunStatus, SecretEntry, SecretMetadata, SecretName, WorkerStatus,
 };
 use crate::ports::{
     ClockPort, ClusterConfig, ClusterSnapshot, ClusterStoragePort, ColabApiPort,
@@ -141,109 +143,6 @@ impl ColabCronService {
         self.storage.save_snapshot(snapshot)
     }
 
-    /// Returns a copy of the active cluster configuration.
-    ///
-    /// # Errors
-    /// Returns `DomainError::Storage` if internal state lock is poisoned.
-    pub fn get_config(&self) -> Result<ClusterConfig, DomainError> {
-        let guard = self
-            .state
-            .read()
-            .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-        Ok(guard.config.clone())
-    }
-
-    /// Updates cluster configuration fields and persists the snapshot.
-    ///
-    /// # Errors
-    /// Returns `DomainError` if configuration values are invalid or persistence fails.
-    pub fn update_config(&self, patch: &serde_json::Value) -> Result<ClusterConfig, DomainError> {
-        let (updated, snapshot) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-
-            if let Some(port) = patch.get("http_port").and_then(serde_json::Value::as_u64) {
-                let p = u16::try_from(port).map_err(|_| {
-                    DomainError::Validation("http_port must be 0..=65535".to_string())
-                })?;
-                guard.config.http_port = p;
-            }
-            if let Some(tick) = patch
-                .get("tick_interval_secs")
-                .and_then(serde_json::Value::as_u64)
-            {
-                guard.config.tick_interval_secs = tick.clamp(1, 3600);
-            }
-            if let Some(hb) = patch
-                .get("heartbeat_timeout_secs")
-                .and_then(serde_json::Value::as_u64)
-            {
-                guard.config.heartbeat_timeout_secs = hb.clamp(15, 3600);
-            }
-            if let Some(ttl) = patch
-                .get("default_max_session_secs")
-                .and_then(serde_json::Value::as_u64)
-            {
-                guard.config.default_max_session_secs = ttl.clamp(300, 86_400);
-            }
-            if let Some(strat_raw) = patch
-                .get("worker_selection_strategy")
-                .and_then(serde_json::Value::as_str)
-            {
-                let strat = WorkerSelectionStrategy::parse(strat_raw).ok_or_else(|| {
-                    DomainError::Validation(format!(
-                        "invalid worker_selection_strategy '{strat_raw}'"
-                    ))
-                })?;
-                guard.config.worker_selection_strategy = strat;
-            }
-            if let Some(pub_url) = patch
-                .get("public_orchestrator_url")
-                .and_then(serde_json::Value::as_str)
-            {
-                guard.config.public_orchestrator_url = pub_url.trim().to_string();
-            }
-            if let Some(proxy) = patch.get("proxy_url").and_then(serde_json::Value::as_str) {
-                guard.config.proxy_url = proxy.trim().to_string();
-            }
-            if let Some(allow_priv) = patch
-                .get("allow_private_endpoints")
-                .and_then(serde_json::Value::as_bool)
-            {
-                guard.config.allow_private_endpoints = allow_priv;
-            }
-            if let Some(tok) = patch
-                .get("worker_registration_token")
-                .and_then(serde_json::Value::as_str)
-            {
-                let clean = tok.trim();
-                guard.config.worker_registration_token =
-                    (!clean.is_empty()).then(|| clean.to_string());
-            }
-            if let Some(cid) = patch
-                .get("oauth_client_id")
-                .and_then(serde_json::Value::as_str)
-            {
-                let clean = cid.trim();
-                guard.config.oauth_client_id = (!clean.is_empty()).then(|| clean.to_string());
-            }
-            if let Some(csec) = patch
-                .get("oauth_client_secret")
-                .and_then(serde_json::Value::as_str)
-            {
-                let clean = csec.trim();
-                guard.config.oauth_client_secret = (!clean.is_empty()).then(|| clean.to_string());
-            }
-
-            (guard.config.clone(), guard.to_snapshot())
-        };
-
-        self.persist_snapshot(&snapshot)?;
-        Ok(updated)
-    }
-
     /// Stores or updates a write-only CI/CD secret.
     ///
     /// # Errors
@@ -328,34 +227,6 @@ impl ColabCronService {
             .collect())
     }
 
-    /// Verifies a worker registration/auth token if configured in `ClusterConfig`.
-    ///
-    /// # Errors
-    /// Returns `DomainError::Unauthorized` if a cluster token is configured and doesn't match.
-    pub fn authorize_worker_token(&self, presented: Option<&str>) -> Result<(), DomainError> {
-        let expected = {
-            let guard = self
-                .state
-                .read()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-            guard.config.worker_registration_token.clone()
-        };
-        let Some(exp) = expected else {
-            return Ok(());
-        };
-        let Some(got) = presented else {
-            return Err(DomainError::Unauthorized(
-                "missing worker authorization token".to_string(),
-            ));
-        };
-        if !crate::transport::crypto::constant_time_eq(exp.as_bytes(), got.as_bytes()) {
-            return Err(DomainError::Unauthorized(
-                "invalid worker authorization token".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
     /// Computes live cluster-wide metrics.
     ///
     /// # Errors
@@ -399,10 +270,8 @@ impl ColabCronService {
             }
             for j in &r.job_executions {
                 match j.status {
-                    crate::domain::JobStatus::Queued => metrics.queued_jobs += 1,
-                    crate::domain::JobStatus::Dispatched | crate::domain::JobStatus::Running => {
-                        metrics.running_jobs += 1;
-                    }
+                    JobStatus::Queued => metrics.queued_jobs += 1,
+                    JobStatus::Dispatched | JobStatus::Running => metrics.running_jobs += 1,
                     _ => {}
                 }
             }

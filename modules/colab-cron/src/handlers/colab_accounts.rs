@@ -61,7 +61,7 @@ pub fn upsert_account_from_json(
     let subscription_tier = body
         .get("subscription_tier")
         .and_then(Value::as_str)
-        .unwrap_or("free")
+        .map_or("", str::trim)
         .to_string();
     let preferred_gpu = body
         .get("preferred_gpu")
@@ -91,6 +91,7 @@ pub fn upsert_account_from_json(
         background_execution,
         compute_units,
         active_gpu_sessions: 0,
+        active_gpu_runtime_names: Vec::new(),
         enabled,
         cooldown_until: None,
         active_runtime_names: Vec::new(),

@@ -1,9 +1,9 @@
 //! Lightweight Native HTTP/1.1 Listener for Direct Multi-Colab Worker Polling & Webhooks.
 //!
-//! Translates HTTP/1.1 requests into the exact same JSON envelope used by `stdio-stream`,
-//! routing through `handlers::handle_request`.
+//! Binds to `127.0.0.1` by default and routes requests through `handle_request_with_origin`
+//! with `TransportOrigin::DirectHttp` so worker and admin endpoints fail closed without credentials.
 
-use crate::handlers::handle_request;
+use crate::handlers::{handle_request_with_origin, TransportOrigin};
 use crate::service::ColabCronService;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -12,8 +12,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+const MAX_HEADER_COUNT: usize = 128;
+const MAX_LINE_BYTES: usize = 8192;
 
-/// Starts a multithreaded HTTP/1.1 listener on `0.0.0.0:<port>` for direct Colab polling and webhooks.
+/// Starts a multithreaded HTTP/1.1 listener on `127.0.0.1:<port>` for direct Colab polling and webhooks.
 ///
 /// # Errors
 /// Returns `std::io::Error` if binding the TCP port or spawning the listener thread fails.
@@ -21,7 +23,27 @@ pub fn start_http_listener(
     port: u16,
     service: Arc<ColabCronService>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let listener = TcpListener::bind(("0.0.0.0", port))?;
+    start_http_listener_on("127.0.0.1", port, service)
+}
+
+/// Starts a multithreaded HTTP/1.1 listener on `<host>:<port>` (defaulting to `127.0.0.1` if `host` is empty).
+///
+/// # Errors
+/// Returns `std::io::Error` if binding the TCP address or spawning the listener thread fails.
+pub fn start_http_listener_on(
+    host: &str,
+    port: u16,
+    service: Arc<ColabCronService>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let bind_host = {
+        let trimmed = host.trim();
+        if trimmed.is_empty() {
+            "127.0.0.1"
+        } else {
+            trimmed
+        }
+    };
+    let listener = TcpListener::bind((bind_host, port))?;
     let handle = std::thread::Builder::new()
         .name("colab-cron-http".to_string())
         .spawn(move || {
@@ -68,7 +90,7 @@ fn handle_http_connection(mut stream: TcpStream, service: &ColabCronService) {
         }
     };
 
-    let resp = handle_request(&req_val, service);
+    let resp = handle_request_with_origin(&req_val, service, TransportOrigin::DirectHttp);
     let status =
         u16::try_from(resp.get("status").and_then(Value::as_u64).unwrap_or(200)).unwrap_or(200);
     let content_type = resp
@@ -81,12 +103,22 @@ fn handle_http_connection(mut stream: TcpStream, service: &ColabCronService) {
     write_http_response(&mut stream, status, content_type, body_str);
 }
 
+fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut String) -> Result<usize, String> {
+    buf.clear();
+    let n = reader
+        .take((MAX_LINE_BYTES + 1) as u64)
+        .read_line(buf)
+        .map_err(|e| format!("read line failed: {e}"))?;
+    if buf.len() > MAX_LINE_BYTES {
+        return Err("HTTP header/request line exceeds 8 KiB limit".to_string());
+    }
+    Ok(n)
+}
+
 fn parse_http_request(stream: &mut TcpStream) -> Result<Value, String> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
-    let n = reader
-        .read_line(&mut request_line)
-        .map_err(|e| format!("read request line failed: {e}"))?;
+    let n = read_bounded_line(&mut reader, &mut request_line)?;
     if n == 0 {
         return Err("empty request".to_string());
     }
@@ -99,14 +131,15 @@ fn parse_http_request(stream: &mut TcpStream) -> Result<Value, String> {
 
     let mut headers = serde_json::Map::new();
     let mut content_length: usize = 0;
+    let mut line = String::new();
 
-    loop {
-        let mut line = String::new();
-        let read_n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read header failed: {e}"))?;
+    for _ in 0..=MAX_HEADER_COUNT {
+        let read_n = read_bounded_line(&mut reader, &mut line)?;
         if read_n == 0 || line == "\r\n" || line == "\n" {
             break;
+        }
+        if headers.len() >= MAX_HEADER_COUNT {
+            return Err("too many HTTP headers".to_string());
         }
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
@@ -144,14 +177,17 @@ fn write_http_response(stream: &mut TcpStream, status: u16, content_type: &str, 
     let reason = match status {
         200 => "OK",
         201 => "Created",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         409 => "Conflict",
         _ => "Internal Server Error",
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body.len()
     );
     if let Err(e) = stream.write_all(head.as_bytes()) {

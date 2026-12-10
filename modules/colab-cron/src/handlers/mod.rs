@@ -1,4 +1,4 @@
-//! Interface Adapters: Primary Request Router & Dispatcher.
+//! Interface Adapters: Primary Request Router & Transport-Aware Auth Dispatcher.
 
 pub mod chat;
 pub mod colab_accounts;
@@ -9,25 +9,54 @@ pub mod workers;
 
 use crate::mcp::handle_mcp_tool_request;
 use crate::rpc::{
-    domain_error_resp, extract_header_value, extract_request_body, make_error_resp, make_json_resp,
-    make_text_resp,
+    domain_error_resp, extract_admin_token, extract_header_value, extract_request_body,
+    extract_worker_token, make_error_resp, make_json_resp, make_text_resp,
 };
 use crate::service::ColabCronService;
 use serde_json::{json, Value};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportOrigin {
+    /// Trusted Toolcase Gateway `stdio-stream` pipe.
+    GatewayStdio,
+    /// Standalone TCP HTTP/1.1 listener (`http_server.rs`).
+    DirectHttp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteAccess {
+    Public,
+    Worker,
+    Admin,
+}
+
 #[must_use]
 pub fn handle_request(req: &Value, service: &ColabCronService) -> Value {
+    handle_request_with_origin(req, service, TransportOrigin::GatewayStdio)
+}
+
+#[must_use]
+pub fn handle_request_with_origin(
+    req: &Value,
+    service: &ColabCronService,
+    origin: TransportOrigin,
+) -> Value {
     let method = req
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or("GET")
         .to_ascii_uppercase();
+    if method == "OPTIONS" {
+        return make_text_resp(204, "text/plain; charset=utf-8", "");
+    }
+
     let raw_path = req.get("path").and_then(Value::as_str).unwrap_or("/");
-    let (path_only, query_str) = match raw_path.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (raw_path, ""),
-    };
+    let (path_only, query_str) = raw_path.split_once('?').unwrap_or((raw_path, ""));
     let clean_path = path_only.trim_end_matches('/');
+
+    if let Some(auth_err) = enforce_transport_auth(req, clean_path, origin, service) {
+        return auth_err;
+    }
 
     if let Some(resp) = handle_mcp_route(req, clean_path, service) {
         return resp;
@@ -40,6 +69,53 @@ pub fn handle_request(req: &Value, service: &ColabCronService) -> Value {
     }
 
     make_error_resp(404, &format!("Not Found: {method} {raw_path}"))
+}
+
+fn classify_route_access(req: &Value, clean_path: &str) -> RouteAccess {
+    if extract_header_value(req, "x-mcp-tool").is_some() {
+        return RouteAccess::Admin;
+    }
+    if clean_path == "/health"
+        || clean_path.ends_with("/health")
+        || clean_path.ends_with("/webhooks/github")
+        || clean_path.ends_with("/oauth/callback")
+    {
+        return RouteAccess::Public;
+    }
+    if clean_path.ends_with("/workers/register")
+        || clean_path.ends_with("/workers/heartbeat")
+        || clean_path.ends_with("/jobs/poll")
+        || clean_path.ends_with("/jobs/log")
+        || clean_path.ends_with("/jobs/logs")
+        || clean_path.ends_with("/jobs/complete")
+        || clean_path.ends_with("/artifacts/upload")
+    {
+        return RouteAccess::Worker;
+    }
+    RouteAccess::Admin
+}
+
+fn enforce_transport_auth(
+    req: &Value,
+    clean_path: &str,
+    origin: TransportOrigin,
+    service: &ColabCronService,
+) -> Option<Value> {
+    match (origin, classify_route_access(req, clean_path)) {
+        (_, RouteAccess::Public) | (TransportOrigin::GatewayStdio, RouteAccess::Admin) => None,
+        (TransportOrigin::DirectHttp, RouteAccess::Worker) => service
+            .authorize_worker_token_strict(extract_worker_token(req), true)
+            .err()
+            .map(|e| domain_error_resp(&e)),
+        (TransportOrigin::GatewayStdio, RouteAccess::Worker) => service
+            .authorize_worker_token_strict(extract_worker_token(req), false)
+            .err()
+            .map(|e| domain_error_resp(&e)),
+        (TransportOrigin::DirectHttp, RouteAccess::Admin) => service
+            .authorize_admin_token(extract_admin_token(req), true)
+            .err()
+            .map(|e| domain_error_resp(&e)),
+    }
 }
 
 fn handle_mcp_route(req: &Value, clean_path: &str, service: &ColabCronService) -> Option<Value> {
@@ -92,13 +168,13 @@ fn handle_core_route(
             return Some(match service.update_config(&body) {
                 Ok(cfg) => make_json_resp(
                     200,
-                    &json!({ "status": "ok", "config": redact_config(&cfg) }),
+                    &json!({ "status": "ok", "config": cfg.to_public_view() }),
                 ),
                 Err(e) => domain_error_resp(&e),
             });
         }
         return Some(match service.get_config() {
-            Ok(cfg) => make_json_resp(200, &json!({ "config": redact_config(&cfg) })),
+            Ok(cfg) => make_json_resp(200, &json!({ "config": cfg.to_public_view() })),
             Err(e) => domain_error_resp(&e),
         });
     }
@@ -123,7 +199,21 @@ fn handle_core_route(
     None
 }
 
-fn handle_account_and_github_routes(
+fn handle_domain_routes(
+    req: &Value,
+    clean_path: &str,
+    query_str: &str,
+    method: &str,
+    service: &ColabCronService,
+) -> Option<Value> {
+    handle_account_routes(req, clean_path, query_str, method, service)
+        .or_else(|| handle_github_link_routes(req, clean_path, method, service))
+        .or_else(|| handle_worker_routes(req, clean_path, query_str, method, service))
+        .or_else(|| handle_pipeline_and_cron_routes(req, clean_path, method, service))
+        .or_else(|| handle_run_and_secret_routes(req, clean_path, query_str, method, service))
+}
+
+fn handle_account_routes(
     req: &Value,
     clean_path: &str,
     query_str: &str,
@@ -168,6 +258,15 @@ fn handle_account_and_github_routes(
     if clean_path.ends_with("/accounts/runtimes/delete") {
         return Some(colab_accounts::handle_delete_account_runtime(req, service));
     }
+    None
+}
+
+fn handle_github_link_routes(
+    req: &Value,
+    clean_path: &str,
+    method: &str,
+    service: &ColabCronService,
+) -> Option<Value> {
     if clean_path.ends_with("/github-links/upsert") {
         return Some(colab_accounts::handle_upsert_github_link(req, service));
     }
@@ -182,23 +281,12 @@ fn handle_account_and_github_routes(
     None
 }
 
-fn handle_domain_routes(
+fn handle_pipeline_and_cron_routes(
     req: &Value,
     clean_path: &str,
-    query_str: &str,
     method: &str,
     service: &ColabCronService,
 ) -> Option<Value> {
-    if let Some(resp) =
-        handle_account_and_github_routes(req, clean_path, query_str, method, service)
-    {
-        return Some(resp);
-    }
-    if let Some(resp) = handle_worker_routes(req, clean_path, query_str, method, service) {
-        return Some(resp);
-    }
-
-    // Pipeline & Cron endpoints
     if clean_path.ends_with("/pipelines/upsert") {
         return Some(pipelines::handle_upsert_pipeline(req, service));
     }
@@ -231,8 +319,16 @@ fn handle_domain_routes(
     if clean_path.ends_with("/tick") {
         return Some(pipelines::handle_tick(service));
     }
+    None
+}
 
-    // Runner, Runs, Artifacts, Secrets, Webhooks, Metrics
+fn handle_run_and_secret_routes(
+    req: &Value,
+    clean_path: &str,
+    query_str: &str,
+    method: &str,
+    service: &ColabCronService,
+) -> Option<Value> {
     if clean_path.ends_with("/jobs/poll") {
         return Some(runs::handle_poll_job(req, service));
     }
@@ -272,7 +368,6 @@ fn handle_domain_routes(
             Err(e) => domain_error_resp(&e),
         });
     }
-
     None
 }
 
@@ -308,29 +403,4 @@ fn handle_worker_routes(
         ));
     }
     None
-}
-
-fn redact_config(cfg: &crate::ports::ClusterConfig) -> Value {
-    let mut v = serde_json::to_value(cfg).unwrap_or_else(|_| json!({}));
-    if let Some(obj) = v.as_object_mut() {
-        let has_worker_tok = cfg
-            .worker_registration_token
-            .as_deref()
-            .is_some_and(|s| !s.is_empty());
-        let has_oauth_sec = cfg
-            .oauth_client_secret
-            .as_deref()
-            .is_some_and(|s| !s.is_empty());
-        obj.remove("worker_registration_token");
-        obj.remove("oauth_client_secret");
-        obj.insert(
-            "has_worker_registration_token".to_string(),
-            Value::Bool(has_worker_tok),
-        );
-        obj.insert(
-            "has_oauth_client_secret".to_string(),
-            Value::Bool(has_oauth_sec),
-        );
-    }
-    v
 }

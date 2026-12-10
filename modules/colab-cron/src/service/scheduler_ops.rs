@@ -1,10 +1,11 @@
 //! Cronjob Scheduling, DAG Advancement, and Multi-Colab Push Dispatch Use Cases.
 
 use crate::domain::{
-    CronExpression, CronJob, CronJobId, DomainError, JobStatus, OverlapPolicy, PipelineId,
-    PipelineRun, RunStatus, StepCondition, TriggerSource,
+    validate_git_branch, ColabWorker, CronExpression, CronJob, CronJobId, DomainError, JobStatus,
+    OverlapPolicy, PipelineId, PipelineRun, StepCondition, TriggerSource,
 };
-use crate::service::ColabCronService;
+use crate::service::runner_completion::cancel_run_and_release_workers;
+use crate::service::{ClusterState, ColabCronService};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 
@@ -41,13 +42,17 @@ impl ColabCronService {
     /// Creates or updates a cronjob schedule bound to an existing pipeline.
     ///
     /// # Errors
-    /// Returns `DomainError::NotFound` if `pipeline_id` does not exist, or storage failure.
+    /// Returns `DomainError::NotFound` if `pipeline_id` does not exist, or validation/storage failure.
     pub fn upsert_cron_job(&self, input: UpsertCronInput) -> Result<CronJob, DomainError> {
         if input.name.trim().is_empty() {
             return Err(DomainError::Validation(
                 "cron job name cannot be empty".to_string(),
             ));
         }
+        let validated_branch = match input.branch_override {
+            Some(ref b) if !b.is_empty() => Some(validate_git_branch(b)?),
+            _ => None,
+        };
         let now = self.now();
         let next_run_at = input.schedule.next_fire_after(now)?;
 
@@ -71,7 +76,7 @@ impl ColabCronService {
                 existing.schedule = input.schedule;
                 existing.enabled = input.enabled;
                 existing.overlap_policy = input.overlap_policy;
-                existing.branch_override = input.branch_override.filter(|b| !b.trim().is_empty());
+                existing.branch_override = validated_branch;
                 existing.inputs = input.inputs;
                 existing.next_run_at = next_run_at;
                 existing.updated_at = now;
@@ -84,7 +89,7 @@ impl ColabCronService {
                     schedule: input.schedule,
                     enabled: input.enabled,
                     overlap_policy: input.overlap_policy,
-                    branch_override: input.branch_override.filter(|b| !b.trim().is_empty()),
+                    branch_override: validated_branch,
                     inputs: input.inputs,
                     last_triggered_at: None,
                     next_run_at,
@@ -172,98 +177,23 @@ impl ColabCronService {
     }
 
     /// Executes one full orchestrator tick:
-    /// 1. Reaps stale Colab workers and fails over interrupted jobs.
-    /// 2. Evaluates due cronjobs according to overlap policies.
-    /// 3. Advances DAG job dependencies across active runs.
+    /// 1. Probes active `PushTunnel` workers so healthy tunnels refresh their heartbeat timestamps.
+    /// 2. Reaps stale Colab workers AND timed-out jobs, failing over interrupted tasks.
+    /// 3. Evaluates due cronjobs according to overlap policies and advances DAG job dependencies.
     /// 4. Dispatches queued jobs to eligible `PushTunnel` Colab workers (with lock-free I/O).
     ///
     /// # Errors
     /// Returns `DomainError::Storage` on lock or persistence failure.
     pub fn tick(&self) -> Result<TickReport, DomainError> {
         let now = self.now();
-        let stale_failovers = self.reap_stale_workers()?;
+        let _probed = self.probe_push_tunnel_workers(now)?;
+        let stale_workers = self.reap_stale_workers()?;
+        let timed_out_jobs = self.reap_timed_out_jobs()?;
+        let stale_failovers = stale_workers.saturating_add(timed_out_jobs);
 
-        let mut cron_triggers_to_fire: Vec<PendingCronTrigger> = Vec::new();
-        let mut jobs_promoted = 0_usize;
-
-        // Phase 1: evaluate due cronjobs and advance DAGs
-        let snap_after_cron = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-            let state = &mut *guard;
-            let mut changed = false;
-
-            for cron in &mut state.cron_jobs {
-                if !cron.enabled || cron.next_run_at > now {
-                    continue;
-                }
-                let has_active_run = state
-                    .runs
-                    .iter()
-                    .any(|r| r.pipeline_id == cron.pipeline_id && !r.status.is_terminal());
-
-                let should_trigger = match cron.overlap_policy {
-                    OverlapPolicy::SkipIfRunning => !has_active_run,
-                    OverlapPolicy::Allow | OverlapPolicy::Queue => true,
-                    OverlapPolicy::CancelPrevious => {
-                        for r in &mut state.runs {
-                            if r.pipeline_id == cron.pipeline_id && !r.status.is_terminal() {
-                                r.status = RunStatus::Cancelled;
-                                r.finished_at = Some(now);
-                                for j in &mut r.job_executions {
-                                    if !j.status.is_terminal() {
-                                        j.status = JobStatus::Cancelled;
-                                        j.finished_at = Some(now);
-                                    }
-                                }
-                            }
-                        }
-                        true
-                    }
-                };
-
-                cron.next_run_at = cron.schedule.next_fire_after(now)?;
-                cron.updated_at = now;
-                changed = true;
-
-                if should_trigger {
-                    cron.last_triggered_at = Some(now);
-                    cron.run_count = cron.run_count.saturating_add(1);
-                    cron_triggers_to_fire.push((
-                        cron.id.clone(),
-                        cron.pipeline_id.clone(),
-                        cron.branch_override.clone(),
-                        cron.inputs.clone(),
-                    ));
-                }
-            }
-
-            if !cron_triggers_to_fire.is_empty() {
-                guard.total_cron_triggers = guard
-                    .total_cron_triggers
-                    .saturating_add(u64::try_from(cron_triggers_to_fire.len()).unwrap_or(0));
-            }
-
-            for run in &mut guard.runs {
-                if !run.status.is_terminal() {
-                    let promoted = advance_run_dag(run, now);
-                    if promoted > 0 {
-                        jobs_promoted += promoted;
-                        changed = true;
-                    }
-                }
-            }
-
-            changed.then(|| guard.to_snapshot())
-        };
-
-        if let Some(snap) = snap_after_cron {
-            self.persist_snapshot(&snap)?;
-        }
-
+        let (cron_triggers_to_fire, jobs_promoted) = self.evaluate_due_crons_and_dags(now)?;
         let cron_triggered = cron_triggers_to_fire.len();
+
         for (cron_id, pipeline_id, branch_override, inputs) in cron_triggers_to_fire {
             if let Err(e) = self.trigger_pipeline(
                 pipeline_id.as_str(),
@@ -278,7 +208,6 @@ impl ColabCronService {
             }
         }
 
-        // Phase 2: dispatch queued jobs to eligible PushTunnel workers (lock dropped before HTTP I/O)
         let (push_dispatched, push_failed_over) = self.dispatch_push_tunnel_jobs(now)?;
 
         Ok(TickReport {
@@ -290,6 +219,104 @@ impl ColabCronService {
             stale_failovers,
         })
     }
+
+    fn evaluate_due_crons_and_dags(
+        &self,
+        now: u64,
+    ) -> Result<(Vec<PendingCronTrigger>, usize), DomainError> {
+        let (triggers, promoted, snap_opt) = {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+            let (triggers, promoted, changed) = evaluate_crons_and_dags_in_state(&mut guard, now)?;
+            (triggers, promoted, changed.then(|| guard.to_snapshot()))
+        };
+
+        if let Some(snap) = snap_opt {
+            self.persist_snapshot(&snap)?;
+        }
+        Ok((triggers, promoted))
+    }
+}
+
+fn evaluate_crons_and_dags_in_state(
+    state: &mut ClusterState,
+    now: u64,
+) -> Result<(Vec<PendingCronTrigger>, usize, bool), DomainError> {
+    let mut triggers: Vec<PendingCronTrigger> = Vec::new();
+    let mut changed = false;
+
+    for cron in &mut state.cron_jobs {
+        if !cron.enabled || cron.next_run_at > now {
+            continue;
+        }
+        if let Some(pending) =
+            evaluate_single_due_cron(cron, &mut state.runs, &mut state.workers, now)?
+        {
+            triggers.push(pending);
+        }
+        changed = true;
+    }
+
+    if !triggers.is_empty() {
+        state.total_cron_triggers = state
+            .total_cron_triggers
+            .saturating_add(u64::try_from(triggers.len()).unwrap_or(0));
+    }
+
+    let mut jobs_promoted = 0_usize;
+    for run in &mut state.runs {
+        if !run.status.is_terminal() {
+            let promoted = advance_run_dag(run, now);
+            if promoted > 0 {
+                jobs_promoted += promoted;
+                changed = true;
+            }
+        }
+    }
+
+    Ok((triggers, jobs_promoted, changed))
+}
+
+fn evaluate_single_due_cron(
+    cron: &mut CronJob,
+    runs: &mut [PipelineRun],
+    workers: &mut [ColabWorker],
+    now: u64,
+) -> Result<Option<PendingCronTrigger>, DomainError> {
+    let has_active_run = runs
+        .iter()
+        .any(|r| r.pipeline_id == cron.pipeline_id && !r.status.is_terminal());
+
+    let should_trigger = match cron.overlap_policy {
+        OverlapPolicy::SkipIfRunning => !has_active_run,
+        OverlapPolicy::Allow | OverlapPolicy::Queue => true,
+        OverlapPolicy::CancelPrevious => {
+            for r in runs.iter_mut() {
+                if r.pipeline_id == cron.pipeline_id && !r.status.is_terminal() {
+                    cancel_run_and_release_workers(r, workers, now);
+                }
+            }
+            true
+        }
+    };
+
+    cron.next_run_at = cron.schedule.next_fire_after(now)?;
+    cron.updated_at = now;
+
+    if !should_trigger {
+        return Ok(None);
+    }
+
+    cron.last_triggered_at = Some(now);
+    cron.run_count = cron.run_count.saturating_add(1);
+    Ok(Some((
+        cron.id.clone(),
+        cron.pipeline_id.clone(),
+        cron.branch_override.clone(),
+        cron.inputs.clone(),
+    )))
 }
 
 pub(crate) fn advance_run_dag(run: &mut PipelineRun, now: u64) -> usize {
@@ -304,36 +331,10 @@ pub(crate) fn advance_run_dag(run: &mut PipelineRun, now: u64) -> usize {
         if job.status != JobStatus::WaitingDeps {
             continue;
         }
-        let mut all_done = true;
-        let mut any_hard_failed = false;
-        let mut any_failed = false;
-
-        for dep_id in &job.needs_exec_ids {
-            match status_map.get(dep_id) {
-                Some(&(st, allow_fail)) => {
-                    if !st.is_terminal() {
-                        all_done = false;
-                        break;
-                    }
-                    if st == JobStatus::Failed
-                        || st == JobStatus::Cancelled
-                        || st == JobStatus::Skipped
-                    {
-                        any_failed = true;
-                        if !allow_fail {
-                            any_hard_failed = true;
-                        }
-                    }
-                }
-                None => {
-                    any_hard_failed = true;
-                }
-            }
-        }
-
-        if !all_done {
+        let Some((any_failed, any_hard_failed)) = evaluate_job_dependencies(job, &status_map)
+        else {
             continue;
-        }
+        };
 
         let should_run = match job.condition {
             StepCondition::OnSuccess => !any_hard_failed,
@@ -354,4 +355,35 @@ pub(crate) fn advance_run_dag(run: &mut PipelineRun, now: u64) -> usize {
         run.recompute_status(now);
     }
     promoted
+}
+
+fn evaluate_job_dependencies(
+    job: &crate::domain::JobExecution,
+    status_map: &HashMap<String, (JobStatus, bool)>,
+) -> Option<(bool, bool)> {
+    let mut any_hard_failed = false;
+    let mut any_failed = false;
+
+    for dep_id in &job.needs_exec_ids {
+        match status_map.get(dep_id) {
+            Some(&(st, allow_fail)) => {
+                if !st.is_terminal() {
+                    return None;
+                }
+                if matches!(
+                    st,
+                    JobStatus::Failed | JobStatus::Cancelled | JobStatus::Skipped
+                ) {
+                    any_failed = true;
+                    if !allow_fail {
+                        any_hard_failed = true;
+                    }
+                }
+            }
+            None => {
+                any_hard_failed = true;
+            }
+        }
+    }
+    Some((any_failed, any_hard_failed))
 }

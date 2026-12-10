@@ -14,13 +14,13 @@ pub mod worker;
 pub use colab_account::{
     AccountId, ColabAccount, ColabAccountSummary, ColabAuthMode, GitHubRepoLink, GitHubRepoLinkId,
 };
-pub use colab_tier::{ColabSessionPolicy, ColabSubscriptionTier};
+pub use colab_tier::{ColabSessionPolicy, ColabSubscriptionTier, PRO_PLUS_MAX_SESSIONS};
 
 pub use cron::{
     civil_from_days, format_utc_iso8601, weekday_from_days, CronExpression, OverlapPolicy,
 };
 pub use error::DomainError;
-pub use ids::{CronJobId, PipelineId, RunId, SecretName, WorkerId};
+pub use ids::{CronJobId, EmailAddress, PipelineId, RunId, SecretName, WorkerId};
 pub use pipeline::{
     expand_matrix, validate_dag, Pipeline, PipelineJob, PipelineStep, StepCondition, StepKind,
 };
@@ -28,7 +28,10 @@ pub use run::{
     redact_secrets, ArtifactRef, ClusterMetrics, CronJob, JobExecution, JobStatus, LogLine,
     PipelineRun, RunStatus, SecretEntry, SecretMetadata, TriggerSource,
 };
-pub use url_guard::{is_private_ipv4, is_private_ipv6, validate_external_url, validate_repo_url};
+pub use url_guard::{
+    is_private_ipv4, is_private_ipv6, validate_commit_sha, validate_external_url,
+    validate_git_branch, validate_relative_subpath, validate_repo_url,
+};
 pub use worker::{
     select_worker, ColabWorker, GpuType, RegisterWorkerInput, TransportMode, WorkerHardwareStats,
     WorkerSelectionStrategy, WorkerStatus, DEFAULT_COLAB_MAX_SESSION_SECS,

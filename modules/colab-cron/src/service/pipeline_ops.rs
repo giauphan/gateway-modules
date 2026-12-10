@@ -1,8 +1,8 @@
 //! CI/CD Pipeline Management, DAG Expansion, and Run Triggering Use Cases.
 
 use crate::domain::{
-    expand_matrix, DomainError, JobExecution, JobStatus, Pipeline, PipelineId, PipelineRun, RunId,
-    RunStatus, TriggerSource,
+    expand_matrix, validate_commit_sha, validate_git_branch, DomainError, JobExecution, JobStatus,
+    Pipeline, PipelineId, PipelineRun, RunId, RunStatus, TriggerSource,
 };
 use crate::service::{ColabCronService, MAX_STORED_RUNS};
 use std::collections::{BTreeMap, HashMap};
@@ -97,10 +97,10 @@ impl ColabCronService {
         self.persist_snapshot(&snapshot)
     }
 
-    /// Triggers a new `PipelineRun` by expanding job matrices and wiring DAG execution dependencies.
+    /// Triggers a new `PipelineRun` by validating Git refs, expanding job matrices, and wiring DAG dependencies.
     ///
     /// # Errors
-    /// Returns `DomainError::NotFound` if pipeline doesn't exist, or storage error.
+    /// Returns `DomainError` if pipeline doesn't exist, `branch` or `commit_sha` is unsafe, or storage fails.
     pub fn trigger_pipeline(
         &self,
         raw_pipeline_id: &str,
@@ -110,6 +110,21 @@ impl ColabCronService {
         inputs: BTreeMap<String, String>,
     ) -> Result<PipelineRun, DomainError> {
         let pipeline_id = PipelineId::parse(raw_pipeline_id)?;
+        let validated_override = match branch_override {
+            Some(b) if !b.is_empty() => {
+                let checked = validate_git_branch(&b)?;
+                Some(if b == checked { b } else { checked })
+            }
+            _ => None,
+        };
+        let validated_sha = match commit_sha {
+            Some(s) if !s.is_empty() => {
+                let checked = validate_commit_sha(&s)?;
+                Some(if s == checked { s } else { checked })
+            }
+            _ => None,
+        };
+
         let now = self.now();
         let uuid_short = uuid::Uuid::new_v4().simple().to_string();
         let run_id = RunId::parse(format!("run_{now}_{}", &uuid_short[..10]))?;
@@ -130,9 +145,10 @@ impl ColabCronService {
                     id: pipeline_id.to_string(),
                 })?;
 
-            let branch = branch_override
-                .filter(|b| !b.trim().is_empty())
-                .unwrap_or_else(|| pipeline.default_branch.clone());
+            let branch = match validated_override {
+                Some(b) => b,
+                None => validate_git_branch(&pipeline.default_branch)?,
+            };
 
             let job_executions = build_job_executions(&pipeline, &run_id, &inputs);
             let run = PipelineRun {
@@ -141,7 +157,7 @@ impl ColabCronService {
                 pipeline_name: pipeline.name,
                 trigger,
                 branch,
-                commit_sha: commit_sha.filter(|s| !s.trim().is_empty()),
+                commit_sha: validated_sha,
                 inputs,
                 status: RunStatus::Pending,
                 job_executions,
@@ -152,7 +168,6 @@ impl ColabCronService {
 
             guard.runs.insert(0, run.clone());
             if guard.runs.len() > MAX_STORED_RUNS {
-                // Keep most recent runs while preferring not to drop active ones
                 if let Some(drop_idx) = guard.runs.iter().rposition(|r| r.status.is_terminal()) {
                     guard.runs.remove(drop_idx);
                 } else {
@@ -173,7 +188,6 @@ pub(crate) fn build_job_executions(
     run_id: &RunId,
     inputs: &BTreeMap<String, String>,
 ) -> Vec<JobExecution> {
-    // First pass: expand each job's matrix and map job_id -> list of exec_ids
     let mut job_to_exec_ids: HashMap<&str, Vec<String>> =
         HashMap::with_capacity(pipeline.jobs.len());
     let mut expanded_specs = Vec::new();

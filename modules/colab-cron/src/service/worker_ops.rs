@@ -1,7 +1,7 @@
-//! Multi-Google-Colab Worker Fleet Use Cases.
+//! Multi-Google-Colab Worker Fleet Registration, Heartbeat & Push-Tunnel Health Probe Use Cases.
 
 use crate::domain::{
-    ColabWorker, DomainError, JobStatus, RegisterWorkerInput, WorkerHardwareStats, WorkerId,
+    ColabWorker, DomainError, RegisterWorkerInput, TransportMode, WorkerHardwareStats, WorkerId,
     WorkerStatus,
 };
 use crate::service::ColabCronService;
@@ -28,29 +28,7 @@ impl ColabCronService {
             let new_worker = ColabWorker::register(effective, now)?;
             let result_worker =
                 if let Some(existing) = guard.workers.iter_mut().find(|w| w.id == new_worker.id) {
-                    existing.name = new_worker.name;
-                    existing.account_label = new_worker.account_label;
-                    existing.gpu_type = new_worker.gpu_type;
-                    existing.transport_mode = new_worker.transport_mode;
-                    existing.endpoint_url = new_worker.endpoint_url;
-                    existing.labels = new_worker.labels;
-                    existing.priority = new_worker.priority;
-                    existing.max_concurrent_jobs = new_worker.max_concurrent_jobs;
-                    existing.max_session_secs = new_worker.max_session_secs;
-                    existing.last_heartbeat_at = now;
-                    existing.session_started_at = now;
-                    existing.cooldown_until = None;
-                    existing.consecutive_failures = 0;
-                    existing.status = match existing.transport_mode {
-                        crate::domain::TransportMode::PushTunnel => WorkerStatus::Online,
-                        crate::domain::TransportMode::PullAgent => {
-                            if existing.active_jobs >= existing.max_concurrent_jobs {
-                                WorkerStatus::Busy
-                            } else {
-                                WorkerStatus::Online
-                            }
-                        }
-                    };
+                    apply_re_registration(existing, new_worker, now);
                     existing.clone()
                 } else {
                     guard.workers.push(new_worker.clone());
@@ -132,104 +110,80 @@ impl ColabCronService {
         Ok(worker)
     }
 
-    /// Marks stale Colab workers offline / draining and re-queues interrupted jobs for failover.
-    ///
-    /// Returns the number of jobs failed over to healthy Colab workers.
-    ///
-    /// # Errors
-    /// Returns `DomainError::Storage` on lock or persistence failure.
-    pub fn reap_stale_workers(&self) -> Result<u64, DomainError> {
-        let now = self.now();
-        let (failovers, snapshot_opt) = {
+    /// Probes active `PushTunnel` workers lock-free and refreshes `last_heartbeat_at` on healthy nodes.
+    pub(crate) fn probe_push_tunnel_workers(&self, now: u64) -> Result<usize, DomainError> {
+        let candidates: Vec<ColabWorker> = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+            guard
+                .workers
+                .iter()
+                .filter(|w| {
+                    w.transport_mode == TransportMode::PushTunnel
+                        && w.status != WorkerStatus::Offline
+                })
+                .cloned()
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        let mut healthy: Vec<(WorkerId, WorkerHardwareStats)> =
+            Vec::with_capacity(candidates.len());
+        for worker in &candidates {
+            if let Ok(hw) = self.dispatcher.probe_health(worker) {
+                healthy.push((worker.id.clone(), hw));
+            }
+        }
+        if healthy.is_empty() {
+            return Ok(0);
+        }
+
+        let snap_opt = {
             let mut guard = self
                 .state
                 .write()
                 .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-            let hb_timeout = guard.config.heartbeat_timeout_secs;
-            let mut dead_worker_ids: Vec<WorkerId> = Vec::new();
-            let mut changed = false;
-
-            for w in &mut guard.workers {
-                if let Some(until) = w.cooldown_until {
-                    if now >= until && w.status == WorkerStatus::Cooldown {
-                        w.cooldown_until = None;
-                        w.consecutive_failures = 0;
-                        w.status = WorkerStatus::Online;
-                        changed = true;
-                    }
-                }
-
-                if matches!(w.status, WorkerStatus::Online | WorkerStatus::Busy) {
-                    if now.saturating_sub(w.last_heartbeat_at) > hb_timeout {
-                        w.status = WorkerStatus::Offline;
-                        w.active_jobs = 0;
-                        dead_worker_ids.push(w.id.clone());
-                        changed = true;
-                    } else if w.should_drain_for_ttl(now) {
-                        w.status = WorkerStatus::Draining;
-                        changed = true;
-                    }
+            let mut refreshed = 0_usize;
+            for (wid, hw) in healthy {
+                if let Some(w) = guard.workers.iter_mut().find(|w| w.id == wid) {
+                    w.apply_heartbeat(now, Some(hw), false);
+                    refreshed += 1;
                 }
             }
-
-            let mut failover_count = 0_u64;
-            if !dead_worker_ids.is_empty() {
-                for run in &mut guard.runs {
-                    if run.status.is_terminal() {
-                        continue;
-                    }
-                    let mut run_touched = false;
-                    for job in &mut run.job_executions {
-                        if matches!(job.status, JobStatus::Dispatched | JobStatus::Running) {
-                            let dead_match = job
-                                .assigned_worker_id
-                                .as_ref()
-                                .is_some_and(|wid| dead_worker_ids.contains(wid));
-                            if dead_match {
-                                let wid_label = job
-                                    .assigned_worker_id
-                                    .as_ref()
-                                    .map_or("unknown", WorkerId::as_str);
-                                let reason = if job.attempt <= job.max_retries {
-                                    format!(
-                                        "Colab worker '{wid_label}' heartbeat timed out; re-queued for failover"
-                                    )
-                                } else {
-                                    format!(
-                                        "Colab worker '{wid_label}' timed out and max_retries exceeded"
-                                    )
-                                };
-                                if job.attempt <= job.max_retries {
-                                    job.status = JobStatus::Queued;
-                                    job.assigned_worker_id = None;
-                                    job.dispatched_at = None;
-                                    job.started_at = None;
-                                    job.failure_reason = Some(reason);
-                                    failover_count += 1;
-                                } else {
-                                    job.status = JobStatus::Failed;
-                                    job.finished_at = Some(now);
-                                    job.failure_reason = Some(reason);
-                                }
-                                run_touched = true;
-                                changed = true;
-                            }
-                        }
-                    }
-                    if run_touched {
-                        run.recompute_status(now);
-                    }
-                }
-                guard.total_failovers = guard.total_failovers.saturating_add(failover_count);
-            }
-
-            let snap = changed.then(|| guard.to_snapshot());
-            (failover_count, snap)
+            (refreshed > 0).then(|| (refreshed, guard.to_snapshot()))
         };
 
-        if let Some(snap) = snapshot_opt {
+        if let Some((count, snap)) = snap_opt {
             self.persist_snapshot(&snap)?;
+            return Ok(count);
         }
-        Ok(failovers)
+        Ok(0)
     }
+}
+
+fn apply_re_registration(existing: &mut ColabWorker, new_worker: ColabWorker, now: u64) {
+    existing.name = new_worker.name;
+    existing.account_label = new_worker.account_label;
+    existing.gpu_type = new_worker.gpu_type;
+    existing.transport_mode = new_worker.transport_mode;
+    existing.endpoint_url = new_worker.endpoint_url;
+    existing.labels = new_worker.labels;
+    existing.priority = new_worker.priority;
+    existing.max_concurrent_jobs = new_worker.max_concurrent_jobs;
+    existing.max_session_secs = new_worker.max_session_secs;
+    existing.last_heartbeat_at = now;
+    existing.session_started_at = now;
+    existing.cooldown_until = None;
+    existing.consecutive_failures = 0;
+    existing.status = if existing.transport_mode == TransportMode::PullAgent
+        && existing.active_jobs >= existing.max_concurrent_jobs
+    {
+        WorkerStatus::Busy
+    } else {
+        WorkerStatus::Online
+    };
 }

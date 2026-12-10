@@ -1,7 +1,8 @@
 //! Google Colab `.ipynb` Notebook & Python Bootstrapper Generator.
 //!
 //! Generates ready-to-import multi-Colab CI/CD runner notebooks and 1-line bootstrap scripts
-//! with hardware auto-detection, Drive cache support, secret masking, and anti-cutoff handling.
+//! with shell-free git/cache execution, path-traversal guards, exception-safe completion reporting,
+//! hardware auto-detection, Drive cache support, secret masking, and anti-cutoff handling.
 
 use serde_json::{json, Value};
 
@@ -19,7 +20,7 @@ pub struct ColabBootstrapOptions<'a> {
 /// Generates the self-contained Python 3 CI/CD worker script for Google Colab runtimes.
 #[must_use]
 pub fn generate_colab_bootstrap_python(opts: &ColabBootstrapOptions<'_>) -> String {
-    let mut out = String::with_capacity(6144);
+    let mut out = String::with_capacity(8192);
     out.push_str(&bootstrap_header_and_probe(opts));
     out.push_str(BOOTSTRAP_EXECUTOR_BODY);
     out
@@ -44,8 +45,11 @@ import base64
 import json
 import os
 import shutil
+import string
 import subprocess
+import sys
 import time
+import traceback
 import urllib.error
 import urllib.request
 
@@ -99,7 +103,7 @@ def probe_hardware():
         "gpu_model": gpu_model,
         "vram_mb": vram_mb,
         "disk_free_mb": disk.free // (1024 * 1024),
-        "python_version": os.popen("python3 --version").read().strip(),
+        "python_version": f"Python {sys.version.split()[0]}",
         "runtime_id": os.environ.get("COLAB_RELEASE_TAG", "colab-runtime"),
     }
 
@@ -109,12 +113,62 @@ def mask_secrets(line, secrets):
             line = line.replace(val, "***REDACTED***")
     return line
 
+def safe_cache_key(raw_key):
+    key = (raw_key or "default").strip()
+    if not key or len(key) > 128 or key.startswith((".", "-")) or ".." in key or "/" in key or "\\" in key:
+        raise ValueError(f"Unsafe cache key: {raw_key!r}")
+    return key
+
+def safe_rel_path(base_dir, rel_path):
+    raw = (rel_path or ".").strip()
+    if not raw or raw.startswith("-") or os.path.isabs(raw) or "\\" in raw:
+        raise ValueError(f"Unsafe relative path: {rel_path!r}")
+    parts = [p for p in raw.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"Path traversal blocked: {rel_path!r}")
+    base_real = os.path.realpath(base_dir)
+    target_real = os.path.realpath(os.path.join(base_real, *parts)) if parts else base_real
+    if target_real != base_real and not target_real.startswith(base_real + os.sep):
+        raise ValueError(f"Symlink/path escape blocked: {rel_path!r}")
+    return target_real
+
+def run_argv(argv, cwd, env, timeout, log_line):
+    proc = subprocess.run(argv, shell=False, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+    for line in (proc.stdout or "").splitlines() + (proc.stderr or "").splitlines():
+        log_line(line)
+    return proc.returncode
+
+def run_git_checkout(job, workdir, env, step_timeout, log_line):
+    repo = (job.get("repo_url") or "").strip()
+    branch = (job.get("branch") or "main").strip()
+    sha = (job.get("commit_sha") or "").strip()
+    if not repo or repo.startswith("-") or not repo.startswith(("https://", "http://")):
+        raise ValueError(f"Invalid repository URL: {repo!r}")
+    if not branch or branch.startswith(("-", "/", ".")) or ".." in branch or any(c.isspace() for c in branch):
+        raise ValueError(f"Invalid git branch: {branch!r}")
+    if sha and (not (7 <= len(sha) <= 64) or any(c not in string.hexdigits for c in sha)):
+        raise ValueError(f"Invalid commit_sha: {sha!r}")
+
+    rc = run_argv(["git", "clone", "--depth=1", "--branch", branch, "--", repo, "."], workdir, env, step_timeout, log_line)
+    if rc != 0:
+        rc = run_argv(["git", "fetch", "--all", "--"], workdir, env, step_timeout, log_line)
+        if rc == 0:
+            rc = run_argv(["git", "checkout", branch], workdir, env, step_timeout, log_line)
+    if rc == 0 and sha:
+        rc = run_argv(["git", "checkout", sha], workdir, env, step_timeout, log_line)
+    return rc
+
 def execute_job(job):
     run_id = job["run_id"]
     exec_id = job["exec_id"]
     workdir = job.get("working_dir") or f"/tmp/colab-ci/{run_id}/{exec_id}"
     os.makedirs(workdir, exist_ok=True)
     env = os.environ.copy()
+    env.pop("BASH_ENV", None)
+    env.pop("ENV", None)
+    path_entries = [p for p in ("/usr/local/cargo/bin", os.path.expanduser("~/.cargo/bin")) if os.path.isdir(p)]
+    if path_entries:
+        env["PATH"] = os.pathsep.join(path_entries + [env.get("PATH", "")])
     env.update(job.get("env", {}))
     secrets = job.get("secrets", {})
     env.update(secrets)
@@ -128,76 +182,113 @@ def execute_job(job):
 
     all_logs = []
     def log_line(msg):
-        masked = mask_secrets(msg, secrets)
+        masked = mask_secrets(str(msg), secrets)
         all_logs.append(masked)
         print(f"[{exec_id}] {masked}", flush=True)
 
     succeeded = True
     exit_code = 0
     failure_reason = None
+    step_name = "init"
+    step_timeout = job.get("timeout_secs", 1800)
+    continue_on_err = False
 
-    for step in job.get("steps", []):
-        kind = step.get("kind", "shell")
-        name = step.get("name", kind)
-        cmd = step.get("command") or ""
-        params = step.get("params", {})
-        step_timeout = step.get("timeout_secs") or job.get("timeout_secs", 1800)
-        log_line(f"=== Step: {name} ({kind}) ===")
+    try:
+        for step in job.get("steps", []):
+            kind = step.get("kind", "shell")
+            step_name = step.get("name", kind)
+            cmd = step.get("command") or ""
+            params = step.get("params", {})
+            step_timeout = step.get("timeout_secs") or job.get("timeout_secs", 1800)
+            continue_on_err = bool(step.get("continue_on_error", False))
+            log_line(f"=== Step: {step_name} ({kind}) ===")
 
-        if kind == "checkout" and job.get("repo_url"):
-            repo = job["repo_url"]
-            branch = job.get("branch", "main")
-            cmd = f"git clone --depth=1 --branch {branch} {repo} . || (git fetch --all && git checkout {branch})"
-            if job.get("commit_sha"):
-                cmd += f" && git checkout {job['commit_sha']}"
-        elif kind == "cache_restore":
-            key = params.get("key", job.get("pipeline_id", "default"))
-            src = os.path.join(cache_root, key)
-            target = params.get("path", ".")
-            if os.path.exists(src):
-                cmd = f"cp -a {src}/. {target}/"
-            else:
-                log_line(f"Cache miss for key={key}")
-                continue
-        elif kind == "cache_save":
-            key = params.get("key", job.get("pipeline_id", "default"))
-            src = params.get("path", ".")
-            dst = os.path.join(cache_root, key)
-            os.makedirs(dst, exist_ok=True)
-            cmd = f"cp -a {src}/. {dst}/"
-        elif kind == "upload_artifact":
-            art_path = os.path.join(workdir, params.get("path", ""))
-            art_name = params.get("name", os.path.basename(art_path) or "artifact.bin")
-            if os.path.isfile(art_path):
-                with open(art_path, "rb") as f:
-                    b64 = base64.b64encode(f.read()).decode("ascii")
-                api_call("/artifacts/upload", {"run_id": run_id, "exec_id": exec_id, "name": art_name, "content_base64": b64})
-                log_line(f"Uploaded artifact {art_name}")
-            else:
-                log_line(f"Artifact path not found: {art_path}")
-            continue
+            try:
+                if kind == "checkout" and job.get("repo_url"):
+                    rc = run_git_checkout(job, workdir, env, step_timeout, log_line)
+                elif kind == "cache_restore":
+                    key = safe_cache_key(params.get("key") or job.get("pipeline_id") or "default")
+                    src = safe_rel_path(cache_root, key)
+                    target = safe_rel_path(workdir, params.get("path", "."))
+                    if os.path.isdir(src):
+                        os.makedirs(target, exist_ok=True)
+                        shutil.copytree(src, target, dirs_exist_ok=True)
+                        log_line(f"Restored cache key={key}")
+                    else:
+                        log_line(f"Cache miss for key={key}")
+                    continue
+                elif kind == "cache_save":
+                    key = safe_cache_key(params.get("key") or job.get("pipeline_id") or "default")
+                    src = safe_rel_path(workdir, params.get("path", "."))
+                    dst = safe_rel_path(cache_root, key)
+                    os.makedirs(dst, exist_ok=True)
+                    if os.path.isdir(src):
+                        shutil.copytree(src, dst, dirs_exist_ok=True)
+                    elif os.path.isfile(src):
+                        shutil.copy2(src, os.path.join(dst, os.path.basename(src)))
+                    log_line(f"Saved cache key={key}")
+                    continue
+                elif kind == "upload_artifact":
+                    art_path = safe_rel_path(workdir, params.get("path", ""))
+                    art_name = params.get("name") or os.path.basename(art_path) or "artifact.bin"
+                    if os.path.isfile(art_path):
+                        with open(art_path, "rb") as f:
+                            b64 = base64.b64encode(f.read()).decode("ascii")
+                        api_call("/artifacts/upload", {"run_id": run_id, "exec_id": exec_id, "name": art_name, "content_base64": b64})
+                        log_line(f"Uploaded artifact {art_name}")
+                    else:
+                        log_line(f"Artifact path not found: {art_path}")
+                    continue
+                else:
+                    if not cmd:
+                        continue
+                    rc = run_argv(["bash", "--noprofile", "--norc", "-c", cmd], workdir, env, step_timeout, log_line)
 
-        if not cmd:
-            continue
-
-        proc = subprocess.run(["bash", "-lc", cmd], cwd=workdir, env=env, capture_output=True, text=True, timeout=step_timeout)
-        for line in (proc.stdout or "").splitlines() + (proc.stderr or "").splitlines():
-            log_line(line)
-        if proc.returncode != 0 and not step.get("continue_on_error", False):
-            succeeded = False
-            exit_code = proc.returncode
-            failure_reason = f"Step '{name}' exited with code {proc.returncode}"
-            break
-
-    api_call("/jobs/complete", {
-        "run_id": run_id,
-        "exec_id": exec_id,
-        "worker_id": WORKER_ID,
-        "succeeded": succeeded,
-        "exit_code": exit_code,
-        "logs": all_logs[-200:],
-        "failure_reason": failure_reason,
-    })
+                if rc != 0 and not continue_on_err:
+                    succeeded = False
+                    exit_code = rc
+                    failure_reason = f"Step '{step_name}' exited with code {rc}"
+                    break
+            except subprocess.TimeoutExpired as tex:
+                for stream_out in (tex.stdout, tex.stderr):
+                    if stream_out:
+                        text_out = stream_out.decode("utf-8", "replace") if isinstance(stream_out, bytes) else stream_out
+                        for line in text_out.splitlines():
+                            log_line(line)
+                msg = f"Step '{step_name}' timed out after {step_timeout}s"
+                log_line(msg)
+                if not continue_on_err:
+                    succeeded = False
+                    exit_code = 124
+                    failure_reason = msg
+                    break
+            except Exception as step_exc:
+                for tb_line in traceback.format_exc().splitlines():
+                    log_line(tb_line)
+                if not continue_on_err:
+                    succeeded = False
+                    exit_code = exit_code or 1
+                    failure_reason = f"Step '{step_name}' failed: {step_exc}"
+                    break
+    except Exception as exc:
+        succeeded = False
+        exit_code = exit_code or 1
+        failure_reason = f"Worker execution error: {exc}"
+        for tb_line in traceback.format_exc().splitlines():
+            log_line(tb_line)
+    finally:
+        try:
+            api_call("/jobs/complete", {
+                "run_id": run_id,
+                "exec_id": exec_id,
+                "worker_id": WORKER_ID,
+                "succeeded": succeeded,
+                "exit_code": exit_code,
+                "logs": all_logs[-200:],
+                "failure_reason": failure_reason,
+            })
+        except Exception as comp_exc:
+            print(f"[colab-cron] Failed to report job completion for {exec_id}: {comp_exc}", flush=True)
 
 def main():
     hw = probe_hardware()

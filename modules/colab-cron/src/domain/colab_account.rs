@@ -2,7 +2,8 @@
 
 use crate::domain::colab_tier::{ColabSessionPolicy, ColabSubscriptionTier};
 use crate::domain::error::DomainError;
-use crate::domain::ids::{PipelineId, SecretName};
+use crate::domain::ids::{EmailAddress, PipelineId, SecretName};
+use crate::domain::url_guard::validate_repo_url;
 use crate::domain::worker::GpuType;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -131,6 +132,8 @@ pub struct ColabAccount {
     pub compute_units: Option<f64>,
     #[serde(default)]
     pub active_gpu_sessions: u32,
+    #[serde(default)]
+    pub active_gpu_runtime_names: Vec<String>,
     pub enabled: bool,
     pub cooldown_until: Option<u64>,
     pub active_runtime_names: Vec<String>,
@@ -152,6 +155,8 @@ pub struct ColabAccountSummary {
     pub preferred_gpu: GpuType,
     pub compute_units: Option<f64>,
     pub active_gpu_sessions: u32,
+    #[serde(default)]
+    pub active_gpu_runtime_names: Vec<String>,
     pub session_policy: ColabSessionPolicy,
     pub enabled: bool,
     pub cooldown_until: Option<u64>,
@@ -173,7 +178,8 @@ impl From<&ColabAccount> for ColabAccountSummary {
             subscription_tier: a.subscription_tier.clone(),
             preferred_gpu: a.preferred_gpu.clone(),
             compute_units: a.compute_units,
-            active_gpu_sessions: a.active_gpu_sessions,
+            active_gpu_sessions: a.effective_gpu_sessions(),
+            active_gpu_runtime_names: a.active_gpu_runtime_names.clone(),
             session_policy: a.effective_session_policy(),
             enabled: a.enabled,
             cooldown_until: a.cooldown_until,
@@ -185,10 +191,94 @@ impl From<&ColabAccount> for ColabAccountSummary {
     }
 }
 
+fn runtime_names_match(a: &str, b: &str) -> bool {
+    let ca = a.trim().trim_start_matches('/');
+    let cb = b.trim().trim_start_matches('/');
+    ca == cb
+        || ca.strip_prefix("runtimes/").unwrap_or(ca) == cb.strip_prefix("runtimes/").unwrap_or(cb)
+}
+
 impl ColabAccount {
     #[must_use]
     pub fn tier(&self) -> ColabSubscriptionTier {
         ColabSubscriptionTier::parse_lossy(&self.subscription_tier)
+    }
+
+    #[must_use]
+    pub fn effective_gpu_sessions(&self) -> u32 {
+        if self.active_gpu_runtime_names.is_empty() {
+            self.active_gpu_sessions
+        } else {
+            u32::try_from(self.active_gpu_runtime_names.len()).unwrap_or(u32::MAX)
+        }
+    }
+
+    pub fn sync_gpu_session_count(&mut self) {
+        self.active_gpu_runtime_names.retain(|gpu_name| {
+            self.active_runtime_names
+                .iter()
+                .any(|active| runtime_names_match(active, gpu_name))
+        });
+        self.active_gpu_sessions =
+            u32::try_from(self.active_gpu_runtime_names.len()).unwrap_or(u32::MAX);
+    }
+
+    pub fn record_runtime_provisioned(&mut self, runtime_name: String, is_gpu: bool) {
+        if !self
+            .active_runtime_names
+            .iter()
+            .any(|n| runtime_names_match(n, &runtime_name))
+        {
+            self.active_runtime_names.push(runtime_name.clone());
+        }
+        if is_gpu {
+            if !self
+                .active_gpu_runtime_names
+                .iter()
+                .any(|n| runtime_names_match(n, &runtime_name))
+            {
+                self.active_gpu_runtime_names.push(runtime_name);
+            }
+        } else {
+            self.active_gpu_runtime_names
+                .retain(|n| !runtime_names_match(n, &runtime_name));
+        }
+        self.sync_gpu_session_count();
+    }
+
+    pub fn record_runtime_deleted(&mut self, runtime_name: &str) {
+        self.active_runtime_names
+            .retain(|n| !runtime_names_match(n, runtime_name));
+        self.active_gpu_runtime_names
+            .retain(|n| !runtime_names_match(n, runtime_name));
+        self.sync_gpu_session_count();
+    }
+
+    /// Resyncs `active_runtime_names`, `active_gpu_runtime_names`, and `active_gpu_sessions`
+    /// from live runtime `(name, is_gpu_opt)` entries, falling back to previously tracked GPU names when `is_gpu_opt` is `None`.
+    pub fn resync_active_runtimes(&mut self, live_runtimes: &[(String, Option<bool>)]) {
+        let prev_gpu = std::mem::take(&mut self.active_gpu_runtime_names);
+        self.active_runtime_names.clear();
+        for (name, is_gpu_opt) in live_runtimes {
+            if !self
+                .active_runtime_names
+                .iter()
+                .any(|n| runtime_names_match(n, name))
+            {
+                self.active_runtime_names.push(name.clone());
+            }
+            let is_gpu = is_gpu_opt
+                .unwrap_or_else(|| prev_gpu.iter().any(|old| runtime_names_match(old, name)));
+            if is_gpu
+                && !self
+                    .active_gpu_runtime_names
+                    .iter()
+                    .any(|n| runtime_names_match(n, name))
+            {
+                self.active_gpu_runtime_names.push(name.clone());
+            }
+        }
+        self.sync_gpu_session_count();
     }
 
     /// Computes the effective session concurrency & resource policy for this account.
@@ -200,7 +290,7 @@ impl ColabAccount {
             self.enabled,
             &self.preferred_gpu,
             active_sessions,
-            self.active_gpu_sessions,
+            self.effective_gpu_sessions(),
             self.high_ram,
             self.background_execution,
             self.compute_units,
@@ -217,7 +307,7 @@ impl ColabAccount {
             self.id.as_str(),
             self.tier(),
             active_sessions,
-            self.active_gpu_sessions,
+            self.effective_gpu_sessions(),
             self.high_ram,
             self.compute_units,
             gpu,
@@ -229,17 +319,18 @@ impl ColabAccount {
     /// # Errors
     /// Returns `DomainError::Validation` if profile is empty, email is malformed, or tier flags conflict.
     pub fn validate(&self) -> Result<(), DomainError> {
-        if self.colab_profile.trim().is_empty() || self.colab_profile.len() > 128 {
+        let prof = self.colab_profile.trim();
+        if prof.is_empty()
+            || self.colab_profile.len() > 128
+            || self.colab_profile.chars().any(char::is_control)
+        {
             return Err(DomainError::Validation(
-                "colab_profile must be 1..=128 characters".to_string(),
+                "colab_profile must be 1..=128 printable characters".to_string(),
             ));
         }
         if let Some(ref em) = self.email {
-            let trimmed = em.trim();
-            if !trimmed.is_empty() && (!trimmed.contains('@') || !trimmed.contains('.')) {
-                return Err(DomainError::Validation(format!(
-                    "invalid Google account email '{em}'"
-                )));
+            if !em.is_empty() {
+                EmailAddress::parse(em)?;
             }
         }
         if let Some(units) = self.compute_units {
@@ -281,11 +372,11 @@ pub struct GitHubRepoLink {
 }
 
 impl GitHubRepoLink {
-    /// Validates `repo_full_name` (`owner/repo`), `branch_filter`, and linked account IDs.
+    /// Validates `repo_full_name` (`owner/repo`), `repo_url`, `branch_filter`, and linked account IDs.
     ///
     /// # Errors
-    /// Returns `DomainError::Validation` when `repo_full_name` is invalid or `colab_account_ids` is empty.
-    pub fn validate(&mut self) -> Result<(), DomainError> {
+    /// Returns `DomainError` when `repo_full_name` is invalid, `repo_url` fails SSRF check, or `colab_account_ids` is empty.
+    pub fn validate(&mut self, allow_private_urls: bool) -> Result<(), DomainError> {
         let clean_repo = self.repo_full_name.trim().trim_matches('/');
         let Some((owner, repo)) = clean_repo.split_once('/') else {
             return Err(DomainError::Validation(format!(
@@ -293,24 +384,35 @@ impl GitHubRepoLink {
                 self.repo_full_name
             )));
         };
-        if owner.is_empty()
-            || repo.is_empty()
-            || repo.contains('/')
-            || owner.bytes().any(|b| b.is_ascii_whitespace())
-            || repo.bytes().any(|b| b.is_ascii_whitespace())
-        {
+        let valid_seg = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 100
+                && s != "."
+                && s != ".."
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        };
+        if !valid_seg(owner) || !valid_seg(repo) {
             return Err(DomainError::Validation(format!(
                 "invalid GitHub repo_full_name '{}'",
                 self.repo_full_name
             )));
         }
-        let normalized = format!("{owner}/{repo}");
-        self.repo_full_name = normalized;
+        self.repo_full_name = format!("{owner}/{repo}");
         if self.repo_url.trim().is_empty() {
             self.repo_url = format!("https://github.com/{}", self.repo_full_name);
+        } else {
+            self.repo_url = validate_repo_url(&self.repo_url, allow_private_urls)?;
         }
-        if self.branch_filter.trim().is_empty() {
+        let bf = self.branch_filter.trim();
+        if bf.is_empty() {
             self.branch_filter = "*".to_string();
+        } else if bf.chars().any(char::is_control) {
+            return Err(DomainError::Validation(
+                "branch_filter cannot contain control characters".to_string(),
+            ));
+        } else {
+            self.branch_filter = bf.to_string();
         }
         if self.colab_account_ids.is_empty() {
             return Err(DomainError::Validation(

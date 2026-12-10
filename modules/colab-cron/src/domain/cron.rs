@@ -84,7 +84,7 @@ impl CronExpression {
         match &self.spec {
             ScheduleSpec::IntervalSecs(step) => {
                 let s = (*step).max(1);
-                Ok(((after_epoch_secs / s) + 1).saturating_mul(s))
+                Ok((after_epoch_secs / s).saturating_add(1).saturating_mul(s))
             }
             ScheduleSpec::Fields {
                 seconds,
@@ -216,7 +216,6 @@ fn parse_cron_fields(raw: &str) -> Result<ScheduleSpec, DomainError> {
     let days_of_month = parse_field(day_month_str, 1, 31, None, raw)?;
     let months = parse_field(month_str, 1, 12, Some(month_name_to_num), raw)?;
     let mut days_of_week = parse_field(day_week_str, 0, 7, Some(dow_name_to_num), raw)?;
-    // Normalize Sunday 7 -> 0
     for d in &mut days_of_week {
         if *d == 7 {
             *d = 0;
@@ -277,6 +276,76 @@ fn parse_atom(atom: &str, min: u8, max: u8, mapper: Option<fn(&str) -> Option<u8
     (val >= min && val <= max).then_some(val)
 }
 
+fn push_stepped_range(values: &mut Vec<u8>, start: u8, end: u8, step: u8) {
+    let mut cur = start;
+    while cur <= end {
+        values.push(cur);
+        match cur.checked_add(step) {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+}
+
+fn parse_field_segment(
+    seg: &str,
+    min: u8,
+    max: u8,
+    mapper: Option<fn(&str) -> Option<u8>>,
+    full_expr: &str,
+    values: &mut Vec<u8>,
+) -> Result<(), DomainError> {
+    let (range_part, step) = if let Some((l, r)) = seg.split_once('/') {
+        let st = r
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|&s| s > 0)
+            .ok_or_else(|| DomainError::InvalidCronExpression {
+                expression: full_expr.to_string(),
+                reason: format!("invalid step in '{seg}'"),
+            })?;
+        (l.trim(), st)
+    } else {
+        (seg, 1)
+    };
+
+    if range_part == "*" {
+        push_stepped_range(values, min, max, step);
+        return Ok(());
+    }
+    if let Some((start_s, end_s)) = range_part.split_once('-') {
+        let start = parse_atom(start_s.trim(), min, max, mapper).ok_or_else(|| {
+            DomainError::InvalidCronExpression {
+                expression: full_expr.to_string(),
+                reason: format!("invalid range start in '{seg}'"),
+            }
+        })?;
+        let end = parse_atom(end_s.trim(), min, max, mapper).ok_or_else(|| {
+            DomainError::InvalidCronExpression {
+                expression: full_expr.to_string(),
+                reason: format!("invalid range end in '{seg}'"),
+            }
+        })?;
+        if start > end {
+            return Err(DomainError::InvalidCronExpression {
+                expression: full_expr.to_string(),
+                reason: format!("range start > end in '{seg}'"),
+            });
+        }
+        push_stepped_range(values, start, end, step);
+        return Ok(());
+    }
+    let single = parse_atom(range_part, min, max, mapper).ok_or_else(|| {
+        DomainError::InvalidCronExpression {
+            expression: full_expr.to_string(),
+            reason: format!("invalid value '{seg}'"),
+        }
+    })?;
+    values.push(single);
+    Ok(())
+}
+
 fn parse_field(
     field: &str,
     min: u8,
@@ -293,66 +362,7 @@ fn parse_field(
                 reason: format!("empty segment in field '{field}'"),
             });
         }
-        let (range_part, step) = if let Some((l, r)) = seg.split_once('/') {
-            let st = r
-                .trim()
-                .parse::<u8>()
-                .ok()
-                .filter(|&s| s > 0)
-                .ok_or_else(|| DomainError::InvalidCronExpression {
-                    expression: full_expr.to_string(),
-                    reason: format!("invalid step in '{seg}'"),
-                })?;
-            (l.trim(), st)
-        } else {
-            (seg, 1)
-        };
-
-        if range_part == "*" {
-            let mut cur = min;
-            while cur <= max {
-                values.push(cur);
-                cur = match cur.checked_add(step) {
-                    Some(next) => next,
-                    None => break,
-                };
-            }
-        } else if let Some((start_s, end_s)) = range_part.split_once('-') {
-            let start = parse_atom(start_s.trim(), min, max, mapper).ok_or_else(|| {
-                DomainError::InvalidCronExpression {
-                    expression: full_expr.to_string(),
-                    reason: format!("invalid range start in '{seg}'"),
-                }
-            })?;
-            let end = parse_atom(end_s.trim(), min, max, mapper).ok_or_else(|| {
-                DomainError::InvalidCronExpression {
-                    expression: full_expr.to_string(),
-                    reason: format!("invalid range end in '{seg}'"),
-                }
-            })?;
-            if start > end {
-                return Err(DomainError::InvalidCronExpression {
-                    expression: full_expr.to_string(),
-                    reason: format!("range start > end in '{seg}'"),
-                });
-            }
-            let mut cur = start;
-            while cur <= end {
-                values.push(cur);
-                cur = match cur.checked_add(step) {
-                    Some(next) => next,
-                    None => break,
-                };
-            }
-        } else {
-            let single = parse_atom(range_part, min, max, mapper).ok_or_else(|| {
-                DomainError::InvalidCronExpression {
-                    expression: full_expr.to_string(),
-                    reason: format!("invalid value '{seg}'"),
-                }
-            })?;
-            values.push(single);
-        }
+        parse_field_segment(seg, min, max, mapper, full_expr, &mut values)?;
     }
     values.sort_unstable();
     values.dedup();

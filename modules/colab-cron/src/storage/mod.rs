@@ -7,6 +7,7 @@ pub use sqlite::{resolve_gateway_db_path, SqliteClusterStorage};
 use crate::domain::DomainError;
 use crate::ports::{ClusterSnapshot, ClusterStoragePort};
 use crate::transport::crypto::sha256_hex;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -82,7 +83,7 @@ pub fn read_artifact_from_dir(
     })
 }
 
-/// Atomically writes `bytes` to `path` via a sibling temporary file and `rename`.
+/// Atomically writes `bytes` to `path` via a unique sibling temporary file and `rename`.
 ///
 /// # Errors
 /// Returns `DomainError::Storage` if directory creation, file write, sync, or rename fails.
@@ -94,9 +95,10 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), DomainError> {
         .map_err(|e| DomainError::Storage(format!("create parent dir failed: {e}")))?;
 
     let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("state"),
-        std::process::id()
+        ".{}.tmp.{}.{}",
+        path.file_name().and_then(OsStr::to_str).unwrap_or("state"),
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
     );
     let tmp_path = parent.join(tmp_name);
     let mut file = fs::File::create(&tmp_path)

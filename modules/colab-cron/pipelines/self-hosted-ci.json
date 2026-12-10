@@ -37,7 +37,7 @@
         {
           "name": "Run Strict Clippy",
           "kind": "shell",
-          "command": "cargo clippy --manifest-path modules/colab-cron/Cargo.toml --all-targets --all-features -- -D warnings"
+          "command": "cargo clippy --manifest-path modules/colab-cron/Cargo.toml --locked --all-targets --all-features -- -D warnings"
         }
       ]
     },
@@ -59,7 +59,7 @@
         {
           "name": "Run Test Suite",
           "kind": "shell",
-          "command": "cargo test --manifest-path modules/colab-cron/Cargo.toml --test \"$MATRIX_SUITE\""
+          "command": "cargo test --manifest-path modules/colab-cron/Cargo.toml --locked --test \"$MATRIX_SUITE\""
         }
       ]
     },
@@ -78,7 +78,7 @@
         {
           "name": "Build Release Binary",
           "kind": "shell",
-          "command": "cargo build --release --manifest-path modules/colab-cron/Cargo.toml"
+          "command": "cargo build --release --manifest-path modules/colab-cron/Cargo.toml --locked"
         },
         {
           "name": "Save Cargo Cache",

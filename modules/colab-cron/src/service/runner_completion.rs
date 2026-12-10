@@ -1,8 +1,8 @@
-//! Job Completion, Failover Retry, Run Cancellation, and Artifact Use Cases.
+//! Job Completion, Stale/Duplicate Rejection, Failover Retry, Run Cancellation, and Artifact Use Cases.
 
 use crate::domain::{
-    redact_secrets, ArtifactRef, DomainError, JobStatus, LogLine, PipelineRun, RunId, RunStatus,
-    TriggerSource, WorkerId, WorkerStatus,
+    redact_secrets, ArtifactRef, ColabWorker, DomainError, JobStatus, LogLine, PipelineRun, RunId,
+    RunStatus, TriggerSource, WorkerId, WorkerStatus,
 };
 use crate::service::scheduler_ops::advance_run_dag;
 use crate::service::{ColabCronService, MAX_LOGS_PER_JOB};
@@ -10,8 +10,12 @@ use crate::service::{ColabCronService, MAX_LOGS_PER_JOB};
 impl ColabCronService {
     /// Reports job completion or failure from a Colab worker, handling automatic failover retries and DAG advancement.
     ///
+    /// Rejects stale, duplicate, or worker-mismatched completions with `DomainError::Conflict` (HTTP 409)
+    /// before mutating run state or decrementing worker `active_jobs`.
+    ///
     /// # Errors
-    /// Returns `DomainError::NotFound` if run/exec is missing or storage fails.
+    /// Returns `DomainError::NotFound` if run/exec is missing, `DomainError::Conflict` on stale/duplicate completion,
+    /// or `DomainError::Storage` on persistence failure.
     #[allow(clippy::too_many_arguments)]
     pub fn complete_job(
         &self,
@@ -24,7 +28,17 @@ impl ColabCronService {
         failure_reason: Option<&str>,
     ) -> Result<PipelineRun, DomainError> {
         let run_id = RunId::parse(raw_run_id)?;
+        let caller_worker_id = raw_worker_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                DomainError::Conflict(format!(
+                    "missing worker_id on completion for job '{exec_id}'"
+                ))
+            })?;
+        let parsed_worker_id = WorkerId::parse(caller_worker_id)?;
         let now = self.now();
+
         let (updated_run, notify_url, snapshot) = {
             let mut guard = self
                 .state
@@ -37,15 +51,6 @@ impl ColabCronService {
                 .map(|s| s.encrypted_or_stored_value.clone())
                 .collect();
             let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
-
-            if let Some(wid_str) = raw_worker_id {
-                if let Ok(wid) = WorkerId::parse(wid_str) {
-                    if let Some(w) = guard.workers.iter_mut().find(|w| w.id == wid) {
-                        w.record_completion(succeeded, now);
-                        w.last_heartbeat_at = now;
-                    }
-                }
-            }
 
             let mut failed_cron_id: Option<crate::domain::CronJobId> = None;
 
@@ -62,6 +67,7 @@ impl ColabCronService {
                 let did_failover = apply_job_completion_to_run(
                     run,
                     exec_id,
+                    caller_worker_id,
                     succeeded,
                     exit_code,
                     lines,
@@ -78,6 +84,11 @@ impl ColabCronService {
                 }
                 (run.clone(), did_failover)
             };
+
+            if let Some(w) = guard.workers.iter_mut().find(|w| w.id == parsed_worker_id) {
+                w.record_completion(succeeded, now);
+                w.last_heartbeat_at = now;
+            }
 
             if did_failover {
                 guard.total_failovers = guard.total_failovers.saturating_add(1);
@@ -130,9 +141,9 @@ impl ColabCronService {
                 .state
                 .write()
                 .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+            let state = &mut *guard;
 
-            let mut workers_to_release: Vec<WorkerId> = Vec::new();
-            let run_idx = guard
+            let run_idx = state
                 .runs
                 .iter()
                 .position(|r| r.id == run_id)
@@ -141,36 +152,9 @@ impl ColabCronService {
                     id: run_id.to_string(),
                 })?;
 
-            {
-                let run = &mut guard.runs[run_idx];
-                if !run.status.is_terminal() {
-                    run.status = RunStatus::Cancelled;
-                    run.finished_at = Some(now);
-                    for job in &mut run.job_executions {
-                        if !job.status.is_terminal() {
-                            if matches!(job.status, JobStatus::Dispatched | JobStatus::Running) {
-                                if let Some(ref wid) = job.assigned_worker_id {
-                                    workers_to_release.push(wid.clone());
-                                }
-                            }
-                            job.status = JobStatus::Cancelled;
-                            job.finished_at = Some(now);
-                        }
-                    }
-                }
-            }
-
-            for wid in workers_to_release {
-                if let Some(w) = guard.workers.iter_mut().find(|w| w.id == wid) {
-                    w.active_jobs = w.active_jobs.saturating_sub(1);
-                    if w.status == WorkerStatus::Busy && w.active_jobs < w.max_concurrent_jobs {
-                        w.status = WorkerStatus::Online;
-                    }
-                }
-            }
-
-            let copy = guard.runs[run_idx].clone();
-            (copy, guard.to_snapshot())
+            cancel_run_and_release_workers(&mut state.runs[run_idx], &mut state.workers, now);
+            let copy = state.runs[run_idx].clone();
+            (copy, state.to_snapshot())
         };
 
         self.persist_snapshot(&snapshot)?;
@@ -237,10 +221,43 @@ impl ColabCronService {
     }
 }
 
+pub(crate) fn cancel_run_and_release_workers(
+    run: &mut PipelineRun,
+    workers: &mut [ColabWorker],
+    now: u64,
+) {
+    if run.status.is_terminal() {
+        return;
+    }
+    let mut workers_to_release: Vec<WorkerId> = Vec::new();
+    run.status = RunStatus::Cancelled;
+    run.finished_at = Some(now);
+    for job in &mut run.job_executions {
+        if !job.status.is_terminal() {
+            if matches!(job.status, JobStatus::Dispatched | JobStatus::Running) {
+                if let Some(wid) = job.assigned_worker_id.take() {
+                    workers_to_release.push(wid);
+                }
+            }
+            job.status = JobStatus::Cancelled;
+            job.finished_at = Some(now);
+        }
+    }
+    for wid in workers_to_release {
+        if let Some(w) = workers.iter_mut().find(|w| w.id == wid) {
+            w.active_jobs = w.active_jobs.saturating_sub(1);
+            if w.status == WorkerStatus::Busy && w.active_jobs < w.max_concurrent_jobs {
+                w.status = WorkerStatus::Online;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_job_completion_to_run(
     run: &mut PipelineRun,
     exec_id: &str,
+    caller_worker_id: &str,
     succeeded: bool,
     exit_code: Option<i32>,
     lines: &[String],
@@ -256,6 +273,19 @@ fn apply_job_completion_to_run(
             kind: "job_execution",
             id: exec_id.to_string(),
         })?;
+
+    if !matches!(job.status, JobStatus::Dispatched | JobStatus::Running) {
+        return Err(DomainError::Conflict(format!(
+            "stale or duplicate completion for job '{exec_id}' in status '{:?}'",
+            job.status
+        )));
+    }
+
+    if job.assigned_worker_id.as_ref().map(WorkerId::as_str) != Some(caller_worker_id) {
+        return Err(DomainError::Conflict(format!(
+            "worker '{caller_worker_id}' is not assigned to active job '{exec_id}'"
+        )));
+    }
 
     for line in lines {
         if job.logs.len() >= MAX_LOGS_PER_JOB {

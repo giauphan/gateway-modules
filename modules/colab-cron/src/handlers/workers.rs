@@ -2,7 +2,7 @@
 
 use crate::domain::{GpuType, RegisterWorkerInput, TransportMode, WorkerHardwareStats, WorkerId};
 use crate::rpc::{
-    domain_error_resp, extract_bearer_token, extract_request_body, make_error_resp, make_json_resp,
+    domain_error_resp, extract_request_body, extract_worker_token, make_error_resp, make_json_resp,
     make_text_resp, parse_query_params,
 };
 use crate::service::notebook_gen::{
@@ -12,7 +12,7 @@ use crate::service::ColabCronService;
 use serde_json::{json, Value};
 
 pub fn handle_register_worker(req: &Value, service: &ColabCronService) -> Value {
-    let token = extract_bearer_token(req);
+    let token = extract_worker_token(req);
     if let Err(e) = service.authorize_worker_token(token) {
         return domain_error_resp(&e);
     }
@@ -122,7 +122,7 @@ pub fn handle_remove_worker(req: &Value, service: &ColabCronService) -> Value {
 }
 
 pub fn handle_heartbeat_worker(req: &Value, service: &ColabCronService) -> Value {
-    if let Err(e) = service.authorize_worker_token(extract_bearer_token(req)) {
+    if let Err(e) = service.authorize_worker_token(extract_worker_token(req)) {
         return domain_error_resp(&e);
     }
     let body = match extract_request_body(req) {
@@ -159,10 +159,14 @@ pub fn handle_colab_artifact_generation(
         Err(e) => return domain_error_resp(&e),
     };
 
-    let worker_id = q
+    let raw_wid = q
         .get("worker_id")
         .and_then(Value::as_str)
         .unwrap_or("colab-worker-1");
+    let worker_id = match WorkerId::parse(raw_wid) {
+        Ok(w) => w,
+        Err(e) => return domain_error_resp(&e),
+    };
     let account_label = q
         .get("account_label")
         .and_then(Value::as_str)
@@ -194,7 +198,7 @@ pub fn handle_colab_artifact_generation(
         .is_none_or(|v| v != "false" && v != "0");
 
     let opts = ColabBootstrapOptions {
-        worker_id,
+        worker_id: worker_id.as_str(),
         orchestrator_url: orch_url,
         auth_token: cfg.worker_registration_token.as_deref(),
         account_label,

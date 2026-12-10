@@ -5,6 +5,7 @@ use crate::ports::{DiscoveredCliProfile, OAuthPort, OAuthTokenResponse};
 use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::Value;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -260,7 +261,7 @@ impl OAuthPort for LiveOAuthAdapter {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if let Some(name) = path.file_name().and_then(OsStr::to_str) {
                         if let Some(prof) = read_profile_dir(&path, name) {
                             discovered.push(prof);
                         }

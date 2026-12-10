@@ -210,6 +210,7 @@ fn live_colab_api_adapter_oauth_lifecycle_against_mock_v1beta() -> Result<(), Bo
         background_execution: false,
         compute_units: None,
         active_gpu_sessions: 0,
+        active_gpu_runtime_names: vec![],
         enabled: true,
         cooldown_until: None,
         active_runtime_names: vec![],
@@ -226,8 +227,11 @@ fn live_colab_api_adapter_oauth_lifecycle_against_mock_v1beta() -> Result<(), Bo
 
     let rt = svc.provision_runtime_for_account("acct-oauth", Some(GpuType::T4))?;
     assert_eq!(rt.name, "runtimes/rt-mock-99");
+    assert_eq!(svc.list_colab_accounts()?[0].active_gpu_sessions, 1);
     assert_eq!(svc.list_account_runtimes("acct-oauth")?.len(), 1);
+    assert_eq!(svc.list_colab_accounts()?[0].active_gpu_sessions, 1);
     svc.delete_account_runtime("acct-oauth", "runtimes/rt-mock-99")?;
+    assert_eq!(svc.list_colab_accounts()?[0].active_gpu_sessions, 0);
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

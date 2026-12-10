@@ -66,7 +66,7 @@ impl ColabCronService {
     /// Starts a Google `OAuth2` PKCE login flow for `raw_account_id` (`prompt=consent select_account`).
     ///
     /// # Errors
-    /// Returns `DomainError::Validation` if `oauth_client_id` is missing or `account_id` is invalid.
+    /// Returns `DomainError::Validation` if `oauth_client_id` is missing or `account_id`/`redirect_uri` is invalid.
     pub fn start_oauth_login(
         &self,
         raw_account_id: &str,
@@ -78,6 +78,9 @@ impl ColabCronService {
         let clean_redirect = redirect_uri.trim();
         if clean_redirect.is_empty()
             || (!clean_redirect.starts_with("http://") && !clean_redirect.starts_with("https://"))
+            || clean_redirect
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
         {
             return Err(DomainError::Validation(
                 "redirect_uri must be a valid http:// or https:// URL".to_string(),
@@ -180,6 +183,7 @@ impl ColabCronService {
             background_execution: false,
             compute_units: None,
             active_gpu_sessions: 0,
+            active_gpu_runtime_names: Vec::new(),
             enabled: true,
             cooldown_until: None,
             active_runtime_names: Vec::new(),
@@ -293,6 +297,7 @@ impl ColabCronService {
                 background_execution: false,
                 compute_units: None,
                 active_gpu_sessions: 0,
+                active_gpu_runtime_names: Vec::new(),
                 enabled: true,
                 cooldown_until: None,
                 active_runtime_names: Vec::new(),
@@ -326,13 +331,25 @@ impl ColabCronService {
                 kind: "colab_account",
                 id: id.to_string(),
             })?;
+        let quoted_profile = shell_single_quote(&acc.colab_profile);
         Ok(AccountTokenBundle {
             account_id: acc.id.clone(),
             colab_profile: acc.colab_profile.clone(),
             auth_mode: acc.auth_mode,
             access_token: acc.access_token.clone(),
             has_refresh_token: acc.refresh_token.as_ref().is_some_and(|s| !s.is_empty()),
-            cli_login_cmd: format!("COLAB_PROFILE={} colab auth login", acc.colab_profile),
+            cli_login_cmd: format!("COLAB_PROFILE={quoted_profile} colab auth login"),
         })
     }
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'-' | b'_'))
+    {
+        return raw.to_string();
+    }
+    format!("'{}'", raw.replace('\'', "'\"'\"'"))
 }

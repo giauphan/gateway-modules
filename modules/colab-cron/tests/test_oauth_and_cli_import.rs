@@ -143,18 +143,33 @@ fn oauth_pkce_login_token_copy_and_refresh_flow() -> Result<(), Box<dyn Error>> 
     let (mock_base, refresh_count) = spawn_mock_oauth_server()?;
     let svc = build_oauth_service("oauth_flow", Some(&mock_base), cli_dir)?;
 
+    // Without admin_api_token configured, /accounts/token must fail closed (401)
+    let fail_closed = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/accounts/token",
+            "body": json!({ "account_id": "acct-google-1" }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(fail_closed.get("status").and_then(Value::as_u64), Some(401));
+
     let cfg_resp = handle_request(
         &json!({
             "method": "PUT",
             "path": "/config",
             "body": json!({
                 "oauth_client_id": "mock-client-id.apps.googleusercontent.com",
-                "oauth_client_secret": "mock-client-secret"
+                "oauth_client_secret": "mock-client-secret",
+                "admin_api_token": "oauth-admin-secret-77"
             }).to_string()
         }),
         &svc,
     );
     assert_eq!(cfg_resp.get("status").and_then(Value::as_u64), Some(200));
+    let cfg_body_raw = cfg_resp["body"].as_str().ok_or("missing cfg body")?;
+    assert!(!cfg_body_raw.contains("mock-client-secret"));
+    assert!(!cfg_body_raw.contains("oauth-admin-secret-77"));
 
     let start_resp = handle_request(
         &json!({
@@ -202,10 +217,22 @@ fn verify_token_export_and_refresh(
     svc: &ColabCronService,
     refresh_count: &AtomicUsize,
 ) -> Result<(), Box<dyn Error>> {
+    // Missing admin header must return 401
+    let unauth_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/accounts/token",
+            "body": json!({ "account_id": "acct-google-1" }).to_string()
+        }),
+        svc,
+    );
+    assert_eq!(unauth_resp.get("status").and_then(Value::as_u64), Some(401));
+
     let token_resp = handle_request(
         &json!({
             "method": "POST",
             "path": "/accounts/token",
+            "headers": { "x-admin-token": "oauth-admin-secret-77" },
             "body": json!({ "account_id": "acct-google-1" }).to_string()
         }),
         svc,
@@ -243,6 +270,7 @@ fn verify_token_export_and_refresh(
         &json!({
             "method": "POST",
             "path": "/accounts/token",
+            "headers": { "x-admin-token": "oauth-admin-secret-77" },
             "body": json!({ "account_id": "acct-google-1" }).to_string()
         }),
         svc,
@@ -274,6 +302,7 @@ fn import_colab_cli_profiles_discovers_valid_and_skips_empty() -> Result<(), Box
     )?;
 
     let svc = build_oauth_service("cli_import_data", None, cli_dir)?;
+    svc.update_config(&json!({ "admin_api_token": "cli-admin-tok" }))?;
 
     let import_resp = handle_request(
         &json!({
@@ -296,6 +325,7 @@ fn import_colab_cli_profiles_discovers_valid_and_skips_empty() -> Result<(), Box
         &json!({
             "method": "POST",
             "path": "/accounts/token",
+            "headers": { "x-admin-token": "cli-admin-tok" },
             "body": json!({ "account_id": "cli-work-acct" }).to_string()
         }),
         &svc,

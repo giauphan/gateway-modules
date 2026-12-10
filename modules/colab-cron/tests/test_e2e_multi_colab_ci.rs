@@ -41,16 +41,20 @@ fn temp_dir(name: &str) -> Result<std::path::PathBuf, Box<dyn Error>> {
     Ok(dir)
 }
 
-fn http_get_body(port: u16, path: &str) -> Result<String, Box<dyn Error>> {
+fn http_get_with_token(
+    port: u16,
+    path: &str,
+    admin_token: Option<&str>,
+) -> Result<(String, String), Box<dyn Error>> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let auth_line = admin_token.map_or_default(|t| format!("X-Admin-Token: {t}\r\n"));
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_line}Connection: close\r\n\r\n"
+    );
     stream.write_all(req.as_bytes())?;
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
     reader.read_line(&mut status_line)?;
-    if !status_line.contains("200 OK") {
-        return Err(format!("HTTP GET {path} failed: {status_line}").into());
-    }
     let mut header_line = String::new();
     loop {
         header_line.clear();
@@ -61,7 +65,7 @@ fn http_get_body(port: u16, path: &str) -> Result<String, Box<dyn Error>> {
     }
     let mut body = String::new();
     reader.read_to_string(&mut body)?;
-    Ok(body)
+    Ok((status_line, body))
 }
 
 fn make_step(
@@ -179,7 +183,7 @@ fn build_e2e_dag_matrix_pipeline(work_root: &std::path::Path) -> Result<Pipeline
                     make_step(
                         "Create bundle",
                         StepKind::Shell,
-                        Some("echo 'bundle-v1.0.1' > release.txt"),
+                        Some("echo 'bundle-v1.2.1' > release.txt"),
                         &[],
                     ),
                     make_step(
@@ -197,7 +201,7 @@ fn build_e2e_dag_matrix_pipeline(work_root: &std::path::Path) -> Result<Pipeline
 }
 
 const PY_MULTI_WORKER_HARNESS: &str = r#"
-import importlib.util, sys, threading, time
+import importlib.util, json, sys, threading, time, urllib.error, urllib.request
 
 def load_mod(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -205,7 +209,15 @@ def load_mod(name, path):
     spec.loader.exec_module(mod)
     return mod
 
-w1, w2, run_id = load_mod("w1", sys.argv[1]), load_mod("w2", sys.argv[2]), sys.argv[3]
+w1, w2, run_id, admin_tok = load_mod("w1", sys.argv[1]), load_mod("w2", sys.argv[2]), sys.argv[3], sys.argv[4]
+
+# Worker token must NOT grant access to admin endpoints
+try:
+    w1.api_call("/config")
+    raise RuntimeError("expected 401 on /config with worker token")
+except urllib.error.HTTPError as he:
+    assert he.code == 401, f"expected 401, got {he.code}"
+
 for w in (w1, w2):
     hw = w.probe_hardware()
     try:
@@ -217,6 +229,11 @@ for w in (w1, w2):
     except Exception as e:
         body = e.read().decode() if hasattr(e, "read") else ""
         raise RuntimeError(f"register failed for {w.WORKER_ID} url={w.ORCHESTRATOR_URL}: {e} body={body}")
+
+def admin_get(path):
+    req = urllib.request.Request(f"{w1.ORCHESTRATOR_URL}{path}", headers={"X-Admin-Token": admin_tok})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 stop, errors = threading.Event(), []
 def worker_loop(w):
@@ -235,7 +252,7 @@ threads = [threading.Thread(target=worker_loop, args=(w,)) for w in (w1, w2)]
 for t in threads: t.start()
 deadline, final_status = time.time() + 20.0, None
 while time.time() < deadline:
-    st = w1.api_call(f"/runs/get?run_id={run_id}")["run"]["status"]
+    st = admin_get(f"/runs/get?run_id={run_id}")["run"]["status"]
     if st in ("succeeded", "failed", "cancelled", "partially_failed"):
         final_status = st
         break
@@ -262,6 +279,23 @@ fn e2e_generated_python_colab_workers_execute_dag_matrix_over_http() -> Result<(
     let _http = start_http_listener(port, Arc::clone(&svc))?;
     std::thread::sleep(std::time::Duration::from_millis(40));
 
+    // Unconfigured HTTP listener must fail closed (401) on admin endpoints
+    let (unauth_st, _) = http_get_with_token(port, "/bootstrap.py?worker_id=colab-sim-1", None)?;
+    assert!(unauth_st.contains("401"));
+
+    svc.update_config(&json!({
+        "worker_registration_token": "e2e-worker-secret-tok",
+        "admin_api_token": "e2e-admin-secret-tok"
+    }))?;
+
+    // Unauthenticated still 401; authenticated admin receives redacted config & bootstrap script
+    let (unauth_cfg_st, _) = http_get_with_token(port, "/config", None)?;
+    assert!(unauth_cfg_st.contains("401"));
+    let (cfg_st, cfg_raw) = http_get_with_token(port, "/config", Some("e2e-admin-secret-tok"))?;
+    assert!(cfg_st.contains("200 OK"));
+    assert!(!cfg_raw.contains("e2e-worker-secret-tok"));
+    assert!(!cfg_raw.contains("e2e-admin-secret-tok"));
+
     svc.set_secret("CI_SIGNING_KEY", "super_secret_e2e_key_99")?;
     svc.upsert_pipeline(build_e2e_dag_matrix_pipeline(&dir.join("work"))?)?;
     let run = svc.trigger_pipeline(
@@ -276,20 +310,17 @@ fn e2e_generated_python_colab_workers_execute_dag_matrix_over_http() -> Result<(
 
     let py1_path = dir.join("worker1.py");
     let py2_path = dir.join("worker2.py");
-    std::fs::write(
-        &py1_path,
-        http_get_body(
+    for (wid, target_path) in [("colab-sim-1", &py1_path), ("colab-sim-2", &py2_path)] {
+        let (st, body) = http_get_with_token(
             port,
-            &format!("/bootstrap.py?worker_id=colab-sim-1&orchestrator_url=http://127.0.0.1:{port}&labels=colab,rust&mount_drive_cache=false"),
-        )?,
-    )?;
-    std::fs::write(
-        &py2_path,
-        http_get_body(
-            port,
-            &format!("/bootstrap.py?worker_id=colab-sim-2&orchestrator_url=http://127.0.0.1:{port}&labels=colab,rust&mount_drive_cache=false"),
-        )?,
-    )?;
+            &format!(
+                "/bootstrap.py?worker_id={wid}&orchestrator_url=http://127.0.0.1:{port}&labels=colab,rust&mount_drive_cache=false"
+            ),
+            Some("e2e-admin-secret-tok"),
+        )?;
+        assert!(st.contains("200 OK"));
+        std::fs::write(target_path, body)?;
+    }
 
     let runner_script = dir.join("run_sim.py");
     std::fs::write(&runner_script, PY_MULTI_WORKER_HARNESS)?;
@@ -302,6 +333,7 @@ fn e2e_generated_python_colab_workers_execute_dag_matrix_over_http() -> Result<(
         .arg(&py1_path)
         .arg(&py2_path)
         .arg(run.id.as_str())
+        .arg("e2e-admin-secret-tok")
         .output()?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -326,7 +358,7 @@ fn e2e_generated_python_colab_workers_execute_dag_matrix_over_http() -> Result<(
         .any(|l| l.contains("super_secret_e2e_key_99")));
 
     let art_bytes = svc.read_artifact(run.id.as_str(), "release.txt")?;
-    assert_eq!(String::from_utf8_lossy(&art_bytes).trim(), "bundle-v1.0.1");
+    assert_eq!(String::from_utf8_lossy(&art_bytes).trim(), "bundle-v1.2.1");
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

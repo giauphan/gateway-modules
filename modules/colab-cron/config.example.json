@@ -1,4 +1,5 @@
 {
+  "http_bind_host": "127.0.0.1",
   "http_port": 3190,
   "tick_interval_secs": 5,
   "heartbeat_timeout_secs": 90,

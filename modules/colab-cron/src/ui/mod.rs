@@ -1,25 +1,31 @@
 //! Embedded Zero-CDN Dashboard UI Renderer.
 
 mod scripts;
+mod scripts_render;
 mod styles;
 
+use crate::rpc::html_escape;
 use crate::service::ColabCronService;
-use scripts::DASHBOARD_JS;
+use scripts::DASHBOARD_ACTIONS_JS;
+use scripts_render::DASHBOARD_RENDER_JS;
 use styles::DASHBOARD_CSS;
 
 #[must_use]
 pub fn render_dashboard_html(service: &ColabCronService) -> String {
     let cfg = service.get_config().unwrap_or_default();
     let version = env!("CARGO_PKG_VERSION");
-    let orch_placeholder = if cfg.public_orchestrator_url.is_empty() {
-        "https://your-tunnel.trycloudflare.com/custom/colab-cron".to_string()
+    let orch_raw = if cfg.public_orchestrator_url.is_empty() {
+        "https://your-tunnel.trycloudflare.com/custom/colab-cron"
     } else {
-        cfg.public_orchestrator_url
+        cfg.public_orchestrator_url.as_str()
     };
+    let orch_placeholder = html_escape(orch_raw);
     let head = render_head_and_header(version);
     let body_sections = render_body_sections(&orch_placeholder);
     let account_sections = render_accounts_and_github_sections();
-    format!("{head}\n{body_sections}\n{account_sections}\n<div class=\"toast\" id=\"toast\"></div>\n<script>{DASHBOARD_JS}</script>\n</body>\n</html>\n")
+    format!(
+        "{head}\n{body_sections}\n{account_sections}\n<div class=\"toast\" id=\"toast\"></div>\n<script>{DASHBOARD_ACTIONS_JS}\n{DASHBOARD_RENDER_JS}</script>\n</body>\n</html>\n"
+    )
 }
 
 fn render_head_and_header(version: &str) -> String {
@@ -41,6 +47,7 @@ fn render_head_and_header(version: &str) -> String {
       <span class="badge b-ok">Native Rust</span>
     </div>
     <div class="row">
+      <input id="admin-api-token" type="password" placeholder="Admin API Token (X-Admin-Token)" oninput="setSessionAdminToken(this.value)">
       <button onclick="runTickNow()">⚡ Run Scheduler Tick Now</button>
       <button class="sec" onclick="refreshAll()">↻ Refresh</button>
     </div>
@@ -154,7 +161,7 @@ fn render_accounts_and_github_sections() -> &'static str {
     <div class="card">
       <h2>6. Multi-Account Google Colab Logins (OAuth Login / Copy Token / COLAB_PROFILE)</h2>
       <div class="row">
-        <input id="oauth-cid" placeholder="Google OAuth Client ID">
+        <input id="oauth-cid" placeholder="Google OAuth Client ID" oninput="this.dataset.dirty='1'">
         <input id="oauth-csec" type="password" placeholder="OAuth Client Secret (optional)">
         <button class="sec" onclick="saveOAuthConfig()">Save OAuth Config</button>
         <button class="ok" onclick="startGoogleOAuthLogin()">🔐 Login with Google</button>
@@ -169,7 +176,7 @@ fn render_accounts_and_github_sections() -> &'static str {
       <div class="row">
         <input id="acc-token" type="password" placeholder="OAuth Access Token (write-only)">
         <select id="acc-gpu"><option>CPU</option><option>T4</option><option>L4</option><option>A100</option><option>V100</option><option>TPU_V2</option></select>
-        <select id="acc-tier"><option value="free">Free ($0) · 2-4 CPU</option><option value="pay_as_you_go">Pay As You Go · 3-5</option><option value="pro">Colab Pro · 3-5 (2-3 High-RAM)</option><option value="pro_plus">Colab Pro+ · 5+ Bg</option></select>
+        <select id="acc-tier"><option value="">Auto / Keep Verified Tier</option><option value="free">Free ($0) · 2-4 CPU</option><option value="pay_as_you_go">Pay As You Go · 3-5</option><option value="pro">Colab Pro · 3-5 (2-3 High-RAM)</option><option value="pro_plus">Colab Pro+ · 5-8 Bg</option></select>
       </div>
       <div class="row">
         <input id="acc-units" type="number" step="0.1" min="0" placeholder="Compute Units (PayG)">

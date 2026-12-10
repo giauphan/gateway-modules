@@ -1,12 +1,47 @@
-//! Embedded Zero-CDN Dashboard JavaScript Controller.
+//! Embedded Zero-CDN Dashboard JavaScript Actions & Auth Helpers.
 
-pub const DASHBOARD_JS: &str = r#"
+pub const DASHBOARD_ACTIONS_JS: &str = r#"
 const BASE = (() => {
   const p = window.location.pathname;
   if (p.endsWith('/ui')) return p.slice(0, -3);
   if (p.endsWith('/')) return p.slice(0, -1);
   return '';
 })();
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;'
+}[c]));
+
+const escJs = s => esc(String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+
+function getSessionAdminToken() {
+  const input = document.getElementById('admin-api-token');
+  const fromInput = input ? input.value.trim() : '';
+  if (fromInput) return fromInput;
+  try { return (sessionStorage.getItem('colab_cron_admin_token') || '').trim(); } catch (_) { return ''; }
+}
+
+function setSessionAdminToken(val) {
+  try {
+    const clean = String(val || '').trim();
+    if (clean) sessionStorage.setItem('colab_cron_admin_token', clean);
+    else sessionStorage.removeItem('colab_cron_admin_token');
+  } catch (_) {}
+}
+
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  const tok = getSessionAdminToken();
+  if (tok) {
+    h['X-Admin-Token'] = tok;
+    h['Authorization'] = `Bearer ${tok}`;
+  }
+  return h;
+}
 
 function apiUrl(sub) { return `${BASE}${sub}`; }
 function toast(msg) {
@@ -18,7 +53,7 @@ function toast(msg) {
 async function postJson(path, payload) {
   const res = await fetch(apiUrl(path), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload || {})
   });
   const data = await res.json();
@@ -26,7 +61,7 @@ async function postJson(path, payload) {
   return data;
 }
 async function getJson(path) {
-  const res = await fetch(apiUrl(path));
+  const res = await fetch(apiUrl(path), { headers: authHeaders() });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || JSON.stringify(data));
   return data;
@@ -150,12 +185,22 @@ async function removeWorker(id) {
   } catch (e) { toast('Error: ' + e.message); }
 }
 
-function downloadNotebook() {
-  const wid = encodeURIComponent(document.getElementById('nb-worker-id').value.trim() || 'colab-worker-1');
-  const acct = encodeURIComponent(document.getElementById('nb-account-label').value.trim() || 'google-acct-1');
-  const orch = encodeURIComponent(document.getElementById('nb-orch-url').value.trim() || window.location.origin + BASE);
-  const labels = encodeURIComponent(document.getElementById('nb-labels').value.trim() || 'colab,gpu');
-  window.open(apiUrl(`/notebooks/colab-worker.ipynb?worker_id=${wid}&account_label=${acct}&orchestrator_url=${orch}&labels=${labels}`), '_blank');
+async function downloadNotebook() {
+  try {
+    const rawWid = document.getElementById('nb-worker-id').value.trim() || 'colab-worker-1';
+    const wid = encodeURIComponent(rawWid);
+    const acct = encodeURIComponent(document.getElementById('nb-account-label').value.trim() || 'google-acct-1');
+    const orch = encodeURIComponent(document.getElementById('nb-orch-url').value.trim() || window.location.origin + BASE);
+    const labels = encodeURIComponent(document.getElementById('nb-labels').value.trim() || 'colab,gpu');
+    const nb = await getJson(`/notebooks/colab-worker.ipynb?worker_id=${wid}&account_label=${acct}&orchestrator_url=${orch}&labels=${labels}`);
+    const blob = new Blob([JSON.stringify(nb, null, 2)], { type: 'application/x-ipynb+json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `Colab_CI_Worker_${rawWid}.ipynb`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } catch (e) { toast('Error: ' + e.message); }
 }
 
 async function previewBootstrap() {
@@ -163,24 +208,26 @@ async function previewBootstrap() {
   const acct = encodeURIComponent(document.getElementById('nb-account-label').value.trim() || 'google-acct-1');
   const orch = document.getElementById('nb-orch-url').value.trim() || (window.location.origin + BASE);
   const labels = encodeURIComponent(document.getElementById('nb-labels').value.trim() || 'colab,gpu');
-  document.getElementById('colab-oneliner').textContent = `!curl -sSL "${orch.replace(/\/$/, '')}/bootstrap.py?worker_id=${wid}&account_label=${acct}&orchestrator_url=${encodeURIComponent(orch)}&labels=${labels}" | python3 -`;
+  document.getElementById('colab-oneliner').textContent = `!curl -sSL -H "X-Admin-Token: $COLAB_CRON_ADMIN_TOKEN" "${orch.replace(/\/$/, '')}/bootstrap.py?worker_id=${wid}&account_label=${acct}&orchestrator_url=${encodeURIComponent(orch)}&labels=${labels}" | python3 -`;
 }
 
 async function saveColabAccount() {
   try {
     const rawUnits = document.getElementById('acc-units').value.trim();
-    await postJson('/accounts/upsert', {
+    const tierVal = document.getElementById('acc-tier').value;
+    const payload = {
       id: document.getElementById('acc-id').value.trim(),
       email: document.getElementById('acc-email').value.trim() || null,
       colab_profile: document.getElementById('acc-profile').value.trim(),
       auth_mode: document.getElementById('acc-mode').value,
       access_token: document.getElementById('acc-token').value || null,
       preferred_gpu: document.getElementById('acc-gpu').value,
-      subscription_tier: document.getElementById('acc-tier').value,
       compute_units: rawUnits ? Number(rawUnits) : null,
       high_ram: document.getElementById('acc-highram').checked,
       background_execution: document.getElementById('acc-bgexec').checked
-    });
+    };
+    if (tierVal) payload.subscription_tier = tierVal;
+    await postJson('/accounts/upsert', payload);
     document.getElementById('acc-token').value = '';
     toast('Colab account saved');
     await refreshAll();
@@ -212,14 +259,22 @@ async function deleteAccount(id) {
 
 async function saveOAuthConfig() {
   try {
-    const payload = {};
-    const cid = document.getElementById('oauth-cid').value.trim();
-    const csec = document.getElementById('oauth-csec').value.trim();
-    if (cid) payload.oauth_client_id = cid;
-    if (csec) payload.oauth_client_secret = csec;
-    await postJson('/config', payload);
-    document.getElementById('oauth-csec').value = '';
+    const cidEl = document.getElementById('oauth-cid');
+    const csecEl = document.getElementById('oauth-csec');
+    const cid = cidEl.value.trim();
+    const csec = csecEl.value.trim();
+    const patch = {};
+    if (cid) patch.oauth_client_id = cid;
+    if (csec) patch.oauth_client_secret = csec;
+    if (!Object.keys(patch).length) {
+      toast('Enter a Client ID or Client Secret to update');
+      return;
+    }
+    await postJson('/config', patch);
+    csecEl.value = '';
+    delete cidEl.dataset.dirty;
     toast('OAuth2 client config saved');
+    await refreshAll();
   } catch (e) { toast('Error: ' + e.message); }
 }
 
@@ -248,7 +303,7 @@ async function copyAccountToken(id) {
     const tok = res.bundle.access_token || res.bundle.cli_login_cmd;
     if (navigator.clipboard && tok) {
       await navigator.clipboard.writeText(tok);
-      toast(res.bundle.access_token ? `Copied access token for ${id}` : `No OAuth token; copied CLI login cmd`);
+      toast(res.bundle.access_token ? `Copied access token for ${id}` : 'No OAuth token; copied CLI login cmd');
     } else {
       toast(tok || 'No token stored');
     }
@@ -271,166 +326,4 @@ async function refreshAccountToken(id) {
     await refreshAll();
   } catch (e) { toast('Error: ' + e.message); }
 }
-
-window.addEventListener('message', (ev) => {
-  if (ev.data && ev.data.type === 'colab_oauth_done') {
-    toast(`Connected Google account ${ev.data.account_id}`);
-    refreshAll();
-  }
-});
-
-async function saveGithubLink() {
-  try {
-    const accounts = document.getElementById('gh-accounts').value.split(',').map(s => s.trim()).filter(Boolean);
-    await postJson('/github-links/upsert', {
-      id: document.getElementById('gh-link-id').value.trim(),
-      repo_full_name: document.getElementById('gh-repo').value.trim(),
-      pipeline_id: document.getElementById('gh-pipeline').value.trim(),
-      colab_account_ids: accounts,
-      branch_filter: document.getElementById('gh-branch').value.trim() || '*',
-      webhook_secret_name: document.getElementById('gh-secret').value.trim() || null,
-      auto_provision_runtime: document.getElementById('gh-autoprov').checked
-    });
-    toast('GitHub repo link saved');
-    await refreshAll();
-  } catch (e) { toast('Error: ' + e.message); }
-}
-
-async function deleteGithubLink(id) {
-  try {
-    await postJson('/github-links/delete', { link_id: id });
-    await refreshAll();
-  } catch (e) { toast('Error: ' + e.message); }
-}
-
-async function saveSecret() {
-  try {
-    await postJson('/secrets/set', {
-      name: document.getElementById('sec-name').value.trim(),
-      value: document.getElementById('sec-val').value
-    });
-    document.getElementById('sec-val').value = '';
-    toast('Secret saved (write-only)');
-    await refreshAll();
-  } catch (e) { toast('Error: ' + e.message); }
-}
-
-async function viewRunLogs(runId) {
-  try {
-    const res = await getJson('/runs/get?run_id=' + encodeURIComponent(runId));
-    const lines = [];
-    for (const j of res.run.job_executions) {
-      lines.push(`=== Job ${j.job_id} (${j.matrix_label}) | status=${j.status} | worker=${j.assigned_worker_id || '-'} ===`);
-      for (const l of j.logs) lines.push(`[${l.stream}] ${l.message}`);
-      if (j.failure_reason) lines.push(`FAILURE: ${j.failure_reason}`);
-    }
-    document.getElementById('run-logs-box').textContent = lines.join('\n') || '(No logs captured yet)';
-  } catch (e) { toast('Error: ' + e.message); }
-}
-
-async function cancelRun(runId) {
-  try {
-    await postJson('/runs/cancel', { run_id: runId });
-    await refreshAll();
-  } catch (e) { toast('Error: ' + e.message); }
-}
-
-function badgeClass(st) {
-  const s = String(st).toLowerCase();
-  if (['online','succeeded'].includes(s)) return 'b-ok';
-  if (['busy','running','dispatched','queued','draining','pending'].includes(s)) return 'b-info';
-  if (['cooldown','partially_failed'].includes(s)) return 'b-warn';
-  if (['failed','offline','cancelled'].includes(s)) return 'b-err';
-  return 'b-muted';
-}
-
-async function refreshAll() {
-  try {
-    const [mRes, wRes, pRes, cRes, rRes, sRes, aRes, gRes] = await Promise.all([
-      getJson('/metrics'), getJson('/workers/list'), getJson('/pipelines/list'),
-      getJson('/cron/list'), getJson('/runs/list?limit=15'), getJson('/secrets/list'),
-      getJson('/accounts/list'), getJson('/github-links/list')
-    ]);
-    const m = mRes.metrics;
-    document.getElementById('kpi-workers').textContent = `${m.online_workers + m.busy_workers}/${m.total_workers}`;
-    document.getElementById('kpi-slots').textContent = `${m.used_slots}/${m.total_slots}`;
-    document.getElementById('kpi-cron').textContent = `${m.enabled_cron_jobs}/${m.total_cron_jobs}`;
-    document.getElementById('kpi-runs').textContent = `${m.active_runs} active / ${m.succeeded_runs} ok`;
-    document.getElementById('kpi-failovers').textContent = `${m.total_failovers}`;
-
-    document.getElementById('workers-tbody').innerHTML = wRes.workers.map(w => `
-      <tr>
-        <td><b>${w.id}</b><br><small>${w.account_label}</small></td>
-        <td><span class="badge b-info">${w.gpu_type}</span><br><small>${w.labels.join(', ')}</small></td>
-        <td>${w.transport_mode}</td>
-        <td><span class="badge ${badgeClass(w.status)}">${w.status}</span></td>
-        <td>${w.active_jobs}/${w.max_concurrent_jobs}</td>
-        <td><button class="danger" onclick="removeWorker('${w.id}')">Remove</button></td>
-      </tr>`).join('') || '<tr><td colspan="6">No Colab workers registered yet.</td></tr>';
-
-    document.getElementById('pipelines-tbody').innerHTML = pRes.pipelines.map(p => `
-      <tr>
-        <td><b>${p.id}</b><br><small>${p.name}</small></td>
-        <td>${p.default_branch}</td>
-        <td>${p.jobs.length} jobs</td>
-        <td>
-          <button class="ok" onclick="triggerPipeline('${p.id}')">Trigger</button>
-          <button class="danger" onclick="deletePipeline('${p.id}')">Del</button>
-        </td>
-      </tr>`).join('') || '<tr><td colspan="4">No pipelines configured.</td></tr>';
-
-    document.getElementById('cron-tbody').innerHTML = cRes.cron_jobs.map(c => `
-      <tr>
-        <td><b>${c.id}</b><br><small>${c.pipeline_id}</small></td>
-        <td><code>${c.schedule}</code><br><small>${c.overlap_policy}</small></td>
-        <td>${new Date(c.next_run_at * 1000).toISOString()}</td>
-        <td>${c.run_count} runs / ${c.failure_count} fail</td>
-        <td>
-          <button class="sec" onclick="toggleCron('${c.id}', ${!c.enabled})">${c.enabled ? 'Pause' : 'Enable'}</button>
-        </td>
-      </tr>`).join('') || '<tr><td colspan="5">No cronjobs configured.</td></tr>';
-
-    document.getElementById('runs-tbody').innerHTML = rRes.runs.map(r => `
-      <tr>
-        <td><code>${r.id}</code><br><small>${r.pipeline_id} (${r.branch})</small></td>
-        <td><span class="badge ${badgeClass(r.status)}">${r.status}</span></td>
-        <td>${r.job_executions.map(j => `${j.job_id}:${j.status}`).join(', ')}</td>
-        <td>
-          <button class="sec" onclick="viewRunLogs('${r.id}')">Logs</button>
-          <button class="danger" onclick="cancelRun('${r.id}')">Cancel</button>
-        </td>
-      </tr>`).join('') || '<tr><td colspan="4">No runs yet.</td></tr>';
-
-    document.getElementById('secrets-list').textContent = sRes.secrets.map(s => `${s.name} (len=${s.value_length})`).join(', ') || '(none)';
-
-    const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-    document.getElementById('accounts-tbody').innerHTML = aRes.accounts.map(a => `
-      <tr>
-        <td><b>${esc(a.id)}</b><br><small>${esc(a.email || a.colab_profile)}</small></td>
-        <td>${esc(a.auth_mode)} · <span class="badge b-info">${esc(a.preferred_gpu)}</span></td>
-        <td>${esc(a.subscription_tier)} (${a.session_policy ? `${a.session_policy.active_sessions}/${a.session_policy.max_sessions} sess` : `${a.active_runtime_names.length} rt`})${a.session_policy?.high_ram ? ' · <span class="badge b-warn">High-RAM</span>' : ''}${a.session_policy?.background_execution_enabled ? ' · <span class="badge b-ok">BgExec</span>' : ''}${a.compute_units != null ? ` · <small>${esc(a.compute_units)}u</small>` : ''}</td>
-        <td>
-          <button class="sec" onclick="verifyAccount('${esc(a.id)}')">Verify</button>
-          <button class="ok" onclick="provisionRuntime('${esc(a.id)}')">Provision</button>
-          <button class="sec" onclick="copyAccountToken('${esc(a.id)}')">Copy Token</button>
-          <button class="sec" onclick="copyCliLoginCmd('${esc(a.id)}')">CLI Login</button>
-          ${a.has_refresh_token ? `<button class="sec" onclick="refreshAccountToken('${esc(a.id)}')">Refresh</button>` : ''}
-          <button class="danger" onclick="deleteAccount('${esc(a.id)}')">Del</button>
-        </td>
-      </tr>`).join('') || '<tr><td colspan="4">No Google Colab accounts configured.</td></tr>';
-
-    document.getElementById('gh-links-tbody').innerHTML = gRes.github_links.map(g => `
-      <tr>
-        <td><b>${esc(g.id)}</b><br><small>${esc(g.repo_full_name)}</small></td>
-        <td>${esc(g.pipeline_id)} (${esc(g.branch_filter)})</td>
-        <td>${g.colab_account_ids.map(esc).join(', ')}${g.auto_provision_runtime ? ' · <span class="badge b-ok">auto</span>' : ''}</td>
-        <td><button class="danger" onclick="deleteGithubLink('${esc(g.id)}')">Del</button></td>
-      </tr>`).join('') || '<tr><td colspan="4">No GitHub repo links configured.</td></tr>';
-  } catch (e) { console.error(e); }
-}
-
-loadPreset('rust_ci');
-previewBootstrap();
-refreshAll();
-setInterval(refreshAll, 8000);
 "#;

@@ -101,7 +101,73 @@ define_slug_id!(PipelineId, 64);
 define_slug_id!(CronJobId, 64);
 define_slug_id!(RunId, 80);
 
-/// Validated CI/CD secret name (`[A-Z][A-Z0-9_]{0,63}`).
+/// Validated email address rejecting HTML markup, quotes, control characters, and whitespace.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EmailAddress(String);
+
+impl EmailAddress {
+    /// Parses and validates an email address.
+    ///
+    /// # Errors
+    /// Returns `DomainError::Validation` if malformed or containing unsafe characters.
+    pub fn parse(raw: impl AsRef<str>) -> Result<Self, DomainError> {
+        let s = raw.as_ref();
+        if s.is_empty() || s.len() > 254 {
+            return Err(DomainError::Validation(format!(
+                "invalid Google account email '{s}'"
+            )));
+        }
+        let has_unsafe = s.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '<' | '>' | '"' | '\'' | '`' | '\\' | ';' | '&')
+        });
+        let Some((local, domain)) = s.split_once('@') else {
+            return Err(DomainError::Validation(format!(
+                "invalid Google account email '{s}'"
+            )));
+        };
+        let domain_valid = !domain.is_empty()
+            && !domain.contains('@')
+            && domain.contains('.')
+            && !domain.starts_with('.')
+            && !domain.ends_with('.')
+            && !domain.starts_with('-')
+            && !domain.ends_with('-');
+        if has_unsafe || local.is_empty() || !domain_valid {
+            return Err(DomainError::Validation(format!(
+                "invalid Google account email '{s}'"
+            )));
+        }
+        Ok(Self(s.to_string()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for EmailAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for EmailAddress {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for EmailAddress {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated CI/CD secret name (`[A-Z_][A-Z0-9_]{0,63}`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SecretName(String);
 
