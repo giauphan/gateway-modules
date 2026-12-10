@@ -1,0 +1,224 @@
+{
+  "id": "gemini-web-module",
+  "name": "Gemini Web Module",
+  "short_name": "Gemini Web",
+  "version": "0.1.0",
+  "namespace": "/custom/gemini-web",
+  "entrypoint": "run.sh",
+  "protocol": "stdio-stream",
+  "capabilities": [
+    "chat_completions",
+    "models",
+    "tasks",
+    "conversations",
+    "mcp"
+  ],
+  "icon": "✨",
+  "database": {
+    "tables": [
+      {
+        "name": "task",
+        "columns": [
+          { "name": "id", "type": "TEXT", "primary_key": true, "not_null": true },
+          { "name": "title", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "prompt", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "model", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "status", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "conversation_id", "type": "TEXT", "primary_key": false, "not_null": false },
+          { "name": "response_id", "type": "TEXT", "primary_key": false, "not_null": false },
+          { "name": "result_text", "type": "TEXT", "primary_key": false, "not_null": false },
+          { "name": "error_message", "type": "TEXT", "primary_key": false, "not_null": false },
+          { "name": "authuser", "type": "INTEGER", "primary_key": false, "not_null": true },
+          { "name": "metadata_json", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "created_at", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "updated_at", "type": "TEXT", "primary_key": false, "not_null": true }
+        ]
+      }
+    ]
+  },
+  "config_schema": {
+    "title": "Gemini Web Module Configuration",
+    "module_id": "gemini-web-module",
+    "namespace": "/custom/gemini-web",
+    "fields": [
+      {
+        "key": "authuser",
+        "label": "Google AuthUser Index",
+        "type": "number",
+        "default": 2,
+        "description": "Google account slot index used in /u/<authuser>/ and X-Goog-AuthUser"
+      },
+      {
+        "key": "default_model",
+        "label": "Default Gemini Model",
+        "type": "text",
+        "default": "gemini-4-carbon",
+        "placeholder": "gemini-4-carbon",
+        "description": "Default Gemini Web model identifier"
+      },
+      {
+        "key": "cookie",
+        "label": "Gemini Web Session Cookie",
+        "type": "password",
+        "secret": true,
+        "placeholder": "__Secure-1PSID=...; __Secure-1PSIDTS=...; SAPISID=...",
+        "description": "Browser session cookie header for gemini.google.com"
+      },
+      {
+        "key": "at_token",
+        "label": "BardChatUi XSRF Token (at)",
+        "type": "password",
+        "secret": true,
+        "placeholder": "ANboWQ...:1796903447602",
+        "description": "XSRF token extracted from Gemini Web page or HAR capture"
+      },
+      {
+        "key": "api_key",
+        "label": "X-Goog-Api-Key",
+        "type": "password",
+        "secret": true,
+        "placeholder": "AIzaSy...",
+        "description": "Google Clients6 API key used by processSession"
+      },
+      {
+        "key": "build_label",
+        "label": "Build Label (bl)",
+        "type": "text",
+        "default": "boq_gemini-web-uiserver_20261209.12_p0",
+        "description": "Gemini Web UI server build label for batchexecute"
+      },
+      {
+        "key": "timeout_secs",
+        "label": "Request Timeout (seconds)",
+        "type": "number",
+        "default": 30,
+        "description": "HTTP request timeout in seconds"
+      }
+    ]
+  },
+  "tools": [
+    {
+      "name": "create_task",
+      "description": "Create a new Gemini Web task in the module's SQLite 'task' table (mod_gemini_web_module__task).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": { "type": "string", "description": "Short task title" },
+          "prompt": { "type": "string", "description": "Prompt to send to Gemini Web" },
+          "model": { "type": "string", "description": "Model ID (default: gemini-4-carbon)" },
+          "conversation_id": { "type": "string", "description": "Optional existing conversation ID (e.g. c_5cfcad310dd46012)" },
+          "authuser": { "type": "integer", "description": "Google authuser index (default: 2)" },
+          "run_immediately": { "type": "boolean", "description": "Execute the task immediately after creation" }
+        },
+        "required": ["prompt"]
+      }
+    },
+    {
+      "name": "list_tasks",
+      "description": "List tasks from the SQLite 'task' table with optional status filter and limit.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "status": { "type": "string", "description": "Filter by status: pending, running, completed, failed, cancelled" },
+          "limit": { "type": "integer", "description": "Maximum number of tasks to return (default: 50)" }
+        }
+      }
+    },
+    {
+      "name": "get_task",
+      "description": "Retrieve a single task by ID from the SQLite 'task' table.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "description": "Task ID" }
+        },
+        "required": ["id"]
+      }
+    },
+    {
+      "name": "update_task_status",
+      "description": "Update a task's status, result_text, conversation_id, response_id, or error_message.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "description": "Task ID" },
+          "status": { "type": "string", "description": "New status: pending, running, completed, failed, cancelled" },
+          "result_text": { "type": "string", "description": "Optional output text" },
+          "conversation_id": { "type": "string", "description": "Optional Gemini conversation ID" },
+          "response_id": { "type": "string", "description": "Optional Gemini response ID" },
+          "error_message": { "type": "string", "description": "Optional error details" }
+        },
+        "required": ["id", "status"]
+      }
+    },
+    {
+      "name": "delete_task",
+      "description": "Delete a task by ID from the SQLite 'task' table.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "description": "Task ID" }
+        },
+        "required": ["id"]
+      }
+    },
+    {
+      "name": "run_task",
+      "description": "Execute a pending/failed task by ID against Gemini Web and persist the result in the 'task' table.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "description": "Task ID" }
+        },
+        "required": ["id"]
+      }
+    },
+    {
+      "name": "send_prompt",
+      "description": "Send a prompt to Gemini Web (recording a task in the 'task' table) and return the response.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": { "type": "string", "description": "User prompt text" },
+          "model": { "type": "string", "description": "Model ID (default: gemini-4-carbon)" },
+          "conversation_id": { "type": "string", "description": "Optional conversation ID to continue" }
+        },
+        "required": ["prompt"]
+      }
+    },
+    {
+      "name": "import_har_session",
+      "description": "Parse a Gemini Web .har capture file (e.g. /home/ubuntu/Downloads/gemini.google.com.har), extract session tokens/conversations, and optionally seed tasks.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "har_path": { "type": "string", "description": "Path to the .har file" },
+          "seed_tasks": { "type": "boolean", "description": "Create completed task records for captured conversation turns (default: true)" }
+        },
+        "required": ["har_path"]
+      }
+    },
+    {
+      "name": "list_conversations",
+      "description": "Fetch recent Gemini Web conversations via BardChatUi batchexecute (MaZiqc).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": { "type": "integer", "description": "Maximum conversations to request (default: 26)" }
+        }
+      }
+    },
+    {
+      "name": "get_conversation",
+      "description": "Fetch turns for a Gemini Web conversation ID via BardChatUi batchexecute (hNvQHb).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "conversation_id": { "type": "string", "description": "Conversation ID (e.g. c_5cfcad310dd46012)" },
+          "limit": { "type": "integer", "description": "Maximum turns to fetch (default: 10)" }
+        },
+        "required": ["conversation_id"]
+      }
+    }
+  ]
+}

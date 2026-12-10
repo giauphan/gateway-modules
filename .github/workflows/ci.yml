@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gemini-web-module:
+    name: gemini-web-module (fmt, clippy, test, release)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: modules/gemini-web-module
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: modules/gemini-web-module
+
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (strict)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run unit, integration, and stdio E2E tests
+        run: cargo test --all-targets
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Verify launcher and manifest version sync
+        run: |
+          cp target/release/gemini-web-module ./gemini-web-module
+          chmod +x ./run.sh ./gemini-web-module
+          ./run.sh --version
+          python3 -c '
+          import json, tomllib
+          with open("Cargo.toml", "rb") as f:
+              cargo_ver = tomllib.load(f)["package"]["version"]
+          with open("module.json", "r", encoding="utf-8") as f:
+              manifest = json.load(f)
+          ver = manifest["version"]
+          assert ver == cargo_ver, f"{ver} != {cargo_ver}"
+          tables = [t["name"] for t in manifest.get("database", {}).get("tables", [])]
+          assert "task" in tables, f"missing task table in {tables}"
+          print(f"Manifest OK: version={cargo_ver}, tables={tables}")
+          '
