@@ -89,13 +89,14 @@ const FALLBACK_BLOCKED_DOMAINS = [
   'fbthirdpartypixel.com', 'doubleclick.net', 'bam.nr-data.net', 'newrelic.com',
   'events.launchdarkly.com', 'clientstream.launchdarkly.com', 'mediavine.com',
   'consentmanager.net', 'ingage.tech', 'analytics.tiktok.com', 'fonts.gstatic.com',
-  'fonts.googleapis.com', 'update.googleapis.com', 'aus5.mozilla.org', 'online-metrix.net',
+  'fonts.googleapis.com', 'fonts.net', 'update.googleapis.com', 'aus5.mozilla.org',
+  'online-metrix.net', 'activity.windows.com', 'events.data.microsoft.com', 'radar.cedexis.com',
 ];
-const FALLBACK_STUB_SCRIPTS = ['connect.facebook.net', 'googletagmanager.com', 'google-analytics.com'];
+const FALLBACK_STUB_SCRIPTS = ['connect.facebook.net', 'googletagmanager.com', 'google-analytics.com', 'analytics.google.com'];
 const CACHEABLE_CDN_HOSTS = [
   'static.xx.fbcdn.net', 'js.stripe.com', 'cdn.jsdelivr.net',
   'gstatic.com', 'ssl.gstatic.com', 'content.sheerid.com', 'assets-resources.sheerid.com',
-  'muse.ai', 'content.domain.example',
+  'dlcdnimgs.asus.com', 'muse.ai', 'content.domain.example',
 ];
 const JSON_API_CACHE_HOSTS = ['orgsearch.sheerid.net', 'orgsearch.domain.example'];
 const SPA_STATIC_BUNDLE_HOSTS = ['my.sheerid.com', 'my.domain.example'];
@@ -293,13 +294,14 @@ FALLBACK_BLOCKED_DOMAINS = (
     "fbthirdpartypixel.com", "doubleclick.net", "bam.nr-data.net", "newrelic.com",
     "events.launchdarkly.com", "clientstream.launchdarkly.com", "mediavine.com",
     "consentmanager.net", "ingage.tech", "analytics.tiktok.com", "fonts.gstatic.com",
-    "fonts.googleapis.com", "update.googleapis.com", "aus5.mozilla.org", "online-metrix.net",
+    "fonts.googleapis.com", "fonts.net", "update.googleapis.com", "aus5.mozilla.org",
+    "online-metrix.net", "activity.windows.com", "events.data.microsoft.com", "radar.cedexis.com",
 )
-FALLBACK_STUB_SCRIPTS = ("connect.facebook.net", "googletagmanager.com", "google-analytics.com")
+FALLBACK_STUB_SCRIPTS = ("connect.facebook.net", "googletagmanager.com", "google-analytics.com", "analytics.google.com")
 CACHEABLE_CDN_HOSTS = (
     "static.xx.fbcdn.net", "js.stripe.com", "cdn.jsdelivr.net",
     "gstatic.com", "ssl.gstatic.com", "content.sheerid.com", "assets-resources.sheerid.com",
-    "muse.ai", "content.domain.example",
+    "dlcdnimgs.asus.com", "muse.ai", "content.domain.example",
 )
 JSON_API_CACHE_HOSTS = ("orgsearch.sheerid.net", "orgsearch.domain.example")
 SPA_STATIC_BUNDLE_HOSTS = ("my.sheerid.com", "my.domain.example")

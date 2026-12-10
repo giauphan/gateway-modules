@@ -616,3 +616,82 @@ fn test_v1_49_0_reported_domains_cache_and_split_routing() {
         assert_eq!(d.action, RuleAction::ForwardUpstream, "Must preserve {url}");
     }
 }
+
+#[test]
+fn test_v1_51_0_asus_windows_fonts_telemetry_and_sheerid_preservation() {
+    let engine = RulesEngine::with_builtin_rules();
+
+    // 1. Static CDNs that should bypass proxy directly
+    for url in [
+        "https://dlcdnimgs.asus.com/banner.webp",
+        "https://www.gstatic.com/ui.js",
+        "https://cdn.jsdelivr.net/npm/lib.js",
+        "https://content.sheerid.com/app.js",
+        "https://assets-resources.sheerid.com/logo.svg",
+    ] {
+        let d = engine.evaluate(url, "GET", None);
+        assert_eq!(
+            d.action,
+            RuleAction::BypassDirect,
+            "Expected BypassDirect for {url}"
+        );
+    }
+
+    // 2. Telemetry, browser updates, fonts, and bloat domains that must be blocked
+    for url in [
+        "https://cdn.fonts.net/kit/abc.woff2",
+        "https://activity.windows.com/api",
+        "https://v10.events.data.microsoft.com/OneCollector/1.0/",
+        "https://radar.cedexis.com/1/123/radar.js",
+        "https://analytics.google.com/g/collect?v=2",
+        "https://edgedl.me.gvt1.com/x.crx",
+        "https://hatch.metaaivm.com/a",
+        "https://ciscobinary.openh264.org/a",
+        "https://bam.nr-data.net/1/a",
+        "https://js-agent.newrelic.com/a.js",
+        "https://events.launchdarkly.com/a",
+        "https://app.launchdarkly.com/a",
+        "https://www.googletagmanager.com/gtm.js",
+        "https://www.google-analytics.com/analytics.js",
+        "https://fonts.gstatic.com/a.woff2",
+        "https://fonts.googleapis.com/css2",
+        "https://aus5.mozilla.org/a",
+        "https://update.googleapis.com/a",
+        "https://aa.online-metrix.net/a",
+        "https://h64.online-metrix.net/a",
+    ] {
+        let d = engine.evaluate(url, "GET", None);
+        assert!(d.is_blocked(), "Expected waste domain to be blocked: {url}");
+    }
+
+    // 3. Auth, ASUS APIs, challenges, SheerID, and IP-check domains stay ForwardUpstream
+    for url in [
+        "https://account.asus.com/login",
+        "https://www.asus.com/",
+        "https://odinapi.asus.com/api",
+        "https://mwservice.asus.com/api",
+        "https://nomos.asus.com/api",
+        "https://asc-appservice-03.asus.com/api",
+        "https://geo.asus.com/api",
+        "https://login.live.com/",
+        "https://substrate.office.com/",
+        "https://www.instagram.com/",
+        "https://www.facebook.com/",
+        "https://auth.meta.com/",
+        "https://auth.muse.ai/",
+        "https://api.muse.ai/",
+        "https://challenges.cloudflare.com/",
+        "https://brunhild.challenges.cloudflare.com/",
+        "https://my.sheerid.com/",
+        "https://services.sheerid.com/",
+        "https://dt.sheerid.com/",
+        "https://fn.us.dt.sheerid.com/",
+        "https://orgsearch.sheerid.net/",
+        "https://api.ipify.org/",
+        "https://ipinfo.io/",
+        "https://ip-api.com/",
+    ] {
+        let d = engine.evaluate(url, "GET", None);
+        assert_eq!(d.action, RuleAction::ForwardUpstream, "Must preserve {url}");
+    }
+}

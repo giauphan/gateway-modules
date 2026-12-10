@@ -55,6 +55,12 @@ fn test_script_generation_targets() {
         ts_never_idx < ts_bloat_idx,
         "NEVER_CACHE_DOMAINS bypass must precede blockBloat"
     );
+    assert!(pw_ts.contains("fonts.net"));
+    assert!(pw_ts.contains("activity.windows.com"));
+    assert!(pw_ts.contains("events.data.microsoft.com"));
+    assert!(pw_ts.contains("radar.cedexis.com"));
+    assert!(pw_ts.contains("analytics.google.com"));
+    assert!(pw_ts.contains("dlcdnimgs.asus.com"));
     assert!(!pw_ts.contains("'app.example'"));
 
     let pw_py = service.generate_client_script("playwright_py").unwrap();
@@ -92,6 +98,12 @@ fn test_script_generation_targets() {
         py_never_idx < py_bloat_idx,
         "Python NEVER_CACHE_DOMAINS bypass must precede block_bloat"
     );
+    assert!(pw_py.contains("fonts.net"));
+    assert!(pw_py.contains("activity.windows.com"));
+    assert!(pw_py.contains("events.data.microsoft.com"));
+    assert!(pw_py.contains("radar.cedexis.com"));
+    assert!(pw_py.contains("analytics.google.com"));
+    assert!(pw_py.contains("dlcdnimgs.asus.com"));
     assert!(!pw_py.contains("\"app.example\""));
 
     let puppeteer = service.generate_client_script("puppeteer_ts").unwrap();
@@ -100,6 +112,11 @@ fn test_script_generation_targets() {
     assert!(puppeteer.contains("aus5.mozilla.org"));
     assert!(puppeteer.contains("fonts.googleapis.com"));
     assert!(puppeteer.contains("online-metrix.net"));
+    assert!(puppeteer.contains("fonts.net"));
+    assert!(puppeteer.contains("activity.windows.com"));
+    assert!(puppeteer.contains("events.data.microsoft.com"));
+    assert!(puppeteer.contains("radar.cedexis.com"));
+    assert!(puppeteer.contains("analytics.google.com"));
     assert!(puppeteer.contains("clientstream.launchdarkly.com"));
 
     let mitm = service.generate_client_script("mitmproxy_py").unwrap();
@@ -113,6 +130,11 @@ fn test_script_generation_targets() {
     assert!(mitm.contains("fonts.googleapis.com"));
     assert!(mitm.contains("online-metrix.net"));
     assert!(mitm.contains("clientstream.launchdarkly.com"));
+    assert!(mitm.contains("fonts.net"));
+    assert!(mitm.contains("activity.windows.com"));
+    assert!(mitm.contains("events.data.microsoft.com"));
+    assert!(mitm.contains("radar.cedexis.com"));
+    assert!(mitm.contains("analytics.google.com"));
 
     assert!(service.generate_client_script("invalid_target").is_err());
 }

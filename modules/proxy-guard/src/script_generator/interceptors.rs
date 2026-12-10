@@ -5,14 +5,15 @@ pub(super) fn puppeteer_ts() -> String {
 import { Page, HTTPRequest } from 'puppeteer';
 
 const BLOCKED_DOMAINS = [
-  'google-analytics.com', 'googletagmanager.com', 'doubleclick.net',
+  'google-analytics.com', 'googletagmanager.com', 'analytics.google.com', 'doubleclick.net',
   'connect.facebook.net', 'pixel.facebook.com', 'fbthirdpartypixel.com',
   'hotjar.com', 'clarity.ms', 'sentry.io', 'bam.nr-data.net', 'newrelic.com',
   'hatch.metaaivm.com', 'gvt1.com', 'ciscobinary.openh264.org', 'scontent.xx.fbcdn.net',
   'events.launchdarkly.com', 'app.launchdarkly.com', 'clientstream.launchdarkly.com',
   'mediavine.com', 'consentmanager.net', 'ingage.tech', 'analytics.tiktok.com',
-  'fonts.gstatic.com', 'fonts.googleapis.com', 'update.googleapis.com',
-  'aus5.mozilla.org', 'online-metrix.net'
+  'fonts.gstatic.com', 'fonts.googleapis.com', 'fonts.net', 'update.googleapis.com',
+  'aus5.mozilla.org', 'online-metrix.net', 'activity.windows.com',
+  'events.data.microsoft.com', 'radar.cedexis.com'
 ];
 
 export async function setupPuppeteerProxyGuard(page: Page, blockImages = true) {
@@ -62,15 +63,16 @@ pub(super) fn mitmproxy_py() -> String {
 from mitmproxy import http
 
 BLOCKED_DOMAINS = {
-    "google-analytics.com", "googletagmanager.com", "doubleclick.net", "googlesyndication.com",
+    "google-analytics.com", "googletagmanager.com", "analytics.google.com", "doubleclick.net", "googlesyndication.com",
     "connect.facebook.net", "pixel.facebook.com", "fbthirdpartypixel.com", "analytics.tiktok.com",
     "hotjar.com", "clarity.ms", "smartlook.com", "fullstory.com",
     "sentry.io", "browser-intake-datadoghq.com", "segment.io", "amplitude.com",
     "bam.nr-data.net", "newrelic.com", "hatch.metaaivm.com", "gvt1.com",
     "ciscobinary.openh264.org", "events.launchdarkly.com", "app.launchdarkly.com",
     "clientstream.launchdarkly.com", "mediavine.com", "consentmanager.net", "ingage.tech",
-    "fonts.gstatic.com", "fonts.googleapis.com", "update.googleapis.com",
-    "aus5.mozilla.org", "online-metrix.net",
+    "fonts.gstatic.com", "fonts.googleapis.com", "fonts.net", "update.googleapis.com",
+    "aus5.mozilla.org", "online-metrix.net", "activity.windows.com",
+    "events.data.microsoft.com", "radar.cedexis.com",
 }
 
 BLOCKED_EXTENSIONS = (".mp4", ".webm", ".m3u8", ".ts", ".woff2", ".woff", ".ttf")

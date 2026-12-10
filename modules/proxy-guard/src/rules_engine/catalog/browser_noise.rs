@@ -173,5 +173,36 @@ pub fn browser_noise_rules() -> Vec<Rule> {
             75,
             "Blocks MuMu store promotional banner assets without affecting emulator startup",
         ),
+        // ── OS / Browser / RUM Telemetry ─────────────────────────────────────
+        Rule::new(
+            "microsoft-activity-telemetry",
+            "Microsoft Windows Activity Telemetry",
+            RuleCategory::Telemetry,
+            PatternType::DomainSuffix,
+            "activity.windows.com",
+            RuleAction::Block204,
+            80,
+            "Blocks Windows/Edge background activity feed telemetry beacons",
+        ),
+        Rule::new(
+            "microsoft-events-telemetry",
+            "Microsoft Diagnostic Events Telemetry",
+            RuleCategory::Telemetry,
+            PatternType::DomainSuffix,
+            "events.data.microsoft.com",
+            RuleAction::Block204,
+            80,
+            "Blocks v10.events.data.microsoft.com telemetry beacons over paid proxies",
+        ),
+        Rule::new(
+            "cedexis-radar-rum",
+            "Cedexis / Citrix Radar RUM",
+            RuleCategory::Telemetry,
+            PatternType::DomainSuffix,
+            "radar.cedexis.com",
+            RuleAction::Block204,
+            80,
+            "Blocks Cedexis real-user monitoring probe requests",
+        ),
     ]
 }

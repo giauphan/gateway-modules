@@ -158,6 +158,16 @@ pub fn media_and_font_rules() -> Vec<Rule> {
             82,
             "Routes public assets-resources.sheerid.com static resource bundles direct (0 GB paid proxy)",
         ),
+        Rule::new(
+            "split-asus-dlcdnimgs",
+            "ASUS Public Static Image CDN (Direct Bypass)",
+            RuleCategory::HeavyMedia,
+            PatternType::DomainSuffix,
+            "dlcdnimgs.asus.com",
+            RuleAction::BypassDirect,
+            82,
+            "Routes public dlcdnimgs.asus.com static image/media assets direct (0 GB paid proxy)",
+        ),
         // ── Heavy Web Fonts ───────────────────────────────────────────────────
         Rule::new(
             "fonts-woff2",
@@ -228,6 +238,16 @@ pub fn media_and_font_rules() -> Vec<Rule> {
             RuleAction::Block204,
             85,
             "Blocks Google Fonts binary file downloads",
+        ),
+        Rule::new(
+            "fonts-net-cdn",
+            "Fonts.com / Monotype Web Fonts CDN",
+            RuleCategory::Font,
+            PatternType::DomainSuffix,
+            "fonts.net",
+            RuleAction::Block204,
+            85,
+            "Blocks cdn.fonts.net web font downloads",
         ),
         // ── Waste Assets (contribute nothing to automation flows) ─────────────
         Rule::new(
