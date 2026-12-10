@@ -262,8 +262,12 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
             let hp = &rest[idx + 1..];
             let creds: Vec<&str> = auth_part.splitn(2, ':').collect();
             let auth = if creds.len() == 2 {
+                let decoded_user = url_decode(creds[0]);
+                if decoded_user.trim().is_empty() || has_malformed_auth_username(&decoded_user) {
+                    return Err("Proxy username cannot be empty or malformed".to_string());
+                }
                 Some(ProxyAuth {
-                    username: url_decode(creds[0]),
+                    username: decoded_user,
                     password: url_decode(creds[1]),
                 })
             } else {
@@ -538,6 +542,81 @@ pub(crate) fn url_encode_userinfo(s: &str) -> String {
         }
     }
     out
+}
+
+pub(crate) fn has_malformed_auth_username(username: &str) -> bool {
+    let trimmed = username.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const DYNAMIC_PREFIXES: &[&str] = &[
+        "-country-",
+        "_country-",
+        "_country_",
+        "-cc-",
+        "_cc_",
+        "-zone-",
+        "-session-",
+        "_session_",
+        "-sessid-",
+        "-sesstime-",
+        "-quality-",
+        "-time-",
+        "-ttl-",
+        "-lifetime-",
+    ];
+    DYNAMIC_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+/// Strips existing vendor dynamic suffixes (e.g. `-country-VN-quality-high-time-10-session-...`
+/// or `-country-vn-session-...-ttl-300`) before substituting `{base_user}` in a sticky template
+/// that already appends dynamic routing/session parameters.
+pub(crate) fn strip_dynamic_username_suffix<'a>(username: &'a str, template: &str) -> &'a str {
+    if !template.contains("{base_user}") || template.trim() == "{base_user}" {
+        return username;
+    }
+    let introduces_dynamic_params = template.contains("{country}")
+        || template.contains("{COUNTRY}")
+        || template.contains("{session_id}")
+        || template.contains("{ttl_secs}")
+        || template.contains("{ttl_mins}");
+    if !introduces_dynamic_params {
+        return username;
+    }
+
+    let lower = username.to_ascii_lowercase();
+    const SUFFIX_MARKERS: &[&str] = &[
+        "-country-",
+        "_country-",
+        "_country_",
+        "-cc-",
+        "_cc_",
+        "-session-",
+        "_session_",
+        "-sessid-",
+        "-sesstime-",
+        "-quality-",
+        "-time-",
+        "-ttl-",
+        "-lifetime-",
+        "_cr.",
+        "_sid.",
+        "_ttl.",
+    ];
+
+    let earliest = SUFFIX_MARKERS
+        .iter()
+        .filter_map(|marker| lower.find(marker))
+        .filter(|&idx| idx > 0)
+        .min();
+
+    match earliest {
+        Some(idx) => &username[..idx],
+        None => username,
+    }
 }
 
 pub(crate) fn extract_country_from_username(username: &str) -> Option<String> {

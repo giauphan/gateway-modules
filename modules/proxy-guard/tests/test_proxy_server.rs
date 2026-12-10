@@ -2046,18 +2046,44 @@ fn test_inbound_socks5_no_auth_block_and_protocol_validation() {
         .iter()
         .any(|t| t.contains("[2606:2800:220:1:248:1893:25c8:1946]:443")));
 
-    // 4. Unsupported CMD (0x03 UDP ASSOCIATE) -> REP 0x07, unsupported ATYP (0x09) -> REP 0x08, port 0 -> REP 0x01
+    // 4. Unsupported CMD (0x02 BIND) -> REP 0x07, HTTP-only upstream UDP ASSOCIATE (0x03) defers upstream rejection (REP 0x00, fails closed on upstream-only datagrams), unsupported ATYP (0x09) -> REP 0x08, port 0 on CONNECT -> REP 0x01
     {
         let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect cmd");
         c.set_read_timeout(Some(Duration::from_secs(5))).ok();
         c.write_all(&[0x05, 0x01, 0x00]).unwrap();
         let mut method_rep = [0u8; 2];
         c.read_exact(&mut method_rep).unwrap();
-        c.write_all(&[0x05, 0x03, 0x00, 0x01, 1, 1, 1, 1, 0, 80])
+        c.write_all(&[0x05, 0x02, 0x00, 0x01, 1, 1, 1, 1, 0, 80])
             .unwrap();
         let mut rep = [0u8; 10];
         c.read_exact(&mut rep).unwrap();
         assert_eq!(rep, [0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+    }
+    {
+        let hits_before = up_hits.load(Ordering::Relaxed);
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect udp http-only");
+        c.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        c.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut method_rep = [0u8; 2];
+        c.read_exact(&mut method_rep).unwrap();
+        c.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).unwrap();
+        assert_eq!(rep[1], 0x00);
+        let relay_addr = std::net::SocketAddr::from((
+            std::net::Ipv4Addr::new(rep[4], rep[5], rep[6], rep[7]),
+            u16::from_be_bytes([rep[8], rep[9]]),
+        ));
+        let cl_udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind client udp");
+        cl_udp
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .ok();
+        let pkt = build_client_socks5_udp_domain_pkt(0x00, "example.com", 443, b"fail-closed");
+        cl_udp.send_to(&pkt, relay_addr).unwrap();
+        let mut rx_buf = [0u8; 128];
+        assert!(cl_udp.recv_from(&mut rx_buf).is_err());
+        assert_eq!(up_hits.load(Ordering::Relaxed), hits_before);
     }
     {
         let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect atyp");
@@ -2302,6 +2328,562 @@ fn test_inbound_socks5_routing_credentials_to_http_and_socks5_upstreams() {
     stop_flag.store(true, Ordering::Relaxed);
     let _ = http_thread.join();
     let _ = s5_thread.join();
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+fn spawn_mock_socks5_udp_upstream(
+    expected_user: &'static str,
+    expected_pass: &'static str,
+    banner: &'static str,
+    stop: Arc<AtomicBool>,
+) -> MockUpstreamHandle {
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock socks5 udp tcp");
+    let tcp_port = tcp_listener.local_addr().expect("addr").port();
+    let _ = tcp_listener.set_nonblocking(true);
+
+    let udp_hits = Arc::new(AtomicUsize::new(0));
+    let udp_targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let udp_hits_c = Arc::clone(&udp_hits);
+    let udp_targets_c = Arc::clone(&udp_targets);
+
+    let handle = thread::spawn(move || {
+        let mut relay_threads = Vec::new();
+        while !stop.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = tcp_listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
+
+                let mut greeting = [0u8; 2];
+                if s.read_exact(&mut greeting).is_err() || greeting[0] != 0x05 {
+                    continue;
+                }
+                let mut methods = vec![0u8; usize::from(greeting[1])];
+                if s.read_exact(&mut methods).is_err() {
+                    continue;
+                }
+                if !methods.contains(&0x02) {
+                    let _ = s.write_all(&[0x05, 0xFF]);
+                    continue;
+                }
+                let _ = s.write_all(&[0x05, 0x02]);
+                let _ = s.flush();
+
+                let mut auth_hdr = [0u8; 2];
+                if s.read_exact(&mut auth_hdr).is_err() || auth_hdr[0] != 0x01 {
+                    continue;
+                }
+                let mut uname = vec![0u8; usize::from(auth_hdr[1])];
+                if s.read_exact(&mut uname).is_err() {
+                    continue;
+                }
+                let mut plen = [0u8; 1];
+                if s.read_exact(&mut plen).is_err() {
+                    continue;
+                }
+                let mut passwd = vec![0u8; usize::from(plen[0])];
+                if s.read_exact(&mut passwd).is_err() {
+                    continue;
+                }
+                if uname != expected_user.as_bytes() || passwd != expected_pass.as_bytes() {
+                    let _ = s.write_all(&[0x01, 0x01]);
+                    continue;
+                }
+                let _ = s.write_all(&[0x01, 0x00]);
+                let _ = s.flush();
+
+                let mut req_hdr = [0u8; 4];
+                if s.read_exact(&mut req_hdr).is_err() || req_hdr[1] != 0x03 {
+                    continue;
+                }
+                match req_hdr[3] {
+                    0x01 => {
+                        let mut skip = [0u8; 6];
+                        if s.read_exact(&mut skip).is_err() {
+                            continue;
+                        }
+                    }
+                    0x04 => {
+                        let mut skip = [0u8; 18];
+                        if s.read_exact(&mut skip).is_err() {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                }
+
+                let udp_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind mock udp");
+                let udp_port = udp_sock.local_addr().expect("udp addr").port();
+                let _ = udp_sock.set_read_timeout(Some(Duration::from_millis(100)));
+
+                let mut rep = vec![0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1];
+                rep.extend_from_slice(&udp_port.to_be_bytes());
+                let _ = s.write_all(&rep);
+                let _ = s.flush();
+
+                let stop_c = Arc::clone(&stop);
+                let hits_t = Arc::clone(&udp_hits_c);
+                let targets_t = Arc::clone(&udp_targets_c);
+                relay_threads.push(thread::spawn(move || {
+                    let _keep_tcp = s;
+                    let mut buf = [0u8; 4096];
+                    while !stop_c.load(Ordering::Relaxed) {
+                        if let Ok((n, src)) = udp_sock.recv_from(&mut buf) {
+                            hits_t.fetch_add(1, Ordering::Relaxed);
+                            if n >= 5 && buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 0x03
+                            {
+                                let dlen = usize::from(buf[4]);
+                                if n >= 5 + dlen + 2 {
+                                    let host =
+                                        String::from_utf8_lossy(&buf[5..5 + dlen]).to_string();
+                                    let port = u16::from_be_bytes([buf[5 + dlen], buf[6 + dlen]]);
+                                    if let Ok(mut g) = targets_t.lock() {
+                                        g.push(format!("{host}:{port}"));
+                                    }
+                                    let payload = &buf[5 + dlen + 2..n];
+                                    let mut resp = buf[..5 + dlen + 2].to_vec();
+                                    resp.extend_from_slice(banner.as_bytes());
+                                    resp.push(b':');
+                                    resp.extend_from_slice(payload);
+                                    let _ = udp_sock.send_to(&resp, src);
+                                }
+                            }
+                        }
+                    }
+                }));
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        for t in relay_threads {
+            let _ = t.join();
+        }
+    });
+
+    (tcp_port, udp_hits, udp_targets, handle)
+}
+
+fn build_client_socks5_udp_domain_pkt(
+    frag: u8,
+    domain: &str,
+    port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let d = domain.as_bytes();
+    let mut pkt = Vec::with_capacity(7 + d.len() + payload.len());
+    pkt.extend_from_slice(&[0x00, 0x00, frag, 0x03, d.len() as u8]);
+    pkt.extend_from_slice(d);
+    pkt.extend_from_slice(&port.to_be_bytes());
+    pkt.extend_from_slice(payload);
+    pkt
+}
+
+#[test]
+fn test_inbound_socks5_udp_associate_upstream_relay_blocking_and_auth() {
+    let workspace = TestWorkspace::new("pg_socks5_udp_upstream");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (http_port, http_hits, _http_targets, http_thread) =
+        spawn_mock_http_connect_tunnel_upstream("http-only", Arc::clone(&stop_flag));
+    let (s5_port, udp_hits, udp_targets, s5_thread) =
+        spawn_mock_socks5_udp_upstream("upuser", "uppass", "up-udp", Arc::clone(&stop_flag));
+
+    // Add HTTP proxy first, then SOCKS5 proxy: UDP ASSOCIATE must skip HTTP and use SOCKS5
+    let http_id = service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://127.0.0.1:{http_port}"),
+                Some("http-1"),
+                Some("US"),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("socks5://upuser:uppass@127.0.0.1:{s5_port}"),
+                Some("s5-udp"),
+                Some("US"),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let cfg_set = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/config",
+            "body": { "proxy_password": "TopSecretUdp!" }
+        }),
+        &service,
+    );
+    assert_eq!(cfg_set["status"], 200);
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (handle, port) = server.start_background().expect("start proxy server");
+    thread::sleep(Duration::from_millis(40));
+
+    // 1. Wrong password fails closed on UDP ASSOCIATE
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        c.write_all(&[0x05, 0x02, 0x00, 0x02]).unwrap();
+        let mut mrep = [0u8; 2];
+        c.read_exact(&mut mrep).unwrap();
+        assert_eq!(mrep, [0x05, 0x02]);
+        assert_eq!(
+            socks5_send_rfc1929_auth(&mut c, "~US~s1", "WrongPass"),
+            [0x01, 0x01]
+        );
+    }
+
+    // 2. Valid password + UDP ASSOCIATE (0.0.0.0:0) succeeds, blocks ad domains & FRAG!=0, relays allowed UDP
+    {
+        let mut tcp_ctrl = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+        tcp_ctrl.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        tcp_ctrl.write_all(&[0x05, 0x01, 0x02]).unwrap();
+        let mut mrep = [0u8; 2];
+        tcp_ctrl.read_exact(&mut mrep).unwrap();
+        assert_eq!(mrep, [0x05, 0x02]);
+        assert_eq!(
+            socks5_send_rfc1929_auth(&mut tcp_ctrl, "~US~s1", "TopSecretUdp!"),
+            [0x01, 0x00]
+        );
+
+        tcp_ctrl
+            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        tcp_ctrl.flush().unwrap();
+        let mut rep = [0u8; 10];
+        tcp_ctrl.read_exact(&mut rep).unwrap();
+        assert_eq!(rep[0], 0x05);
+        assert_eq!(rep[1], 0x00);
+        assert_eq!(rep[3], 0x01);
+        let relay_ip = std::net::Ipv4Addr::new(rep[4], rep[5], rep[6], rep[7]);
+        let relay_port = u16::from_be_bytes([rep[8], rep[9]]);
+        assert_ne!(relay_port, 0);
+        let relay_addr = std::net::SocketAddr::from((relay_ip, relay_port));
+
+        let client_udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind client udp");
+        client_udp
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .ok();
+
+        // Blocked domain datagram must be dropped locally (0 upstream packets)
+        let blocked_pkt =
+            build_client_socks5_udp_domain_pkt(0x00, "connect.facebook.net", 443, b"blocked");
+        client_udp.send_to(&blocked_pkt, relay_addr).unwrap();
+
+        // Fragmented datagram (FRAG=0x01) must be dropped per RFC 1928
+        let frag_pkt = build_client_socks5_udp_domain_pkt(0x01, "example.com", 443, b"frag");
+        client_udp.send_to(&frag_pkt, relay_addr).unwrap();
+
+        // Allowed domain datagram must be relayed and echoed back
+        let ok_pkt = build_client_socks5_udp_domain_pkt(0x00, "example.com", 443, b"quic-hello");
+        client_udp.send_to(&ok_pkt, relay_addr).unwrap();
+
+        let mut recv_buf = [0u8; 1024];
+        let (rn, from_addr) = client_udp.recv_from(&mut recv_buf).expect("recv udp echo");
+        assert_eq!(from_addr, relay_addr);
+        assert!(recv_buf[..rn].ends_with(b"up-udp:quic-hello"));
+
+        drop(tcp_ctrl);
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut metrics = service.get_metrics();
+    while (metrics.bytes_tx == 0 || metrics.bytes_rx == 0) && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+        metrics = service.get_metrics();
+    }
+
+    assert_eq!(http_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(udp_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        udp_targets.lock().unwrap().as_slice(),
+        &["example.com:443".to_string()]
+    );
+    assert!(metrics.blocked_requests >= 1);
+    assert!(metrics.bytes_tx > 0);
+    assert!(metrics.bytes_rx > 0);
+    // Skipped HTTP proxy must not be marked failed
+    let http_proxy = service
+        .list_proxies()
+        .into_iter()
+        .find(|p| p.id == http_id)
+        .unwrap();
+    assert_eq!(http_proxy.failure_count, 0);
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = http_thread.join();
+    let _ = s5_thread.join();
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_inbound_socks5_udp_associate_direct_ssrf_protection() {
+    let workspace = TestWorkspace::new("pg_socks5_udp_direct_ssrf");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    // Local UDP sink on loopback (must NEVER receive packets due to SSRF protection)
+    let sink_udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind ssrf sink");
+    let sink_port = sink_udp.local_addr().unwrap().port();
+    sink_udp
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .ok();
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (handle, port) = server.start_background().expect("start proxy server");
+    thread::sleep(Duration::from_millis(40));
+
+    {
+        let mut tcp_ctrl = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+        tcp_ctrl.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        tcp_ctrl.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut mrep = [0u8; 2];
+        tcp_ctrl.read_exact(&mut mrep).unwrap();
+        assert_eq!(mrep, [0x05, 0x00]);
+
+        tcp_ctrl
+            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut rep = [0u8; 10];
+        tcp_ctrl.read_exact(&mut rep).unwrap();
+        assert_eq!(rep[1], 0x00);
+        let relay_addr = std::net::SocketAddr::from((
+            std::net::Ipv4Addr::new(rep[4], rep[5], rep[6], rep[7]),
+            u16::from_be_bytes([rep[8], rep[9]]),
+        ));
+
+        let client_udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind client");
+        let mut ssrf_pkt = vec![0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1];
+        ssrf_pkt.extend_from_slice(&sink_port.to_be_bytes());
+        ssrf_pkt.extend_from_slice(b"should-not-arrive");
+        client_udp.send_to(&ssrf_pkt, relay_addr).unwrap();
+
+        let mut sink_buf = [0u8; 128];
+        assert!(sink_udp.recv_from(&mut sink_buf).is_err());
+
+        drop(tcp_ctrl);
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+fn spawn_mock_socks5_udp_reject_upstream(stop: Arc<AtomicBool>) -> (u16, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind reject socks5");
+    let port = listener.local_addr().expect("addr").port();
+    let _ = listener.set_nonblocking(true);
+    let handle = thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut greeting = [0u8; 2];
+                if s.read_exact(&mut greeting).is_err() {
+                    continue;
+                }
+                let mut methods = vec![0u8; usize::from(greeting[1])];
+                if s.read_exact(&mut methods).is_err() {
+                    continue;
+                }
+                let _ = s.write_all(&[0x05, 0x00]);
+                let _ = s.flush();
+
+                let mut req = [0u8; 10];
+                if s.read_exact(&mut req).is_ok() {
+                    // Reject UDP ASSOCIATE with REP = 0x07 (Command not supported)
+                    let _ = s.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                    let _ = s.flush();
+                }
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+    (port, handle)
+}
+
+#[test]
+fn test_inbound_socks5_udp_associate_route_pool_bypass_direct_and_udp_unsupported_health() {
+    let workspace = TestWorkspace::new("pg_socks5_udp_route_pool");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (http_port, http_hits, _http_targets, http_thread) =
+        spawn_mock_http_connect_tunnel_upstream("http-a", Arc::clone(&stop_flag));
+    let (reject_port, reject_thread) =
+        spawn_mock_socks5_udp_reject_upstream(Arc::clone(&stop_flag));
+    let (s5b_port, s5b_hits, s5b_targets, s5b_thread) =
+        spawn_mock_socks5_udp_upstream("u", "p", "pool-b", Arc::clone(&stop_flag));
+
+    service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://127.0.0.1:{http_port}"),
+                Some("http-a"),
+                Some("US"),
+                None,
+            )
+            .unwrap()
+            .with_pool_and_sticky(Some("pool_a".to_string()), None),
+        )
+        .unwrap();
+    let reject_id = service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("socks5://127.0.0.1:{reject_port}"),
+                Some("s5-tcp-only"),
+                Some("US"),
+                None,
+            )
+            .unwrap()
+            .with_pool_and_sticky(Some("pool_b".to_string()), None),
+        )
+        .unwrap();
+    service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("socks5://u:p@127.0.0.1:{s5b_port}"),
+                Some("s5-b"),
+                Some("US"),
+                None,
+            )
+            .unwrap()
+            .with_pool_and_sticky(Some("pool_b".to_string()), None),
+        )
+        .unwrap();
+
+    let cfg_rules = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/rules",
+            "body": {
+                "add_pool_routes": [
+                    { "domain": "media.route-b.example", "pool": "pool_b" }
+                ],
+                "add_direct_bypass_domains": ["bypass-ssrf.example"]
+            }
+        }),
+        &service,
+    );
+    assert_eq!(cfg_rules["status"], 200);
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (handle, port) = server.start_background().expect("start proxy server");
+    thread::sleep(Duration::from_millis(40));
+
+    {
+        let mut tcp_ctrl = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+        tcp_ctrl.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        tcp_ctrl.write_all(&[0x05, 0x01, 0x02]).unwrap();
+        let mut mrep = [0u8; 2];
+        tcp_ctrl.read_exact(&mut mrep).unwrap();
+        assert_eq!(
+            socks5_send_rfc1929_auth(&mut tcp_ctrl, "pool_a~US~s1", "x"),
+            [0x01, 0x00]
+        );
+
+        tcp_ctrl
+            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut rep = [0u8; 10];
+        tcp_ctrl.read_exact(&mut rep).unwrap();
+        assert_eq!(rep[1], 0x00);
+        let relay_addr = std::net::SocketAddr::from((
+            std::net::Ipv4Addr::new(rep[4], rep[5], rep[6], rep[7]),
+            u16::from_be_bytes([rep[8], rep[9]]),
+        ));
+
+        let client_udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind client udp");
+        client_udp
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .ok();
+
+        let route_b_pkt =
+            build_client_socks5_udp_domain_pkt(0x00, "media.route-b.example", 443, b"hello-b");
+        client_udp.send_to(&route_b_pkt, relay_addr).unwrap();
+
+        let mut recv_buf = [0u8; 1024];
+        let (rn, _) = client_udp.recv_from(&mut recv_buf).expect("recv pool_b");
+        assert!(recv_buf[..rn].ends_with(b"pool-b:hello-b"));
+
+        drop(tcp_ctrl);
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut metrics = service.get_metrics();
+    while !metrics
+        .pool_stats
+        .get("pool_b")
+        .is_some_and(|s| s.bytes_tx > 0 && s.bytes_rx > 0)
+        && std::time::Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(20));
+        metrics = service.get_metrics();
+    }
+
+    assert_eq!(http_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(s5b_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        s5b_targets.lock().unwrap().as_slice(),
+        &["media.route-b.example:443".to_string()]
+    );
+    assert!(metrics
+        .pool_stats
+        .get("pool_b")
+        .is_some_and(|s| s.bytes_tx > 0 && s.bytes_rx > 0));
+    assert!(!metrics.pool_stats.contains_key("pool_a"));
+    let tcp_only_proxy = service
+        .list_proxies()
+        .into_iter()
+        .find(|p| p.id == reject_id)
+        .unwrap();
+    assert_eq!(tcp_only_proxy.failure_count, 0);
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = http_thread.join();
+    let _ = reject_thread.join();
+    let _ = s5b_thread.join();
     shutdown.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }

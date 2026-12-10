@@ -1,0 +1,301 @@
+//! Upstream SOCKS5 UDP ASSOCIATE (RFC 1928) Dialer, Failover, and Return Reader.
+//!
+//! Clean Architecture: Infrastructure Adapter Layer (Submodule of `socks5_udp`).
+
+use super::socks5::{
+    negotiate_upstream_socks5_auth, ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, CMD_UDP_ASSOCIATE,
+    REP_SUCCEEDED, SOCKS5_VERSION,
+};
+use super::socks5_udp_codec::{
+    current_epoch_millis, normalize_ip, UdpRelayState, UDP_MAX_DATAGRAM_BYTES, UDP_POLL_INTERVAL,
+};
+use super::utils::{resolve_cached_addrs, try_connect_socket};
+use super::ProxySlotGuard;
+use crate::domain::{ProxyProtocol, ProxySelectionQuery, UpstreamProxy};
+use crate::ports::ProxyPoolManagementPort;
+use crate::service::ProxyGuardService;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream, UdpSocket,
+};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
+const MAX_UDP_FAILOVER_ATTEMPTS: usize = 5;
+
+pub(super) struct UpstreamUdpAssociation<'a> {
+    pub control_tcp: TcpStream,
+    pub udp_socket: UdpSocket,
+    pub relay_addr: SocketAddr,
+    pub pool_label: String,
+    pub _slot_guard: Option<ProxySlotGuard<'a>>,
+}
+
+enum UdpReplyAddrResult {
+    Ready(SocketAddr),
+    CommandRejected,
+    TransportError,
+}
+
+enum UdpDialResult<'a> {
+    Connected(UpstreamUdpAssociation<'a>),
+    UdpUnsupported,
+    TransportFailed,
+}
+
+fn read_socks5_reply_addr(stream: &mut TcpStream) -> UdpReplyAddrResult {
+    let mut hdr = [0u8; 4];
+    if stream.read_exact(&mut hdr).is_err() {
+        return UdpReplyAddrResult::TransportError;
+    }
+    if hdr[0] != SOCKS5_VERSION {
+        return UdpReplyAddrResult::TransportError;
+    }
+    if hdr[1] != REP_SUCCEEDED {
+        return UdpReplyAddrResult::CommandRejected;
+    }
+
+    let peer_ip = stream.peer_addr().ok().map(|a| normalize_ip(a.ip()));
+    let addr = match hdr[3] {
+        ATYP_IPV4 => {
+            let mut buf = [0u8; 6];
+            if stream.read_exact(&mut buf).is_err() {
+                return UdpReplyAddrResult::TransportError;
+            }
+            let ip = Ipv4Addr::from([buf[0], buf[1], buf[2], buf[3]]);
+            let port = u16::from_be_bytes([buf[4], buf[5]]);
+            if port == 0 {
+                return UdpReplyAddrResult::TransportError;
+            }
+            let resolved_ip = if ip.is_unspecified() {
+                peer_ip.unwrap_or(IpAddr::V4(ip))
+            } else {
+                IpAddr::V4(ip)
+            };
+            Some(SocketAddr::new(resolved_ip, port))
+        }
+        ATYP_DOMAIN => {
+            let mut len_buf = [0u8; 1];
+            if stream.read_exact(&mut len_buf).is_err() {
+                return UdpReplyAddrResult::TransportError;
+            }
+            let dlen = usize::from(len_buf[0]);
+            if dlen == 0 {
+                return UdpReplyAddrResult::TransportError;
+            }
+            let mut buf = vec![0u8; dlen + 2];
+            if stream.read_exact(&mut buf).is_err() {
+                return UdpReplyAddrResult::TransportError;
+            }
+            let Ok(domain) = std::str::from_utf8(&buf[..dlen]) else {
+                return UdpReplyAddrResult::TransportError;
+            };
+            let port = u16::from_be_bytes([buf[dlen], buf[dlen + 1]]);
+            if port == 0 {
+                return UdpReplyAddrResult::TransportError;
+            }
+            resolve_cached_addrs(&format!("{domain}:{port}"))
+                .and_then(|addrs| addrs.into_iter().next())
+        }
+        ATYP_IPV6 => {
+            let mut buf = [0u8; 18];
+            if stream.read_exact(&mut buf).is_err() {
+                return UdpReplyAddrResult::TransportError;
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[..16]);
+            let ip = Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([buf[16], buf[17]]);
+            if port == 0 {
+                return UdpReplyAddrResult::TransportError;
+            }
+            let resolved_ip = if ip.is_unspecified() {
+                peer_ip.unwrap_or(IpAddr::V6(ip))
+            } else {
+                IpAddr::V6(ip)
+            };
+            Some(SocketAddr::new(resolved_ip, port))
+        }
+        _ => None,
+    };
+
+    match addr {
+        Some(a) => UdpReplyAddrResult::Ready(a),
+        None => UdpReplyAddrResult::TransportError,
+    }
+}
+
+fn perform_socks5_udp_associate<'a>(
+    proxy: &UpstreamProxy,
+    pool_label: String,
+    slot_guard: Option<ProxySlotGuard<'a>>,
+) -> UdpDialResult<'a> {
+    let addr = format!("{}:{}", proxy.host, proxy.port);
+    let Some(mut tcp) = try_connect_socket(&addr) else {
+        return UdpDialResult::TransportFailed;
+    };
+    if negotiate_upstream_socks5_auth(&mut tcp, proxy.auth.as_ref()).is_none() {
+        return UdpDialResult::TransportFailed;
+    }
+
+    if tcp
+        .write_all(&[
+            SOCKS5_VERSION,
+            CMD_UDP_ASSOCIATE,
+            0x00,
+            ATYP_IPV4,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ])
+        .is_err()
+        || tcp.flush().is_err()
+    {
+        return UdpDialResult::TransportFailed;
+    }
+
+    let relay_addr = match read_socks5_reply_addr(&mut tcp) {
+        UdpReplyAddrResult::Ready(a) => a,
+        UdpReplyAddrResult::CommandRejected => return UdpDialResult::UdpUnsupported,
+        UdpReplyAddrResult::TransportError => return UdpDialResult::TransportFailed,
+    };
+
+    let bind_ip = if relay_addr.is_ipv6() {
+        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
+    } else {
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+    };
+    let Ok(udp_socket) = UdpSocket::bind(bind_ip) else {
+        return UdpDialResult::TransportFailed;
+    };
+    UdpDialResult::Connected(UpstreamUdpAssociation {
+        control_tcp: tcp,
+        udp_socket,
+        relay_addr,
+        pool_label,
+        _slot_guard: slot_guard,
+    })
+}
+
+pub(super) fn select_and_dial_upstream_udp<'a>(
+    service: &'a ProxyGuardService,
+    query: &ProxySelectionQuery,
+    fallback_upstream: Option<&str>,
+) -> Option<UpstreamUdpAssociation<'a>> {
+    if service.has_proxies() {
+        let mut attempt_query = query.clone();
+        let pool_label = attempt_query
+            .pool
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
+        let max_candidates = service.list_proxies().len().max(1);
+        let mut current = service.select_proxy(&attempt_query)?;
+        let mut dial_attempts = 0usize;
+
+        for _ in 0..max_candidates {
+            if dial_attempts >= MAX_UDP_FAILOVER_ATTEMPTS {
+                break;
+            }
+            if current.protocol != ProxyProtocol::Socks5 {
+                attempt_query.exclude_ids.push(current.id.clone());
+                current = service.select_fallback(&current.id, &attempt_query)?;
+                continue;
+            }
+
+            let Some(slot_guard) = ProxySlotGuard::try_acquire(service, &current.id) else {
+                attempt_query.exclude_ids.push(current.id.clone());
+                current = service.select_fallback(&current.id, &attempt_query)?;
+                continue;
+            };
+
+            match perform_socks5_udp_associate(&current, pool_label.clone(), Some(slot_guard)) {
+                UdpDialResult::Connected(assoc) => {
+                    service.record_proxy_result(&current.id, true);
+                    if let Some(ref prov) = attempt_query.provider {
+                        service.record_provider_proxy_outcome(&current.id, prov, true);
+                    }
+                    return Some(assoc);
+                }
+                UdpDialResult::UdpUnsupported => {
+                    // Do not degrade TCP CONNECT health when an upstream rejects CMD_UDP_ASSOCIATE.
+                    attempt_query.exclude_ids.push(current.id.clone());
+                    current = service.select_fallback(&current.id, &attempt_query)?;
+                }
+                UdpDialResult::TransportFailed => {
+                    dial_attempts += 1;
+                    service.record_proxy_failure_with_reason(
+                        &current.id,
+                        Some("Upstream SOCKS5 UDP ASSOCIATE transport/auth failed"),
+                    );
+                    attempt_query.exclude_ids.push(current.id.clone());
+                    current = service.select_fallback(&current.id, &attempt_query)?;
+                }
+            }
+        }
+        return None;
+    }
+
+    if let Some(up) = fallback_upstream {
+        if let Ok(parsed) = UpstreamProxy::parse(up, None, None, None) {
+            if parsed.protocol == ProxyProtocol::Socks5 {
+                if let UdpDialResult::Connected(assoc) =
+                    perform_socks5_udp_associate(&parsed, "default".to_string(), None)
+                {
+                    return Some(assoc);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn spawn_upstream_udp_reader(
+    up: &mut UpstreamUdpAssociation<'_>,
+    client_udp: &UdpSocket,
+    relay_state: &UdpRelayState,
+    pool_rx: &Arc<AtomicU64>,
+    local_stop: &Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    if let Err(e) = up.control_tcp.set_nonblocking(true) {
+        eprintln!("[proxy-guard] Warning: Failed to set upstream control TCP nonblocking: {e}");
+    }
+    if let Err(e) = up.udp_socket.set_read_timeout(Some(UDP_POLL_INTERVAL)) {
+        eprintln!("[proxy-guard] Warning: Failed to set upstream UDP read timeout: {e}");
+    }
+    let up_reader = up.udp_socket.try_clone().ok()?;
+    let cl_writer = client_udp.try_clone().ok()?;
+    let up_relay_addr = up.relay_addr;
+    let state = relay_state.clone();
+    let rx_counter = Arc::clone(pool_rx);
+    let relay_stop = Arc::clone(local_stop);
+
+    Some(thread::spawn(move || {
+        let mut buf = vec![0u8; UDP_MAX_DATAGRAM_BYTES];
+        let expected_ip = normalize_ip(up_relay_addr.ip());
+        while !state.stop_flag.load(Ordering::Acquire) && !relay_stop.load(Ordering::Acquire) {
+            match up_reader.recv_from(&mut buf) {
+                Ok((n, src)) => {
+                    if normalize_ip(src.ip()) != expected_ip || src.port() != up_relay_addr.port() {
+                        continue;
+                    }
+                    let target_client = state.client_peer.lock().ok().and_then(|g| *g);
+                    let Some(dst_client) = target_client else {
+                        continue;
+                    };
+                    if cl_writer.send_to(&buf[..n], dst_client).is_ok() {
+                        rx_counter.fetch_add(n as u64, Ordering::Relaxed);
+                        state
+                            .last_activity_ms
+                            .store(current_epoch_millis(), Ordering::Relaxed);
+                    }
+                }
+                Err(ref e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(_) => break,
+            }
+        }
+    }))
+}

@@ -40,6 +40,7 @@ impl ProxyPool {
         if let Some(found) = guard.iter().find(|p| {
             (p.id == leased_id || same_proxy_identity(p, &leased_id))
                 && p.enabled
+                && !p.has_malformed_auth_username()
                 && !p.is_auth_quarantined(now_secs)
                 && !p.is_in_cooldown(now_secs)
                 && !provider_snap.is_in_provider_cooldown(p)

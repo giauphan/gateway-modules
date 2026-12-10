@@ -88,7 +88,7 @@ modules/proxy-guard/
 ## 3. Deployment Modes
 
 ### Mode A: Standalone / Gateway Module HTTP, HTTPS & SOCKS5 Proxy (`:3128`)
-Inside Toolcase Gateway, the local intercepting proxy listener auto-starts on port `3128` (configurable via `proxy_listener_port`, CLI `--proxy-port`, or `PROXY_GUARD_PROXY_PORT`; set `0` to disable) and transparently auto-detects both **HTTP/HTTPS CONNECT** and **inbound SOCKS5 (RFC 1928 + RFC 1929 auth)** on the same port:
+Inside Toolcase Gateway, the local intercepting proxy listener auto-starts on port `3128` (configurable via `proxy_listener_port`, CLI `--proxy-port`, or `PROXY_GUARD_PROXY_PORT`; set `0` to disable) and transparently auto-detects both **HTTP/HTTPS CONNECT** and **inbound SOCKS5 (RFC 1928 `CONNECT` + `UDP ASSOCIATE`, RFC 1929 auth)** on the same port:
 ```bash
 ./proxy-guard --proxy-port 3128 --upstream "http://user:pass@proxy.example.com:7777"
 ```

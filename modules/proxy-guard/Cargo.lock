@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-guard"
-version = "1.49.2"
+version = "1.50.0"
 dependencies = [
  "rusqlite",
  "rustls",

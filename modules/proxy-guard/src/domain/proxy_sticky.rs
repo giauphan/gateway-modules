@@ -4,8 +4,9 @@
 
 use super::proxy::{ProxyAuth, UpstreamProxy};
 use super::proxy_parser::{
-    extract_country_from_username, is_rayobyte_password_routed_host, replace_country_in_username,
-    replace_existing_country_marker, url_encode_userinfo,
+    extract_country_from_username, has_malformed_auth_username, is_rayobyte_password_routed_host,
+    replace_country_in_username, replace_existing_country_marker, strip_dynamic_username_suffix,
+    url_encode_userinfo,
 };
 use sha2::{Digest, Sha256};
 
@@ -60,13 +61,17 @@ impl UpstreamProxy {
                 let country_upper = country_lower.to_ascii_uppercase();
                 let ttl_secs = cfg.ttl_secs.max(60);
                 let ttl_mins = ttl_secs.div_ceil(60);
+                let base_user = strip_dynamic_username_suffix(&a.username, tmpl);
                 let rendered = tmpl
-                    .replace("{base_user}", &a.username)
+                    .replace("{base_user}", base_user)
                     .replace("{session_id}", &token)
                     .replace("{country}", &country_lower)
                     .replace("{COUNTRY}", &country_upper)
                     .replace("{ttl_mins}", &ttl_mins.to_string())
                     .replace("{ttl_secs}", &ttl_secs.to_string());
+                if has_malformed_auth_username(&rendered) {
+                    return self.clone();
+                }
                 (rendered, a.password.clone())
             } else if rayobyte_password_mode {
                 let updated_pw = replace_inline_session_segment(&a.password, &token)
@@ -140,6 +145,9 @@ impl UpstreamProxy {
     /// or when a `sticky_session.username_template` contains `{country}` / `{COUNTRY}`.
     pub fn adapt_country(&self, target_country: &str) -> Option<Self> {
         let a = self.auth.as_ref()?;
+        if has_malformed_auth_username(&a.username) {
+            return None;
+        }
         let target_upper = target_country.trim().to_ascii_uppercase();
         if target_upper.len() != 2 || !target_upper.chars().all(|c| c.is_ascii_alphabetic()) {
             return None;

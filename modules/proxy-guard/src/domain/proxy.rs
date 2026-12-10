@@ -6,10 +6,10 @@
 pub use super::proxy_parser::parse_country_input;
 use super::proxy_parser::{
     build_url_from_structured_fields, compute_proxy_id, extract_cli_proxy_auth,
-    extract_country_from_auth, extract_country_from_username, infer_provider_host_country,
-    infer_proxy_tier_tag, is_rayobyte_password_routed_host, parse_proxy_components,
-    replace_country_in_username, replace_existing_country_marker, split_inline_country_and_tag,
-    strip_cli_proxy_prefix, url_encode_userinfo,
+    extract_country_from_auth, extract_country_from_username, has_malformed_auth_username,
+    infer_provider_host_country, infer_proxy_tier_tag, is_rayobyte_password_routed_host,
+    parse_proxy_components, replace_country_in_username, replace_existing_country_marker,
+    split_inline_country_and_tag, strip_cli_proxy_prefix, url_encode_userinfo,
 };
 pub use super::proxy_types::{
     PlaywrightProxyConfig, ProxyRotationStrategy, ProxySelectionQuery, StickySessionConfig,
@@ -319,10 +319,10 @@ impl UpstreamProxy {
         }
         match &self.auth {
             Some(a) => {
-                if a.username.trim().is_empty() || has_ctrl(&a.username) {
+                if has_malformed_auth_username(&a.username) || has_ctrl(&a.username) {
                     return Err(format!(
-                        "Proxy '{}' has empty or invalid username",
-                        self.host
+                        "Proxy '{}' has empty or malformed username '{}'",
+                        self.host, a.username
                     ));
                 }
                 if a.password.is_empty() || has_ctrl(&a.password) {
@@ -341,6 +341,14 @@ impl UpstreamProxy {
             None => {}
         }
         Ok(())
+    }
+
+    /// Returns true if this proxy has auth credentials with an empty or prefix-only malformed username
+    /// (e.g. `"-country-vn"` missing its base account name).
+    pub fn has_malformed_auth_username(&self) -> bool {
+        self.auth
+            .as_ref()
+            .is_some_and(|a| has_malformed_auth_username(&a.username))
     }
 
     /// Returns true if this proxy belongs to a geo-targeted provider whose username
@@ -461,6 +469,9 @@ impl UpstreamProxy {
         let mut updated = self.clone();
         updated.country = Some(target_upper);
         if let Some(ref a) = self.auth {
+            if has_malformed_auth_username(&a.username) {
+                return updated;
+            }
             let password_country_mode = (is_rayobyte_password_routed_host(&updated.host)
                 && extract_country_from_username(&a.username).is_none())
                 || (extract_country_from_username(&a.password).is_some()

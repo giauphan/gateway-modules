@@ -35,6 +35,7 @@ pub(super) fn filter_candidates<'a>(
         .iter()
         .filter(|p| {
             p.enabled
+                && !p.has_malformed_auth_username()
                 && !p.is_auth_quarantined(now_secs)
                 && !p.is_in_cooldown(now_secs)
                 && !provider_snap.is_in_provider_cooldown(p)
@@ -66,6 +67,7 @@ pub(super) fn filter_candidates<'a>(
         .iter()
         .filter(|p| {
             p.enabled
+                && !p.has_malformed_auth_username()
                 && !is_proxy_blocked_for_client_ids(p, blocked_for_client)
                 && !provider_snap.is_in_provider_cooldown(p)
         })
@@ -294,6 +296,7 @@ pub(super) fn select_fallback_candidate(
         .iter()
         .filter(|p| {
             p.enabled
+                && !p.has_malformed_auth_username()
                 && !p.is_auth_quarantined(now_secs)
                 && !p.is_in_cooldown(now_secs)
                 && !ctx.provider_snap.is_in_provider_cooldown(p)

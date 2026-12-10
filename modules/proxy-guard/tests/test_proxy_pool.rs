@@ -3371,6 +3371,11 @@ fn test_v1_44_3_bifrost_country_us_rewrites_to_gb_even_when_tagged_or_templated(
         !username.contains("-country-us-"),
         "username must not retain -country-us-, got '{username}'"
     );
+    assert_eq!(
+        username.matches("-country-").count(),
+        1,
+        "username must not duplicate -country- segment, got '{username}'"
+    );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
@@ -3995,6 +4000,194 @@ fn test_rayobyte_resi_curl_password_country_sticky_and_add_flows() {
     }))
     .expect("parse_from_json explicit country");
     assert_eq!(preserved_country.country.as_deref(), Some("DE"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_rainproxy_bifrost_no_duplicate_country_session_and_rejects_malformed_username() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_country_dedup_malformed_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::DynamicClean,
+    ));
+    let svc = ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    // 1. Rainproxy with pre-existing `-country-VN-quality-...-session-...` + sticky template must NOT duplicate suffixes
+    let mut rain = UpstreamProxy::parse(
+        "socks5://ut5vyae0uu0-country-VN-quality-high-time-10-session-n6se575z:secret@resi-bridge-us.rainproxy.io:3333",
+        None,
+        Some("VN"),
+        None,
+    )
+    .expect("parse rainproxy")
+    .with_pool_and_sticky(
+        Some("residential".to_string()),
+        Some(proxy_guard::StickySessionConfig {
+            enabled: true,
+            ttl_secs: 300,
+            username_template: Some(
+                "{base_user}-country-{COUNTRY}-quality-high-time-5-session-{session_id}"
+                    .to_string(),
+            ),
+        }),
+    );
+    rain.tags.push("residential".to_string());
+    svc.add_proxy(rain).expect("add rainproxy");
+
+    let sel_rain = svc
+        .select_proxy(&ProxySelectionQuery {
+            country: Some("VN".to_string()),
+            session_id: Some("owner1".to_string()),
+            dynamic_clean: true,
+            ..Default::default()
+        })
+        .expect("select rainproxy");
+    let rain_user = sel_rain.auth.as_ref().unwrap().username.as_str();
+    assert_eq!(
+        rain_user.matches("-country-").count(),
+        1,
+        "rain={rain_user}"
+    );
+    assert_eq!(
+        rain_user.matches("-session-").count(),
+        1,
+        "rain={rain_user}"
+    );
+    assert!(
+        rain_user.starts_with("ut5vyae0uu0-country-VN-quality-high-time-5-session-"),
+        "rain={rain_user}"
+    );
+    assert!(!rain_user.contains("n6se575z"), "rain={rain_user}");
+
+    // 2. Bifrost with pre-existing `-country-vn-session-...-ttl-300` + Bifrost sticky template must NOT duplicate
+    let bifrost = UpstreamProxy::parse(
+        "socks5://resi.eco_06a15712d9-country-vn-session-92edc506-ttl-300:secret@gw-us.bifrostnetwork.cc:9521",
+        None,
+        Some("VN"),
+        None,
+    )
+    .expect("parse bifrost")
+    .with_pool_and_sticky(
+        Some("residential".to_string()),
+        Some(proxy_guard::StickySessionConfig {
+            enabled: true,
+            ttl_secs: 300,
+            username_template: Some(
+                "{base_user}-country-{country}-session-{session_id}-ttl-{ttl_secs}".to_string(),
+            ),
+        }),
+    );
+    let bifrost_id = svc.add_proxy(bifrost).expect("add bifrost");
+
+    let sel_bifrost = svc
+        .select_proxy(&ProxySelectionQuery {
+            country: Some("US".to_string()),
+            session_id: Some("owner2".to_string()),
+            preferred_id: Some(bifrost_id),
+            ..Default::default()
+        })
+        .expect("select bifrost US");
+    let bif_user = sel_bifrost.auth.as_ref().unwrap().username.as_str();
+    assert_eq!(bif_user.matches("-country-").count(), 1, "bif={bif_user}");
+    assert_eq!(bif_user.matches("-session-").count(), 1, "bif={bif_user}");
+    assert_eq!(bif_user.matches("-ttl-").count(), 1, "bif={bif_user}");
+    assert!(
+        bif_user.starts_with("resi.eco_06a15712d9-country-us-session-")
+            && bif_user.ends_with("-ttl-300"),
+        "bif={bif_user}"
+    );
+
+    // 2b. BrightData `-zone-<zone_name>` base credential must be preserved when rendering template
+    let bright = UpstreamProxy::parse(
+        "http://brd-customer-acme-zone-resi:pw@brd.superproxy.io:22225",
+        None,
+        Some("US"),
+        None,
+    )
+    .expect("parse brightdata")
+    .with_pool_and_sticky(
+        Some("residential".to_string()),
+        Some(proxy_guard::StickySessionConfig {
+            enabled: true,
+            ttl_secs: 300,
+            username_template: Some(
+                "{base_user}-country-{country}-session-{session_id}".to_string(),
+            ),
+        }),
+    );
+    let bright_sticky = bright.with_sticky_session_for("owner3", Some("DE"));
+    let bright_user = bright_sticky.auth.as_ref().unwrap().username.as_str();
+    assert!(
+        bright_user.starts_with("brd-customer-acme-zone-resi-country-de-session-"),
+        "bright={bright_user}"
+    );
+
+    // 3. Parsing malformed/empty username like `http://-country-vn:pw@us-east.gw.rayobyte.com:8000` must fail closed
+    assert!(UpstreamProxy::parse(
+        "http://-country-vn:pw@us-east.gw.rayobyte.com:8000",
+        None,
+        None,
+        None,
+    )
+    .is_err());
+    assert!(
+        UpstreamProxy::parse("http://:pw@us-east.gw.rayobyte.com:8000", None, None, None,).is_err()
+    );
+
+    // 4. Legacy malformed DB record (`username = "-country-vn"`) is skipped by filter_candidates and never leased
+    let mut legacy_bad = UpstreamProxy::parse(
+        "http://good_user:good_pass@us-east.gw.rayobyte.com:8000",
+        None,
+        Some("VN"),
+        None,
+    )
+    .expect("parse valid rayobyte");
+    legacy_bad.id = "us-east.gw.rayobyte.com:8000:-country-vn".to_string();
+    legacy_bad.auth = Some(proxy_guard::domain::ProxyAuth {
+        username: "-country-vn".to_string(),
+        password: "secret".to_string(),
+    });
+    assert!(legacy_bad.validate_for_persistence().is_err());
+    assert!(legacy_bad.has_malformed_auth_username());
+
+    let valid_rayo = UpstreamProxy::parse(
+        "http://rayo_acct:rayo_pw@us-east.gw.rayobyte.com:8000",
+        None,
+        Some("VN"),
+        None,
+    )
+    .expect("parse valid rayobyte");
+    let rayo_pool_storage = Arc::new(FileStorageAdapter::new(&temp_dir.join("rayo_only")));
+    // Simulate legacy bad record persisted from an older version alongside valid record
+    proxy_guard::ProxyPoolStoragePort::save_proxies(&*rayo_pool_storage, &[legacy_bad, valid_rayo])
+        .expect("seed storage with legacy bad + valid proxy");
+    let rayo_pool = Arc::new(ProxyPool::new(
+        Arc::clone(&rayo_pool_storage) as Arc<_>,
+        ProxyRotationStrategy::DynamicClean,
+    ));
+    let rayo_svc = ProxyGuardService::new(
+        Arc::clone(&rayo_pool_storage) as Arc<_>,
+        Arc::clone(&rayo_pool_storage) as Arc<_>,
+        rayo_pool,
+        3.5,
+    );
+    let picked = rayo_svc
+        .select_proxy(&ProxySelectionQuery {
+            country: Some("VN".to_string()),
+            dynamic_clean: true,
+            ..Default::default()
+        })
+        .expect("must skip malformed legacy record and pick valid Rayobyte");
+    assert_eq!(picked.auth.as_ref().unwrap().username, "rayo_acct");
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

@@ -332,6 +332,7 @@ impl ProxyPoolManagementPort for ProxyPool {
                             .is_some_and(|pc| countries_match(pc, c))
                     })
                     && p.enabled
+                    && !p.has_malformed_auth_username()
                     && !p.is_auth_quarantined(now_secs)
                     && !p.is_in_cooldown(now_secs)
                     && !provider_snap.is_in_provider_cooldown(p)
@@ -465,6 +466,7 @@ impl ProxyPoolManagementPort for ProxyPool {
             .find(|p| {
                 same_proxy_identity(p, failed_id)
                     && p.enabled
+                    && !p.has_malformed_auth_username()
                     && !p.is_auth_quarantined(now_secs)
                     && !p.is_in_cooldown(now_secs)
                     && !provider_snap.is_in_provider_cooldown(p)
