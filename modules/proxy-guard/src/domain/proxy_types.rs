@@ -161,6 +161,9 @@ impl super::UpstreamProxy {
             || host_low.contains("dataimpulse")
             || host_low.contains("evomi")
             || host_low.contains("iproyal")
+            || host_low.contains("gw.rayobyte")
+            || host_low.contains("residential.rayobyte")
+            || (host_low.ends_with(".rayobyte.com") && !host_low.starts_with("dc."))
             || host_low.contains("resi.");
         let sticky_match = self.sticky_session.as_ref().is_some_and(|s| s.enabled);
         pool_match || tag_match || host_match || sticky_match

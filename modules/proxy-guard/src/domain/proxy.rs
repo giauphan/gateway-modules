@@ -5,9 +5,10 @@
 
 pub use super::proxy_parser::parse_country_input;
 use super::proxy_parser::{
-    build_url_from_structured_fields, extract_country_from_username, infer_provider_host_country,
-    infer_proxy_tier_tag, parse_proxy_components, replace_country_in_username,
-    split_inline_country_and_tag, strip_cli_proxy_prefix, url_encode_userinfo,
+    build_url_from_structured_fields, extract_country_from_auth, extract_country_from_username,
+    infer_provider_host_country, infer_proxy_tier_tag, is_rayobyte_host, parse_proxy_components,
+    replace_country_in_username, split_inline_country_and_tag, strip_cli_proxy_prefix,
+    url_encode_userinfo,
 };
 pub use super::proxy_types::{
     PlaywrightProxyConfig, ProxyRotationStrategy, ProxySelectionQuery, StickySessionConfig,
@@ -133,10 +134,7 @@ impl UpstreamProxy {
         let detected_country = explicit_country
             .or(inline_tag_country)
             .or(vendor_country)
-            .or_else(|| {
-                auth.as_ref()
-                    .and_then(|a| extract_country_from_username(&a.username))
-            })
+            .or_else(|| auth.as_ref().and_then(extract_country_from_auth))
             .or_else(|| infer_provider_host_country(&host));
 
         let mut merged_tags = tags.unwrap_or_default();
@@ -213,6 +211,7 @@ impl UpstreamProxy {
             "iproyal.com",
             "soax.com",
             "netnut.io",
+            "rayobyte.com",
             "nordvpn.com",
             "protonvpn.net",
         ];
@@ -352,8 +351,14 @@ impl UpstreamProxy {
             .as_ref()
             .map(|a| a.username.to_ascii_lowercase())
             .unwrap_or_default();
+        let pass_lower = self
+            .auth
+            .as_ref()
+            .map(|a| a.password.to_ascii_lowercase())
+            .unwrap_or_default();
         host_lower.starts_with("pr.")
             || host_lower.starts_with("dc.")
+            || (is_rayobyte_host(&host_lower) && !host_lower.starts_with("dc."))
             || user_lower.starts_with("customer-")
             || user_lower.starts_with("user-dc")
             || user_lower.contains("resi")
@@ -364,6 +369,8 @@ impl UpstreamProxy {
             || user_lower.contains("-country-")
             || user_lower.contains("_country-")
             || user_lower.contains("-zone-")
+            || pass_lower.contains("-country-")
+            || pass_lower.contains("_country-")
     }
 
     /// Returns true if the username ends with `-cc-<xx>` / `_cc_<xx>` on a proxy host/username
@@ -376,6 +383,7 @@ impl UpstreamProxy {
         let user_lower = auth.username.to_ascii_lowercase();
         let is_known_cc_provider = host_lower.starts_with("pr.")
             || host_lower.starts_with("dc.")
+            || is_rayobyte_host(&host_lower)
             || user_lower.starts_with("customer-")
             || user_lower.starts_with("user-dc")
             || user_lower.contains("resi")
@@ -420,13 +428,13 @@ impl UpstreamProxy {
     /// when the country acronym is not already encoded in the username.
     pub fn pool_line(&self) -> String {
         if let Some(ref cc) = self.country {
-            let in_username = self
+            let in_auth = self
                 .auth
                 .as_ref()
-                .and_then(|a| extract_country_from_username(&a.username))
+                .and_then(extract_country_from_auth)
                 .map(|u| u.eq_ignore_ascii_case(cc))
                 .unwrap_or(false);
-            if !in_username {
+            if !in_auth {
                 return format!("{}#{}", self.url, cc);
             }
         }
@@ -450,8 +458,25 @@ impl UpstreamProxy {
         let mut updated = self.clone();
         updated.country = Some(target_upper);
         if let Some(ref a) = self.auth {
-            let new_username = replace_country_in_username(&a.username, &target_lower)
-                .unwrap_or_else(|| format!("{}-cc-{}", a.username, target_lower));
+            let password_country_mode = (is_rayobyte_host(&updated.host)
+                && extract_country_from_username(&a.username).is_none())
+                || (extract_country_from_username(&a.password).is_some()
+                    && extract_country_from_username(&a.username).is_none());
+            let (new_username, new_password) = if password_country_mode {
+                let adapted_pw = replace_country_in_username(&a.password, &target_lower)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{}-country-{}",
+                            a.password,
+                            updated.country.as_deref().unwrap_or(&target_lower)
+                        )
+                    });
+                (a.username.clone(), adapted_pw)
+            } else {
+                let adapted_user = replace_country_in_username(&a.username, &target_lower)
+                    .unwrap_or_else(|| format!("{}-cc-{}", a.username, target_lower));
+                (adapted_user, a.password.clone())
+            };
             let new_id = format!("{}:{}:{}", updated.host, updated.port, new_username);
             updated.id = new_id.clone();
             if updated.name == self.id {
@@ -459,7 +484,7 @@ impl UpstreamProxy {
             }
             let new_auth = ProxyAuth {
                 username: new_username.clone(),
-                password: a.password.clone(),
+                password: new_password,
             };
             updated.url = format!(
                 "{}://{}:{}@{}:{}",
@@ -631,7 +656,7 @@ impl UpstreamProxy {
             self.port
         );
         if self.country.is_none() {
-            self.country = extract_country_from_username(&a.username);
+            self.country = extract_country_from_auth(&a);
         }
         self.auth = Some(a);
         self

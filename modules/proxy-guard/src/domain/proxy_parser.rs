@@ -12,13 +12,29 @@ pub(crate) type ParsedProxyComponents = (
     Option<String>,
 );
 
+pub(crate) fn is_rayobyte_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "rayobyte.com" || h.ends_with(".rayobyte.com")
+}
+
+pub(crate) fn extract_country_from_auth(auth: &ProxyAuth) -> Option<String> {
+    extract_country_from_username(&auth.username)
+        .or_else(|| extract_country_from_username(&auth.password))
+}
+
 pub(crate) fn infer_proxy_tier_tag(host: &str, username: Option<&str>) -> Option<&'static str> {
     let h = host.to_ascii_lowercase();
     let u = username.unwrap_or("").to_ascii_lowercase();
     if h.starts_with("dc.") || u.starts_with("user-dc") || u.contains("-dc_") || u.contains("_dc_")
     {
         Some("datacenter")
-    } else if h.starts_with("pr.") || u.starts_with("customer-") || u.contains("resi") {
+    } else if h.starts_with("pr.")
+        || h.contains("gw.rayobyte")
+        || h.contains("residential.rayobyte")
+        || (is_rayobyte_host(&h) && !h.starts_with("dc."))
+        || u.starts_with("customer-")
+        || u.contains("resi")
+    {
         Some("residential")
     } else {
         None
@@ -90,12 +106,24 @@ pub(crate) fn strip_cli_proxy_prefix(raw: &str) -> &str {
         .filter(|r| r.starts_with(char::is_whitespace))
     {
         s = rest.trim_start();
-        // If `-x` / `--proxy` appears later in the curl command (e.g. `curl -U u:p -x https://...`),
-        // jump directly to the proxy flag argument.
-        for marker in [" --proxy=", " -x=", " --proxy ", " -x "] {
-            if let Some(idx) = s.find(marker) {
-                s = s[idx + 1..].trim_start();
-                break;
+        // If `-x` / `--proxy` appears later in the curl command (e.g. `curl https://target -x user:pass@host:8000`),
+        // jump directly to the proxy flag argument regardless of preceding whitespace.
+        let bytes = s.as_bytes();
+        for i in 0..bytes.len() {
+            if i > 0 && bytes[i - 1].is_ascii_whitespace() {
+                let tail = &s[i..];
+                if tail.starts_with("--proxy=")
+                    || tail.starts_with("-x=")
+                    || tail
+                        .strip_prefix("--proxy")
+                        .is_some_and(|r| r.starts_with(char::is_whitespace))
+                    || tail
+                        .strip_prefix("-x")
+                        .is_some_and(|r| r.starts_with(char::is_whitespace))
+                {
+                    s = tail;
+                    break;
+                }
             }
         }
     }
@@ -314,10 +342,22 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
                     .to_string(),
             ),
         }
-    } else if let Some(at_idx) = s
-        .rfind('@')
-        .filter(|&idx| s[..idx].matches(':').count() == 1)
-    {
+    } else if let Some(at_idx) = s.rfind('@').filter(|&idx| {
+        let before = &s[..idx];
+        let after = &s[idx + 1..];
+        let is_vendor_host_port_prefix = {
+            let segs: Vec<&str> = s.splitn(4, ':').collect();
+            segs.len() == 4
+                && !segs[0].is_empty()
+                && !segs[0].contains('@')
+                && segs[1].parse::<u16>().is_ok()
+        };
+        !is_vendor_host_port_prefix
+            && before.contains(':')
+            && (after.parse::<std::net::IpAddr>().is_ok()
+                || after.contains(':')
+                || after.starts_with('['))
+    }) {
         let auth_part = &s[..at_idx];
         let hp = &s[at_idx + 1..];
         let creds: Vec<&str> = auth_part.splitn(2, ':').collect();
@@ -584,16 +624,17 @@ pub(crate) fn build_url_from_structured_fields(
         None => None,
     };
 
+    let raw_addr = strip_cli_proxy_prefix(raw_addr);
     let (addr_scheme, rest) = if let Some((sch, r)) = raw_addr.split_once("://") {
         (Some(sch.trim()), r.trim())
     } else {
         (None, raw_addr)
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest).trim();
-    let authority_host_port = authority
-        .rsplit_once('@')
-        .map(|(_, h)| h)
-        .unwrap_or(authority);
+    let (embedded_userinfo, authority_host_port) = match authority.rsplit_once('@') {
+        Some((uinfo, h)) if !uinfo.is_empty() => (Some(uinfo), h),
+        _ => (None, authority),
+    };
     if authority_host_port.is_empty() {
         return Err("Please enter the Server address".to_string());
     }
@@ -639,5 +680,23 @@ pub(crate) fn build_url_from_structured_fields(
     };
 
     let scheme = explicit_proto.or(addr_scheme).unwrap_or("http");
+    let has_explicit_user = obj
+        .get("account")
+        .or_else(|| obj.get("username"))
+        .or_else(|| obj.get("user"))
+        .or_else(|| {
+            obj.get("auth").and_then(|a| {
+                a.get("account")
+                    .or_else(|| a.get("username"))
+                    .or_else(|| a.get("user"))
+            })
+        })
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_explicit_user {
+        if let Some(uinfo) = embedded_userinfo {
+            return Ok(format!("{scheme}://{uinfo}@{host_only}:{port}"));
+        }
+    }
     Ok(format!("{scheme}://{host_only}:{port}"))
 }

@@ -3780,3 +3780,150 @@ fn test_dynamic_clean_lease_affinity_and_anti_collision() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_rayobyte_resi_curl_password_country_sticky_and_add_flows() {
+    use proxy_guard::domain::ProxyProductTier;
+    use proxy_guard::handlers::handle_request;
+
+    // 1. Parse `curl <target> -x <user>:<pass>-country-US@us-east.gw.rayobyte.com:8000`
+    let curl_snippet = "curl https://rayobyte.com/ -x test_rayo_user:test_rayo_pass-country-US@us-east.gw.rayobyte.com:8000";
+    let parsed = UpstreamProxy::parse(curl_snippet, None, None, None)
+        .expect("Rayobyte curl snippet with target before -x and no scheme must parse");
+    assert_eq!(parsed.protocol, ProxyProtocol::Http);
+    assert_eq!(parsed.host, "us-east.gw.rayobyte.com");
+    assert_eq!(parsed.port, 8000);
+    assert_eq!(parsed.country.as_deref(), Some("US"));
+    assert!(parsed.tags.iter().any(|t| t == "residential"));
+    assert!(parsed.is_residential_product());
+    assert_eq!(parsed.product_tier(), ProxyProductTier::Residential);
+    assert_eq!(
+        parsed.auth.as_ref().map(|a| a.username.as_str()),
+        Some("test_rayo_user")
+    );
+    assert_eq!(
+        parsed.auth.as_ref().map(|a| a.password.as_str()),
+        Some("test_rayo_pass-country-US")
+    );
+    assert_eq!(
+        parsed.pool_line(),
+        "http://test_rayo_user:test_rayo_pass-country-US@us-east.gw.rayobyte.com:8000"
+    );
+
+    // 2. Country adaptation and with_cc_username must mutate password (-country-XX), never username
+    let adapted_gb = parsed
+        .adapt_country("GB")
+        .expect("Rayobyte proxy must support password country adaptation");
+    assert_eq!(adapted_gb.country.as_deref(), Some("GB"));
+    assert_eq!(
+        adapted_gb.auth.as_ref().map(|a| a.username.as_str()),
+        Some("test_rayo_user")
+    );
+    assert_eq!(
+        adapted_gb.auth.as_ref().map(|a| a.password.as_str()),
+        Some("test_rayo_pass-country-GB")
+    );
+
+    let adapted_vn = UpstreamProxy::parse(
+        "http://test_rayo_user:test_rayo_pass@us-east.gw.rayobyte.com:8000",
+        None,
+        Some("-cc-vn"),
+        None,
+    )
+    .expect("Rayobyte with -cc-vn must parse");
+    assert_eq!(adapted_vn.country.as_deref(), Some("VN"));
+    assert_eq!(
+        adapted_vn.auth.as_ref().map(|a| a.username.as_str()),
+        Some("test_rayo_user")
+    );
+    assert_eq!(
+        adapted_vn.auth.as_ref().map(|a| a.password.as_str()),
+        Some("test_rayo_pass-country-VN")
+    );
+
+    // 3. Sticky session on Rayobyte must append -session-<token> to password while keeping username & -country-US intact
+    let sticky = parsed.with_sticky_session("worker-99");
+    let sticky_auth = sticky.auth.as_ref().expect("auth");
+    assert_eq!(sticky_auth.username, "test_rayo_user");
+    assert!(
+        sticky_auth
+            .password
+            .starts_with("test_rayo_pass-country-US-session-"),
+        "expected password to carry -session- token, got '{}'",
+        sticky_auth.password
+    );
+
+    // 4. Schemeless password containing colon & missing auth fail-closed check
+    let colon_pw = UpstreamProxy::parse(
+        "test_rayo_user:pass:with:colon-country-CA@us-east.gw.rayobyte.com:8000",
+        None,
+        None,
+        None,
+    )
+    .expect("schemeless password with colons must parse");
+    assert_eq!(colon_pw.country.as_deref(), Some("CA"));
+    assert_eq!(
+        colon_pw.auth.as_ref().map(|a| a.password.as_str()),
+        Some("pass:with:colon-country-CA")
+    );
+    let no_auth =
+        UpstreamProxy::parse("us-east.gw.rayobyte.com:8000", None, None, None).expect("parse host");
+    assert!(no_auth.validate_for_persistence().is_err());
+
+    // 5. End-to-end POST /proxies/add with both bulk `url` curl snippet and Quick-Add `server_address` curl snippet
+    let temp_dir = std::env::temp_dir().join(format!("pg_rayobyte_add_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::DynamicClean,
+    ));
+    let svc = ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    let add_bulk = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/add",
+            "body": {
+                "proxies": [
+                    { "url": curl_snippet, "group_proxy": true }
+                ]
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(add_bulk["status"], 200);
+    let bulk_json: serde_json::Value =
+        serde_json::from_str(add_bulk["body"].as_str().unwrap_or("{}")).unwrap();
+    assert_eq!(bulk_json["added_count"], 1);
+
+    let add_quick = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/add",
+            "body": {
+                "protocol": "http",
+                "server_address": "curl https://rayobyte.com/ -x test_rayo_user2:test_rayo_pass-country-DE@eu.gw.rayobyte.com:8000"
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(add_quick["status"], 200);
+
+    let list = svc.list_proxies();
+    assert_eq!(list.len(), 2);
+    assert!(list
+        .iter()
+        .any(|p| p.country.as_deref() == Some("US")
+            && p.product_tier() == ProxyProductTier::Residential));
+    assert!(list
+        .iter()
+        .any(|p| p.country.as_deref() == Some("DE") && p.host == "eu.gw.rayobyte.com"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
