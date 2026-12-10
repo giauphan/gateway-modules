@@ -54,6 +54,12 @@
       "name": "Cloudflare Turnstile (IP-aligned with Domain Example Residential)"
     },
     {
+      "domain": "*.challenges.cloudflare.com",
+      "action": "pool",
+      "pool": "residential",
+      "name": "Cloudflare Turnstile Subdomains (IP-aligned with Domain Example Residential)"
+    },
+    {
       "domain": "hcaptcha.com",
       "action": "pool",
       "pool": "residential",
@@ -215,6 +221,11 @@
     "max_body_bytes": 4194304,
     "default_ttl_secs": 900,
     "domain_ttl_overrides": {
+      "cdn.jsdelivr.net": 86400,
+      "gstatic.com": 86400,
+      "ssl.gstatic.com": 86400,
+      "static.xx.fbcdn.net": 86400,
+      "js.stripe.com": 3600,
       "orgsearch.domain.example": 3600
     },
     "auth_whitelisted_domains": []

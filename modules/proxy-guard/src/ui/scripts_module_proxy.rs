@@ -91,24 +91,32 @@ function getModuleProxyState() {
 
 function renderToolSnippet(tool) {
   const s = getModuleProxyState();
+  const browserServer = s.protocol === 'socks5' ? ('http://' + s.host + ':' + s.port) : s.server;
+  const browserNoteTs = s.protocol === 'socks5'
+    ? '// Browser engines reject authenticated socks5://; port ' + s.port + ' bridges HTTP & SOCKS5 to the same pool\n'
+    : '';
+  const browserNotePy = s.protocol === 'socks5'
+    ? '# Browser engines reject authenticated socks5://; port ' + s.port + ' bridges HTTP & SOCKS5 to the same pool\n'
+    : '';
   if (tool === 'playwright_ts') {
-    return "const browser = await chromium.launch({\n  proxy: { server: '" + s.server + "', username: '" + s.account + "', password: '" + s.password + "' }\n});";
+    return browserNoteTs + "const browser = await chromium.launch({\n  proxy: { server: '" + browserServer + "', username: '" + s.account + "', password: '" + s.password + "' }\n});";
   }
   if (tool === 'playwright_py') {
-    return 'browser = p.chromium.launch(\n  proxy={"server": "' + s.server + '", "username": "' + s.account + '", "password": "' + s.password + '"}\n)';
+    return browserNotePy + 'browser = p.chromium.launch(\n  proxy={"server": "' + browserServer + '", "username": "' + s.account + '", "password": "' + s.password + '"}\n)';
   }
   if (tool === 'puppeteer') {
-    return "const browser = await puppeteer.launch({ args: ['--proxy-server=" + s.server + "'] });\nconst page = await browser.newPage();\nawait page.authenticate({ username: '" + s.account + "', password: '" + s.password + "' });";
+    return browserNoteTs + "const browser = await puppeteer.launch({ args: ['--proxy-server=" + browserServer + "'] });\nconst page = await browser.newPage();\nawait page.authenticate({ username: '" + s.account + "', password: '" + s.password + "' });";
   }
   if (tool === 'camoufox') {
-    return 'with Camoufox(\n  proxy={"server": "' + s.server + '", "username": "' + s.account + '", "password": "' + s.password + '"},\n  firefox_user_prefs={"media.gmp-provider.enabled": False, "media.gmp-gmpopenh264.enabled": False, "app.update.auto": False}\n) as browser:\n  page = browser.new_page()';
+    return browserNotePy + 'with Camoufox(\n  proxy={"server": "' + browserServer + '", "username": "' + s.account + '", "password": "' + s.password + '"},\n  firefox_user_prefs={"media.gmp-provider.enabled": False, "media.gmp-gmpopenh264.enabled": False, "app.update.auto": False}\n) as browser:\n  page = browser.new_page()';
   }
   if (tool === 'python_http') {
     return 'import httpx\nproxies = {"http://": "' + s.url + '", "https://": "' + s.url + '"}\nresp = httpx.get("https://api.ipify.org?format=json", proxies=proxies, timeout=15)';
   }
   if (tool === 'curl') {
     if (s.protocol === 'socks5') {
-      return 'export ALL_PROXY="' + s.url + '"\ncurl -x "' + s.url + '" https://api.ipify.org?format=json';
+      const socks5hUrl = s.url.replace(/^socks5:\/\//, 'socks5h://');
+      return 'export ALL_PROXY="' + socks5hUrl + '"\ncurl -x "' + socks5hUrl + '" https://api.ipify.org?format=json';
     }
     return 'export HTTP_PROXY="' + s.url + '"\nexport HTTPS_PROXY="' + s.url + '"\ncurl -x "' + s.url + '" https://api.ipify.org?format=json';
   }

@@ -9,9 +9,10 @@ const BLOCKED_DOMAINS = [
   'connect.facebook.net', 'pixel.facebook.com', 'fbthirdpartypixel.com',
   'hotjar.com', 'clarity.ms', 'sentry.io', 'bam.nr-data.net', 'newrelic.com',
   'hatch.metaaivm.com', 'gvt1.com', 'ciscobinary.openh264.org', 'scontent.xx.fbcdn.net',
-  'events.launchdarkly.com', 'app.launchdarkly.com', 'mediavine.com',
-  'consentmanager.net', 'ingage.tech', 'analytics.tiktok.com', 'fonts.gstatic.com',
-  'update.googleapis.com'
+  'events.launchdarkly.com', 'app.launchdarkly.com', 'clientstream.launchdarkly.com',
+  'mediavine.com', 'consentmanager.net', 'ingage.tech', 'analytics.tiktok.com',
+  'fonts.gstatic.com', 'fonts.googleapis.com', 'update.googleapis.com',
+  'aus5.mozilla.org', 'online-metrix.net'
 ];
 
 export async function setupPuppeteerProxyGuard(page: Page, blockImages = true) {
@@ -67,8 +68,9 @@ BLOCKED_DOMAINS = {
     "sentry.io", "browser-intake-datadoghq.com", "segment.io", "amplitude.com",
     "bam.nr-data.net", "newrelic.com", "hatch.metaaivm.com", "gvt1.com",
     "ciscobinary.openh264.org", "events.launchdarkly.com", "app.launchdarkly.com",
-    "mediavine.com", "consentmanager.net", "ingage.tech", "fonts.gstatic.com",
-    "update.googleapis.com",
+    "clientstream.launchdarkly.com", "mediavine.com", "consentmanager.net", "ingage.tech",
+    "fonts.gstatic.com", "fonts.googleapis.com", "update.googleapis.com",
+    "aus5.mozilla.org", "online-metrix.net",
 }
 
 BLOCKED_EXTENSIONS = (".mp4", ".webm", ".m3u8", ".ts", ".woff2", ".woff", ".ttf")

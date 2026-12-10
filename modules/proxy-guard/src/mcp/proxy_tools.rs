@@ -8,7 +8,8 @@ use crate::domain::{
     ProxySelectionQuery, UpstreamProxyUpdate,
 };
 use crate::handlers::proxy_lease::{
-    build_module_proxy_credentials, force_http_bridge_scheme, resolve_module_proxy_endpoint,
+    apply_server_protocol, build_module_proxy_credentials, build_module_proxy_json,
+    force_http_bridge_scheme, resolve_module_proxy_endpoint,
 };
 use crate::ports::ProxyPoolManagementPort;
 use crate::service::ProxyGuardService;
@@ -196,6 +197,18 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
         .get("mask_credentials")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let use_interceptor = arguments
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| {
+            m.eq_ignore_ascii_case("intercept")
+                || m.eq_ignore_ascii_case("guard")
+                || m.eq_ignore_ascii_case("optimized")
+        })
+        || arguments
+            .get("interceptor")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
     match service.select_proxy(&query) {
         Some(proxy) => {
@@ -207,27 +220,36 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
             };
             let mut playwright_cfg = output_proxy.to_playwright_config();
             let listener_port = service.get_proxy_listener_port();
-            let auto_socks5_http_bridge = proxy.protocol == ProxyProtocol::Socks5
+            let detected_ip = service.get_detected_public_ip();
+            let (_, _, raw_server) =
+                resolve_module_proxy_endpoint(None, listener_port, detected_ip.as_deref(), false);
+            let interceptor_server = apply_server_protocol(arguments, raw_server);
+            let (module_username, _) = build_module_proxy_credentials(&proxy, &query);
+            let auth_password = service.get_proxy_auth_password();
+            let password_required = auth_password.is_some();
+            let module_password = if mask_credentials && password_required {
+                "***".to_string()
+            } else if password_required {
+                "<PROXY_PASSWORD>".to_string()
+            } else {
+                "x".to_string()
+            };
+            let auto_socks5_http_bridge = !use_interceptor
+                && proxy.protocol == ProxyProtocol::Socks5
                 && proxy.auth.is_some()
                 && listener_port > 0;
-            if auto_socks5_http_bridge {
-                let detected_ip = service.get_detected_public_ip();
-                let (_, _, server) = resolve_module_proxy_endpoint(
-                    None,
-                    listener_port,
-                    detected_ip.as_deref(),
-                    false,
-                );
-                let (module_username, _) = build_module_proxy_credentials(&proxy, &query);
+            if use_interceptor {
+                playwright_cfg.server.clone_from(&interceptor_server);
+                playwright_cfg.username = Some(module_username.clone());
+                playwright_cfg.password = Some(module_password.clone());
+            } else if auto_socks5_http_bridge {
                 let bridge_password = if mask_credentials {
                     "***".to_string()
                 } else {
-                    service
-                        .get_proxy_auth_password()
-                        .unwrap_or_else(|| "x".to_string())
+                    auth_password.unwrap_or_else(|| "x".to_string())
                 };
-                playwright_cfg.server = force_http_bridge_scheme(&server);
-                playwright_cfg.username = Some(module_username);
+                playwright_cfg.server = force_http_bridge_scheme(&interceptor_server);
+                playwright_cfg.username = Some(module_username.clone());
                 playwright_cfg.password = Some(bridge_password);
             }
             let applied_strategy = if query.dynamic_clean {
@@ -243,6 +265,14 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
                 "playwright_socks5_bridged": auto_socks5_http_bridge,
                 "proxy": output_proxy,
                 "playwright_config": playwright_cfg,
+                "interceptor_server": interceptor_server,
+                "module_proxy": build_module_proxy_json(
+                    &interceptor_server,
+                    listener_port,
+                    &module_username,
+                    &module_password,
+                    password_required,
+                ),
                 "curl_arg": format!("-x {}", output_proxy.url)
             }))
         }

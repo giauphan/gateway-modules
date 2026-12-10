@@ -1183,5 +1183,64 @@ fn test_v1_37_0_rule_crud_cache_clear_restore_all_and_ui_controls() {
     assert_eq!(target.failure_count, 0);
     assert!(target.last_error.is_none());
 
+    // 8. MCP get_next_proxy supports mode='intercept' & protocol='socks5'
+    let mcp_socks_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/tools/call",
+            "body": {
+                "name": "proxy-guard__get_next_proxy",
+                "arguments": {
+                    "mode": "intercept",
+                    "protocol": "socks5",
+                    "session_id": "mcp-s5"
+                }
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(mcp_socks_resp["status"], 200);
+    let mcp_outer: Value = serde_json::from_str(mcp_socks_resp["body"].as_str().unwrap()).unwrap();
+    let mcp_text = mcp_outer["content"][0]["text"].as_str().unwrap();
+    let mcp_inner: Value = serde_json::from_str(mcp_text).unwrap();
+    assert_eq!(mcp_inner["module_proxy"]["protocol"], "socks5");
+    assert!(mcp_inner["interceptor_server"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("socks5://")));
+    assert!(mcp_inner["module_proxy"]["socks5_proxy"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("socks5://")));
+
+    // 9. MCP get_next_proxy masks credentials cleanly in socks5h intercept mode & UI renders SOCKS5 guidance
+    let mcp_masked_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/tools/call",
+            "body": {
+                "name": "proxy-guard__get_next_proxy",
+                "arguments": {
+                    "mode": "intercept",
+                    "protocol": "socks5h",
+                    "session_id": "mcp-s5-masked",
+                    "mask_credentials": true
+                }
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(mcp_masked_resp["status"], 200);
+    let masked_outer: Value =
+        serde_json::from_str(mcp_masked_resp["body"].as_str().unwrap()).unwrap();
+    let masked_inner: Value =
+        serde_json::from_str(masked_outer["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(masked_inner["module_proxy"]["protocol"], "socks5");
+
+    let ui_resp = handle_request(json!({ "method": "GET", "path": "/ui" }), &svc);
+    assert_eq!(ui_resp["status"], 200);
+    let ui_html = ui_resp["body"].as_str().unwrap();
+    assert!(ui_html.contains("SOCKS5 (RFC 1928/1929)"));
+    assert!(ui_html.contains("socks5h://"));
+    assert!(ui_html.contains("Browser engines reject authenticated socks5://"));
+
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

@@ -144,6 +144,8 @@ pub(super) fn get_mcp_tools_list() -> Value {
                         "items": { "type": "string" },
                         "description": "Optional proxy IDs to exclude (e.g. proxies that returned HTTP 407, 429/403, or failed)"
                     },
+                    "mode": { "type": "string", "enum": ["direct", "intercept"], "description": "Optional routing mode: 'intercept' returns Module Proxy interceptor_server & module_proxy on port 3128" },
+                    "protocol": { "type": "string", "enum": ["http", "socks5", "socks5h"], "description": "Optional Module Proxy protocol when mode='intercept' (default: http)" },
                     "mask_credentials": { "type": "boolean", "description": "When true, masks upstream passwords in the returned proxy payload (default: false for client execution)" }
                 }
             }

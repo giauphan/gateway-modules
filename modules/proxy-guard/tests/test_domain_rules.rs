@@ -553,3 +553,66 @@ fn test_v1_19_0_december_telemetry_and_cdn_split_routing() {
         assert_eq!(d.action, RuleAction::ForwardUpstream, "Must preserve {url}");
     }
 }
+
+#[test]
+fn test_v1_49_0_reported_domains_cache_and_split_routing() {
+    let engine = RulesEngine::with_builtin_rules();
+
+    // 1. Static asset CDNs route DIRECT (0 GB paid proxy)
+    for url in [
+        "https://content.sheerid.com/assets/bundle.js",
+        "https://assets-resources.sheerid.com/static/logo.svg",
+        "https://cdn.jsdelivr.net/npm/axios/dist/axios.min.js",
+    ] {
+        let d = engine.evaluate(url, "GET", None);
+        assert_eq!(
+            d.action,
+            RuleAction::BypassDirect,
+            "Expected static CDN to bypass paid proxy: {url}"
+        );
+    }
+
+    // 2. Browser noise, telemetry, fonts & ThreatMetrix domains are blocked/mocked
+    for url in [
+        "https://edgedl.me.gvt1.com/edgedl/release2/chrome_component/widevine.crx3",
+        "https://ciscobinary.openh264.org/openh264-linux64-2.1.1.zip",
+        "https://aus5.mozilla.org/update/6/Firefox/130.0/update.xml",
+        "https://update.googleapis.com/service/update2/json",
+        "https://bam.nr-data.net/1/abc",
+        "https://js-agent.newrelic.com/nr-spa-1216.min.js",
+        "https://www.googletagmanager.com/gtm.js?id=GTM-123",
+        "https://www.google-analytics.com/analytics.js",
+        "https://events.launchdarkly.com/events/bulk/abc",
+        "https://app.launchdarkly.com/sdk/evalx/abc/users/xyz",
+        "https://fonts.gstatic.com/s/roboto/v30/font.woff2",
+        "https://fonts.googleapis.com/css2?family=Roboto",
+        "https://h64.online-metrix.net/fp/tags.js",
+        "https://aa.online-metrix.net/fp/clear.png",
+        "https://6s33lpneirftnh6sfiw7twi75ldrnj657coutgcc2f07ac6347dafe2dsac.d.aa.online-metrix.net/fp/ls.html",
+    ] {
+        let d = engine.evaluate(url, "GET", None);
+        assert!(d.is_blocked(), "Expected waste domain to be blocked: {url}");
+    }
+
+    // 3. Sensitive auth, Turnstile subdomains, verification APIs, safelinks & IP checks stay forwarded
+    for url in [
+        "https://services.sheerid.com/rest/v2/verification/abc",
+        "https://my.sheerid.com/verify/abc",
+        "https://orgsearch.sheerid.net/rest/v2/organization?name=MIT",
+        "https://dt.sheerid.com/fp/check",
+        "https://fn.us.dt.sheerid.com/fp/check",
+        "https://challenges.cloudflare.com/turnstile/v0/api.js",
+        "https://brunhild.challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/orchestrate",
+        "https://accounts.google.com/o/oauth2/v2/auth",
+        "https://one.google.com/status",
+        "https://apac01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fexample.com",
+        "https://muse.ai/",
+        "https://api.muse.ai/v1/projects",
+        "https://api.ipify.org/?format=json",
+        "https://ipinfo.io/json",
+        "https://ip-api.com/json",
+    ] {
+        let d = engine.evaluate(url, "GET", None);
+        assert_eq!(d.action, RuleAction::ForwardUpstream, "Must preserve {url}");
+    }
+}

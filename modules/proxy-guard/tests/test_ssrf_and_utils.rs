@@ -637,6 +637,9 @@ fn test_provider_routing_and_domain_inference() {
 
     // Shared CAPTCHA host detection
     assert!(is_shared_captcha_host("challenges.cloudflare.com:443"));
+    assert!(is_shared_captcha_host(
+        "brunhild.challenges.cloudflare.com:443"
+    ));
     assert!(is_shared_captcha_host("newassets.hcaptcha.com:443"));
     assert!(is_shared_captcha_host("www.recaptcha.net:443"));
     assert!(!is_shared_captcha_host("services.domain.example:443"));

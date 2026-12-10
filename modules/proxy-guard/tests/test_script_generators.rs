@@ -31,6 +31,16 @@ fn test_script_generation_targets() {
     assert!(pw_ts.contains("cache/browser_assets"));
     assert!(pw_ts.contains("hatch.metaaivm.com"));
     assert!(pw_ts.contains("FIREFOX_CAMOUFOX_PREFS"));
+    assert!(pw_ts.contains("aus5.mozilla.org"));
+    assert!(pw_ts.contains("fonts.googleapis.com"));
+    assert!(pw_ts.contains("online-metrix.net"));
+    assert!(pw_ts.contains("content.sheerid.com"));
+    assert!(pw_ts.contains("assets-resources.sheerid.com"));
+    assert!(pw_ts.contains("orgsearch.sheerid.net"));
+    assert!(pw_ts.contains("SPA_STATIC_BUNDLE_HOSTS"));
+    assert!(pw_ts.contains("accounts.google.com"));
+    assert!(pw_ts.contains("ipinfo.io"));
+    assert!(pw_ts.contains("ip-api.com"));
 
     let pw_py = service.generate_client_script("playwright_py").unwrap();
     assert!(pw_py.contains("def launch_with_proxy_guard"));
@@ -43,10 +53,26 @@ fn test_script_generation_targets() {
     assert!(pw_py.contains("cache/browser_assets"));
     assert!(pw_py.contains("ciscobinary.openh264.org"));
     assert!(pw_py.contains("FIREFOX_CAMOUFOX_PREFS"));
+    assert!(pw_py.contains("aus5.mozilla.org"));
+    assert!(pw_py.contains("fonts.googleapis.com"));
+    assert!(pw_py.contains("online-metrix.net"));
+    assert!(pw_py.contains("content.sheerid.com"));
+    assert!(pw_py.contains("assets-resources.sheerid.com"));
+    assert!(pw_py.contains("orgsearch.sheerid.net"));
+    assert!(pw_py.contains("SPA_STATIC_BUNDLE_HOSTS"));
+    assert!(pw_py.contains("safelinks.protection.outlook.com"));
+    assert!(pw_py.contains("dt.sheerid.com"));
+    assert!(pw_py.contains("services.sheerid.com"));
+    assert!(pw_py.contains("no-store"));
+    assert!(pw_py.contains("set-cookie"));
 
     let puppeteer = service.generate_client_script("puppeteer_ts").unwrap();
     assert!(puppeteer.contains("setRequestInterception(true)"));
     assert!(puppeteer.contains("mediavine.com"));
+    assert!(puppeteer.contains("aus5.mozilla.org"));
+    assert!(puppeteer.contains("fonts.googleapis.com"));
+    assert!(puppeteer.contains("online-metrix.net"));
+    assert!(puppeteer.contains("clientstream.launchdarkly.com"));
 
     let mitm = service.generate_client_script("mitmproxy_py").unwrap();
     assert!(mitm.contains("class ProxyGuard"));
@@ -55,6 +81,10 @@ fn test_script_generation_targets() {
     assert!(mitm.contains("--ignore-hosts"));
     assert!(mitm.contains("services\\.domain\\.example"));
     assert!(mitm.contains("hatch.metaaivm.com"));
+    assert!(mitm.contains("aus5.mozilla.org"));
+    assert!(mitm.contains("fonts.googleapis.com"));
+    assert!(mitm.contains("online-metrix.net"));
+    assert!(mitm.contains("clientstream.launchdarkly.com"));
 
     assert!(service.generate_client_script("invalid_target").is_err());
 }

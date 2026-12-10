@@ -444,31 +444,43 @@ fn probe_via_socks5_proxy(
         }
     };
 
-    let Some(mut tunneled) =
-        perform_socks5_connect(stream, target.host, target.port, proxy.auth.as_ref())
-    else {
-        res.latency_ms = started.elapsed().as_millis() as u64;
-        res.error = Some("SOCKS5 handshake or authentication failed".to_string());
-        return res;
+    let tunneled =
+        match perform_socks5_connect(stream, target.host, target.port, proxy.auth.as_ref()) {
+            Some(t) => t,
+            None => {
+                res.latency_ms = started.elapsed().as_millis() as u64;
+                res.error = Some("SOCKS5 handshake or authentication failed".to_string());
+                return res;
+            }
+        };
+
+    let mut tunnel_stream = if target.is_https {
+        match UpstreamStream::connect_tls(tunneled, target.host) {
+            Ok(tls) => tls,
+            Err(e) => {
+                res.latency_ms = started.elapsed().as_millis() as u64;
+                res.error = Some(format!("TLS handshake over SOCKS5 tunnel failed: {e}"));
+                return res;
+            }
+        }
+    } else {
+        UpstreamStream::Plain(tunneled)
     };
 
-    if target.is_https {
-        res.ok = true;
-        res.http_status = Some(200);
-        res.latency_ms = started.elapsed().as_millis() as u64;
-        res.body_preview = Some("SOCKS5 tunnel established to HTTPS target".to_string());
-        return res;
-    }
-
+    let host_hdr =
+        if (target.is_https && target.port == 443) || (!target.is_https && target.port == 80) {
+            target.host.to_string()
+        } else {
+            format!("{}:{}", target.host, target.port)
+        };
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: proxy-guard/{}\r\nAccept: application/json, text/plain, */*\r\nConnection: close\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: proxy-guard/{}\r\nAccept: application/json, text/plain, */*\r\nConnection: close\r\n\r\n",
         target.path_and_query,
-        target.host,
         env!("CARGO_PKG_VERSION")
     );
-    if let Err(e) = tunneled
+    if let Err(e) = tunnel_stream
         .write_all(req.as_bytes())
-        .and_then(|()| tunneled.flush())
+        .and_then(|()| tunnel_stream.flush())
     {
         res.latency_ms = started.elapsed().as_millis() as u64;
         res.error = Some(format!(
@@ -477,7 +489,7 @@ fn probe_via_socks5_proxy(
         return res;
     }
 
-    let raw = read_bounded_bytes(&mut tunneled);
+    let raw = read_bounded_bytes(&mut tunnel_stream);
     res.latency_ms = started.elapsed().as_millis() as u64;
     let status = parse_http_status_code(&raw);
     res.http_status = status;

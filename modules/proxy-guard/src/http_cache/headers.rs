@@ -9,6 +9,34 @@ const SENSITIVE_PATH_KEYWORDS: &[&str] = &[
     "password", "session",
 ];
 
+const NEVER_CACHE_HOSTS: &[&str] = &[
+    "api.ipify.org",
+    "ipinfo.io",
+    "ip-api.com",
+    "accounts.google.com",
+    "one.google.com",
+    "challenges.cloudflare.com",
+    "safelinks.protection.outlook.com",
+    "services.sheerid.com",
+    "services.domain.example",
+    "dt.sheerid.com",
+    "api.muse.ai",
+    "auth.muse.ai",
+    "api.app.example",
+    "auth.app.example",
+    "auth.meta.com",
+    "m.stripe.com",
+    "m.stripe.network",
+    "api.stripe.com",
+];
+
+pub(super) fn is_never_cache_host(host: &str) -> bool {
+    !host.is_empty()
+        && NEVER_CACHE_HOSTS
+            .iter()
+            .any(|blocked| host_matches_domain(host, blocked))
+}
+
 pub(super) fn host_matches_domain(host: &str, domain: &str) -> bool {
     let clean = domain.trim().trim_start_matches("*.").to_ascii_lowercase();
     if clean.is_empty() {
@@ -137,7 +165,7 @@ pub(super) fn resolve_ttl_secs(
         }
     }
     max_age_opt
-        .map(|m| m.min(config.default_ttl_secs.max(60)))
+        .map(|m| m.min(config.default_ttl_secs.max(86_400)))
         .unwrap_or(config.default_ttl_secs)
 }
 

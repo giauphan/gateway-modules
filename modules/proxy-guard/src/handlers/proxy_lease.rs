@@ -321,7 +321,7 @@ pub(crate) fn resolve_module_proxy_endpoint(
     (host, fallback_port, server)
 }
 
-fn apply_server_protocol(query_val: &Value, raw_server: String) -> String {
+pub(crate) fn apply_server_protocol(query_val: &Value, raw_server: String) -> String {
     let is_socks5 = query_val
         .get("protocol")
         .and_then(|v| v.as_str())

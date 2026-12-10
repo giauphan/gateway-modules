@@ -62,7 +62,7 @@ pub(super) fn render_module_proxy_section(view: &ModuleProxyView<'_>) -> String 
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:10px;">
       <div>
         <h3 style="margin:0;">🔌 Module Proxy Connection &amp; Tool Setup</h3>
-        <div class="muted" style="font-size:12px;">Select <code>http</code> or <code>socks5</code> and click a tool below to generate &amp; copy ready-to-paste setup config on port <code>{mp_port}</code>.</div>
+        <div class="muted" style="font-size:12px;">Port <code>{mp_port}</code> natively accepts both <strong>HTTP/HTTPS CONNECT</strong> and <strong>SOCKS5 (RFC 1928/1929)</strong> flows. Select <code>http</code> or <code>socks5</code> and click a tool below.</div>
       </div>
       <div class="row-flex" style="gap:8px;">
         <select id="mpTestScheme" aria-label="Module proxy test scheme" style="width:auto;padding:4px 8px;font-size:12px;">

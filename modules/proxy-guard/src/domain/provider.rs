@@ -49,6 +49,7 @@ pub fn is_shared_captcha_host(raw_host: &str) -> bool {
     };
     let h = lower.as_ref();
     h == "challenges.cloudflare.com"
+        || h.ends_with(".challenges.cloudflare.com")
         || h == "hcaptcha.com"
         || h.ends_with(".hcaptcha.com")
         || h == "recaptcha.net"

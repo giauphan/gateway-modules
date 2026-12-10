@@ -87,18 +87,52 @@ const FALLBACK_BLOCKED_EXTENSIONS = ['.mp4', '.webm', '.m3u8', '.ts', '.ogg', '.
 const FALLBACK_BLOCKED_DOMAINS = [
   'hatch.metaaivm.com', 'gvt1.com', 'ciscobinary.openh264.org', 'scontent',
   'fbthirdpartypixel.com', 'doubleclick.net', 'bam.nr-data.net', 'newrelic.com',
-  'events.launchdarkly.com', 'mediavine.com', 'consentmanager.net', 'ingage.tech',
-  'analytics.tiktok.com', 'fonts.gstatic.com', 'update.googleapis.com',
+  'events.launchdarkly.com', 'clientstream.launchdarkly.com', 'mediavine.com',
+  'consentmanager.net', 'ingage.tech', 'analytics.tiktok.com', 'fonts.gstatic.com',
+  'fonts.googleapis.com', 'update.googleapis.com', 'aus5.mozilla.org', 'online-metrix.net',
 ];
 const FALLBACK_STUB_SCRIPTS = ['connect.facebook.net', 'googletagmanager.com', 'google-analytics.com'];
 const CACHEABLE_CDN_HOSTS = [
   'static.xx.fbcdn.net', 'js.stripe.com', 'cdn.jsdelivr.net',
-  'gstatic.com', 'ssl.gstatic.com', 'content.domain.example', 'app.example',
+  'gstatic.com', 'ssl.gstatic.com', 'content.sheerid.com', 'assets-resources.sheerid.com',
+  'orgsearch.sheerid.net', 'muse.ai', 'content.domain.example', 'app.example',
 ];
+const SPA_STATIC_BUNDLE_HOSTS = ['my.sheerid.com', 'my.domain.example'];
+const CACHEABLE_CDN_EXTENSIONS = ['.js', '.mjs', '.css', '.wasm', '.svg', '.png', '.jpg', '.jpeg', '.webp', '.ico', '.json'];
+const SPA_STATIC_EXTENSIONS = ['.js', '.mjs', '.css', '.wasm', '.svg', '.png', '.jpg', '.jpeg', '.webp', '.ico'];
+const SENSITIVE_CACHE_KEYWORDS = ['/api/', 'login', 'signin', 'signup', 'auth', 'oauth', 'token', 'verify', 'submit', 'session', 'manifest.json'];
 const NEVER_CACHE_DOMAINS = [
-  'auth.meta.com', 'auth.app.example', 'api.app.example', 'm.stripe.com', 'm.stripe.network',
-  'api.stripe.com', 'challenges.cloudflare.com', 'services.domain.example', 'my.domain.example', 'api.ipify.org',
+  'auth.meta.com', 'auth.muse.ai', 'api.muse.ai', 'auth.app.example', 'api.app.example',
+  'm.stripe.com', 'm.stripe.network', 'api.stripe.com', 'challenges.cloudflare.com',
+  'services.sheerid.com', 'services.domain.example', 'dt.sheerid.com',
+  'accounts.google.com', 'one.google.com', 'safelinks.protection.outlook.com',
+  'api.ipify.org', 'ipinfo.io', 'ip-api.com',
 ];
+
+function guessContentType(cleanUrl: string): string {
+  if (cleanUrl.endsWith('.css')) return 'text/css';
+  if (cleanUrl.endsWith('.json')) return 'application/json';
+  if (cleanUrl.endsWith('.wasm')) return 'application/wasm';
+  if (cleanUrl.endsWith('.svg')) return 'image/svg+xml';
+  if (cleanUrl.endsWith('.png')) return 'image/png';
+  if (cleanUrl.endsWith('.jpg') || cleanUrl.endsWith('.jpeg')) return 'image/jpeg';
+  if (cleanUrl.endsWith('.webp')) return 'image/webp';
+  if (cleanUrl.endsWith('.ico')) return 'image/x-icon';
+  return 'application/javascript';
+}
+
+function isCacheableAssetUrl(host: string, cleanUrl: string): boolean {
+  if (SENSITIVE_CACHE_KEYWORDS.some((kw) => cleanUrl.includes(kw))) {
+    return false;
+  }
+  if (CACHEABLE_CDN_HOSTS.some((d) => host === d || host.endsWith('.' + d))) {
+    return CACHEABLE_CDN_EXTENSIONS.some((ext) => cleanUrl.endsWith(ext));
+  }
+  if (SPA_STATIC_BUNDLE_HOSTS.some((d) => host === d || host.endsWith('.' + d))) {
+    return SPA_STATIC_EXTENSIONS.some((ext) => cleanUrl.endsWith(ext));
+  }
+  return false;
+}
 
 async function attachFallbackRouteBlocker(
   context: BrowserContext,
@@ -113,9 +147,6 @@ async function attachFallbackRouteBlocker(
     const cleanUrl = lowerUrl.split('?')[0];
     const host = new URL(url).hostname.toLowerCase();
 
-    if (NEVER_CACHE_DOMAINS.some((d) => host === d || host.endsWith('.' + d))) {
-      return route.continue();
-    }
     if (cfg.blockBloat) {
       if (FALLBACK_STUB_SCRIPTS.some((d) => host === d || host.endsWith('.' + d))) {
         return route.fulfill({ status: 200, contentType: 'application/javascript', body: 'window.dataLayer=window.dataLayer||[];window.gtag=function(){};' });
@@ -132,22 +163,28 @@ async function attachFallbackRouteBlocker(
         return route.abort('blockedbyclient');
       }
     }
+    if (NEVER_CACHE_DOMAINS.some((d) => host === d || host.endsWith('.' + d))) {
+      return route.continue();
+    }
     if (
       cfg.assetCacheDir &&
       req.method() === 'GET' &&
-      (cleanUrl.endsWith('.js') || cleanUrl.endsWith('.css')) &&
-      CACHEABLE_CDN_HOSTS.some((d) => host === d || host.endsWith('.' + d))
+      isCacheableAssetUrl(host, cleanUrl)
     ) {
       const key = crypto.createHash('sha256').update(url).digest('hex');
       const cacheFile = path.join(cfg.assetCacheDir, `${key}.bin`);
       if (fs.existsSync(cacheFile)) {
-        const contentType = cleanUrl.endsWith('.css') ? 'text/css' : 'application/javascript';
-        return route.fulfill({ status: 200, contentType, body: fs.readFileSync(cacheFile) });
+        return route.fulfill({ status: 200, contentType: guessContentType(cleanUrl), body: fs.readFileSync(cacheFile) });
       }
       const resp = await route.fetch();
       if (resp.ok()) {
+        const hdrs = resp.headers();
+        const cc = (hdrs['cache-control'] || '').toLowerCase();
+        const hasCookie = Boolean(hdrs['set-cookie']);
         const body = await resp.body();
-        if (body.length > 0 && body.length <= 4 * 1024 * 1024) fs.writeFileSync(cacheFile, body);
+        if (!hasCookie && !cc.includes('no-store') && !cc.includes('private') && body.length > 0 && body.length <= 4 * 1024 * 1024) {
+          fs.writeFileSync(cacheFile, body);
+        }
         return route.fulfill({ response: resp, body });
       }
     }
@@ -183,18 +220,57 @@ FALLBACK_BLOCKED_EXTENSIONS = (".mp4", ".webm", ".m3u8", ".ts", ".ogg", ".woff2"
 FALLBACK_BLOCKED_DOMAINS = (
     "hatch.metaaivm.com", "gvt1.com", "ciscobinary.openh264.org", "scontent",
     "fbthirdpartypixel.com", "doubleclick.net", "bam.nr-data.net", "newrelic.com",
-    "events.launchdarkly.com", "mediavine.com", "consentmanager.net", "ingage.tech",
-    "analytics.tiktok.com", "fonts.gstatic.com", "update.googleapis.com",
+    "events.launchdarkly.com", "clientstream.launchdarkly.com", "mediavine.com",
+    "consentmanager.net", "ingage.tech", "analytics.tiktok.com", "fonts.gstatic.com",
+    "fonts.googleapis.com", "update.googleapis.com", "aus5.mozilla.org", "online-metrix.net",
 )
 FALLBACK_STUB_SCRIPTS = ("connect.facebook.net", "googletagmanager.com", "google-analytics.com")
 CACHEABLE_CDN_HOSTS = (
     "static.xx.fbcdn.net", "js.stripe.com", "cdn.jsdelivr.net",
-    "gstatic.com", "ssl.gstatic.com", "content.domain.example", "app.example",
+    "gstatic.com", "ssl.gstatic.com", "content.sheerid.com", "assets-resources.sheerid.com",
+    "orgsearch.sheerid.net", "muse.ai", "content.domain.example", "app.example",
 )
+SPA_STATIC_BUNDLE_HOSTS = ("my.sheerid.com", "my.domain.example")
+CACHEABLE_CDN_EXTENSIONS = (".js", ".mjs", ".css", ".wasm", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".json")
+SPA_STATIC_EXTENSIONS = (".js", ".mjs", ".css", ".wasm", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico")
+SENSITIVE_CACHE_KEYWORDS = ("/api/", "login", "signin", "signup", "auth", "oauth", "token", "verify", "submit", "session", "manifest.json")
 NEVER_CACHE_DOMAINS = (
-    "auth.meta.com", "auth.app.example", "api.app.example", "m.stripe.com", "m.stripe.network",
-    "api.stripe.com", "challenges.cloudflare.com", "services.domain.example", "my.domain.example", "api.ipify.org",
+    "auth.meta.com", "auth.muse.ai", "api.muse.ai", "auth.app.example", "api.app.example",
+    "m.stripe.com", "m.stripe.network", "api.stripe.com", "challenges.cloudflare.com",
+    "services.sheerid.com", "services.domain.example", "dt.sheerid.com",
+    "accounts.google.com", "one.google.com", "safelinks.protection.outlook.com",
+    "api.ipify.org", "ipinfo.io", "ip-api.com",
 )
+
+
+def _guess_content_type(clean_url: str) -> str:
+    if clean_url.endswith(".css"):
+        return "text/css"
+    if clean_url.endswith(".json"):
+        return "application/json"
+    if clean_url.endswith(".wasm"):
+        return "application/wasm"
+    if clean_url.endswith(".svg"):
+        return "image/svg+xml"
+    if clean_url.endswith(".png"):
+        return "image/png"
+    if clean_url.endswith((".jpg", ".jpeg")):
+        return "image/jpeg"
+    if clean_url.endswith(".webp"):
+        return "image/webp"
+    if clean_url.endswith(".ico"):
+        return "image/x-icon"
+    return "application/javascript"
+
+
+def _is_cacheable_asset_url(host: str, clean_url: str) -> bool:
+    if any(kw in clean_url for kw in SENSITIVE_CACHE_KEYWORDS):
+        return False
+    if any(host == d or host.endswith("." + d) for d in CACHEABLE_CDN_HOSTS):
+        return clean_url.endswith(CACHEABLE_CDN_EXTENSIONS)
+    if any(host == d or host.endswith("." + d) for d in SPA_STATIC_BUNDLE_HOSTS):
+        return clean_url.endswith(SPA_STATIC_EXTENSIONS)
+    return False
 
 
 def launch_with_proxy_guard(
@@ -251,9 +327,6 @@ def _attach_fallback_route_blocker(
         clean_url = lower_url.split("?")[0]
         host = (urlparse(req.url).hostname or "").lower()
 
-        if any(host == d or host.endswith("." + d) for d in NEVER_CACHE_DOMAINS):
-            route.continue_()
-            return
         if block_bloat:
             if any(host == d or host.endswith("." + d) for d in FALLBACK_STUB_SCRIPTS):
                 route.fulfill(status=200, content_type="application/javascript", body="window.dataLayer=window.dataLayer||[];window.gtag=function(){};")
@@ -268,22 +341,22 @@ def _attach_fallback_route_blocker(
             ):
                 route.abort("blockedbyclient")
                 return
-        if (
-            cache_root
-            and req.method == "GET"
-            and clean_url.endswith((".js", ".css"))
-            and any(host == d or host.endswith("." + d) for d in CACHEABLE_CDN_HOSTS)
-        ):
+        if any(host == d or host.endswith("." + d) for d in NEVER_CACHE_DOMAINS):
+            route.continue_()
+            return
+        if cache_root and req.method == "GET" and _is_cacheable_asset_url(host, clean_url):
             key = hashlib.sha256(req.url.encode("utf-8")).hexdigest()
             cache_file = cache_root / f"{key}.bin"
-            ctype = "text/css" if clean_url.endswith(".css") else "application/javascript"
+            ctype = _guess_content_type(clean_url)
             if cache_file.exists():
                 route.fulfill(status=200, content_type=ctype, body=cache_file.read_bytes())
                 return
             resp = route.fetch()
             if resp.ok:
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                cc = hdrs.get("cache-control", "").lower()
                 raw = resp.body()
-                if 0 < len(raw) <= 4 * 1024 * 1024:
+                if "set-cookie" not in hdrs and "no-store" not in cc and "private" not in cc and 0 < len(raw) <= 4 * 1024 * 1024:
                     cache_file.write_bytes(raw)
                 route.fulfill(response=resp, body=raw)
                 return

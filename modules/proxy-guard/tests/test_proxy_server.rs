@@ -3199,3 +3199,199 @@ fn test_provider_scoped_429_failover_isolates_providers_on_data_plane() {
     let _ = t2.join();
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_http_cache_never_caches_dynamic_ip_auth_captcha_and_allows_static_cdns() {
+    use proxy_guard::http_cache::HttpResponseCache;
+
+    let cache = HttpResponseCache::new(HttpCacheConfig::default());
+    let cfg = cache.config();
+    assert_eq!(
+        cfg.domain_ttl_overrides.get("cdn.jsdelivr.net").copied(),
+        Some(86_400)
+    );
+    assert_eq!(
+        cfg.domain_ttl_overrides.get("content.sheerid.com").copied(),
+        Some(86_400)
+    );
+    assert_eq!(
+        cfg.domain_ttl_overrides
+            .get("assets-resources.sheerid.com")
+            .copied(),
+        Some(86_400)
+    );
+    assert_eq!(
+        cfg.domain_ttl_overrides
+            .get("orgsearch.sheerid.net")
+            .copied(),
+        Some(3_600)
+    );
+
+    let req_hdrs = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    for never_url in [
+        "http://api.ipify.org/?format=json",
+        "http://ipinfo.io/json",
+        "http://ip-api.com/json",
+        "http://accounts.google.com/ServiceLogin",
+        "http://one.google.com/status",
+        "http://challenges.cloudflare.com/turnstile/v0/api.js",
+        "http://brunhild.challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g",
+        "http://apac01.safelinks.protection.outlook.com/?url=x",
+        "http://services.sheerid.com/rest/v2/program",
+        "http://dt.sheerid.com/fp/tags.js",
+        "http://fn.us.dt.sheerid.com/fp/tags.js",
+        "http://api.muse.ai/v1/files",
+    ] {
+        assert!(
+            !cache.is_request_cacheable("GET", never_url, req_hdrs),
+            "Dynamic/sensitive URL must never be cached: {never_url}"
+        );
+    }
+
+    for ok_url in [
+        "http://cdn.jsdelivr.net/npm/lucide@0.1.0/dist/lucide.min.js",
+        "http://content.sheerid.com/static/app.js",
+        "http://assets-resources.sheerid.com/images/badge.svg",
+        "http://orgsearch.sheerid.net/rest/v2/organization?name=MIT",
+    ] {
+        assert!(
+            cache.is_request_cacheable("GET", ok_url, req_hdrs),
+            "Static CDN/lookup URL should be cacheable: {ok_url}"
+        );
+    }
+}
+
+#[test]
+fn test_socks5_probe_and_https_tls_failure_reporting() {
+    use proxy_guard::proxy_server::probe::probe_upstream_proxy;
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (socks_port, socks_hits, _targets, socks_thread) =
+        spawn_mock_socks5_tunnel_upstream("socks5-probe", Arc::clone(&stop_flag));
+
+    // Mock SOCKS5 tunnel rejects non-TLS HTTP bytes on an https:// target instead of falsely reporting ok=true
+    let proxy = UpstreamProxy::parse(
+        &format!("socks5://127.0.0.1:{socks_port}"),
+        Some("mock-socks5"),
+        Some("US"),
+        None,
+    )
+    .expect("parse socks5");
+    let res = probe_upstream_proxy(&proxy, "https://api.ipify.org?format=json", 2)
+        .expect("probe should return structured result");
+    assert_eq!(socks_hits.load(Ordering::Relaxed), 1);
+    assert!(
+        !res.ok,
+        "Non-TLS echo over SOCKS5 must fail HTTPS TLS check"
+    );
+    assert!(
+        res.error
+            .as_deref()
+            .is_some_and(|e| e.contains("TLS handshake over SOCKS5 tunnel failed")),
+        "Unexpected error message: {:?}",
+        res.error
+    );
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = socks_thread.join();
+}
+
+#[test]
+fn test_socks5_probe_http_target_with_auth_returns_exit_ip_and_cache_ttl_override_works() {
+    use proxy_guard::http_cache::{CacheLookup, HttpResponseCache};
+    use proxy_guard::proxy_server::probe::probe_upstream_proxy;
+
+    // 1. Verify HttpResponseCache respects 3600s max-age & domain_ttl_overrides for orgsearch.sheerid.net
+    let cache = HttpResponseCache::new(HttpCacheConfig::default());
+    let key = HttpResponseCache::cache_key(
+        "GET",
+        "http://orgsearch.sheerid.net/rest/v2/organization?name=MIT",
+    );
+    let raw_resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: public, max-age=3600\r\nETag: \"org-v1\"\r\nContent-Length: 10\r\n\r\n{\"ok\":true}";
+    assert!(cache.store(
+        &key,
+        "http://orgsearch.sheerid.net/rest/v2/organization?name=MIT",
+        raw_resp
+    ));
+    assert!(matches!(cache.lookup(&key), CacheLookup::Hit(_)));
+
+    // 2. Verify authenticated SOCKS5 upstream probe over plain HTTP parses exit_ip & HTTP 200
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock auth socks5");
+    let port = listener.local_addr().expect("addr").port();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop_flag);
+    let handle = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_clone.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut greeting = [0u8; 4];
+                if s.read_exact(&mut greeting).is_err() {
+                    continue;
+                }
+                let _ = s.write_all(&[0x05, 0x02]);
+                let mut auth_hdr = [0u8; 2];
+                if s.read_exact(&mut auth_hdr).is_err() {
+                    continue;
+                }
+                let ulen = usize::from(auth_hdr[1]);
+                let mut ubuf = vec![0u8; ulen + 1];
+                if s.read_exact(&mut ubuf).is_err() {
+                    continue;
+                }
+                let plen = usize::from(ubuf[ulen]);
+                let mut pbuf = vec![0u8; plen];
+                if s.read_exact(&mut pbuf).is_err() {
+                    continue;
+                }
+                let ok_auth = &ubuf[..ulen] == b"s5user" && pbuf == b"s5pass";
+                let _ = s.write_all(&[0x01, if ok_auth { 0x00 } else { 0x01 }]);
+                if !ok_auth {
+                    continue;
+                }
+                let mut req_hdr = [0u8; 5];
+                if s.read_exact(&mut req_hdr).is_err() {
+                    continue;
+                }
+                let dlen = usize::from(req_hdr[4]);
+                let mut rest = vec![0u8; dlen + 2];
+                if s.read_exact(&mut rest).is_err() {
+                    continue;
+                }
+                let _ = s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80]);
+                let mut http_req = [0u8; 1024];
+                let _ = s.read(&mut http_req);
+                let body = r#"{"ip":"198.51.100.42"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let proxy = UpstreamProxy::parse(
+        &format!("socks5://s5user:s5pass@127.0.0.1:{port}"),
+        Some("auth-s5"),
+        Some("US"),
+        None,
+    )
+    .expect("parse auth socks5");
+    let res = probe_upstream_proxy(&proxy, "http://api.ipify.org?format=json", 2)
+        .expect("probe should succeed");
+    assert!(
+        res.ok,
+        "Authenticated SOCKS5 HTTP probe failed: {:?}",
+        res.error
+    );
+    assert_eq!(res.http_status, Some(200));
+    assert_eq!(res.exit_ip.as_deref(), Some("198.51.100.42"));
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

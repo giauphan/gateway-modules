@@ -138,6 +138,26 @@ pub fn media_and_font_rules() -> Vec<Rule> {
             82,
             "Routes public gstatic.com & connectivitycheck.gstatic.com direct (0 GB paid proxy while fonts.gstatic.com stays blocked at priority 85)",
         ),
+        Rule::new(
+            "split-content-sheerid",
+            "SheerID Public Content CDN (Direct Bypass)",
+            RuleCategory::HeavyMedia,
+            PatternType::DomainSuffix,
+            "content.sheerid.com",
+            RuleAction::BypassDirect,
+            82,
+            "Routes public content.sheerid.com static JS/CSS/media assets direct (0 GB paid proxy)",
+        ),
+        Rule::new(
+            "split-assets-resources-sheerid",
+            "SheerID Static Asset Resources CDN (Direct Bypass)",
+            RuleCategory::HeavyMedia,
+            PatternType::DomainSuffix,
+            "assets-resources.sheerid.com",
+            RuleAction::BypassDirect,
+            82,
+            "Routes public assets-resources.sheerid.com static resource bundles direct (0 GB paid proxy)",
+        ),
         // ── Heavy Web Fonts ───────────────────────────────────────────────────
         Rule::new(
             "fonts-woff2",

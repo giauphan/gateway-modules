@@ -10,7 +10,7 @@ mod headers;
 pub use headers::is_not_modified_response;
 use headers::{
     has_auth_or_cookie_header, has_sensitive_path, host_matches_domain, is_cacheable_status,
-    parse_response_cache_headers, request_has_no_store, resolve_ttl_secs,
+    is_never_cache_host, parse_response_cache_headers, request_has_no_store, resolve_ttl_secs,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -34,6 +34,20 @@ fn default_ttl_secs() -> u64 {
     900
 }
 
+fn default_domain_ttl_overrides() -> HashMap<String, u64> {
+    HashMap::from([
+        ("cdn.jsdelivr.net".to_string(), 86_400),
+        ("gstatic.com".to_string(), 86_400),
+        ("ssl.gstatic.com".to_string(), 86_400),
+        ("static.xx.fbcdn.net".to_string(), 86_400),
+        ("js.stripe.com".to_string(), 3_600),
+        ("content.sheerid.com".to_string(), 86_400),
+        ("assets-resources.sheerid.com".to_string(), 86_400),
+        ("orgsearch.sheerid.net".to_string(), 3_600),
+        ("orgsearch.domain.example".to_string(), 3_600),
+    ])
+}
+
 /// Configuration for the bounded HTTP response cache.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpCacheConfig {
@@ -45,7 +59,7 @@ pub struct HttpCacheConfig {
     pub max_body_bytes: usize,
     #[serde(default = "default_ttl_secs")]
     pub default_ttl_secs: u64,
-    #[serde(default)]
+    #[serde(default = "default_domain_ttl_overrides")]
     pub domain_ttl_overrides: HashMap<String, u64>,
     #[serde(default)]
     pub auth_whitelisted_domains: Vec<String>,
@@ -58,7 +72,7 @@ impl Default for HttpCacheConfig {
             max_entries: default_max_entries(),
             max_body_bytes: default_max_body_bytes(),
             default_ttl_secs: default_ttl_secs(),
-            domain_ttl_overrides: HashMap::new(),
+            domain_ttl_overrides: default_domain_ttl_overrides(),
             auth_whitelisted_domains: Vec::new(),
         }
     }
@@ -175,8 +189,11 @@ impl HttpResponseCache {
         if has_sensitive_path(url) {
             return false;
         }
+        let host = crate::rules_engine::extract_host(url);
+        if is_never_cache_host(&host) {
+            return false;
+        }
         if has_auth_or_cookie_header(request_headers) {
-            let host = crate::rules_engine::extract_host(url);
             let whitelisted = state
                 .config
                 .auth_whitelisted_domains
