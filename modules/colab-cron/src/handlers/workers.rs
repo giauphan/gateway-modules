@@ -64,13 +64,12 @@ pub fn register_worker_from_json(
     let labels: Vec<String> = body
         .get("labels")
         .and_then(Value::as_array)
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(str::to_string)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     let priority =
         u32::try_from(body.get("priority").and_then(Value::as_u64).unwrap_or(10)).unwrap_or(10);
     let max_concurrent_jobs = u32::try_from(

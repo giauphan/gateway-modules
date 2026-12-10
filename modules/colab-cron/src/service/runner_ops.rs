@@ -55,12 +55,11 @@ impl ColabCronService {
 
             // Search oldest-first (runs are stored newest-first, so iterate in reverse)
             let mut matched_indices: Option<(usize, usize)> = None;
-            for r_idx in (0..guard.runs.len()).rev() {
-                if guard.runs[r_idx].status.is_terminal() {
+            for (r_idx, run) in guard.runs.iter().enumerate().rev() {
+                if run.status.is_terminal() {
                     continue;
                 }
-                for j_idx in 0..guard.runs[r_idx].job_executions.len() {
-                    let job = &guard.runs[r_idx].job_executions[j_idx];
+                for (j_idx, job) in run.job_executions.iter().enumerate() {
                     if job.status == JobStatus::Queued
                         && worker_clone
                             .matches_requirements(&job.runs_on, job.required_gpu.as_ref())

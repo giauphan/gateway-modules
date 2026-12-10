@@ -51,13 +51,12 @@ pub fn handle_ingest_logs(req: &Value, service: &ColabCronService) -> Value {
     let lines: Vec<String> = body
         .get("lines")
         .and_then(Value::as_array)
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(str::to_string)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     match service.ingest_job_logs(run_id, exec_id, stream, &lines) {
         Ok(appended) => make_json_resp(200, &json!({ "status": "ok", "appended": appended })),
@@ -88,13 +87,12 @@ pub fn handle_complete_job(req: &Value, service: &ColabCronService) -> Value {
     let lines: Vec<String> = body
         .get("logs")
         .and_then(Value::as_array)
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(str::to_string)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     match service.complete_job(
         run_id,
