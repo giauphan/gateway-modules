@@ -4,8 +4,8 @@
 
 use super::proxy::{ProxyAuth, UpstreamProxy};
 use super::proxy_parser::{
-    extract_country_from_username, is_rayobyte_host, replace_country_in_username,
-    url_encode_userinfo,
+    extract_country_from_username, is_rayobyte_password_routed_host, replace_country_in_username,
+    replace_existing_country_marker, url_encode_userinfo,
 };
 use sha2::{Digest, Sha256};
 
@@ -43,7 +43,7 @@ impl UpstreamProxy {
             token.push(HEX[(b & 0x0f) as usize] as char);
         }
 
-        let rayobyte_password_mode = is_rayobyte_host(&self.host)
+        let rayobyte_password_mode = is_rayobyte_password_routed_host(&self.host)
             || (extract_country_from_username(&a.password).is_some()
                 && extract_country_from_username(&a.username).is_none());
 
@@ -91,12 +91,11 @@ impl UpstreamProxy {
             let host_lower = self.host.to_ascii_lowercase();
             let user_lower = a.username.to_ascii_lowercase();
             let is_residential = host_lower.starts_with("pr.")
-                || (is_rayobyte_host(&host_lower) && !host_lower.starts_with("dc."))
+                || is_rayobyte_password_routed_host(&host_lower)
                 || user_lower.starts_with("customer-")
                 || user_lower.contains("resi")
                 || user_lower.contains("-sessid-")
-                || user_lower.contains("-session-")
-                || extract_country_from_username(&a.password).is_some();
+                || user_lower.contains("-session-");
             if !is_residential {
                 return self.clone();
             }
@@ -155,12 +154,10 @@ impl UpstreamProxy {
         let has_inline_username_country = extract_country_from_username(&a.username).is_some();
         let has_inline_password_country = extract_country_from_username(&a.password).is_some();
         let rayobyte_password_mode = !has_inline_username_country
-            && (has_inline_password_country
-                || (is_rayobyte_host(&self.host)
-                    && !self.host.to_ascii_lowercase().starts_with("dc.")));
+            && (has_inline_password_country || is_rayobyte_password_routed_host(&self.host));
 
         let (replaced_username, replaced_password) = if rayobyte_password_mode {
-            let pw = replace_country_in_username(&a.password, target_country)
+            let pw = replace_existing_country_marker(&a.password, target_country)
                 .or_else(|| Some(format!("{}-country-{target_upper}", a.password)));
             (None, pw)
         } else if !has_country_template || has_inline_username_country {
@@ -180,13 +177,18 @@ impl UpstreamProxy {
         if replaced_username.is_some() || replaced_password.is_some() {
             let new_username = replaced_username.unwrap_or_else(|| a.username.clone());
             let new_password = replaced_password.unwrap_or_else(|| a.password.clone());
-            let new_id = format!("{}:{}:{}", adapted.host, adapted.port, new_username);
-            adapted.id = new_id.clone();
-            adapted.name = new_id;
             let new_auth = ProxyAuth {
                 username: new_username.clone(),
                 password: new_password,
             };
+            let new_id = super::proxy_parser::compute_proxy_id(
+                &adapted.host,
+                adapted.port,
+                Some(&new_auth),
+                adapted.country.as_deref(),
+            );
+            adapted.id = new_id.clone();
+            adapted.name = new_id;
             adapted.url = format!(
                 "{}://{}:{}@{}:{}",
                 adapted.protocol.scheme(),

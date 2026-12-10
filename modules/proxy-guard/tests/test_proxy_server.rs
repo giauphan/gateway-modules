@@ -3277,7 +3277,7 @@ fn test_socks5_probe_and_https_tls_failure_reporting() {
         None,
     )
     .expect("parse socks5");
-    let res = probe_upstream_proxy(&proxy, "https://api.ipify.org?format=json", 2)
+    let res = probe_upstream_proxy(&proxy, "https://1.1.1.1/?format=json", 2)
         .expect("probe should return structured result");
     assert_eq!(socks_hits.load(Ordering::Relaxed), 1);
     assert!(
@@ -3325,8 +3325,12 @@ fn test_socks5_probe_http_target_with_auth_returns_exit_ip_and_cache_ttl_overrid
         while !stop_clone.load(Ordering::Relaxed) {
             if let Ok((mut s, _)) = listener.accept() {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut greeting = [0u8; 4];
-                if s.read_exact(&mut greeting).is_err() {
+                let mut greet_hdr = [0u8; 2];
+                if s.read_exact(&mut greet_hdr).is_err() {
+                    continue;
+                }
+                let mut methods = vec![0u8; usize::from(greet_hdr[1])];
+                if s.read_exact(&mut methods).is_err() {
                     continue;
                 }
                 let _ = s.write_all(&[0x05, 0x02]);
@@ -3359,8 +3363,17 @@ fn test_socks5_probe_http_target_with_auth_returns_exit_ip_and_cache_ttl_overrid
                     continue;
                 }
                 let _ = s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80]);
-                let mut http_req = [0u8; 1024];
-                let _ = s.read(&mut http_req);
+                let mut req_buf = Vec::with_capacity(512);
+                let mut chunk = [0u8; 256];
+                while let Ok(n) = s.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() >= 4096 {
+                        break;
+                    }
+                }
                 let body = r#"{"ip":"198.51.100.42"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -3382,7 +3395,7 @@ fn test_socks5_probe_http_target_with_auth_returns_exit_ip_and_cache_ttl_overrid
         None,
     )
     .expect("parse auth socks5");
-    let res = probe_upstream_proxy(&proxy, "http://api.ipify.org?format=json", 2)
+    let res = probe_upstream_proxy(&proxy, "http://1.1.1.1/?format=json", 2)
         .expect("probe should succeed");
     assert!(
         res.ok,
@@ -3391,6 +3404,150 @@ fn test_socks5_probe_http_target_with_auth_returns_exit_ip_and_cache_ttl_overrid
     );
     assert_eq!(res.http_status, Some(200));
     assert_eq!(res.exit_ip.as_deref(), Some("198.51.100.42"));
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_http_cache_ttl_honors_short_max_age_and_deterministic_override() {
+    use proxy_guard::http_cache::{CacheLookup, HttpResponseCache};
+
+    let mut cfg = HttpCacheConfig::default();
+    cfg.domain_ttl_overrides
+        .insert("sub.cdn.jsdelivr.net".to_string(), 120);
+    let cache = HttpResponseCache::new(cfg);
+
+    // 1. Short origin max-age=60 on cdn.jsdelivr.net must NOT be inflated to 86_400
+    let k1 = HttpResponseCache::cache_key("GET", "http://cdn.jsdelivr.net/npm/pkg/a.js");
+    let resp1 =
+        b"HTTP/1.1 200 OK\r\nCache-Control: public, max-age=60\r\nContent-Length: 2\r\n\r\nhi";
+    assert!(cache.store(&k1, "http://cdn.jsdelivr.net/npm/pkg/a.js", resp1));
+    let remaining1 = match cache.lookup(&k1) {
+        CacheLookup::Hit(hit) => hit
+            .expires_at
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs(),
+        other => panic!("expected hit, got {other:?}"),
+    };
+    assert!(remaining1 <= 60, "expected <= 60s TTL, got {remaining1}s");
+
+    // 2. More specific domain override (sub.cdn.jsdelivr.net -> 120s) wins deterministically over cdn.jsdelivr.net (86_400s)
+    let k2 = HttpResponseCache::cache_key("GET", "http://sub.cdn.jsdelivr.net/npm/pkg/b.js");
+    let resp2 =
+        b"HTTP/1.1 200 OK\r\nCache-Control: public, max-age=500\r\nContent-Length: 2\r\n\r\nhi";
+    assert!(cache.store(&k2, "http://sub.cdn.jsdelivr.net/npm/pkg/b.js", resp2));
+    let remaining2 = match cache.lookup(&k2) {
+        CacheLookup::Hit(hit) => hit
+            .expires_at
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs(),
+        other => panic!("expected hit, got {other:?}"),
+    };
+    assert!(
+        remaining2 > 60 && remaining2 <= 120,
+        "expected specific 120s override, got {remaining2}s"
+    );
+}
+
+#[test]
+fn test_socks5_probe_sets_auth_error_on_rejection_and_decodes_chunked_body() {
+    use proxy_guard::proxy_server::probe::probe_upstream_proxy;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock socks5");
+    let port = listener.local_addr().expect("addr").port();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop_flag);
+    let handle = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_clone.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut greet_hdr = [0u8; 2];
+                if s.read_exact(&mut greet_hdr).is_err() {
+                    continue;
+                }
+                let mut methods = vec![0u8; usize::from(greet_hdr[1])];
+                if s.read_exact(&mut methods).is_err() {
+                    continue;
+                }
+                let _ = s.write_all(&[0x05, 0x02]);
+                let mut auth_hdr = [0u8; 2];
+                if s.read_exact(&mut auth_hdr).is_err() {
+                    continue;
+                }
+                let ulen = usize::from(auth_hdr[1]);
+                let mut ubuf = vec![0u8; ulen + 1];
+                if s.read_exact(&mut ubuf).is_err() {
+                    continue;
+                }
+                let plen = usize::from(ubuf[ulen]);
+                let mut pbuf = vec![0u8; plen];
+                if s.read_exact(&mut pbuf).is_err() {
+                    continue;
+                }
+                let ok_auth = &ubuf[..ulen] == b"gooduser" && pbuf == b"goodpass";
+                let _ = s.write_all(&[0x01, if ok_auth { 0x00 } else { 0x01 }]);
+                if !ok_auth {
+                    continue;
+                }
+                let mut req_hdr = [0u8; 5];
+                if s.read_exact(&mut req_hdr).is_err() {
+                    continue;
+                }
+                let mut rest = vec![0u8; usize::from(req_hdr[4]) + 2];
+                if s.read_exact(&mut rest).is_err() {
+                    continue;
+                }
+                let _ = s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80]);
+                let mut req_buf = Vec::with_capacity(256);
+                let mut chunk = [0u8; 256];
+                while let Ok(n) = s.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n15\r\n{\"ip\":\"203.0.113.77\"}\r\n0\r\n\r\n";
+                let _ = s.write_all(chunked);
+                let _ = s.flush();
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let bad_proxy = UpstreamProxy::parse(
+        &format!("socks5://baduser:badpass@127.0.0.1:{port}"),
+        None,
+        None,
+        None,
+    )
+    .expect("parse bad socks5");
+    let bad_res = probe_upstream_proxy(&bad_proxy, "http://1.1.1.1/", 2).expect("probe");
+    assert!(!bad_res.ok);
+    assert!(
+        bad_res.auth_error,
+        "SOCKS5 auth rejection must set auth_error=true"
+    );
+
+    let good_proxy = UpstreamProxy::parse(
+        &format!("socks5://gooduser:goodpass@127.0.0.1:{port}"),
+        None,
+        None,
+        None,
+    )
+    .expect("parse good socks5");
+    let good_res = probe_upstream_proxy(&good_proxy, "http://1.1.1.1/", 2).expect("probe");
+    assert!(
+        good_res.ok,
+        "expected chunked probe ok: {:?}",
+        good_res.error
+    );
+    assert_eq!(good_res.exit_ip.as_deref(), Some("203.0.113.77"));
 
     stop_flag.store(true, Ordering::Relaxed);
     let _ = handle.join();

@@ -6,8 +6,9 @@
 
 use super::upstream_stream::UpstreamStream;
 use super::utils::{
-    base64_encode, extract_host_port, find_header_end, is_private_or_restricted,
-    perform_socks5_connect, resolve_cached_addrs, split_host_port,
+    base64_encode, extract_host_port, find_header_end, is_chunked_transfer_encoding,
+    is_private_or_restricted, perform_socks5_connect_detailed, resolve_cached_addrs,
+    split_host_port,
 };
 use crate::domain::{ProxyProtocol, UpstreamProxy};
 use serde::Serialize;
@@ -259,22 +260,20 @@ fn probe_via_http_or_https_proxy(
     };
 
     let auth_hdr = build_proxy_auth_header(proxy);
-    let host_hdr =
-        if (target.is_https && target.port == 443) || (!target.is_https && target.port == 80) {
-            target.host.to_string()
-        } else {
-            format!("{}:{}", target.host, target.port)
-        };
+    let host_hdr = format_host_header(
+        target.host,
+        target.port,
+        if target.is_https { 443 } else { 80 },
+    );
 
     let request = if target.is_https {
         format!(
-            "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n{auth_hdr}Proxy-Connection: close\r\n\r\n",
-            target.host, target.port, target.host, target.port
+            "CONNECT {host_hdr} HTTP/1.1\r\nHost: {host_hdr}\r\n{auth_hdr}Proxy-Connection: close\r\n\r\n"
         )
     } else {
         format!(
             "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: proxy-guard/{}\r\nAccept: application/json, text/plain, */*\r\n{auth_hdr}Connection: close\r\nProxy-Connection: close\r\n\r\n",
-            target.url,
+            target.path_and_query,
             env!("CARGO_PKG_VERSION")
         )
     };
@@ -319,13 +318,9 @@ fn probe_via_http_or_https_proxy(
     res.http_status = status;
     res.auth_error = status == Some(407);
 
-    if let Some(hdr_end) = find_header_end(&raw) {
-        let body_str = String::from_utf8_lossy(&raw[hdr_end..]).trim().to_string();
-        if !body_str.is_empty() {
-            res.exit_ip = extract_exit_ip_from_body(&body_str);
-            let preview: String = body_str.chars().take(240).collect();
-            res.body_preview = Some(preview);
-        }
+    if let Some(body_str) = extract_probe_body(&raw) {
+        res.exit_ip = extract_exit_ip_from_body(&body_str);
+        res.body_preview = Some(body_str.chars().take(240).collect());
     }
 
     match status {
@@ -370,9 +365,9 @@ fn probe_via_http_connect_tunnel(
         UpstreamStream::Plain(tcp)
     };
     let auth_hdr = build_proxy_auth_header(proxy);
+    let connect_target = format_host_header(target.host, target.port, 0);
     let connect_req = format!(
-        "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n{auth_hdr}Proxy-Connection: keep-alive\r\n\r\n",
-        target.host, target.port, target.host, target.port
+        "CONNECT {connect_target} HTTP/1.1\r\nHost: {connect_target}\r\n{auth_hdr}Proxy-Connection: keep-alive\r\n\r\n"
     );
     stream
         .write_all(connect_req.as_bytes())
@@ -396,11 +391,7 @@ fn probe_via_http_connect_tunnel(
     if !(200..300).contains(&connect_status) {
         return None;
     }
-    let host_hdr = if target.port == 80 {
-        target.host.to_string()
-    } else {
-        format!("{}:{}", target.host, target.port)
-    };
+    let host_hdr = format_host_header(target.host, target.port, 80);
     let inner_req = format!(
         "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: proxy-guard/{}\r\nAccept: application/json, text/plain, */*\r\nConnection: close\r\n\r\n",
         target.path_and_query,
@@ -415,17 +406,70 @@ fn probe_via_http_connect_tunnel(
     let mut res = make_result_base(proxy, target.url, started);
     res.latency_ms = started.elapsed().as_millis() as u64;
     res.http_status = Some(status);
-    if let Some(hdr_end) = find_header_end(&raw) {
-        let body_str = String::from_utf8_lossy(&raw[hdr_end..]).trim().to_string();
-        if !body_str.is_empty() {
-            res.exit_ip = extract_exit_ip_from_body(&body_str);
-            res.body_preview = Some(body_str.chars().take(240).collect());
-        }
+    if let Some(body_str) = extract_probe_body(&raw) {
+        res.exit_ip = extract_exit_ip_from_body(&body_str);
+        res.body_preview = Some(body_str.chars().take(240).collect());
     }
     if (200..400).contains(&status) {
         res.ok = true;
     }
     Some(res)
+}
+
+fn format_host_header(host: &str, port: u16, default_port: u16) -> String {
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if default_port > 0 && port == default_port {
+        formatted_host
+    } else {
+        format!("{formatted_host}:{port}")
+    }
+}
+
+fn decode_chunked_bytes(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") {
+        let size_line = String::from_utf8_lossy(&rest[..crlf]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        if chunk_len == 0 {
+            break;
+        }
+        let start = crlf + 2;
+        if rest.len() < start + chunk_len {
+            out.extend_from_slice(&rest[start..]);
+            break;
+        }
+        out.extend_from_slice(&rest[start..start + chunk_len]);
+        rest = &rest[start + chunk_len..];
+        if rest.starts_with(b"\r\n") {
+            rest = &rest[2..];
+        }
+    }
+    out
+}
+
+fn extract_probe_body(raw: &[u8]) -> Option<String> {
+    let hdr_end = find_header_end(raw)?;
+    let headers = &raw[..hdr_end];
+    let body_raw = &raw[hdr_end..];
+    let body_str = if is_chunked_transfer_encoding(headers) {
+        let decoded = decode_chunked_bytes(body_raw);
+        if decoded.is_empty() {
+            String::from_utf8_lossy(body_raw).trim().to_string()
+        } else {
+            String::from_utf8_lossy(&decoded).trim().to_string()
+        }
+    } else {
+        String::from_utf8_lossy(body_raw).trim().to_string()
+    };
+    (!body_str.is_empty()).then_some(body_str)
 }
 
 fn probe_via_socks5_proxy(
@@ -444,15 +488,20 @@ fn probe_via_socks5_proxy(
         }
     };
 
-    let tunneled =
-        match perform_socks5_connect(stream, target.host, target.port, proxy.auth.as_ref()) {
-            Some(t) => t,
-            None => {
-                res.latency_ms = started.elapsed().as_millis() as u64;
-                res.error = Some("SOCKS5 handshake or authentication failed".to_string());
-                return res;
-            }
-        };
+    let tunneled = match perform_socks5_connect_detailed(
+        stream,
+        target.host,
+        target.port,
+        proxy.auth.as_ref(),
+    ) {
+        Ok(t) => t,
+        Err((is_auth_err, msg)) => {
+            res.latency_ms = started.elapsed().as_millis() as u64;
+            res.auth_error = is_auth_err;
+            res.error = Some(msg);
+            return res;
+        }
+    };
 
     let mut tunnel_stream = if target.is_https {
         match UpstreamStream::connect_tls(tunneled, target.host) {
@@ -467,12 +516,11 @@ fn probe_via_socks5_proxy(
         UpstreamStream::Plain(tunneled)
     };
 
-    let host_hdr =
-        if (target.is_https && target.port == 443) || (!target.is_https && target.port == 80) {
-            target.host.to_string()
-        } else {
-            format!("{}:{}", target.host, target.port)
-        };
+    let host_hdr = format_host_header(
+        target.host,
+        target.port,
+        if target.is_https { 443 } else { 80 },
+    );
     let req = format!(
         "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: proxy-guard/{}\r\nAccept: application/json, text/plain, */*\r\nConnection: close\r\n\r\n",
         target.path_and_query,
@@ -493,12 +541,9 @@ fn probe_via_socks5_proxy(
     res.latency_ms = started.elapsed().as_millis() as u64;
     let status = parse_http_status_code(&raw);
     res.http_status = status;
-    if let Some(hdr_end) = find_header_end(&raw) {
-        let body_str = String::from_utf8_lossy(&raw[hdr_end..]).trim().to_string();
-        if !body_str.is_empty() {
-            res.exit_ip = extract_exit_ip_from_body(&body_str);
-            res.body_preview = Some(body_str.chars().take(240).collect());
-        }
+    if let Some(body_str) = extract_probe_body(&raw) {
+        res.exit_ip = extract_exit_ip_from_body(&body_str);
+        res.body_preview = Some(body_str.chars().take(240).collect());
     }
     if let Some(code) = status {
         if (200..400).contains(&code) {

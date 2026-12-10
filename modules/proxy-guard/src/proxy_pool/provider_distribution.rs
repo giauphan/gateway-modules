@@ -412,6 +412,7 @@ impl ProviderDistributionStore {
                 }
             }
         }
+        #[allow(deprecated)]
         let _ = self
             .lease_seq
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {

@@ -374,32 +374,49 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
 }
 
 /// Performs RFC 1928 / RFC 1929 SOCKS5 client handshake and establishes CONNECT tunnel.
-pub fn perform_socks5_connect(
+/// Returns `Ok(stream)` on success, or `Err((is_auth_error, reason))` on failure.
+pub fn perform_socks5_connect_detailed(
     mut stream: TcpStream,
     target_host: &str,
     target_port: u16,
     auth: Option<&ProxyAuth>,
-) -> Option<TcpStream> {
+) -> Result<TcpStream, (bool, String)> {
     // 1. Send method negotiation
-    if auth.is_some() {
-        stream.write_all(&[0x05, 0x02, 0x00, 0x02]).ok()?;
+    let greet = if auth.is_some() {
+        &[0x05, 0x02, 0x00, 0x02][..]
     } else {
-        stream.write_all(&[0x05, 0x01, 0x00]).ok()?;
-    }
+        &[0x05, 0x01, 0x00][..]
+    };
+    stream
+        .write_all(greet)
+        .map_err(|e| (false, format!("SOCKS5 greeting write failed: {e}")))?;
 
     let mut method_resp = [0u8; 2];
-    stream.read_exact(&mut method_resp).ok()?;
+    stream
+        .read_exact(&mut method_resp)
+        .map_err(|e| (false, format!("SOCKS5 method negotiation read failed: {e}")))?;
     if method_resp[0] != 0x05 {
-        return None;
+        return Err((
+            false,
+            format!("Invalid SOCKS5 version byte: {}", method_resp[0]),
+        ));
     }
 
     // 2. Authentication if required
     if method_resp[1] == 0x02 {
-        let a = auth?;
+        let a = auth.ok_or_else(|| {
+            (
+                true,
+                "SOCKS5 proxy requires username/password authentication".to_string(),
+            )
+        })?;
         let u_bytes = a.username.as_bytes();
         let p_bytes = a.password.as_bytes();
         if u_bytes.len() > 255 || p_bytes.len() > 255 {
-            return None;
+            return Err((
+                true,
+                "SOCKS5 username or password exceeds 255 bytes".to_string(),
+            ));
         }
         let mut auth_req = Vec::with_capacity(3 + u_bytes.len() + p_bytes.len());
         auth_req.push(0x01);
@@ -407,53 +424,99 @@ pub fn perform_socks5_connect(
         auth_req.extend_from_slice(u_bytes);
         auth_req.push(p_bytes.len() as u8);
         auth_req.extend_from_slice(p_bytes);
-        stream.write_all(&auth_req).ok()?;
+        stream
+            .write_all(&auth_req)
+            .map_err(|e| (false, format!("SOCKS5 auth write failed: {e}")))?;
 
         let mut auth_resp = [0u8; 2];
-        stream.read_exact(&mut auth_resp).ok()?;
+        stream
+            .read_exact(&mut auth_resp)
+            .map_err(|e| (false, format!("SOCKS5 auth response read failed: {e}")))?;
         if auth_resp[1] != 0x00 {
-            return None;
+            return Err((
+                true,
+                "SOCKS5 username/password authentication failed".to_string(),
+            ));
         }
+    } else if method_resp[1] == 0xFF {
+        return Err((
+            auth.is_some(),
+            "SOCKS5 proxy rejected all offered authentication methods".to_string(),
+        ));
     } else if method_resp[1] != 0x00 {
-        return None;
+        return Err((
+            false,
+            format!("Unsupported SOCKS5 auth method: {}", method_resp[1]),
+        ));
     }
 
     // 3. Send CONNECT command
     let h_bytes = target_host.as_bytes();
     if h_bytes.len() > 255 {
-        return None;
+        return Err((false, "Target hostname exceeds 255 bytes".to_string()));
     }
     let mut connect_cmd = Vec::with_capacity(7 + h_bytes.len());
     connect_cmd.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, h_bytes.len() as u8]);
     connect_cmd.extend_from_slice(h_bytes);
     connect_cmd.extend_from_slice(&target_port.to_be_bytes());
-    stream.write_all(&connect_cmd).ok()?;
+    stream
+        .write_all(&connect_cmd)
+        .map_err(|e| (false, format!("SOCKS5 CONNECT write failed: {e}")))?;
 
     // 4. Read reply header [VER, REP, RSV, ATYP]
     let mut rep_hdr = [0u8; 4];
-    stream.read_exact(&mut rep_hdr).ok()?;
-    if rep_hdr[0] != 0x05 || rep_hdr[1] != 0x00 {
-        return None;
+    stream
+        .read_exact(&mut rep_hdr)
+        .map_err(|e| (false, format!("SOCKS5 CONNECT reply read failed: {e}")))?;
+    if rep_hdr[0] != 0x05 {
+        return Err((
+            false,
+            format!("Invalid SOCKS5 reply version: {}", rep_hdr[0]),
+        ));
+    }
+    if rep_hdr[1] != 0x00 {
+        return Err((
+            false,
+            format!("SOCKS5 CONNECT failed with reply code {}", rep_hdr[1]),
+        ));
     }
 
     // Discard bind address and port
     match rep_hdr[3] {
         0x01 => {
             let mut addr = [0u8; 4 + 2];
-            stream.read_exact(&mut addr).ok()?;
+            stream
+                .read_exact(&mut addr)
+                .map_err(|e| (false, format!("SOCKS5 IPv4 bind read failed: {e}")))?;
         }
         0x03 => {
             let mut len = [0u8; 1];
-            stream.read_exact(&mut len).ok()?;
+            stream
+                .read_exact(&mut len)
+                .map_err(|e| (false, format!("SOCKS5 domain bind length read failed: {e}")))?;
             let mut addr = vec![0u8; len[0] as usize + 2];
-            stream.read_exact(&mut addr).ok()?;
+            stream
+                .read_exact(&mut addr)
+                .map_err(|e| (false, format!("SOCKS5 domain bind read failed: {e}")))?;
         }
         0x04 => {
             let mut addr = [0u8; 16 + 2];
-            stream.read_exact(&mut addr).ok()?;
+            stream
+                .read_exact(&mut addr)
+                .map_err(|e| (false, format!("SOCKS5 IPv6 bind read failed: {e}")))?;
         }
-        _ => return None,
+        other => return Err((false, format!("Invalid SOCKS5 reply ATYP: {other}"))),
     }
 
-    Some(stream)
+    Ok(stream)
+}
+
+/// Performs RFC 1928 / RFC 1929 SOCKS5 client handshake and establishes CONNECT tunnel.
+pub fn perform_socks5_connect(
+    stream: TcpStream,
+    target_host: &str,
+    target_port: u16,
+    auth: Option<&ProxyAuth>,
+) -> Option<TcpStream> {
+    perform_socks5_connect_detailed(stream, target_host, target_port, auth).ok()
 }

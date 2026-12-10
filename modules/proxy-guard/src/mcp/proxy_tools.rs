@@ -223,10 +223,19 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
             let detected_ip = service.get_detected_public_ip();
             let (_, _, raw_server) =
                 resolve_module_proxy_endpoint(None, listener_port, detected_ip.as_deref(), false);
-            let interceptor_server = apply_server_protocol(arguments, raw_server);
+            let interceptor_server = if use_interceptor {
+                apply_server_protocol(arguments, raw_server)
+            } else {
+                raw_server
+            };
             let (module_username, _) = build_module_proxy_credentials(&proxy, &query);
             let auth_password = service.get_proxy_auth_password();
             let password_required = auth_password.is_some();
+            let resolved_password = if mask_credentials && password_required {
+                "***".to_string()
+            } else {
+                auth_password.unwrap_or_else(|| "x".to_string())
+            };
             let module_password = if mask_credentials && password_required {
                 "***".to_string()
             } else if password_required {
@@ -238,19 +247,10 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
                 && proxy.protocol == ProxyProtocol::Socks5
                 && proxy.auth.is_some()
                 && listener_port > 0;
-            if use_interceptor {
-                playwright_cfg.server.clone_from(&interceptor_server);
-                playwright_cfg.username = Some(module_username.clone());
-                playwright_cfg.password = Some(module_password.clone());
-            } else if auto_socks5_http_bridge {
-                let bridge_password = if mask_credentials {
-                    "***".to_string()
-                } else {
-                    auth_password.unwrap_or_else(|| "x".to_string())
-                };
+            if use_interceptor || auto_socks5_http_bridge {
                 playwright_cfg.server = force_http_bridge_scheme(&interceptor_server);
                 playwright_cfg.username = Some(module_username.clone());
-                playwright_cfg.password = Some(bridge_password);
+                playwright_cfg.password = Some(resolved_password);
             }
             let applied_strategy = if query.dynamic_clean {
                 ProxyRotationStrategy::DynamicClean.as_str()

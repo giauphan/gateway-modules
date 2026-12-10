@@ -159,14 +159,27 @@ pub(super) fn resolve_ttl_secs(
     host: &str,
     max_age_opt: Option<u64>,
 ) -> u64 {
-    for (domain, ttl) in &config.domain_ttl_overrides {
-        if host_matches_domain(host, domain) {
-            return *ttl;
-        }
+    let best_override = config
+        .domain_ttl_overrides
+        .iter()
+        .filter(|(domain, _)| host_matches_domain(host, domain))
+        .max_by(|(d1, _), (d2, _)| {
+            let norm1 = d1.trim().trim_start_matches("*.").to_ascii_lowercase();
+            let norm2 = d2.trim().trim_start_matches("*.").to_ascii_lowercase();
+            norm1
+                .len()
+                .cmp(&norm2.len())
+                .then_with(|| norm1.cmp(&norm2))
+        })
+        .map(|(_, ttl)| *ttl);
+
+    match (best_override, max_age_opt) {
+        // Never exceed shorter origin-provided freshness limits (RFC 9111).
+        (Some(override_ttl), Some(origin_max_age)) => origin_max_age.min(override_ttl),
+        (Some(override_ttl), None) => override_ttl,
+        (None, Some(origin_max_age)) => origin_max_age.min(config.default_ttl_secs.max(60)),
+        (None, None) => config.default_ttl_secs,
     }
-    max_age_opt
-        .map(|m| m.min(config.default_ttl_secs.max(86_400)))
-        .unwrap_or(config.default_ttl_secs)
 }
 
 /// Checks if a raw HTTP response starts with status `304 Not Modified`.

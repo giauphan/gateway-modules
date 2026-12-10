@@ -41,6 +41,21 @@ fn test_script_generation_targets() {
     assert!(pw_ts.contains("accounts.google.com"));
     assert!(pw_ts.contains("ipinfo.io"));
     assert!(pw_ts.contains("ip-api.com"));
+    assert!(pw_ts.contains("JSON_API_CACHE_HOSTS"));
+    assert!(pw_ts.contains(".meta.json"));
+    assert!(pw_ts.contains("no-cache"));
+    assert!(pw_ts.contains("authorization"));
+    let ts_never_idx = pw_ts
+        .find("if (NEVER_CACHE_DOMAINS")
+        .expect("ts NEVER_CACHE check");
+    let ts_bloat_idx = pw_ts
+        .find("if (cfg.blockBloat)")
+        .expect("ts blockBloat check");
+    assert!(
+        ts_never_idx < ts_bloat_idx,
+        "NEVER_CACHE_DOMAINS bypass must precede blockBloat"
+    );
+    assert!(!pw_ts.contains("'app.example'"));
 
     let pw_py = service.generate_client_script("playwright_py").unwrap();
     assert!(pw_py.contains("def launch_with_proxy_guard"));
@@ -65,6 +80,19 @@ fn test_script_generation_targets() {
     assert!(pw_py.contains("services.sheerid.com"));
     assert!(pw_py.contains("no-store"));
     assert!(pw_py.contains("set-cookie"));
+    assert!(pw_py.contains("JSON_API_CACHE_HOSTS"));
+    assert!(pw_py.contains(".meta.json"));
+    assert!(pw_py.contains("no-cache"));
+    assert!(pw_py.contains("authorization"));
+    let py_never_idx = pw_py
+        .find("if any(host == d or host.endswith(\".\" + d) for d in NEVER_CACHE_DOMAINS):")
+        .expect("py NEVER_CACHE check");
+    let py_bloat_idx = pw_py.find("if block_bloat:").expect("py block_bloat check");
+    assert!(
+        py_never_idx < py_bloat_idx,
+        "Python NEVER_CACHE_DOMAINS bypass must precede block_bloat"
+    );
+    assert!(!pw_py.contains("\"app.example\""));
 
     let puppeteer = service.generate_client_script("puppeteer_ts").unwrap();
     assert!(puppeteer.contains("setRequestInterception(true)"));

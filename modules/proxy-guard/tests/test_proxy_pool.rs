@@ -383,6 +383,7 @@ fn test_proxy_removal_and_invalid_inputs() {
 #[test]
 fn test_per_request_rotation_strategy_override() {
     let temp_dir = std::env::temp_dir().join(format!("pg_pool_per_req_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
     let service = make_service_with_pool(&temp_dir);
 
     // Global strategy is RoundRobin
@@ -3924,6 +3925,76 @@ fn test_rayobyte_resi_curl_password_country_sticky_and_add_flows() {
     assert!(list
         .iter()
         .any(|p| p.country.as_deref() == Some("DE") && p.host == "eu.gw.rayobyte.com"));
+
+    // 6. Password containing numeric:suffix with '@' at host must NOT fall back to host:port:user:pass
+    let colon_pw_num = UpstreamProxy::parse(
+        "myuser:12345:abc@us-east.gw.rayobyte.com:8000",
+        None,
+        None,
+        None,
+    )
+    .expect("numeric:suffix password before '@' must parse as user:pass@host:port");
+    assert_eq!(colon_pw_num.host, "us-east.gw.rayobyte.com");
+    assert_eq!(colon_pw_num.port, 8000);
+    assert_eq!(
+        colon_pw_num.auth.as_ref().map(|a| a.password.as_str()),
+        Some("12345:abc")
+    );
+
+    // 7. Password containing 'resi' must still append -country-XX (not -cc-xx), and US/JP variants must not overwrite in pool
+    let base_resi_pw = UpstreamProxy::parse(
+        "http://test_rayo_user3:my_resi_pass@us-east.gw.rayobyte.com:8000",
+        None,
+        None,
+        None,
+    )
+    .expect("base rayobyte parse");
+    let variant_us = base_resi_pw.with_cc_username("US");
+    let variant_jp = base_resi_pw.with_cc_username("JP");
+    assert_eq!(
+        variant_us.auth.as_ref().map(|a| a.password.as_str()),
+        Some("my_resi_pass-country-US")
+    );
+    assert_eq!(
+        variant_jp.auth.as_ref().map(|a| a.password.as_str()),
+        Some("my_resi_pass-country-JP")
+    );
+    assert_ne!(variant_us.id, variant_jp.id);
+    svc.add_proxy(variant_us).expect("add US variant");
+    svc.add_proxy(variant_jp).expect("add JP variant");
+    assert_eq!(svc.list_proxies().len(), 4);
+
+    // 8. Fixed VPN password containing -country-us without sticky config must NOT be mutated by with_sticky_session
+    let vpn_fixed = UpstreamProxy::parse(
+        "http://login:secret-country-us@de-fra.prod.surfshark.com:8080",
+        None,
+        None,
+        None,
+    )
+    .expect("vpn parse");
+    let vpn_sticky = vpn_fixed.with_sticky_session("worker-1");
+    assert_eq!(
+        vpn_sticky.auth.as_ref().map(|a| a.password.as_str()),
+        Some("secret-country-us")
+    );
+
+    // 9. parse_from_json must recompute inferred country from overriding auth, while preserving explicit caller country
+    let overridden_country = UpstreamProxy::parse_from_json(&serde_json::json!({
+        "url": "http://key:pw-country-US@us-east.gw.rayobyte.com:8000",
+        "username": "key",
+        "password": "pw-country-JP"
+    }))
+    .expect("parse_from_json override");
+    assert_eq!(overridden_country.country.as_deref(), Some("JP"));
+
+    let preserved_country = UpstreamProxy::parse_from_json(&serde_json::json!({
+        "url": "http://key:pw-country-US@us-east.gw.rayobyte.com:8000",
+        "username": "key",
+        "password": "pw-country-JP",
+        "country": "DE"
+    }))
+    .expect("parse_from_json explicit country");
+    assert_eq!(preserved_country.country.as_deref(), Some("DE"));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

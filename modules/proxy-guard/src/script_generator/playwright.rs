@@ -95,12 +95,18 @@ const FALLBACK_STUB_SCRIPTS = ['connect.facebook.net', 'googletagmanager.com', '
 const CACHEABLE_CDN_HOSTS = [
   'static.xx.fbcdn.net', 'js.stripe.com', 'cdn.jsdelivr.net',
   'gstatic.com', 'ssl.gstatic.com', 'content.sheerid.com', 'assets-resources.sheerid.com',
-  'orgsearch.sheerid.net', 'muse.ai', 'content.domain.example', 'app.example',
+  'muse.ai', 'content.domain.example',
 ];
+const JSON_API_CACHE_HOSTS = ['orgsearch.sheerid.net', 'orgsearch.domain.example'];
 const SPA_STATIC_BUNDLE_HOSTS = ['my.sheerid.com', 'my.domain.example'];
-const CACHEABLE_CDN_EXTENSIONS = ['.js', '.mjs', '.css', '.wasm', '.svg', '.png', '.jpg', '.jpeg', '.webp', '.ico', '.json'];
+const CACHEABLE_CDN_EXTENSIONS = ['.js', '.mjs', '.css', '.wasm', '.svg', '.png', '.jpg', '.jpeg', '.webp', '.ico'];
 const SPA_STATIC_EXTENSIONS = ['.js', '.mjs', '.css', '.wasm', '.svg', '.png', '.jpg', '.jpeg', '.webp', '.ico'];
 const SENSITIVE_CACHE_KEYWORDS = ['/api/', 'login', 'signin', 'signup', 'auth', 'oauth', 'token', 'verify', 'submit', 'session', 'manifest.json'];
+const SAFE_REPLAY_HEADERS = [
+  'content-type', 'access-control-allow-origin', 'access-control-allow-credentials',
+  'access-control-allow-methods', 'access-control-allow-headers', 'access-control-expose-headers',
+  'cache-control', 'etag', 'last-modified',
+];
 const NEVER_CACHE_DOMAINS = [
   'auth.meta.com', 'auth.muse.ai', 'api.muse.ai', 'auth.app.example', 'api.app.example',
   'm.stripe.com', 'm.stripe.network', 'api.stripe.com', 'challenges.cloudflare.com',
@@ -125,6 +131,9 @@ function isCacheableAssetUrl(host: string, cleanUrl: string): boolean {
   if (SENSITIVE_CACHE_KEYWORDS.some((kw) => cleanUrl.includes(kw))) {
     return false;
   }
+  if (JSON_API_CACHE_HOSTS.some((d) => host === d || host.endsWith('.' + d))) {
+    return true;
+  }
   if (CACHEABLE_CDN_HOSTS.some((d) => host === d || host.endsWith('.' + d))) {
     return CACHEABLE_CDN_EXTENSIONS.some((ext) => cleanUrl.endsWith(ext));
   }
@@ -134,11 +143,41 @@ function isCacheableAssetUrl(host: string, cleanUrl: string): boolean {
   return false;
 }
 
+function parseFreshnessMs(hdrs: Record<string, string>): number {
+  const cc = (hdrs['cache-control'] || '').toLowerCase();
+  const pragma = (hdrs['pragma'] || '').toLowerCase();
+  const vary = (hdrs['vary'] || '').toLowerCase();
+  if (
+    hdrs['set-cookie'] ||
+    pragma.includes('no-cache') ||
+    cc.includes('no-store') ||
+    cc.includes('no-cache') ||
+    cc.includes('must-revalidate') ||
+    cc.includes('private')
+  ) {
+    return 0;
+  }
+  if (vary) {
+    const tokens = vary.split(',').map((t) => t.trim()).filter(Boolean);
+    if (tokens.some((t) => t !== 'accept-encoding')) return 0;
+  }
+  const m = /(?:^|,)\s*(?:s-maxage|max-age)=(\d+)/.exec(cc);
+  if (m) {
+    const secs = Number.parseInt(m[1], 10);
+    return secs > 0 ? Math.min(secs, 86_400) * 1000 : 0;
+  }
+  if (hdrs['expires']) {
+    const expMs = Date.parse(hdrs['expires']) - Date.now();
+    return Number.isFinite(expMs) && expMs > 0 ? Math.min(expMs, 86_400_000) : 0;
+  }
+  return 3_600_000;
+}
+
 async function attachFallbackRouteBlocker(
   context: BrowserContext,
   cfg: { blockBloat: boolean; assetCacheDir?: string }
 ): Promise<void> {
-  if (cfg.assetCacheDir) fs.mkdirSync(cfg.assetCacheDir, { recursive: true });
+  if (cfg.assetCacheDir) await fs.promises.mkdir(cfg.assetCacheDir, { recursive: true });
 
   await context.route('**/*', async (route: Route) => {
     const req = route.request();
@@ -147,6 +186,9 @@ async function attachFallbackRouteBlocker(
     const cleanUrl = lowerUrl.split('?')[0];
     const host = new URL(url).hostname.toLowerCase();
 
+    if (NEVER_CACHE_DOMAINS.some((d) => host === d || host.endsWith('.' + d))) {
+      return route.continue();
+    }
     if (cfg.blockBloat) {
       if (FALLBACK_STUB_SCRIPTS.some((d) => host === d || host.endsWith('.' + d))) {
         return route.fulfill({ status: 200, contentType: 'application/javascript', body: 'window.dataLayer=window.dataLayer||[];window.gtag=function(){};' });
@@ -158,34 +200,58 @@ async function attachFallbackRouteBlocker(
         req.resourceType() === 'media' ||
         req.resourceType() === 'font' ||
         FALLBACK_BLOCKED_EXTENSIONS.some((ext) => cleanUrl.endsWith(ext)) ||
-        FALLBACK_BLOCKED_DOMAINS.some((d) => lowerUrl.includes(d))
+        FALLBACK_BLOCKED_DOMAINS.some((d) => (d === 'scontent' ? host.includes(d) : host === d || host.endsWith('.' + d)))
       ) {
         return route.abort('blockedbyclient');
       }
     }
-    if (NEVER_CACHE_DOMAINS.some((d) => host === d || host.endsWith('.' + d))) {
-      return route.continue();
-    }
-    if (
-      cfg.assetCacheDir &&
-      req.method() === 'GET' &&
-      isCacheableAssetUrl(host, cleanUrl)
-    ) {
+    if (cfg.assetCacheDir && req.method() === 'GET' && isCacheableAssetUrl(host, cleanUrl)) {
+      const rawReqHdrs = typeof req.allHeaders === 'function' ? await req.allHeaders() : req.headers();
+      const hasCreds = Object.keys(rawReqHdrs).some((k) => {
+        const lk = k.toLowerCase();
+        return (lk === 'authorization' || lk === 'cookie') && Boolean(rawReqHdrs[k]);
+      });
+      if (hasCreds) return route.continue();
+
       const key = crypto.createHash('sha256').update(url).digest('hex');
       const cacheFile = path.join(cfg.assetCacheDir, `${key}.bin`);
-      if (fs.existsSync(cacheFile)) {
-        return route.fulfill({ status: 200, contentType: guessContentType(cleanUrl), body: fs.readFileSync(cacheFile) });
+      const metaFile = path.join(cfg.assetCacheDir, `${key}.meta.json`);
+      try {
+        const meta = JSON.parse(await fs.promises.readFile(metaFile, 'utf8'));
+        if (typeof meta?.expiresAtMs === 'number' && Date.now() < meta.expiresAtMs) {
+          const cachedBody = await fs.promises.readFile(cacheFile);
+          if (cachedBody.length > 0) {
+            return route.fulfill({ status: 200, headers: meta.headers || { 'content-type': guessContentType(cleanUrl) }, body: cachedBody });
+          }
+        }
+      } catch {
+        // Cache miss or corrupted metadata; refetch cleanly
       }
-      const resp = await route.fetch();
-      if (resp.ok()) {
-        const hdrs = resp.headers();
-        const cc = (hdrs['cache-control'] || '').toLowerCase();
-        const hasCookie = Boolean(hdrs['set-cookie']);
+      try {
+        const resp = await route.fetch();
+        if (resp.status() !== 200) {
+          return route.fulfill({ response: resp });
+        }
+        const hdrs: Record<string, string> = {};
+        for (const [k, v] of Object.entries(resp.headers())) hdrs[k.toLowerCase()] = v;
         const body = await resp.body();
-        if (!hasCookie && !cc.includes('no-store') && !cc.includes('private') && body.length > 0 && body.length <= 4 * 1024 * 1024) {
-          fs.writeFileSync(cacheFile, body);
+        const ttlMs = parseFreshnessMs(hdrs);
+        if (ttlMs > 0 && body.length > 0 && body.length <= 4 * 1024 * 1024) {
+          const safeHdrs: Record<string, string> = {};
+          for (const h of SAFE_REPLAY_HEADERS) {
+            if (hdrs[h]) safeHdrs[h] = hdrs[h];
+          }
+          if (!safeHdrs['content-type']) safeHdrs['content-type'] = guessContentType(cleanUrl);
+          const metaPayload = JSON.stringify({ expiresAtMs: Date.now() + ttlMs, headers: safeHdrs });
+          const suffix = `.${process.pid}.${Date.now()}.tmp`;
+          await fs.promises.writeFile(cacheFile + suffix, body);
+          await fs.promises.rename(cacheFile + suffix, cacheFile);
+          await fs.promises.writeFile(metaFile + suffix, metaPayload);
+          await fs.promises.rename(metaFile + suffix, metaFile);
         }
         return route.fulfill({ response: resp, body });
+      } catch (err) {
+        console.debug('[proxy-guard] fallback asset cache bypassed:', err);
       }
     }
     return route.continue();
@@ -205,7 +271,12 @@ pub(super) fn playwright_py() -> String {
 # domain split-routing (`Reject` / `Direct` / `Pool`) are offloaded to Proxy Guard (127.0.0.1:3128).
 # For Camoufox/Firefox, apply `FIREFOX_CAMOUFOX_PREFS` to suppress OpenH264/telemetry downloads.
 
+import email.utils
 import hashlib
+import json
+import os
+import re
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 from playwright.sync_api import Playwright, BrowserContext
@@ -228,12 +299,18 @@ FALLBACK_STUB_SCRIPTS = ("connect.facebook.net", "googletagmanager.com", "google
 CACHEABLE_CDN_HOSTS = (
     "static.xx.fbcdn.net", "js.stripe.com", "cdn.jsdelivr.net",
     "gstatic.com", "ssl.gstatic.com", "content.sheerid.com", "assets-resources.sheerid.com",
-    "orgsearch.sheerid.net", "muse.ai", "content.domain.example", "app.example",
+    "muse.ai", "content.domain.example",
 )
+JSON_API_CACHE_HOSTS = ("orgsearch.sheerid.net", "orgsearch.domain.example")
 SPA_STATIC_BUNDLE_HOSTS = ("my.sheerid.com", "my.domain.example")
-CACHEABLE_CDN_EXTENSIONS = (".js", ".mjs", ".css", ".wasm", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".json")
+CACHEABLE_CDN_EXTENSIONS = (".js", ".mjs", ".css", ".wasm", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico")
 SPA_STATIC_EXTENSIONS = (".js", ".mjs", ".css", ".wasm", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico")
 SENSITIVE_CACHE_KEYWORDS = ("/api/", "login", "signin", "signup", "auth", "oauth", "token", "verify", "submit", "session", "manifest.json")
+SAFE_REPLAY_HEADERS = (
+    "content-type", "access-control-allow-origin", "access-control-allow-credentials",
+    "access-control-allow-methods", "access-control-allow-headers", "access-control-expose-headers",
+    "cache-control", "etag", "last-modified",
+)
 NEVER_CACHE_DOMAINS = (
     "auth.meta.com", "auth.muse.ai", "api.muse.ai", "auth.app.example", "api.app.example",
     "m.stripe.com", "m.stripe.network", "api.stripe.com", "challenges.cloudflare.com",
@@ -266,11 +343,41 @@ def _guess_content_type(clean_url: str) -> str:
 def _is_cacheable_asset_url(host: str, clean_url: str) -> bool:
     if any(kw in clean_url for kw in SENSITIVE_CACHE_KEYWORDS):
         return False
+    if any(host == d or host.endswith("." + d) for d in JSON_API_CACHE_HOSTS):
+        return True
     if any(host == d or host.endswith("." + d) for d in CACHEABLE_CDN_HOSTS):
         return clean_url.endswith(CACHEABLE_CDN_EXTENSIONS)
     if any(host == d or host.endswith("." + d) for d in SPA_STATIC_BUNDLE_HOSTS):
         return clean_url.endswith(SPA_STATIC_EXTENSIONS)
     return False
+
+
+def _parse_freshness_secs(hdrs: dict[str, str]) -> int:
+    cc = hdrs.get("cache-control", "").lower()
+    pragma = hdrs.get("pragma", "").lower()
+    vary = hdrs.get("vary", "").lower()
+    if (
+        "set-cookie" in hdrs
+        or "no-cache" in pragma
+        or any(k in cc for k in ("no-store", "no-cache", "must-revalidate", "private"))
+    ):
+        return 0
+    if vary:
+        tokens = [t.strip() for t in vary.split(",") if t.strip()]
+        if any(t != "accept-encoding" for t in tokens):
+            return 0
+    m = re.search(r"(?:^|,)\s*(?:s-maxage|max-age)=(\d+)", cc)
+    if m:
+        secs = int(m.group(1))
+        return min(secs, 86_400) if secs > 0 else 0
+    if "expires" in hdrs:
+        try:
+            exp_dt = email.utils.parsedate_to_datetime(hdrs["expires"])
+            ttl = int(exp_dt.timestamp() - time.time())
+            return min(ttl, 86_400) if ttl > 0 else 0
+        except Exception:
+            return 0
+    return 3_600
 
 
 def launch_with_proxy_guard(
@@ -327,6 +434,9 @@ def _attach_fallback_route_blocker(
         clean_url = lower_url.split("?")[0]
         host = (urlparse(req.url).hostname or "").lower()
 
+        if any(host == d or host.endswith("." + d) for d in NEVER_CACHE_DOMAINS):
+            route.continue_()
+            return
         if block_bloat:
             if any(host == d or host.endswith("." + d) for d in FALLBACK_STUB_SCRIPTS):
                 route.fulfill(status=200, content_type="application/javascript", body="window.dataLayer=window.dataLayer||[];window.gtag=function(){};")
@@ -337,29 +447,52 @@ def _attach_fallback_route_blocker(
             if (
                 req.resource_type in ("media", "font")
                 or clean_url.endswith(FALLBACK_BLOCKED_EXTENSIONS)
-                or any(d in lower_url for d in FALLBACK_BLOCKED_DOMAINS)
+                or any(("scontent" in host) if d == "scontent" else (host == d or host.endswith("." + d)) for d in FALLBACK_BLOCKED_DOMAINS)
             ):
                 route.abort("blockedbyclient")
                 return
-        if any(host == d or host.endswith("." + d) for d in NEVER_CACHE_DOMAINS):
-            route.continue_()
-            return
         if cache_root and req.method == "GET" and _is_cacheable_asset_url(host, clean_url):
+            raw_req_hdrs = req.all_headers() if hasattr(req, "all_headers") else req.headers
+            has_creds = any(k.lower() in ("authorization", "cookie") and v for k, v in raw_req_hdrs.items())
+            if has_creds:
+                route.continue_()
+                return
             key = hashlib.sha256(req.url.encode("utf-8")).hexdigest()
             cache_file = cache_root / f"{key}.bin"
+            meta_file = cache_root / f"{key}.meta.json"
             ctype = _guess_content_type(clean_url)
-            if cache_file.exists():
-                route.fulfill(status=200, content_type=ctype, body=cache_file.read_bytes())
-                return
-            resp = route.fetch()
-            if resp.ok:
+            try:
+                if meta_file.exists() and cache_file.exists():
+                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if float(meta.get("expiresAtMs", 0)) > time.time() * 1000:
+                        raw = cache_file.read_bytes()
+                        if raw:
+                            route.fulfill(status=200, headers=meta.get("headers") or {"content-type": ctype}, body=raw)
+                            return
+            except Exception:
+                pass
+            try:
+                resp = route.fetch()
+                if resp.status != 200:
+                    route.fulfill(response=resp)
+                    return
                 hdrs = {k.lower(): v for k, v in resp.headers.items()}
-                cc = hdrs.get("cache-control", "").lower()
                 raw = resp.body()
-                if "set-cookie" not in hdrs and "no-store" not in cc and "private" not in cc and 0 < len(raw) <= 4 * 1024 * 1024:
-                    cache_file.write_bytes(raw)
+                ttl_secs = _parse_freshness_secs(hdrs)
+                if ttl_secs > 0 and 0 < len(raw) <= 4 * 1024 * 1024:
+                    safe_hdrs = {h: hdrs[h] for h in SAFE_REPLAY_HEADERS if h in hdrs}
+                    safe_hdrs.setdefault("content-type", ctype)
+                    suffix = f".{os.getpid()}.{int(time.time() * 1000)}.tmp"
+                    tmp_bin = cache_root / f"{key}.bin{suffix}"
+                    tmp_meta = cache_root / f"{key}.meta.json{suffix}"
+                    tmp_bin.write_bytes(raw)
+                    os.replace(tmp_bin, cache_file)
+                    tmp_meta.write_text(json.dumps({"expiresAtMs": (time.time() + ttl_secs) * 1000, "headers": safe_hdrs}), encoding="utf-8")
+                    os.replace(tmp_meta, meta_file)
                 route.fulfill(response=resp, body=raw)
                 return
+            except Exception:
+                pass
         route.continue_()
 
     context.route("**/*", handle_route)

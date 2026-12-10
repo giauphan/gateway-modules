@@ -5,10 +5,11 @@
 
 pub use super::proxy_parser::parse_country_input;
 use super::proxy_parser::{
-    build_url_from_structured_fields, extract_country_from_auth, extract_country_from_username,
-    infer_provider_host_country, infer_proxy_tier_tag, is_rayobyte_host, parse_proxy_components,
-    replace_country_in_username, split_inline_country_and_tag, strip_cli_proxy_prefix,
-    url_encode_userinfo,
+    build_url_from_structured_fields, compute_proxy_id, extract_cli_proxy_auth,
+    extract_country_from_auth, extract_country_from_username, infer_provider_host_country,
+    infer_proxy_tier_tag, is_rayobyte_password_routed_host, parse_proxy_components,
+    replace_country_in_username, replace_existing_country_marker, split_inline_country_and_tag,
+    strip_cli_proxy_prefix, url_encode_userinfo,
 };
 pub use super::proxy_types::{
     PlaywrightProxyConfig, ProxyRotationStrategy, ProxySelectionQuery, StickySessionConfig,
@@ -107,10 +108,24 @@ impl UpstreamProxy {
             parse_proxy_components(stripped_url)?;
         let auth = parsed_auth.or_else(|| super::proxy_parser::extract_cli_proxy_auth(raw_url));
 
-        let id = match &auth {
-            Some(a) => format!("{}:{}:{}", host, port, a.username),
-            None => format!("{}:{}", host, port),
+        let parsed_country_arg = country.and_then(parse_country_input);
+        let (explicit_country, force_cc_username) = match parsed_country_arg {
+            Some((cc, append_cc)) => (Some(cc), append_cc),
+            None => (None, false),
         };
+
+        let detected_country = explicit_country
+            .or(inline_tag_country)
+            .or(vendor_country)
+            .or_else(|| auth.as_ref().and_then(extract_country_from_auth))
+            .or_else(|| infer_provider_host_country(&host));
+
+        let id = super::proxy_parser::compute_proxy_id(
+            &host,
+            port,
+            auth.as_ref(),
+            detected_country.as_deref(),
+        );
         let proxy_name = name.unwrap_or(&id).to_string();
 
         let canonical_url = match &auth {
@@ -124,18 +139,6 @@ impl UpstreamProxy {
             ),
             None => format!("{}://{}:{}", protocol.scheme(), host, port),
         };
-
-        let parsed_country_arg = country.and_then(parse_country_input);
-        let (explicit_country, force_cc_username) = match parsed_country_arg {
-            Some((cc, append_cc)) => (Some(cc), append_cc),
-            None => (None, false),
-        };
-
-        let detected_country = explicit_country
-            .or(inline_tag_country)
-            .or(vendor_country)
-            .or_else(|| auth.as_ref().and_then(extract_country_from_auth))
-            .or_else(|| infer_provider_host_country(&host));
 
         let mut merged_tags = tags.unwrap_or_default();
         if let Some(t) = inline_tag {
@@ -358,7 +361,7 @@ impl UpstreamProxy {
             .unwrap_or_default();
         host_lower.starts_with("pr.")
             || host_lower.starts_with("dc.")
-            || (is_rayobyte_host(&host_lower) && !host_lower.starts_with("dc."))
+            || is_rayobyte_password_routed_host(&host_lower)
             || user_lower.starts_with("customer-")
             || user_lower.starts_with("user-dc")
             || user_lower.contains("resi")
@@ -383,7 +386,7 @@ impl UpstreamProxy {
         let user_lower = auth.username.to_ascii_lowercase();
         let is_known_cc_provider = host_lower.starts_with("pr.")
             || host_lower.starts_with("dc.")
-            || is_rayobyte_host(&host_lower)
+            || is_rayobyte_password_routed_host(&host_lower)
             || user_lower.starts_with("customer-")
             || user_lower.starts_with("user-dc")
             || user_lower.contains("resi")
@@ -458,12 +461,12 @@ impl UpstreamProxy {
         let mut updated = self.clone();
         updated.country = Some(target_upper);
         if let Some(ref a) = self.auth {
-            let password_country_mode = (is_rayobyte_host(&updated.host)
+            let password_country_mode = (is_rayobyte_password_routed_host(&updated.host)
                 && extract_country_from_username(&a.username).is_none())
                 || (extract_country_from_username(&a.password).is_some()
                     && extract_country_from_username(&a.username).is_none());
             let (new_username, new_password) = if password_country_mode {
-                let adapted_pw = replace_country_in_username(&a.password, &target_lower)
+                let adapted_pw = replace_existing_country_marker(&a.password, &target_lower)
                     .unwrap_or_else(|| {
                         format!(
                             "{}-country-{}",
@@ -477,15 +480,20 @@ impl UpstreamProxy {
                     .unwrap_or_else(|| format!("{}-cc-{}", a.username, target_lower));
                 (adapted_user, a.password.clone())
             };
-            let new_id = format!("{}:{}:{}", updated.host, updated.port, new_username);
-            updated.id = new_id.clone();
-            if updated.name == self.id {
-                updated.name = new_id;
-            }
             let new_auth = ProxyAuth {
                 username: new_username.clone(),
                 password: new_password,
             };
+            let new_id = compute_proxy_id(
+                &updated.host,
+                updated.port,
+                Some(&new_auth),
+                updated.country.as_deref(),
+            );
+            updated.id = new_id.clone();
+            if updated.name == self.id {
+                updated.name = new_id;
+            }
             updated.url = format!(
                 "{}://{}:{}@{}:{}",
                 updated.protocol.scheme(),
@@ -604,15 +612,26 @@ impl UpstreamProxy {
                     })
                     .and_then(|v| v.as_str())
                     .is_some_and(|p| !p.is_empty());
-                let explicit_auth = Self::extract_auth_from_json(val);
-
-                let url_candidate = if let Some(url) = obj
+                let url_candidate_owned = obj
                     .get("url")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                {
-                    url.to_string()
+                    .map(str::to_string);
+                let cli_auth_from_server_addr = if url_candidate_owned.is_none() {
+                    obj.get("server_address")
+                        .or_else(|| obj.get("address"))
+                        .or_else(|| obj.get("host"))
+                        .or_else(|| obj.get("server"))
+                        .and_then(|v| v.as_str())
+                        .and_then(extract_cli_proxy_auth)
+                } else {
+                    None
+                };
+                let explicit_auth = Self::extract_auth_from_json(val).or(cli_auth_from_server_addr);
+
+                let url_candidate = if let Some(url) = url_candidate_owned {
+                    url
                 } else {
                     build_url_from_structured_fields(obj)?
                 };
@@ -622,8 +641,9 @@ impl UpstreamProxy {
                     return Err("Please enter your account".to_string());
                 }
 
+                let country_explicit = country.and_then(parse_country_input).is_some();
                 let proxy = Self::parse(&url_candidate, name, country, tags)?
-                    .with_auth(explicit_auth)
+                    .with_auth_internal(explicit_auth, !country_explicit)
                     .with_pool_and_sticky(pool_name, sticky);
                 proxy.validate_for_persistence()?;
                 Ok(proxy)
@@ -634,7 +654,15 @@ impl UpstreamProxy {
 
     /// Attaches or overrides upstream proxy authentication credentials (e.g. from separate
     /// `username`/`password` or `auth` JSON fields) and rebuilds `id`, `name`, and `url`.
-    pub fn with_auth(mut self, auth: Option<ProxyAuth>) -> Self {
+    pub fn with_auth(self, auth: Option<ProxyAuth>) -> Self {
+        self.with_auth_internal(auth, true)
+    }
+
+    fn with_auth_internal(
+        mut self,
+        auth: Option<ProxyAuth>,
+        allow_recompute_country: bool,
+    ) -> Self {
         let Some(a) = auth else {
             return self;
         };
@@ -642,7 +670,14 @@ impl UpstreamProxy {
             return self;
         }
         let old_id = self.id.clone();
-        let new_id = format!("{}:{}:{}", self.host, self.port, a.username);
+        if allow_recompute_country || self.country.is_none() {
+            if let Some(inferred) = extract_country_from_auth(&a) {
+                self.country = Some(inferred);
+            } else if allow_recompute_country {
+                self.country = infer_provider_host_country(&self.host);
+            }
+        }
+        let new_id = compute_proxy_id(&self.host, self.port, Some(&a), self.country.as_deref());
         self.id = new_id.clone();
         if self.name == old_id {
             self.name = new_id;
@@ -655,9 +690,6 @@ impl UpstreamProxy {
             self.host,
             self.port
         );
-        if self.country.is_none() {
-            self.country = extract_country_from_auth(&a);
-        }
         self.auth = Some(a);
         self
     }

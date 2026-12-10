@@ -203,10 +203,7 @@ impl HttpResponseCache {
                 return false;
             }
         }
-        if request_has_no_store(request_headers) {
-            return false;
-        }
-        true
+        !request_has_no_store(request_headers)
     }
 
     /// Builds a deterministic cache key from method and normalized URL.

@@ -137,6 +137,7 @@ impl ProxyServer {
                         }
 
                         let _ = client_stream.set_nodelay(true);
+                        #[allow(deprecated)]
                         let admitted =
                             active_conns.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                                 (cur < MAX_ACTIVE_CONNECTIONS).then_some(cur + 1)

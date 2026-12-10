@@ -1242,5 +1242,37 @@ fn test_v1_37_0_rule_crud_cache_clear_restore_all_and_ui_controls() {
     assert!(ui_html.contains("socks5h://"));
     assert!(ui_html.contains("Browser engines reject authenticated socks5://"));
 
+    // 10. Unmasked MCP mode='intercept' + protocol='socks5' gives http:// bridge & real auth_password in playwright_config
+    svc.set_proxy_auth_password(Some("mcp_secret_pw".to_string()))
+        .expect("set proxy auth password");
+    let mcp_unmasked_pw = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/tools/call",
+            "body": {
+                "name": "proxy-guard__get_next_proxy",
+                "arguments": {
+                    "mode": "intercept",
+                    "protocol": "socks5",
+                    "session_id": "mcp-s5-exec",
+                    "mask_credentials": false
+                }
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(mcp_unmasked_pw["status"], 200);
+    let exec_outer: Value =
+        serde_json::from_str(mcp_unmasked_pw["body"].as_str().unwrap()).unwrap();
+    let exec_inner: Value =
+        serde_json::from_str(exec_outer["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(exec_inner["playwright_config"]["server"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("http://")));
+    assert_eq!(
+        exec_inner["playwright_config"]["password"].as_str(),
+        Some("mcp_secret_pw")
+    );
+
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

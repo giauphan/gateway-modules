@@ -17,6 +17,35 @@ pub(crate) fn is_rayobyte_host(host: &str) -> bool {
     h == "rayobyte.com" || h.ends_with(".rayobyte.com")
 }
 
+pub(crate) fn is_rayobyte_password_routed_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    (h == "rayobyte.com" || h.ends_with(".rayobyte.com")) && !h.starts_with("dc.")
+}
+
+pub(crate) fn compute_proxy_id(
+    host: &str,
+    port: u16,
+    auth: Option<&ProxyAuth>,
+    country: Option<&str>,
+) -> String {
+    let Some(a) = auth else {
+        return format!("{host}:{port}");
+    };
+    let password_routed = extract_country_from_username(&a.username).is_none()
+        && (extract_country_from_username(&a.password).is_some()
+            || is_rayobyte_password_routed_host(host));
+    if password_routed {
+        if let Some(cc) = country.map(str::trim).filter(|s| !s.is_empty()) {
+            return format!(
+                "{host}:{port}:{}-country-{}",
+                a.username,
+                cc.to_ascii_uppercase()
+            );
+        }
+    }
+    format!("{host}:{port}:{}", a.username)
+}
+
 pub(crate) fn extract_country_from_auth(auth: &ProxyAuth) -> Option<String> {
     extract_country_from_username(&auth.username)
         .or_else(|| extract_country_from_username(&auth.password))
@@ -108,22 +137,19 @@ pub(crate) fn strip_cli_proxy_prefix(raw: &str) -> &str {
         s = rest.trim_start();
         // If `-x` / `--proxy` appears later in the curl command (e.g. `curl https://target -x user:pass@host:8000`),
         // jump directly to the proxy flag argument regardless of preceding whitespace.
-        let bytes = s.as_bytes();
-        for i in 0..bytes.len() {
-            if i > 0 && bytes[i - 1].is_ascii_whitespace() {
-                let tail = &s[i..];
-                if tail.starts_with("--proxy=")
-                    || tail.starts_with("-x=")
-                    || tail
-                        .strip_prefix("--proxy")
-                        .is_some_and(|r| r.starts_with(char::is_whitespace))
-                    || tail
-                        .strip_prefix("-x")
-                        .is_some_and(|r| r.starts_with(char::is_whitespace))
-                {
-                    s = tail;
-                    break;
-                }
+        for (idx, _) in s.match_indices(char::is_whitespace) {
+            let tail = s[idx..].trim_start();
+            if tail.starts_with("--proxy=")
+                || tail.starts_with("-x=")
+                || tail
+                    .strip_prefix("--proxy")
+                    .is_some_and(|r| r.starts_with(char::is_whitespace))
+                || tail
+                    .strip_prefix("-x")
+                    .is_some_and(|r| r.starts_with(char::is_whitespace))
+            {
+                s = tail;
+                break;
             }
         }
     }
@@ -350,6 +376,7 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
             segs.len() == 4
                 && !segs[0].is_empty()
                 && !segs[0].contains('@')
+                && !segs[2].contains('@')
                 && segs[1].parse::<u16>().is_ok()
         };
         !is_vendor_host_port_prefix
@@ -530,16 +557,16 @@ pub(crate) fn extract_country_from_username(username: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn replace_country_in_username(username: &str, target_country: &str) -> Option<String> {
-    let u_lower = username.to_ascii_lowercase();
+pub(crate) fn replace_existing_country_marker(input: &str, target_country: &str) -> Option<String> {
+    let lower = input.to_ascii_lowercase();
     let target = target_country.trim().to_ascii_lowercase();
     if target.len() != 2 || !target.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
     for pattern in &["-cc-", "_cc_", "-country-", "_country-", "-zone-"] {
-        if let Some(pos) = u_lower.find(pattern) {
-            let prefix = &username[..pos + pattern.len()];
-            let remainder = &username[pos + pattern.len()..];
+        if let Some(pos) = lower.find(pattern) {
+            let prefix = &input[..pos + pattern.len()];
+            let remainder = &input[pos + pattern.len()..];
             let code_len = remainder
                 .chars()
                 .take_while(|c| c.is_ascii_alphabetic())
@@ -559,6 +586,18 @@ pub(crate) fn replace_country_in_username(username: &str, target_country: &str) 
                 return Some(format!("{prefix}{formatted}{suffix}"));
             }
         }
+    }
+    None
+}
+
+pub(crate) fn replace_country_in_username(username: &str, target_country: &str) -> Option<String> {
+    if let Some(replaced) = replace_existing_country_marker(username, target_country) {
+        return Some(replaced);
+    }
+    let u_lower = username.to_ascii_lowercase();
+    let target = target_country.trim().to_ascii_lowercase();
+    if target.len() != 2 || !target.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
     }
     if (u_lower.starts_with("user-dc") || u_lower.contains("-dc_") || u_lower.contains("_dc_"))
         && !u_lower.contains("-country-")
@@ -630,6 +669,10 @@ pub(crate) fn build_url_from_structured_fields(
     } else {
         (None, raw_addr)
     };
+    let frag_suffix = rest
+        .split_once('#')
+        .map(|(_, f)| f.split_whitespace().next().unwrap_or(f).trim())
+        .filter(|s| !s.is_empty());
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest).trim();
     let (embedded_userinfo, authority_host_port) = match authority.rsplit_once('@') {
         Some((uinfo, h)) if !uinfo.is_empty() => (Some(uinfo), h),
@@ -693,10 +736,17 @@ pub(crate) fn build_url_from_structured_fields(
         })
         .and_then(|v| v.as_str())
         .is_some_and(|s| !s.trim().is_empty());
-    if !has_explicit_user {
+    let built = if !has_explicit_user {
         if let Some(uinfo) = embedded_userinfo {
-            return Ok(format!("{scheme}://{uinfo}@{host_only}:{port}"));
+            format!("{scheme}://{uinfo}@{host_only}:{port}")
+        } else {
+            format!("{scheme}://{host_only}:{port}")
         }
+    } else {
+        format!("{scheme}://{host_only}:{port}")
+    };
+    if let Some(frag) = frag_suffix {
+        return Ok(format!("{built}#{frag}"));
     }
-    Ok(format!("{scheme}://{host_only}:{port}"))
+    Ok(built)
 }
