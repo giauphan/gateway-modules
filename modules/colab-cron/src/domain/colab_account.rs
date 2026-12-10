@@ -1,5 +1,6 @@
 //! Multi-Account Google Colab Login & GitHub Self-Hosted Repo Link Domain Models.
 
+use crate::domain::colab_tier::{ColabSessionPolicy, ColabSubscriptionTier};
 use crate::domain::error::DomainError;
 use crate::domain::ids::{PipelineId, SecretName};
 use crate::domain::worker::GpuType;
@@ -112,7 +113,7 @@ pub enum ColabAuthMode {
     ColabCliProfile,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColabAccount {
     pub id: AccountId,
     pub email: Option<String>,
@@ -122,6 +123,14 @@ pub struct ColabAccount {
     pub refresh_token: Option<String>,
     pub subscription_tier: String,
     pub preferred_gpu: GpuType,
+    #[serde(default)]
+    pub high_ram: bool,
+    #[serde(default)]
+    pub background_execution: bool,
+    #[serde(default)]
+    pub compute_units: Option<f64>,
+    #[serde(default)]
+    pub active_gpu_sessions: u32,
     pub enabled: bool,
     pub cooldown_until: Option<u64>,
     pub active_runtime_names: Vec<String>,
@@ -131,7 +140,7 @@ pub struct ColabAccount {
 }
 
 /// Safe public view of `ColabAccount` that never exposes `access_token` or `refresh_token`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColabAccountSummary {
     pub id: AccountId,
     pub email: Option<String>,
@@ -141,6 +150,9 @@ pub struct ColabAccountSummary {
     pub has_refresh_token: bool,
     pub subscription_tier: String,
     pub preferred_gpu: GpuType,
+    pub compute_units: Option<f64>,
+    pub active_gpu_sessions: u32,
+    pub session_policy: ColabSessionPolicy,
     pub enabled: bool,
     pub cooldown_until: Option<u64>,
     pub active_runtime_names: Vec<String>,
@@ -160,6 +172,9 @@ impl From<&ColabAccount> for ColabAccountSummary {
             has_refresh_token: a.refresh_token.as_ref().is_some_and(|t| !t.is_empty()),
             subscription_tier: a.subscription_tier.clone(),
             preferred_gpu: a.preferred_gpu.clone(),
+            compute_units: a.compute_units,
+            active_gpu_sessions: a.active_gpu_sessions,
+            session_policy: a.effective_session_policy(),
             enabled: a.enabled,
             cooldown_until: a.cooldown_until,
             active_runtime_names: a.active_runtime_names.clone(),
@@ -171,10 +186,48 @@ impl From<&ColabAccount> for ColabAccountSummary {
 }
 
 impl ColabAccount {
-    /// Validates account fields (`colab_profile`, optional email, and auth credentials).
+    #[must_use]
+    pub fn tier(&self) -> ColabSubscriptionTier {
+        ColabSubscriptionTier::parse_lossy(&self.subscription_tier)
+    }
+
+    /// Computes the effective session concurrency & resource policy for this account.
+    #[must_use]
+    pub fn effective_session_policy(&self) -> ColabSessionPolicy {
+        let active_sessions = u32::try_from(self.active_runtime_names.len()).unwrap_or(u32::MAX);
+        ColabSessionPolicy::compute(
+            self.tier(),
+            self.enabled,
+            &self.preferred_gpu,
+            active_sessions,
+            self.active_gpu_sessions,
+            self.high_ram,
+            self.background_execution,
+            self.compute_units,
+        )
+    }
+
+    /// Checks whether a new session with `gpu` can be provisioned under this account's tier rules.
     ///
     /// # Errors
-    /// Returns `DomainError::Validation` if profile is empty or email is malformed.
+    /// Returns `DomainError::Conflict` if tier session cap, GPU throttle, or compute units limit is reached.
+    pub fn can_provision_session(&self, gpu: &GpuType) -> Result<(), DomainError> {
+        let active_sessions = u32::try_from(self.active_runtime_names.len()).unwrap_or(u32::MAX);
+        ColabSessionPolicy::check_can_provision(
+            self.id.as_str(),
+            self.tier(),
+            active_sessions,
+            self.active_gpu_sessions,
+            self.high_ram,
+            self.compute_units,
+            gpu,
+        )
+    }
+
+    /// Validates account fields (`colab_profile`, optional email, compute units, and tier flags).
+    ///
+    /// # Errors
+    /// Returns `DomainError::Validation` if profile is empty, email is malformed, or tier flags conflict.
     pub fn validate(&self) -> Result<(), DomainError> {
         if self.colab_profile.trim().is_empty() || self.colab_profile.len() > 128 {
             return Err(DomainError::Validation(
@@ -188,6 +241,18 @@ impl ColabAccount {
                     "invalid Google account email '{em}'"
                 )));
             }
+        }
+        if let Some(units) = self.compute_units {
+            if !units.is_finite() || units < 0.0 {
+                return Err(DomainError::Validation(
+                    "compute_units must be a non-negative finite number".to_string(),
+                ));
+            }
+        }
+        if self.background_execution && self.tier() != ColabSubscriptionTier::ProPlus {
+            return Err(DomainError::Validation(
+                "background_execution is only supported on Colab Pro+ accounts".to_string(),
+            ));
         }
         Ok(())
     }

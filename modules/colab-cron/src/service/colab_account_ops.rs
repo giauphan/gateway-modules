@@ -164,6 +164,7 @@ impl ColabCronService {
             )));
         }
         let target_gpu = gpu.unwrap_or_else(|| account.preferred_gpu.clone());
+        account.can_provision_session(&target_gpu)?;
         let request_id = uuid::Uuid::new_v4().to_string();
 
         match self
@@ -180,6 +181,9 @@ impl ColabCronService {
                     {
                         if !acc.active_runtime_names.contains(&rt.name) {
                             acc.active_runtime_names.push(rt.name.clone());
+                            if !target_gpu.is_cpu() {
+                                acc.active_gpu_sessions = acc.active_gpu_sessions.saturating_add(1);
+                            }
                         }
                         acc.cooldown_until = None;
                         acc.updated_at = now;

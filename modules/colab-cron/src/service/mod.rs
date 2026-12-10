@@ -2,6 +2,7 @@
 
 pub mod colab_account_ops;
 pub mod notebook_gen;
+pub mod oauth_ops;
 pub mod pipeline_ops;
 pub mod push_dispatch;
 pub mod runner_completion;
@@ -16,8 +17,9 @@ use crate::domain::{
 };
 use crate::ports::{
     ClockPort, ClusterConfig, ClusterSnapshot, ClusterStoragePort, ColabApiPort,
-    NoopColabApiAdapter, NotificationPort, WorkerPushDispatchPort,
+    NoopColabApiAdapter, NoopOAuthAdapter, NotificationPort, OAuthPort, WorkerPushDispatchPort,
 };
+use oauth_ops::PendingOAuthFlow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
@@ -33,6 +35,7 @@ pub(crate) struct ClusterState {
     pub secrets: Vec<SecretEntry>,
     pub colab_accounts: Vec<ColabAccount>,
     pub github_links: Vec<GitHubRepoLink>,
+    pub pending_oauth: Vec<PendingOAuthFlow>,
     pub total_cron_triggers: u64,
     pub total_failovers: u64,
     pub rr_cursor: usize,
@@ -49,6 +52,7 @@ impl From<ClusterSnapshot> for ClusterState {
             secrets: snap.secrets,
             colab_accounts: snap.colab_accounts,
             github_links: snap.github_links,
+            pending_oauth: Vec::new(),
             total_cron_triggers: snap.total_cron_triggers,
             total_failovers: snap.total_failovers,
             rr_cursor: 0,
@@ -90,6 +94,7 @@ pub struct ColabCronService {
     pub(crate) dispatcher: Arc<dyn WorkerPushDispatchPort>,
     pub(crate) notifier: Arc<dyn NotificationPort>,
     pub(crate) colab_api: Arc<dyn ColabApiPort>,
+    pub(crate) oauth: Arc<dyn OAuthPort>,
     pub(crate) clock: Arc<dyn ClockPort>,
 }
 
@@ -111,6 +116,7 @@ impl ColabCronService {
             dispatcher,
             notifier,
             colab_api: Arc::new(NoopColabApiAdapter),
+            oauth: Arc::new(NoopOAuthAdapter),
             clock,
         })
     }
@@ -118,6 +124,12 @@ impl ColabCronService {
     #[must_use]
     pub fn with_colab_api(mut self, colab_api: Arc<dyn ColabApiPort>) -> Self {
         self.colab_api = colab_api;
+        self
+    }
+
+    #[must_use]
+    pub fn with_oauth(mut self, oauth: Arc<dyn OAuthPort>) -> Self {
+        self.oauth = oauth;
         self
     }
 
@@ -209,6 +221,20 @@ impl ColabCronService {
                 let clean = tok.trim();
                 guard.config.worker_registration_token =
                     (!clean.is_empty()).then(|| clean.to_string());
+            }
+            if let Some(cid) = patch
+                .get("oauth_client_id")
+                .and_then(serde_json::Value::as_str)
+            {
+                let clean = cid.trim();
+                guard.config.oauth_client_id = (!clean.is_empty()).then(|| clean.to_string());
+            }
+            if let Some(csec) = patch
+                .get("oauth_client_secret")
+                .and_then(serde_json::Value::as_str)
+            {
+                let clean = csec.trim();
+                guard.config.oauth_client_secret = (!clean.is_empty()).then(|| clean.to_string());
             }
 
             (guard.config.clone(), guard.to_snapshot())

@@ -1,6 +1,6 @@
 # `colab-cron` — Self-Hosted Multi-Google Colab CI/CD & Cronjob Orchestrator
 
-Native Rust Toolcase Gateway module (`v1.1.0`) that schedules cronjobs and runs full DAG + matrix CI/CD pipelines across **multiple Google Colab runtimes** (free or Pro, across multiple Google accounts) with automatic heartbeat failover, session TTL draining, secret redaction, and a zero-CDN web dashboard.
+Native Rust Toolcase Gateway module (`v1.2.0`) that schedules cronjobs and runs full DAG + matrix CI/CD pipelines across **multiple Google Colab runtimes** (free or Pro, across multiple Google accounts) with automatic heartbeat failover, session TTL draining, secret redaction, and a zero-CDN web dashboard.
 
 ---
 

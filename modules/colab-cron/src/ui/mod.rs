@@ -152,7 +152,14 @@ fn render_body_sections(orch_placeholder: &str) -> String {
 fn render_accounts_and_github_sections() -> &'static str {
     r#"  <div class="grid-2">
     <div class="card">
-      <h2>6. Multi-Account Google Colab Logins (Colab API / COLAB_PROFILE)</h2>
+      <h2>6. Multi-Account Google Colab Logins (OAuth Login / Copy Token / COLAB_PROFILE)</h2>
+      <div class="row">
+        <input id="oauth-cid" placeholder="Google OAuth Client ID">
+        <input id="oauth-csec" type="password" placeholder="OAuth Client Secret (optional)">
+        <button class="sec" onclick="saveOAuthConfig()">Save OAuth Config</button>
+        <button class="ok" onclick="startGoogleOAuthLogin()">🔐 Login with Google</button>
+        <button class="sec" onclick="importCliProfiles()">📥 Import colab-cli</button>
+      </div>
       <div class="row">
         <input id="acc-id" placeholder="Account ID (e.g. acct-1)">
         <input id="acc-email" placeholder="Google Email (optional)">
@@ -161,7 +168,13 @@ fn render_accounts_and_github_sections() -> &'static str {
       </div>
       <div class="row">
         <input id="acc-token" type="password" placeholder="OAuth Access Token (write-only)">
-        <select id="acc-gpu"><option>T4</option><option>L4</option><option>A100</option><option>V100</option><option>CPU</option><option>TPU_V2</option></select>
+        <select id="acc-gpu"><option>CPU</option><option>T4</option><option>L4</option><option>A100</option><option>V100</option><option>TPU_V2</option></select>
+        <select id="acc-tier"><option value="free">Free ($0) · 2-4 CPU</option><option value="pay_as_you_go">Pay As You Go · 3-5</option><option value="pro">Colab Pro · 3-5 (2-3 High-RAM)</option><option value="pro_plus">Colab Pro+ · 5+ Bg</option></select>
+      </div>
+      <div class="row">
+        <input id="acc-units" type="number" step="0.1" min="0" placeholder="Compute Units (PayG)">
+        <label style="font-size:12px;"><input id="acc-highram" type="checkbox"> High-RAM CPU</label>
+        <label style="font-size:12px;"><input id="acc-bgexec" type="checkbox"> Background Exec (Pro+)</label>
         <button onclick="saveColabAccount()">Save Account</button>
       </div>
       <table>

@@ -67,6 +67,15 @@ pub fn upsert_account_from_json(
         .get("preferred_gpu")
         .and_then(Value::as_str)
         .map_or(GpuType::T4, GpuType::parse_lossy);
+    let high_ram = body
+        .get("high_ram")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let background_execution = body
+        .get("background_execution")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let compute_units = body.get("compute_units").and_then(Value::as_f64);
     let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
 
     service.upsert_colab_account(ColabAccount {
@@ -78,6 +87,10 @@ pub fn upsert_account_from_json(
         refresh_token,
         subscription_tier,
         preferred_gpu,
+        high_ram,
+        background_execution,
+        compute_units,
+        active_gpu_sessions: 0,
         enabled,
         cooldown_until: None,
         active_runtime_names: Vec::new(),

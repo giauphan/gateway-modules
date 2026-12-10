@@ -9,6 +9,7 @@ use colab_cron::storage::{resolve_gateway_db_path, FileStorageAdapter, SqliteClu
 use colab_cron::transport::colab_api_client::LiveColabApiAdapter;
 use colab_cron::transport::http_client::UreqWorkerDispatcher;
 use colab_cron::transport::http_server::start_http_listener;
+use colab_cron::transport::oauth::LiveOAuthAdapter;
 use serde_json::{json, Value};
 use std::io::{self, BufRead};
 use std::path::PathBuf;
@@ -122,13 +123,20 @@ fn main() -> Result<()> {
     let dispatcher = Arc::new(UreqWorkerDispatcher::new(allow_priv, proxy_url.clone()));
     let colab_api = Arc::new(LiveColabApiAdapter::new(
         std::env::var("COLAB_API_BASE_URL").ok(),
+        proxy_url.clone(),
+    ));
+    let oauth_adapter = Arc::new(LiveOAuthAdapter::new(
+        std::env::var("COLAB_OAUTH_TOKEN_URL").ok(),
+        std::env::var("COLAB_OAUTH_USERINFO_URL").ok(),
+        None,
         proxy_url,
     ));
     let clock = Arc::new(SystemClock);
     let service = Arc::new(
         ColabCronService::new(storage, Arc::clone(&dispatcher) as _, dispatcher, clock)
             .context("failed to initialize ColabCronService")?
-            .with_colab_api(colab_api),
+            .with_colab_api(colab_api)
+            .with_oauth(oauth_adapter),
     );
 
     load_optional_config_json(&base_dir, &service);

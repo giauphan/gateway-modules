@@ -29,6 +29,10 @@ pub struct ClusterConfig {
     pub allow_private_endpoints: bool,
     #[serde(default)]
     pub worker_registration_token: Option<String>,
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
+    #[serde(default)]
+    pub oauth_client_secret: Option<String>,
 }
 
 const fn default_http_port() -> u16 {
@@ -59,6 +63,8 @@ impl Default for ClusterConfig {
             proxy_url: String::new(),
             allow_private_endpoints: false,
             worker_registration_token: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
         }
     }
 }
@@ -262,5 +268,85 @@ impl ColabApiPort for NoopColabApiAdapter {
 
     fn check_auth_status(&self, _account: &ColabAccount) -> Result<String, DomainError> {
         Ok("noop".to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthTokenResponse {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub email: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredCliProfile {
+    pub profile_name: String,
+    pub email: Option<String>,
+    pub access_token: Option<String>,
+    pub refresh_token: Option<String>,
+}
+
+pub trait OAuthPort: Send + Sync {
+    /// Exchanges an authorization code + PKCE `code_verifier` for OAuth tokens and optional email.
+    ///
+    /// # Errors
+    /// Returns `DomainError::Unauthorized` or `DomainError::Dispatch`.
+    fn exchange_code(
+        &self,
+        client_id: &str,
+        client_secret: Option<&str>,
+        code: &str,
+        code_verifier: &str,
+        redirect_uri: &str,
+    ) -> Result<OAuthTokenResponse, DomainError>;
+
+    /// Refreshes an `OAuth2` `access_token` using a stored `refresh_token`.
+    ///
+    /// # Errors
+    /// Returns `DomainError::Unauthorized` or `DomainError::Dispatch`.
+    fn refresh_access_token(
+        &self,
+        client_id: &str,
+        client_secret: Option<&str>,
+        refresh_token: &str,
+    ) -> Result<OAuthTokenResponse, DomainError>;
+
+    /// Scans local `google-colab-cli` profile directories (`~/.config/colab-cli/profiles/*`).
+    ///
+    /// # Errors
+    /// Returns `DomainError::Storage` on unexpected I/O failure.
+    fn scan_cli_profiles(&self) -> Result<Vec<DiscoveredCliProfile>, DomainError>;
+}
+
+#[derive(Debug, Default)]
+pub struct NoopOAuthAdapter;
+
+impl OAuthPort for NoopOAuthAdapter {
+    fn exchange_code(
+        &self,
+        _client_id: &str,
+        _client_secret: Option<&str>,
+        _code: &str,
+        _code_verifier: &str,
+        _redirect_uri: &str,
+    ) -> Result<OAuthTokenResponse, DomainError> {
+        Err(DomainError::Dispatch(
+            "OAuth adapter is disabled".to_string(),
+        ))
+    }
+
+    fn refresh_access_token(
+        &self,
+        _client_id: &str,
+        _client_secret: Option<&str>,
+        _refresh_token: &str,
+    ) -> Result<OAuthTokenResponse, DomainError> {
+        Err(DomainError::Dispatch(
+            "OAuth adapter is disabled".to_string(),
+        ))
+    }
+
+    fn scan_cli_profiles(&self) -> Result<Vec<DiscoveredCliProfile>, DomainError> {
+        Ok(Vec::new())
     }
 }

@@ -168,13 +168,18 @@ async function previewBootstrap() {
 
 async function saveColabAccount() {
   try {
+    const rawUnits = document.getElementById('acc-units').value.trim();
     await postJson('/accounts/upsert', {
       id: document.getElementById('acc-id').value.trim(),
       email: document.getElementById('acc-email').value.trim() || null,
       colab_profile: document.getElementById('acc-profile').value.trim(),
       auth_mode: document.getElementById('acc-mode').value,
       access_token: document.getElementById('acc-token').value || null,
-      preferred_gpu: document.getElementById('acc-gpu').value
+      preferred_gpu: document.getElementById('acc-gpu').value,
+      subscription_tier: document.getElementById('acc-tier').value,
+      compute_units: rawUnits ? Number(rawUnits) : null,
+      high_ram: document.getElementById('acc-highram').checked,
+      background_execution: document.getElementById('acc-bgexec').checked
     });
     document.getElementById('acc-token').value = '';
     toast('Colab account saved');
@@ -204,6 +209,72 @@ async function deleteAccount(id) {
     await refreshAll();
   } catch (e) { toast('Error: ' + e.message); }
 }
+
+async function saveOAuthConfig() {
+  try {
+    await postJson('/config', {
+      oauth_client_id: document.getElementById('oauth-cid').value.trim(),
+      oauth_client_secret: document.getElementById('oauth-csec').value.trim()
+    });
+    toast('OAuth2 client config saved');
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function startGoogleOAuthLogin() {
+  try {
+    const accId = document.getElementById('acc-id').value.trim() || `acct-${Date.now()}`;
+    const gpu = document.getElementById('acc-gpu').value;
+    const redirectUri = `${window.location.origin}${BASE}/oauth/callback`;
+    const res = await postJson('/oauth/start', { account_id: accId, redirect_uri: redirectUri, preferred_gpu: gpu });
+    window.open(res.oauth.auth_url, 'colab_oauth', 'width=540,height=680');
+    toast('Opened Google login popup...');
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function importCliProfiles() {
+  try {
+    const res = await postJson('/accounts/import-cli', {});
+    toast(`Imported ${res.count} colab-cli profile(s)`);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function copyAccountToken(id) {
+  try {
+    const res = await postJson('/accounts/token', { account_id: id });
+    const tok = res.bundle.access_token || res.bundle.cli_login_cmd;
+    if (navigator.clipboard && tok) {
+      await navigator.clipboard.writeText(tok);
+      toast(res.bundle.access_token ? `Copied access token for ${id}` : `No OAuth token; copied CLI login cmd`);
+    } else {
+      toast(tok || 'No token stored');
+    }
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function copyCliLoginCmd(id) {
+  try {
+    const res = await postJson('/accounts/token', { account_id: id });
+    const cmd = res.bundle.cli_login_cmd;
+    if (navigator.clipboard) await navigator.clipboard.writeText(cmd);
+    toast(`Copied: ${cmd}`);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function refreshAccountToken(id) {
+  try {
+    await postJson('/accounts/refresh', { account_id: id });
+    toast(`Refreshed OAuth token for ${id}`);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+window.addEventListener('message', (ev) => {
+  if (ev.data && ev.data.type === 'colab_oauth_done') {
+    toast(`Connected Google account ${ev.data.account_id}`);
+    refreshAll();
+  }
+});
 
 async function saveGithubLink() {
   try {
@@ -333,10 +404,13 @@ async function refreshAll() {
       <tr>
         <td><b>${a.id}</b><br><small>${a.email || a.colab_profile}</small></td>
         <td>${a.auth_mode} · <span class="badge b-info">${a.preferred_gpu}</span></td>
-        <td>${a.subscription_tier} (${a.active_runtime_names.length} rt)</td>
+        <td>${a.subscription_tier} (${a.session_policy ? `${a.session_policy.active_sessions}/${a.session_policy.max_sessions} sess` : `${a.active_runtime_names.length} rt`})${a.session_policy?.high_ram ? ' · <span class="badge b-warn">High-RAM</span>' : ''}${a.session_policy?.background_execution_enabled ? ' · <span class="badge b-ok">BgExec</span>' : ''}${a.compute_units != null ? ` · <small>${a.compute_units}u</small>` : ''}</td>
         <td>
           <button class="sec" onclick="verifyAccount('${a.id}')">Verify</button>
           <button class="ok" onclick="provisionRuntime('${a.id}')">Provision</button>
+          <button class="sec" onclick="copyAccountToken('${a.id}')">Copy Token</button>
+          <button class="sec" onclick="copyCliLoginCmd('${a.id}')">CLI Login</button>
+          ${a.has_refresh_token ? `<button class="sec" onclick="refreshAccountToken('${a.id}')">Refresh</button>` : ''}
           <button class="danger" onclick="deleteAccount('${a.id}')">Del</button>
         </td>
       </tr>`).join('') || '<tr><td colspan="4">No Google Colab accounts configured.</td></tr>';

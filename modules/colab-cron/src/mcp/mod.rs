@@ -385,6 +385,48 @@ fn dispatch_account_and_github_tools(
                 Err(e) => make_mcp_err(&e.to_string()),
             }
         }
+        _ => return dispatch_oauth_tools(clean_tool, arguments, service),
+    })
+}
+
+fn dispatch_oauth_tools(
+    clean_tool: &str,
+    arguments: &Value,
+    service: &ColabCronService,
+) -> Option<Value> {
+    Some(match clean_tool {
+        "start_google_oauth_login" => {
+            let account_id = arguments
+                .get("account_id")
+                .and_then(Value::as_str)
+                .unwrap_or("acct-oauth-1");
+            let redirect_uri = arguments
+                .get("redirect_uri")
+                .and_then(Value::as_str)
+                .unwrap_or("http://127.0.0.1:3190/oauth/callback");
+            let gpu = arguments
+                .get("preferred_gpu")
+                .and_then(Value::as_str)
+                .map_or(GpuType::T4, GpuType::parse_lossy);
+            match service.start_oauth_login(account_id, redirect_uri, gpu) {
+                Ok(res) => make_mcp_ok(&json!({ "oauth": res })),
+                Err(e) => make_mcp_err(&e.to_string()),
+            }
+        }
+        "import_colab_cli_profiles" => match service.import_colab_cli_profiles() {
+            Ok(accounts) => make_mcp_ok(&json!({ "count": accounts.len(), "accounts": accounts })),
+            Err(e) => make_mcp_err(&e.to_string()),
+        },
+        "refresh_colab_account_token" => {
+            let id = arguments
+                .get("account_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match service.refresh_account_token(id) {
+                Ok(acc) => make_mcp_ok(&json!({ "account": acc })),
+                Err(e) => make_mcp_err(&e.to_string()),
+            }
+        }
         _ => return None,
     })
 }

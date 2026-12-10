@@ -39,6 +39,11 @@ impl GpuType {
     }
 
     #[must_use]
+    pub fn is_cpu(&self) -> bool {
+        matches!(self, Self::Cpu)
+    }
+
+    #[must_use]
     pub fn tier_rank(&self) -> u8 {
         match self {
             Self::Cpu => 1,

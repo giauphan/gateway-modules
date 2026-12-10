@@ -2,6 +2,7 @@
 
 pub mod chat;
 pub mod colab_accounts;
+pub mod oauth;
 pub mod pipelines;
 pub mod runs;
 pub mod workers;
@@ -122,9 +123,25 @@ fn handle_core_route(
 fn handle_account_and_github_routes(
     req: &Value,
     clean_path: &str,
+    query_str: &str,
     method: &str,
     service: &ColabCronService,
 ) -> Option<Value> {
+    if clean_path.ends_with("/oauth/start") {
+        return Some(oauth::handle_oauth_start(req, service));
+    }
+    if clean_path.ends_with("/oauth/callback") {
+        return Some(oauth::handle_oauth_callback(query_str, service));
+    }
+    if clean_path.ends_with("/accounts/refresh") {
+        return Some(oauth::handle_refresh_account(req, service));
+    }
+    if clean_path.ends_with("/accounts/import-cli") {
+        return Some(oauth::handle_import_cli_profiles(service));
+    }
+    if clean_path.ends_with("/accounts/token") {
+        return Some(oauth::handle_export_account_token(req, service));
+    }
     if clean_path.ends_with("/accounts/upsert") {
         return Some(colab_accounts::handle_upsert_account(req, service));
     }
@@ -169,34 +186,13 @@ fn handle_domain_routes(
     method: &str,
     service: &ColabCronService,
 ) -> Option<Value> {
-    if let Some(resp) = handle_account_and_github_routes(req, clean_path, method, service) {
+    if let Some(resp) =
+        handle_account_and_github_routes(req, clean_path, query_str, method, service)
+    {
         return Some(resp);
     }
-
-    // Worker cluster endpoints
-    if clean_path.ends_with("/workers/register") {
-        return Some(workers::handle_register_worker(req, service));
-    }
-    if clean_path.ends_with("/workers/list")
-        || (clean_path.ends_with("/workers") && method == "GET")
-    {
-        return Some(workers::handle_list_workers(service));
-    }
-    if clean_path.ends_with("/workers/remove") {
-        return Some(workers::handle_remove_worker(req, service));
-    }
-    if clean_path.ends_with("/workers/heartbeat") {
-        return Some(workers::handle_heartbeat_worker(req, service));
-    }
-    if clean_path.ends_with("/notebooks/colab-worker.ipynb") {
-        return Some(workers::handle_colab_artifact_generation(
-            query_str, true, service,
-        ));
-    }
-    if clean_path.ends_with("/bootstrap.py") {
-        return Some(workers::handle_colab_artifact_generation(
-            query_str, false, service,
-        ));
+    if let Some(resp) = handle_worker_routes(req, clean_path, query_str, method, service) {
+        return Some(resp);
     }
 
     // Pipeline & Cron endpoints
@@ -274,5 +270,39 @@ fn handle_domain_routes(
         });
     }
 
+    None
+}
+
+fn handle_worker_routes(
+    req: &Value,
+    clean_path: &str,
+    query_str: &str,
+    method: &str,
+    service: &ColabCronService,
+) -> Option<Value> {
+    if clean_path.ends_with("/workers/register") {
+        return Some(workers::handle_register_worker(req, service));
+    }
+    if clean_path.ends_with("/workers/list")
+        || (clean_path.ends_with("/workers") && method == "GET")
+    {
+        return Some(workers::handle_list_workers(service));
+    }
+    if clean_path.ends_with("/workers/remove") {
+        return Some(workers::handle_remove_worker(req, service));
+    }
+    if clean_path.ends_with("/workers/heartbeat") {
+        return Some(workers::handle_heartbeat_worker(req, service));
+    }
+    if clean_path.ends_with("/notebooks/colab-worker.ipynb") {
+        return Some(workers::handle_colab_artifact_generation(
+            query_str, true, service,
+        ));
+    }
+    if clean_path.ends_with("/bootstrap.py") {
+        return Some(workers::handle_colab_artifact_generation(
+            query_str, false, service,
+        ));
+    }
     None
 }

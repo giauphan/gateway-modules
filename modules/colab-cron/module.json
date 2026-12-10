@@ -2,7 +2,7 @@
   "id": "colab-cron",
   "name": "Colab CI/CD & Cron Orchestrator",
   "short_name": "Colab Cron",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "namespace": "/custom/colab-cron",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -72,6 +72,21 @@
         "default": "",
         "placeholder": "http://127.0.0.1:3128",
         "description": "Optional HTTP proxy for outbound webhook notifications and push-tunnel dispatches."
+      },
+      {
+        "key": "oauth_client_id",
+        "label": "Google OAuth2 Client ID (for Login with Google)",
+        "type": "text",
+        "default": "",
+        "placeholder": "1234567890-xxxx.apps.googleusercontent.com",
+        "description": "OAuth2 Client ID for interactive PKCE Login with Google."
+      },
+      {
+        "key": "oauth_client_secret",
+        "label": "Google OAuth2 Client Secret (optional for PKCE)",
+        "type": "password",
+        "default": "",
+        "description": "Optional OAuth2 Client Secret for token exchange and refresh."
       }
     ]
   },
@@ -407,6 +422,33 @@
         "type": "object",
         "properties": { "link_id": { "type": "string" } },
         "required": ["link_id"]
+      }
+    },
+    {
+      "name": "start_google_oauth_login",
+      "description": "Start an interactive Google OAuth2 PKCE login flow (select_account) for adding a multi-account Colab login.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "account_id": { "type": "string" },
+          "redirect_uri": { "type": "string" },
+          "preferred_gpu": { "type": "string", "enum": ["CPU", "T4", "L4", "V100", "A100", "TPU_V2"] }
+        },
+        "required": ["account_id"]
+      }
+    },
+    {
+      "name": "import_colab_cli_profiles",
+      "description": "Scan local google-colab-cli profile directories (~/.config/colab-cli/profiles/) and import logged-in accounts.",
+      "inputSchema": { "type": "object", "properties": {} }
+    },
+    {
+      "name": "refresh_colab_account_token",
+      "description": "Refresh an account's Google OAuth2 access_token using its stored refresh_token.",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "account_id": { "type": "string" } },
+        "required": ["account_id"]
       }
     }
   ]

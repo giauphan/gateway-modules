@@ -1,0 +1,310 @@
+use colab_cron::handlers::handle_request;
+use colab_cron::ports::{ClockPort, NoopDispatcher};
+use colab_cron::service::ColabCronService;
+use colab_cron::storage::FileStorageAdapter;
+use colab_cron::transport::oauth::LiveOAuthAdapter;
+use serde_json::{json, Value};
+use std::error::Error;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+struct StaticClock(u64);
+impl ClockPort for StaticClock {
+    fn now_secs(&self) -> u64 {
+        self.0
+    }
+}
+
+fn temp_dir(label: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let dir = std::env::temp_dir().join(format!("colab_cron_{label}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn spawn_mock_oauth_server() -> Result<(String, Arc<AtomicUsize>), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let refresh_count = Arc::new(AtomicUsize::new(0));
+    let refresh_counter = Arc::clone(&refresh_count);
+
+    std::thread::spawn(move || {
+        for stream_res in listener.incoming().take(12) {
+            let Ok(mut stream) = stream_res else { break };
+            let mut reader = BufReader::new(&stream);
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                continue;
+            }
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body_bytes = vec![0u8; content_length];
+            if content_length > 0 && reader.read_exact(&mut body_bytes).is_err() {
+                continue;
+            }
+            let body_str = String::from_utf8_lossy(&body_bytes);
+
+            let (status, resp_json) = if request_line.starts_with("POST /token ") {
+                if body_str.contains("grant_type=refresh_token") {
+                    refresh_counter.fetch_add(1, Ordering::SeqCst);
+                    (
+                        "200 OK",
+                        json!({
+                            "access_token": "ya29.refreshed_access_token_v2",
+                            "refresh_token": "1//mock_refresh_token_keep",
+                            "expires_in": 3600,
+                            "token_type": "Bearer"
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        json!({
+                            "access_token": "ya29.initial_access_token_v1",
+                            "refresh_token": "1//mock_refresh_token_keep",
+                            "expires_in": 3600,
+                            "token_type": "Bearer"
+                        })
+                        .to_string(),
+                    )
+                }
+            } else if request_line.starts_with("GET /userinfo ") {
+                (
+                    "200 OK",
+                    json!({
+                        "email": "oauth.user@example.com",
+                        "verified_email": true
+                    })
+                    .to_string(),
+                )
+            } else {
+                ("404 Not Found", json!({"error": "not found"}).to_string())
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                resp_json.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    Ok((base_url, refresh_count))
+}
+
+fn parse_body_json(resp: &Value) -> Result<Value, Box<dyn Error>> {
+    let raw = resp
+        .get("body")
+        .and_then(Value::as_str)
+        .ok_or("missing response body")?;
+    Ok(serde_json::from_str(raw)?)
+}
+
+fn build_oauth_service(
+    label: &str,
+    mock_base: Option<&str>,
+    cli_dir: PathBuf,
+) -> Result<ColabCronService, Box<dyn Error>> {
+    let data_dir = temp_dir(label)?;
+    let storage = Arc::new(FileStorageAdapter::try_new(&data_dir)?);
+    let oauth = Arc::new(LiveOAuthAdapter::new(
+        mock_base.map(|b| format!("{b}/token")),
+        mock_base.map(|b| format!("{b}/userinfo")),
+        Some(cli_dir),
+        None,
+    ));
+    Ok(ColabCronService::new(
+        storage,
+        Arc::new(NoopDispatcher),
+        Arc::new(NoopDispatcher),
+        Arc::new(StaticClock(1_700_000_000)),
+    )?
+    .with_oauth(oauth))
+}
+
+#[test]
+fn oauth_pkce_login_token_copy_and_refresh_flow() -> Result<(), Box<dyn Error>> {
+    let cli_dir = temp_dir("cli_empty")?;
+    let (mock_base, refresh_count) = spawn_mock_oauth_server()?;
+    let svc = build_oauth_service("oauth_flow", Some(&mock_base), cli_dir)?;
+
+    let cfg_resp = handle_request(
+        &json!({
+            "method": "PUT",
+            "path": "/config",
+            "body": json!({
+                "oauth_client_id": "mock-client-id.apps.googleusercontent.com",
+                "oauth_client_secret": "mock-client-secret"
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(cfg_resp.get("status").and_then(Value::as_u64), Some(200));
+
+    let start_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/oauth/start",
+            "body": json!({
+                "account_id": "acct-google-1",
+                "preferred_gpu": "T4",
+                "redirect_uri": "http://127.0.0.1:3190/oauth/callback"
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(start_resp.get("status").and_then(Value::as_u64), Some(200));
+    let start_body = parse_body_json(&start_resp)?;
+    let auth_url = start_body["oauth"]["auth_url"]
+        .as_str()
+        .ok_or("missing auth_url")?;
+    let state = start_body["oauth"]["state"]
+        .as_str()
+        .ok_or("missing state")?;
+    assert!(auth_url.contains("code_challenge_method=S256"));
+    assert!(auth_url.contains("prompt=consent%20select_account"));
+    assert!(auth_url.contains("mock-client-id.apps.googleusercontent.com"));
+
+    let cb_resp = handle_request(
+        &json!({
+            "method": "GET",
+            "path": format!("/oauth/callback?state={state}&code=mock-auth-code-123")
+        }),
+        &svc,
+    );
+    assert_eq!(cb_resp.get("status").and_then(Value::as_u64), Some(200));
+    let cb_html = cb_resp
+        .get("body")
+        .and_then(Value::as_str)
+        .ok_or("missing callback html")?;
+    assert!(cb_html.contains("colab_oauth_done"));
+    assert!(cb_html.contains("oauth.user@example.com"));
+
+    verify_token_export_and_refresh(&svc, &refresh_count)
+}
+
+fn verify_token_export_and_refresh(
+    svc: &ColabCronService,
+    refresh_count: &AtomicUsize,
+) -> Result<(), Box<dyn Error>> {
+    let token_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/accounts/token",
+            "body": json!({ "account_id": "acct-google-1" }).to_string()
+        }),
+        svc,
+    );
+    assert_eq!(token_resp.get("status").and_then(Value::as_u64), Some(200));
+    let token_body = parse_body_json(&token_resp)?;
+    assert_eq!(
+        token_body["bundle"]["access_token"].as_str(),
+        Some("ya29.initial_access_token_v1")
+    );
+    assert_eq!(
+        token_body["bundle"]["has_refresh_token"].as_bool(),
+        Some(true)
+    );
+    let cli_cmd = token_body["bundle"]["cli_login_cmd"]
+        .as_str()
+        .ok_or("missing cli_login_cmd")?;
+    assert!(cli_cmd.contains("COLAB_PROFILE=") && cli_cmd.contains("oauth.user@example.com"));
+
+    let refresh_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/accounts/refresh",
+            "body": json!({ "account_id": "acct-google-1" }).to_string()
+        }),
+        svc,
+    );
+    assert_eq!(
+        refresh_resp.get("status").and_then(Value::as_u64),
+        Some(200)
+    );
+    assert_eq!(refresh_count.load(Ordering::SeqCst), 1);
+
+    let token_after_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/accounts/token",
+            "body": json!({ "account_id": "acct-google-1" }).to_string()
+        }),
+        svc,
+    );
+    let token_after = parse_body_json(&token_after_resp)?;
+    assert_eq!(
+        token_after["bundle"]["access_token"].as_str(),
+        Some("ya29.refreshed_access_token_v2")
+    );
+    Ok(())
+}
+
+#[test]
+fn import_colab_cli_profiles_discovers_valid_and_skips_empty() -> Result<(), Box<dyn Error>> {
+    let cli_dir = temp_dir("cli_import_profiles")?;
+
+    let work_dir = cli_dir.join("profiles").join("work-acct");
+    let empty_dir = cli_dir.join("profiles").join("empty-acct");
+    std::fs::create_dir_all(&work_dir)?;
+    std::fs::create_dir_all(&empty_dir)?;
+    std::fs::write(
+        work_dir.join("credentials.json"),
+        json!({
+            "email": "work.dev@example.com",
+            "access_token": "ya29.cli_profile_token",
+            "refresh_token": "1//cli_profile_refresh"
+        })
+        .to_string(),
+    )?;
+
+    let svc = build_oauth_service("cli_import_data", None, cli_dir)?;
+
+    let import_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/accounts/import-cli",
+            "body": "{}"
+        }),
+        &svc,
+    );
+    assert_eq!(import_resp.get("status").and_then(Value::as_u64), Some(200));
+    let body = parse_body_json(&import_resp)?;
+    assert_eq!(body["count"].as_u64(), Some(1));
+    assert_eq!(body["accounts"][0]["id"].as_str(), Some("cli-work-acct"));
+    assert_eq!(
+        body["accounts"][0]["email"].as_str(),
+        Some("work.dev@example.com")
+    );
+
+    let token_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/accounts/token",
+            "body": json!({ "account_id": "cli-work-acct" }).to_string()
+        }),
+        &svc,
+    );
+    let token_body = parse_body_json(&token_resp)?;
+    assert_eq!(
+        token_body["bundle"]["access_token"].as_str(),
+        Some("ya29.cli_profile_token")
+    );
+
+    Ok(())
+}
