@@ -4,7 +4,7 @@
   "short_name": "Meta Business Suite",
   "icon": "ⓕ",
   "source": "https://github.com/giauphan/gateway-modules/tree/main/modules/facebook-suite",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "namespace": "/custom/facebook",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",

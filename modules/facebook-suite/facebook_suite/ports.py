@@ -3,9 +3,8 @@ Inward and Outward Port protocols for Meta Business Suite.
 Clean Architecture Layer: Application Ports (Protocols for DIP decoupling).
 """
 
-from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
-
-from .domain import PublishSpec, VideoUploadSession
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Protocol, Union, runtime_checkable
 
 
 @runtime_checkable
@@ -52,14 +51,16 @@ class FacebookUploadUseCasePort(Protocol):
 
     def upload_and_publish(
         self,
-        video_bytes: bytes,
-        file_name: str,
-        title: str,
-        description: str,
+        video_bytes: Optional[bytes] = None,
+        file_name: str = "video.mp4",
+        title: str = "New Reel",
+        description: str = "",
         target_id: Optional[str] = None,
         scheduled_publish_time: Optional[int] = None,
         enable_auto_translate: Optional[bool] = None,
         translated_languages: Optional[List[str]] = None,
+        publish_type: str = "REEL",
+        video_path: Optional[Union[str, Path]] = None,
     ) -> Dict[str, Any]:
         """Orchestrates end-to-end video upload and Reel publishing."""
         ...

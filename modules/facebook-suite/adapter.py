@@ -5,17 +5,19 @@ Clean Architecture Layer: Interface Adapters.
 """
 
 import base64
+import binascii
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
 import time
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 import urllib.parse
 import uuid
 
 from facebook_suite import (
+    MODULE_VERSION,
     PublishSpec,
     VideoUploadSession,
     build_masked_config_view,
@@ -28,107 +30,207 @@ from facebook_suite import (
     handle_mcp_tool_call,
     init_video_upload,
     load_module_config,
+    mask_secret,
+    parse_bool,
+    parse_schedule_time,
+    parse_strict_int,
     publish_feed_status,
     publish_reel_or_post,
     render_module_ui_html,
+    sanitize_filename,
     save_module_config,
     start_video_upload,
     upload_and_publish_video,
     upload_video_chunk,
+    validate_video_file_path,
 )
-
-MODULE_VERSION = "1.1.0"
 
 
 def json_resp(status: int, payload: dict) -> dict:
     return {
         "status": status,
         "headers": {"content-type": "application/json"},
-        "body": json.dumps(payload),
+        "body": json.dumps(payload, allow_nan=False),
     }
 
 
 def html_resp(status: int, html: str) -> dict:
     return {
         "status": status,
-        "headers": {"content-type": "text/html; charset=utf-8"},
+        "headers": {
+            "content-type": "text/html; charset=utf-8",
+            "x-content-type-options": "nosniff",
+        },
         "body": html,
     }
 
 
-def normalize_headers(raw_headers) -> dict:
+def normalize_headers(raw_headers: Any) -> Dict[str, str]:
     if isinstance(raw_headers, dict):
-        return {str(k).lower(): str(v) for k, v in raw_headers.items()}
+        return {str(k).lower(): str(v) for k, v in raw_headers.items() if k is not None and v is not None}
     if isinstance(raw_headers, list):
-        out = {}
+        out: Dict[str, str] = {}
         for item in raw_headers:
-            if isinstance(item, (list, tuple)) and len(item) == 2:
+            if isinstance(item, (list, tuple)) and len(item) == 2 and item[0] is not None and item[1] is not None:
                 out[str(item[0]).lower()] = str(item[1])
         return out
     return {}
 
 
-def _handle_api_resp(res: dict, success_code: int = 200) -> dict:
+def _extract_query_params(raw_query: str, req_query: Any) -> Dict[str, Any]:
+    params: Dict[str, Any] = {}
+    if raw_query:
+        for k, vals in urllib.parse.parse_qs(raw_query, keep_blank_values=False).items():
+            if vals:
+                params[k] = vals[0]
+    if isinstance(req_query, dict):
+        for k, v in req_query.items():
+            if isinstance(v, list) and v:
+                params[str(k)] = v[0]
+            elif v is not None:
+                params[str(k)] = v
+    return params
+
+
+def _parse_json_object(raw_body: Any) -> Dict[str, Any]:
+    """Parses request body and guarantees a JSON object (dict), rejecting arrays/primitives."""
+    if raw_body is None:
+        return {}
+    if isinstance(raw_body, dict):
+        return dict(raw_body)
+    if isinstance(raw_body, (bytes, bytearray)):
+        raw_body = bytes(raw_body).decode("utf-8", errors="replace")
+    if not isinstance(raw_body, str):
+        raise ValueError("Request body must be a JSON object")
+    stripped = raw_body.strip()
+    if not stripped:
+        return {}
+    parsed = json.loads(stripped)
+    if not isinstance(parsed, dict):
+        raise ValueError("Request body must be a JSON object")
+    return parsed
+
+
+def _handle_api_resp(res: Any, success_code: int = 200) -> dict:
     """Inspects upstream API result and returns appropriate HTTP status code."""
-    if isinstance(res, dict) and "error" in res:
+    if not isinstance(res, dict):
+        return json_resp(502, {"error": {"code": 502, "message": "Invalid upstream response structure"}})
+    if "error" in res:
         err = res["error"]
         code = 502
-        if isinstance(err, dict) and isinstance(err.get("code"), int) and 400 <= err["code"] < 600:
-            code = err["code"]
+        if isinstance(err, dict) and isinstance(err.get("code"), int) and not isinstance(err.get("code"), bool):
+            if 400 <= err["code"] < 600:
+                code = err["code"]
         return json_resp(code, res)
     return json_resp(success_code, res)
 
 
-def _extract_video_bytes(body: dict) -> Tuple[Optional[bytes], str]:
-    """Extracts raw video bytes and filename from video_path, file_path, or video_base64."""
-    video_bytes = None
-    file_name = str(body.get("file_name") or "")
-    if "video_path" in body or "file_path" in body:
-        path_str = str(body.get("video_path") or body.get("file_path"))
+def _allowed_media_roots() -> list:
+    allowed_base = Path(os.environ.get("MEDIA_DIR") or Path.cwd()).resolve()
+    temp_dir = Path(tempfile.gettempdir()).resolve()
+    return [allowed_base, temp_dir]
+
+
+def _extract_video_source(body: Dict[str, Any]) -> Tuple[Optional[bytes], Optional[str], str]:
+    """
+    Resolves video upload input without loading on-disk files into RAM.
+    Returns (video_bytes, validated_video_path, safe_file_name).
+    """
+    raw_file_name = body.get("file_name")
+    if raw_file_name is not None and not isinstance(raw_file_name, str):
+        raise ValueError("Invalid file_name: expected string")
+    safe_name = sanitize_filename(raw_file_name, default="") if raw_file_name else ""
+
+    has_path_key = ("video_path" in body and body["video_path"] is not None) or (
+        "file_path" in body and body["file_path"] is not None
+    )
+    if has_path_key:
+        raw_path = body.get("video_path") if body.get("video_path") is not None else body.get("file_path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("Invalid video_path: expected non-empty string")
+        resolved = validate_video_file_path(raw_path, allowed_roots=_allowed_media_roots())
+        final_name = safe_name or sanitize_filename(resolved.name)
+        return None, str(resolved), final_name
+
+    if "video_base64" in body and body["video_base64"] is not None:
+        raw_b64 = body["video_base64"]
+        if not isinstance(raw_b64, str) or not raw_b64.strip():
+            raise ValueError("Invalid video_base64: expected non-empty base64 string")
         try:
-            p = Path(path_str).resolve()
-            allowed_base = Path(os.environ.get("MEDIA_DIR") or Path.cwd()).resolve()
-            temp_dir = Path(tempfile.gettempdir()).resolve()
-            if p.is_file() and (p.is_relative_to(allowed_base) or p.is_relative_to(temp_dir)):
-                video_bytes = p.read_bytes()
-                if not file_name:
-                    file_name = p.name
-        except (ValueError, OSError, RuntimeError):
-            pass
-    elif "video_base64" in body and body["video_base64"]:
-        video_bytes = base64.b64decode(str(body["video_base64"]))
-    return video_bytes, file_name or "video.mp4"
+            decoded = base64.b64decode(raw_b64.strip(), validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"Invalid base64 video payload: {exc}") from exc
+        if not decoded:
+            raise ValueError("Decoded video_base64 payload is empty")
+        return decoded, None, safe_name or "video.mp4"
+
+    return None, None, safe_name or "video.mp4"
 
 
-def _extract_schedule_time(body: dict) -> Optional[int]:
-    """Extracts scheduled timestamp, supporting schedule_time alias."""
+def _extract_schedule_time(body: Dict[str, Any], query_params: Optional[Dict[str, Any]] = None) -> Optional[int]:
+    """Strictly extracts and validates scheduled timestamp, supporting schedule_time alias."""
     val = body.get("scheduled_publish_time")
     if val is None:
         val = body.get("schedule_time")
-    if val is not None:
-        try:
-            return int(val)
-        except (ValueError, TypeError):
-            pass
-    return None
+    if val is None and query_params:
+        val = query_params.get("scheduled_publish_time")
+        if val is None:
+            val = query_params.get("schedule_time")
+    return parse_schedule_time(val)
 
 
-def handle_request(req: dict) -> dict:
-    method = str(req.get("method") or "GET").upper()
-    raw_path = str(req.get("path") or "/")
-    clean_path, _, _ = raw_path.partition("?")
+def _extract_auto_translate(body: Dict[str, Any], cfg: Dict[str, Any]) -> bool:
+    raw = body.get("enable_auto_translate")
+    if raw is None:
+        raw = cfg.get("auto_translate", True)
+    return bool(parse_bool(raw, default=True))
+
+
+def handle_request(req: Any) -> dict:
+    if not isinstance(req, dict):
+        return json_resp(400, {"error": {"code": 400, "message": "Request envelope must be a JSON object"}})
+
+    try:
+        return _dispatch_request(req)
+    except Exception as exc:
+        return json_resp(500, {"error": {"code": 500, "message": f"Internal adapter error: {exc}"}})
+
+
+def _dispatch_request(req: Dict[str, Any]) -> dict:
+    raw_method = req.get("method")
+    method = str(raw_method if raw_method is not None else "GET").strip().upper() or "GET"
+    raw_path = str(req.get("path") if req.get("path") is not None else "/")
+    clean_path, _, raw_query = raw_path.partition("?")
+    query_params = _extract_query_params(raw_query, req.get("query"))
     sub = clean_path.strip("/")
     headers = normalize_headers(req.get("headers"))
-    raw_body = str(req.get("body") or "")
+    raw_body = req.get("body")
+    if req.get("is_base64_encoded") and isinstance(raw_body, str) and raw_body:
+        try:
+            raw_body = base64.b64decode(raw_body)
+        except Exception as exc:
+            return json_resp(400, {"error": {"code": 400, "message": f"Invalid base64 request body: {exc}"}})
+
     namespace = os.environ.get("MODULE_NAMESPACE", "/custom/facebook")
     module_id = os.environ.get("MODULE_ID", "facebook-suite")
     cfg = load_module_config()
 
+    try:
+        module_enabled = bool(parse_bool(cfg.get("enabled"), default=True))
+    except ValueError:
+        module_enabled = False
+
+    raw_probe = req.get("probe") if req.get("probe") is not None else query_params.get("probe")
+    try:
+        is_probe = bool(parse_bool(raw_probe, default=False))
+    except ValueError:
+        return json_resp(400, {"error": {"code": 400, "message": f"Invalid boolean probe parameter: {raw_probe!r}"}})
+
     ns_stripped = namespace.strip("/")
-    if ns_stripped and sub.startswith(ns_stripped):
+    if ns_stripped and (sub == ns_stripped or sub.startswith(ns_stripped + "/")):
         sub = sub[len(ns_stripped):].strip("/")
-    elif sub.startswith("facebook/"):
-        sub = sub[len("facebook/"):].strip("/")
+    elif sub == "facebook" or sub.startswith("facebook/"):
+        sub = sub[len("facebook"):].strip("/")
 
     # 0. MCP Tool Discovery & Execution (keep tools/list & get_status accessible when disabled)
     if sub in ("tools/list", "v1/tools/list") and method in ("GET", "POST"):
@@ -137,39 +239,45 @@ def handle_request(req: dict) -> dict:
     header_tool = headers.get("x-mcp-tool", "").strip()
     if header_tool or (sub in ("tools/call", "mcp", "v1/mcp") and method == "POST"):
         try:
-            b = json.loads(raw_body) if raw_body else {}
+            b = _parse_json_object(raw_body)
         except Exception as exc:
             return json_resp(400, {"error": {"code": 400, "message": f"Invalid JSON: {exc}"}})
-        if not isinstance(b, dict):
-            return json_resp(400, {"error": {"code": 400, "message": "MCP request body must be a JSON object"}})
+
         t_name = header_tool or str(b.get("name") or "")
         normalized_tool = t_name.strip()
         if normalized_tool.startswith("facebook-suite__"):
             normalized_tool = normalized_tool[len("facebook-suite__"):]
         elif normalized_tool.startswith("facebook-suite_"):
             normalized_tool = normalized_tool[len("facebook-suite_"):]
-        if not cfg.get("enabled", True) and normalized_tool != "get_status":
+
+        if not module_enabled and normalized_tool != "get_status":
             return json_resp(403, {"error": {"code": 403, "message": "Meta Business Suite module is currently disabled."}})
-        t_args = b.get("arguments") if isinstance(b.get("arguments"), dict) else b
+
+        if "arguments" in b and b["arguments"] is not None:
+            if not isinstance(b["arguments"], dict):
+                return json_resp(400, {"error": {"code": 400, "message": "MCP 'arguments' must be a JSON object"}})
+            t_args = b["arguments"]
+        else:
+            t_args = {k: v for k, v in b.items() if k != "name"} if "name" in b else b
+
         res = handle_mcp_tool_call(cfg, t_name, t_args)
         return json_resp(400 if res.get("isError") else 200, res)
 
     # Enforce enabled flag on active upstream operational endpoints
-    if not cfg.get("enabled", True) and sub not in (
+    if not module_enabled and sub not in (
         "", "ui", "settings", "config-page", "v1/config-page", "studio/ui",
         "status", "v1/status", "studio/status",
         "health", "v1/health", "studio/health",
         "config", "v1/config", "studio/config",
         "config/har", "v1/config/har", "studio/config/har",
-    ) and not req.get("probe"):
+    ) and not is_probe:
         return json_resp(403, {"error": {"code": 403, "message": "Meta Business Suite module is currently disabled."}})
 
     # 1. UI Configuration Page
-    if method == "GET" and sub in ("", "ui", "settings", "config-page", "v1/config-page", "studio/ui"):
-        return html_resp(200, render_module_ui_html(namespace))
+    if method == "GET" and sub in ("", "ui", "settings", "config-page", "v1/config-page", "studio/ui") and not is_probe:
+        return html_resp(200, render_module_ui_html(namespace, cfg=cfg))
 
     # 2. Health & Diagnostic Probe Endpoint
-    is_probe = bool(req.get("probe"))
     if method == "GET" and (sub in ("health", "v1/health", "studio/health") or is_probe):
         masked = build_masked_config_view(cfg)
         return json_resp(200, {
@@ -178,7 +286,7 @@ def handle_request(req: dict) -> dict:
             "healthy": True,
             "module": module_id,
             "version": MODULE_VERSION,
-            "enabled": cfg.get("enabled", True),
+            "enabled": module_enabled,
             "configured": masked.get("configured", False),
             "namespace": namespace,
             **masked,
@@ -190,9 +298,9 @@ def handle_request(req: dict) -> dict:
         return json_resp(200, {
             "module": module_id,
             "version": MODULE_VERSION,
-            "status": "enabled" if cfg.get("enabled", True) else "disabled",
+            "status": "enabled" if module_enabled else "disabled",
             "ok": True,
-            "healthy": cfg.get("enabled", True),
+            "healthy": module_enabled,
             "namespace": namespace,
             **masked,
         })
@@ -203,7 +311,7 @@ def handle_request(req: dict) -> dict:
             return json_resp(200, {"status": "ok", **build_masked_config_view(cfg)})
         if method == "POST":
             try:
-                body_json = json.loads(raw_body) if raw_body else {}
+                body_json = _parse_json_object(raw_body)
                 updated = save_module_config(body_json)
                 return json_resp(200, {
                     "status": "ok",
@@ -216,7 +324,8 @@ def handle_request(req: dict) -> dict:
     # 5. HAR Import Endpoint
     if method == "POST" and sub in ("config/har", "v1/config/har", "studio/config/har"):
         try:
-            extracted = extract_facebook_config_from_har(raw_body)
+            har_input: Any = raw_body if raw_body is not None else ""
+            extracted = extract_facebook_config_from_har(har_input)
             updated = save_module_config(extracted)
             return json_resp(
                 200,
@@ -229,19 +338,20 @@ def handle_request(req: dict) -> dict:
         except Exception as exc:
             return json_resp(400, {"error": {"code": 400, "message": str(exc)}})
 
-    # 5. Scopes and Identities
-    if sub in ("scopes", "v1/scopes", "user", "v1/user", "studio/user"):
+    # 6. Scopes and Identities
+    if sub in ("scopes", "v1/scopes", "user", "v1/user", "studio/user") and method == "GET":
         try:
             return _handle_api_resp(fetch_profile_or_scopes(cfg, headers))
         except Exception as exc:
             return json_resp(500, {"error": {"code": 500, "message": str(exc)}})
 
-    # 6. Video Upload Pipeline
+    # 7. Video Upload Pipeline
     if sub in ("upload/init", "v1/upload/init") and method == "POST":
         try:
-            b = json.loads(raw_body) if raw_body else {}
-            file_size = int(b.get("file_size", 0))
-            file_ext = str(b.get("file_extension", "mp4"))
+            b = _parse_json_object(raw_body)
+            file_size = parse_strict_int(b.get("file_size", 0), "file_size", min_value=0)
+            raw_ext = b.get("file_extension")
+            file_ext = str(raw_ext if raw_ext is not None else "mp4")
             target_id = b.get("target_id")
             return _handle_api_resp(init_video_upload(cfg, file_size, file_ext, target_id))
         except Exception as exc:
@@ -249,11 +359,14 @@ def handle_request(req: dict) -> dict:
 
     if sub in ("upload/start", "v1/upload/start") and method == "POST":
         try:
-            b = json.loads(raw_body) if raw_body else {}
+            b = _parse_json_object(raw_body)
+            raw_fname = b.get("file_name")
+            if raw_fname is not None and not isinstance(raw_fname, str):
+                return json_resp(400, {"error": {"code": 400, "message": "file_name must be a string"}})
             session = VideoUploadSession(
                 waterfall_id=str(b.get("waterfall_id") or uuid.uuid4()),
-                file_size=int(b.get("file_size", 0)),
-                file_name=b.get("file_name", "video.mp4"),
+                file_size=parse_strict_int(b.get("file_size", 0), "file_size", min_value=0),
+                file_name=sanitize_filename(raw_fname),
             )
             res = start_video_upload(cfg, session, b.get("target_id"))
             if isinstance(res, dict) and "error" not in res:
@@ -264,17 +377,18 @@ def handle_request(req: dict) -> dict:
 
     if sub in ("upload/chunk", "v1/upload/chunk") and method == "POST":
         try:
-            b = json.loads(raw_body) if raw_body else {}
-            chunk_b64 = b.get("chunk_base64") or b.get("data")
-            if not chunk_b64:
+            b = _parse_json_object(raw_body)
+            chunk_b64 = b.get("chunk_base64") if b.get("chunk_base64") is not None else b.get("data")
+            if not isinstance(chunk_b64, str) or not chunk_b64.strip():
                 return json_resp(400, {"error": {"code": 400, "message": "Missing chunk_base64 or data"}})
-            chunk_bytes = base64.b64decode(chunk_b64)
-            offset = int(b.get("offset", 0))
+            chunk_bytes = base64.b64decode(chunk_b64.strip(), validate=True)
+            offset = parse_strict_int(b.get("offset", 0), "offset", min_value=0)
+            file_size = parse_strict_int(b.get("file_size", len(chunk_bytes)), "file_size", min_value=1)
             session = VideoUploadSession(
                 waterfall_id=str(b.get("waterfall_id") or ""),
                 video_id=str(b.get("video_id") or ""),
                 upload_session_id=str(b.get("upload_session_id") or ""),
-                file_size=int(b.get("file_size", len(chunk_bytes))),
+                file_size=file_size,
             )
             res = upload_video_chunk(cfg, session, chunk_bytes, offset)
             return _handle_api_resp(res)
@@ -283,117 +397,140 @@ def handle_request(req: dict) -> dict:
 
     if sub in ("upload/video", "v1/upload/video") and method == "POST":
         try:
-            b = json.loads(raw_body) if raw_body else {}
-            video_bytes, file_name = _extract_video_bytes(b)
-            if not video_bytes:
+            b = _parse_json_object(raw_body)
+            video_bytes, video_path, file_name = _extract_video_source(b)
+            if video_bytes is None and video_path is None:
                 return json_resp(400, {"error": {"code": 400, "message": "Missing video_base64 or valid video_path"}})
-            auto_trans = b.get("enable_auto_translate")
-            if auto_trans is None:
-                auto_trans = cfg.get("auto_translate", True)
+            auto_trans = _extract_auto_translate(b, cfg)
+            sched_time = _extract_schedule_time(b, query_params)
             res = upload_and_publish_video(
                 cfg,
                 video_bytes,
                 file_name=file_name,
-                title=str(b.get("title", "New Reel")),
-                description=str(b.get("description", "")),
+                title=str(b.get("title") if b.get("title") is not None else "New Reel"),
+                description=str(b.get("description") if b.get("description") is not None else ""),
                 target_id=b.get("target_id"),
-                scheduled_publish_time=_extract_schedule_time(b),
+                scheduled_publish_time=sched_time,
                 enable_auto_translate=auto_trans,
                 translated_languages=b.get("translated_languages"),
-                publish_type=str(b.get("publish_type", "REEL")),
+                publish_type=str(b.get("publish_type") if b.get("publish_type") is not None else "REEL"),
+                video_path=video_path,
+                allowed_roots=_allowed_media_roots(),
             )
             if res.get("status") == "error":
-                return json_resp(502, res)
+                step = res.get("step")
+                return json_resp(400 if step == "validation" else 502, res)
             return json_resp(200, res)
         except Exception as exc:
             return json_resp(400, {"error": {"code": 400, "message": str(exc)}})
 
     if sub in ("upload/finish", "v1/upload/finish") and method == "POST":
         try:
-            b = json.loads(raw_body) if raw_body else {}
-            waterfall_id = str(b.get("waterfall_id") or "")
+            b = _parse_json_object(raw_body)
+            waterfall_id = str(b.get("waterfall_id") or "").strip()
             if not waterfall_id:
                 return json_resp(400, {"error": {"code": 400, "message": "Missing required waterfall_id"}})
             session = VideoUploadSession(
                 waterfall_id=waterfall_id,
-                video_id=b.get("video_id", ""),
-                file_size=int(b.get("file_size", 0)),
-                start_offset=int(b.get("start_offset", 0)),
+                video_id=str(b.get("video_id") or ""),
+                file_size=parse_strict_int(b.get("file_size", 0), "file_size", min_value=0),
+                start_offset=parse_strict_int(b.get("start_offset", 0), "start_offset", min_value=0),
             )
             res = finish_video_upload(cfg, session, b.get("target_id"))
             return _handle_api_resp(res)
         except Exception as exc:
             return json_resp(400, {"error": {"code": 400, "message": str(exc)}})
 
-    # 7. Status, Feed & Object Publishing
+    # 8. Status, Feed & Object Publishing
     if sub in ("publish/status", "v1/publish/status", "feed/post") and method == "POST":
         try:
-            b = json.loads(raw_body) if raw_body else {}
-            msg = b.get("message") or b.get("text") or b.get("content")
-            if not msg:
+            b = _parse_json_object(raw_body)
+            raw_msg = b.get("message") if b.get("message") is not None else (
+                b.get("text") if b.get("text") is not None else b.get("content")
+            )
+            if not isinstance(raw_msg, str) or not raw_msg.strip():
                 return json_resp(400, {"error": {"code": 400, "message": "Missing message or text"}})
-            sched_time = _extract_schedule_time(b)
-            return _handle_api_resp(publish_feed_status(cfg, msg, b.get("target_id"), scheduled_publish_time=sched_time))
+            sched_time = _extract_schedule_time(b, query_params)
+            return _handle_api_resp(
+                publish_feed_status(cfg, raw_msg, b.get("target_id"), scheduled_publish_time=sched_time)
+            )
         except Exception as exc:
             return json_resp(400, {"error": {"code": 400, "message": str(exc)}})
 
     if sub in ("delete", "v1/delete", "publish/delete") and method in ("POST", "DELETE"):
         try:
-            b = json.loads(raw_body) if raw_body else {}
-            obj_id = b.get("object_id") or b.get("id") or b.get("post_id") or b.get("video_id")
-            if not obj_id:
+            b = _parse_json_object(raw_body)
+            obj_id = (
+                b.get("object_id")
+                or b.get("id")
+                or b.get("post_id")
+                or b.get("video_id")
+                or query_params.get("object_id")
+                or query_params.get("id")
+                or query_params.get("post_id")
+                or query_params.get("video_id")
+            )
+            if not isinstance(obj_id, str) or not obj_id.strip():
                 return json_resp(400, {"error": {"code": 400, "message": "Missing object_id or id"}})
-            return _handle_api_resp(delete_object(cfg, obj_id))
+            return _handle_api_resp(delete_object(cfg, obj_id.strip()))
         except Exception as exc:
             return json_resp(400, {"error": {"code": 400, "message": str(exc)}})
 
     if sub in ("token", "v1/token", "access_token") and method == "GET":
         tok = fetch_page_access_token(cfg)
         if tok:
-            return json_resp(200, {"status": "ok", "access_token": tok[:10] + "..." + tok[-5:], "discovered": True})
+            return json_resp(200, {"status": "ok", "access_token": mask_secret(tok, 6, 4), "discovered": True})
         return json_resp(404, {"error": {"code": 404, "message": "No active page token discovered."}})
 
-    # 8. Reel, Story & Post Publish (1-step video upload & publish, or video_id / text status publish)
+    # 9. Reel, Story & Post Publish (1-step video upload & publish, or video_id / text status publish)
     if sub in ("publish", "v1/publish", "reels", "v1/reels") and method == "POST":
         try:
-            b = json.loads(raw_body) if raw_body else {}
+            b = _parse_json_object(raw_body)
             target_id = b.get("target_id") or cfg.get("target_id") or cfg.get("actor_id")
-            if not target_id:
+            if not target_id or not isinstance(target_id, str):
                 return json_resp(400, {"error": {"code": 400, "message": "Missing target_id"}})
-            auto_trans = b.get("enable_auto_translate")
-            if auto_trans is None:
-                auto_trans = cfg.get("auto_translate", True)
-            sched_time = _extract_schedule_time(b)
-            # 1-step direct video file or base64 publish
-            video_bytes, file_name = _extract_video_bytes(b)
-            if video_bytes:
+            auto_trans = _extract_auto_translate(b, cfg)
+            sched_time = _extract_schedule_time(b, query_params)
+
+            video_bytes, video_path, file_name = _extract_video_source(b)
+            if video_bytes is not None or video_path is not None:
                 res = upload_and_publish_video(
                     cfg,
                     video_bytes,
                     file_name=file_name,
-                    title=str(b.get("title", "New Reel")),
-                    description=str(b.get("description", "")),
+                    title=str(b.get("title") if b.get("title") is not None else "New Reel"),
+                    description=str(b.get("description") if b.get("description") is not None else ""),
                     target_id=target_id,
                     scheduled_publish_time=sched_time,
                     enable_auto_translate=auto_trans,
                     translated_languages=b.get("translated_languages"),
-                    publish_type=str(b.get("publish_type", "REEL")),
+                    publish_type=str(b.get("publish_type") if b.get("publish_type") is not None else "REEL"),
+                    video_path=video_path,
+                    allowed_roots=_allowed_media_roots(),
                 )
                 if res.get("status") == "error":
-                    return json_resp(502, res)
+                    step = res.get("step")
+                    return json_resp(400 if step == "validation" else 502, res)
                 return json_resp(200, res)
-            video_id = b.get("video_id", "")
+
+            raw_vid = b.get("video_id")
+            video_id = str(raw_vid).strip() if isinstance(raw_vid, str) else ""
             if not video_id:
-                msg = b.get("message") or b.get("text") or b.get("description")
-                if msg:
-                    return _handle_api_resp(publish_feed_status(cfg, msg, target_id, scheduled_publish_time=sched_time))
+                msg = b.get("message") if b.get("message") is not None else (
+                    b.get("text") if b.get("text") is not None else b.get("description")
+                )
+                if isinstance(msg, str) and msg.strip():
+                    return _handle_api_resp(
+                        publish_feed_status(cfg, msg, target_id, scheduled_publish_time=sched_time)
+                    )
                 return json_resp(400, {"error": {"code": 400, "message": "Missing video_id, video_path, or message"}})
+
             spec = PublishSpec(
                 target_id=target_id,
                 video_id=video_id,
-                title=b.get("title", ""),
-                description=b.get("description", ""),
-                publish_type=b.get("publish_type", "REEL"),
+                title=str(b.get("title") if b.get("title") is not None else ""),
+                description=str(b.get("description") if b.get("description") is not None else ""),
+                publish_type=str(b.get("publish_type") if b.get("publish_type") is not None else "REEL"),
                 scheduled_publish_time=sched_time,
                 enable_auto_translate=auto_trans,
                 translated_languages=b.get("translated_languages"),
@@ -402,7 +539,7 @@ def handle_request(req: dict) -> dict:
         except Exception as exc:
             return json_resp(400, {"error": {"code": 400, "message": str(exc)}})
 
-    # 8. OpenAI Models facade
+    # 10. OpenAI Models facade
     if method == "GET" and sub in ("models", "v1/models"):
         return json_resp(
             200,
@@ -419,8 +556,12 @@ def handle_request(req: dict) -> dict:
             },
         )
 
-    # 9. OpenAI Chat Completions facade
+    # 11. OpenAI Chat Completions facade
     if method == "POST" and sub in ("chat/completions", "v1/chat/completions"):
+        try:
+            _parse_json_object(raw_body)
+        except Exception as exc:
+            return json_resp(400, {"error": {"code": 400, "message": f"Invalid JSON: {exc}"}})
         masked = build_masked_config_view(cfg)
         status_desc = f"Meta Business Suite Adapter is active. Actor: {masked['actor_id']}, Page: {masked['target_id']}."
         return json_resp(
@@ -446,21 +587,37 @@ def handle_request(req: dict) -> dict:
     return json_resp(404, {"error": {"code": 404, "message": f"Endpoint not found: {sub}"}})
 
 
-def main():
-    line = sys.stdin.readline()
-    if not line:
-        return
-    try:
-        req = json.loads(line)
-        resp = handle_request(req)
-    except Exception as exc:
-        resp = {
-            "status": 500,
-            "headers": {"content-type": "application/json"},
-            "body": json.dumps({"error": {"code": 500, "message": str(exc)}}),
-        }
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
+def main() -> None:
+    """Persistent stdio-stream loop: handles multiple JSON request lines resiliently until EOF."""
+    while True:
+        try:
+            line = sys.stdin.readline()
+        except Exception as exc:
+            err_resp = json_resp(500, {"error": {"code": 500, "message": f"stdin read error: {exc}"}})
+            sys.stdout.write(json.dumps(err_resp, allow_nan=False) + "\n")
+            sys.stdout.flush()
+            break
+
+        if not line:
+            break
+        if not line.strip():
+            continue
+
+        try:
+            req = json.loads(line)
+        except Exception as exc:
+            resp = json_resp(400, {"error": {"code": 400, "message": f"Invalid JSON request line: {exc}"}})
+        else:
+            resp = handle_request(req)
+
+        try:
+            encoded_line = json.dumps(resp, allow_nan=False)
+        except Exception as exc:
+            fallback = json_resp(500, {"error": {"code": 500, "message": f"Response serialization error: {exc}"}})
+            encoded_line = json.dumps(fallback, allow_nan=False)
+
+        sys.stdout.write(encoded_line + "\n")
+        sys.stdout.flush()
 
 
 if __name__ == "__main__":

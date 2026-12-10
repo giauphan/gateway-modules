@@ -179,6 +179,15 @@ UI_JS = """
     window.__fbToastTimer = setTimeout(() => { el.className = ''; }, 3400);
   }
 
+  function parseScheduleInput(rawVal) {
+    if (!rawVal || !String(rawVal).trim()) return { ok: true, value: undefined };
+    const tsMs = new Date(rawVal).getTime();
+    if (!Number.isFinite(tsMs)) return { ok: false, error: 'Invalid schedule date/time' };
+    const tsSec = Math.floor(tsMs / 1000);
+    if (tsSec <= Math.floor(Date.now() / 1000)) return { ok: false, error: 'Schedule time must be in the future' };
+    return { ok: true, value: tsSec };
+  }
+
   function switchStudioTab(tabId, btn) {
     document.querySelectorAll('.studio-tab').forEach((b) => b.classList.remove('active'));
     document.querySelectorAll('.studio-panel').forEach((p) => p.classList.remove('active'));
@@ -242,6 +251,7 @@ UI_JS = """
     e.preventDefault();
     const statusEl = document.getElementById('cfg-status');
     const form = e.target;
+    const rawCookie = form.cookie.value ? form.cookie.value.replace(/[\\r\\n]+/g, ' ').trim() : '';
     const payload = {
       base_url: form.base_url.value,
       enabled: form.enabled.value === 'true',
@@ -252,7 +262,7 @@ UI_JS = """
       business_id: form.business_id.value || undefined,
       fb_dtsg: form.fb_dtsg.value || undefined,
       access_token: form.access_token.value || undefined,
-      cookie: form.cookie.value || undefined,
+      cookie: rawCookie || undefined,
     };
 
     try {
@@ -281,16 +291,16 @@ UI_JS = """
   async function publishFeedStatus(btn) {
     const msg = (document.getElementById('pubFeedMessage')?.value || '').trim();
     const target_id = (document.getElementById('pubFeedTarget')?.value || '').trim() || undefined;
-    const schedRaw = document.getElementById('pubFeedSchedule')?.value || '';
-    const scheduled_publish_time = schedRaw ? Math.floor(new Date(schedRaw).getTime() / 1000) : undefined;
+    const schedParsed = parseScheduleInput(document.getElementById('pubFeedSchedule')?.value || '');
     const out = document.getElementById('studio-output');
     if (!msg) { showToast('Enter a status message', true); return; }
+    if (!schedParsed.ok) { showToast(schedParsed.error, true); return; }
     if (btn) btn.disabled = true;
     try {
       const res = await fetch(NS + '/v1/publish/status', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: msg, target_id, scheduled_publish_time })
+        body: JSON.stringify({ message: msg, target_id, scheduled_publish_time: schedParsed.value })
       });
       const data = await res.json();
       if (out) out.textContent = JSON.stringify(data, null, 2);
@@ -324,18 +334,18 @@ UI_JS = """
     const title = (document.getElementById('pubVideoTitle')?.value || '').trim() || 'New Reel';
     const description = (document.getElementById('pubVideoDesc')?.value || '').trim();
     const target_id = (document.getElementById('pubVideoTarget')?.value || '').trim() || undefined;
-    const schedRaw = document.getElementById('pubVideoSchedule')?.value || '';
-    const scheduled_publish_time = schedRaw ? Math.floor(new Date(schedRaw).getTime() / 1000) : undefined;
+    const schedParsed = parseScheduleInput(document.getElementById('pubVideoSchedule')?.value || '');
     const enable_auto_translate = !!document.getElementById('pubAutoTranslate')?.checked;
     const translated_languages = Array.from(document.querySelectorAll('.dub-lang-chk:checked')).map((el) => el.value);
     const out = document.getElementById('studio-output');
 
     if (!path && !file) { showToast('Provide a local video_path or pick a video file', true); return; }
+    if (!schedParsed.ok) { showToast(schedParsed.error, true); return; }
     if (btn) btn.disabled = true;
     try {
       const payload = {
         publish_type, title, description, target_id,
-        scheduled_publish_time, enable_auto_translate,
+        scheduled_publish_time: schedParsed.value, enable_auto_translate,
         translated_languages: enable_auto_translate && translated_languages.length ? translated_languages : undefined
       };
       if (path) {

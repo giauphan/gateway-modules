@@ -4,9 +4,11 @@ Meta Business Suite / Facebook Creator Studio Package Facade.
 
 from .client import (
     FileConfigStorage,
+    SafeFacebookRedirectHandler,
     StandardFacebookTransport,
     build_authenticated_headers,
     build_masked_config_view,
+    build_safe_opener,
     delete_object,
     execute_graphql,
     fetch_page_access_token,
@@ -17,13 +19,24 @@ from .client import (
 )
 from .domain import (
     DEFAULT_TRANSLATED_LANGUAGES,
+    MODULE_VERSION,
     FacebookCredentials,
     PublishSpec,
     VideoUploadSession,
     build_rupload_headers,
     derive_jazoest,
     extract_facebook_config_from_har,
+    is_blocked_ip,
+    is_trusted_facebook_host,
     mask_secret,
+    parse_bool,
+    parse_schedule_time,
+    parse_strict_int,
+    reject_crlf,
+    sanitize_filename,
+    validate_base_url,
+    validate_fb_identifier,
+    validate_outbound_url,
 )
 from .mcp import get_mcp_tools_list, handle_mcp_tool_call
 from .ports import (
@@ -31,7 +44,7 @@ from .ports import (
     FacebookTransportPort,
     FacebookUploadUseCasePort,
 )
-from .ui import render_module_ui_html
+from .ui import render_module_ui_html, safe_json_for_script
 from .upload import (
     FacebookUploadUseCase,
     finish_video_upload,
@@ -41,7 +54,10 @@ from .upload import (
     upload_and_publish_video,
     upload_video_chunk,
     upload_video_graph,
+    validate_video_file_path,
 )
+
+__version__ = MODULE_VERSION
 
 __all__ = [
     "ConfigStoragePort",
@@ -51,12 +67,15 @@ __all__ = [
     "FacebookUploadUseCase",
     "FacebookUploadUseCasePort",
     "FileConfigStorage",
+    "MODULE_VERSION",
     "PublishSpec",
+    "SafeFacebookRedirectHandler",
     "StandardFacebookTransport",
     "VideoUploadSession",
     "build_authenticated_headers",
     "build_masked_config_view",
     "build_rupload_headers",
+    "build_safe_opener",
     "delete_object",
     "derive_jazoest",
     "execute_graphql",
@@ -67,14 +86,26 @@ __all__ = [
     "get_mcp_tools_list",
     "handle_mcp_tool_call",
     "init_video_upload",
+    "is_blocked_ip",
+    "is_trusted_facebook_host",
     "load_module_config",
     "mask_secret",
+    "parse_bool",
+    "parse_schedule_time",
+    "parse_strict_int",
     "publish_feed_status",
     "publish_reel_or_post",
+    "reject_crlf",
     "render_module_ui_html",
+    "safe_json_for_script",
+    "sanitize_filename",
     "save_module_config",
     "start_video_upload",
     "upload_and_publish_video",
     "upload_video_chunk",
     "upload_video_graph",
+    "validate_base_url",
+    "validate_fb_identifier",
+    "validate_outbound_url",
+    "validate_video_file_path",
 ]

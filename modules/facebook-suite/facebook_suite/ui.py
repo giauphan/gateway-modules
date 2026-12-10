@@ -5,27 +5,67 @@ Clean Architecture Layer: Presentation Layer.
 
 import html
 import json
+from typing import Any, Dict, Optional
+
 from .client import build_masked_config_view, load_module_config
-from .domain import DEFAULT_TRANSLATED_LANGUAGES
+from .domain import DEFAULT_TRANSLATED_LANGUAGES, MODULE_VERSION, parse_bool
 from .ui_assets import UI_CSS, UI_JS
 
 
-def render_module_ui_html(namespace: str = "/custom/facebook") -> str:
-    raw_ns = (namespace or "/custom/facebook").rstrip("/") or "/custom/facebook"
-    clean_ns = html.escape(raw_ns, quote=True)
-    ns_js = (
-        json.dumps(raw_ns)
+def safe_json_for_script(value: Any) -> str:
+    """
+    Serializes a value as JSON safe for embedding inside an HTML <script> block.
+    Escapes <, >, &, ', U+2028, and U+2029 so values containing '</script>' or '<!--'
+    can never break out of <script> tags.
+    """
+    return (
+        json.dumps(value, ensure_ascii=True, allow_nan=False)
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
         .replace("&", "\\u0026")
+        .replace("'", "\\u0027")
     )
-    cfg = load_module_config()
-    masked = build_masked_config_view(cfg)
+
+
+def _normalize_ui_namespace(namespace: Optional[str]) -> str:
+    raw = str(namespace or "/custom/facebook").replace("\r", "").replace("\n", "").replace("\x00", "").strip()
+    if not raw or raw.lower().startswith(("http://", "https://", "javascript:", "data:", "vbscript:")):
+        return "/custom/facebook"
+    normalized = "/" + raw.lstrip("/")
+    normalized = normalized.rstrip("/")
+    return normalized or "/custom/facebook"
+
+
+def render_module_ui_html(
+    namespace: str = "/custom/facebook",
+    cfg: Optional[Dict[str, Any]] = None,
+) -> str:
+    raw_ns = _normalize_ui_namespace(namespace)
+    clean_ns = html.escape(raw_ns, quote=True)
+    ns_js = safe_json_for_script(raw_ns)
+    active_cfg = cfg if isinstance(cfg, dict) else load_module_config()
+    masked = build_masked_config_view(active_cfg)
+    initial_state_js = safe_json_for_script({
+        "namespace": raw_ns,
+        "version": MODULE_VERSION,
+        "base_url": str(masked.get("base_url") or "https://business.facebook.com"),
+        "configured": bool(parse_bool(masked.get("configured"), default=False)),
+    })
 
     base_url = html.escape(str(masked.get("base_url") or "https://business.facebook.com"), quote=True)
-    enabled = bool(masked.get("enabled", True))
-    auto_translate = bool(masked.get("auto_translate", True))
-    configured = bool(masked.get("configured", False))
+    try:
+        enabled = bool(parse_bool(masked.get("enabled"), default=True))
+    except ValueError:
+        enabled = True
+    try:
+        auto_translate = bool(parse_bool(masked.get("auto_translate"), default=True))
+    except ValueError:
+        auto_translate = True
+    try:
+        configured = bool(parse_bool(masked.get("configured"), default=False))
+    except ValueError:
+        configured = False
+
     user_id = html.escape(str(masked.get("user_id") or "not set"), quote=True)
     actor_id = html.escape(str(masked.get("actor_id") or "not set"), quote=True)
     target_id = html.escape(str(masked.get("target_id") or "not set"), quote=True)
@@ -33,6 +73,7 @@ def render_module_ui_html(namespace: str = "/custom/facebook") -> str:
     masked_dtsg = html.escape(str(masked.get("masked_fb_dtsg") or "not set"), quote=True)
     masked_cookie = html.escape(str(masked.get("masked_cookie") or "not set"), quote=True)
     masked_token = html.escape(str(masked.get("masked_access_token") or "not set"), quote=True)
+    version_html = html.escape(MODULE_VERSION, quote=True)
 
     badge_text = "Configured" if configured else "Not Configured"
     badge_class = "badge-ok" if configured else "badge-warn"
@@ -41,7 +82,7 @@ def render_module_ui_html(namespace: str = "/custom/facebook") -> str:
     dub_text = "Auto-Dub ON (14 langs)" if auto_translate else "Auto-Dub OFF"
 
     lang_chips = "\n".join(
-        f'<label class="lang-chip"><input type="checkbox" class="dub-lang-chk" value="{html.escape(code, quote=True)}" checked> {html.escape(code)}</label>'
+        f'<label class="lang-chip"><input type="checkbox" class="dub-lang-chk" value="{html.escape(code, quote=True)}" checked> {html.escape(code, quote=True)}</label>'
         for code in DEFAULT_TRANSLATED_LANGUAGES
     )
 
@@ -58,7 +99,7 @@ def render_module_ui_html(namespace: str = "/custom/facebook") -> str:
   <div class="topbar-inner">
     <div class="brand">
       <h1>ⓕ Meta Business Suite / Creator Studio</h1>
-      <span class="badge badge-info">v1.1.0</span>
+      <span class="badge badge-info">v{version_html}</span>
       <span class="badge {badge_class}" id="cfg-badge">{badge_text}</span>
     </div>
     <nav class="nav-links" aria-label="Dashboard sections">
@@ -301,6 +342,7 @@ def render_module_ui_html(namespace: str = "/custom/facebook") -> str:
 <div id="toast" role="status" aria-live="polite"></div>
 <script>
   const NS = {ns_js};
+  const FB_UI_STATE = {initial_state_js};
 {UI_JS}
 </script>
 </body>
