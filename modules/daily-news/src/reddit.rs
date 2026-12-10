@@ -3,6 +3,7 @@
 //! Ingests technical and community discussions from Reddit with support for
 //! configurable subreddits, OAuth client credentials, and public endpoints.
 
+use crate::arctic::{effective_user_agent, http_agent, is_safe_feed_slug};
 use crate::domain::{extract_domain, format_utc_timestamp, RawNewsItem};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -91,7 +92,7 @@ impl RedditFeedProvider {
 
     pub fn fetch_subreddit(&self, subreddit: &str, limit: usize) -> Vec<RawNewsItem> {
         let clean_sub = subreddit.trim().trim_start_matches("r/");
-        if clean_sub.is_empty() {
+        if !is_safe_feed_slug(clean_sub) {
             return Vec::new();
         }
 
@@ -128,11 +129,12 @@ impl RedditFeedProvider {
             "Basic {}",
             simple_base64_encode(format!("{client_id}:{client_secret}").as_bytes())
         );
+        let ua = effective_user_agent(&self.user_agent);
 
-        let token_resp: Value = crate::arctic::http_agent()
+        let token_resp: Value = http_agent()
             .post(token_url)
             .header("Authorization", &auth_hdr)
-            .header("User-Agent", &self.user_agent)
+            .header("User-Agent", ua.as_ref())
             .header("Content-Type", "application/x-www-form-urlencoded")
             .send("grant_type=client_credentials")
             .map_err(|e| e.to_string())?
@@ -145,10 +147,10 @@ impl RedditFeedProvider {
             .ok_or_else(|| "Missing access_token in Reddit OAuth response".to_string())?;
 
         let oauth_url = format!("https://oauth.reddit.com/r/{subreddit}/hot?limit={limit}");
-        let val: Value = crate::arctic::http_agent()
+        let val: Value = http_agent()
             .get(&oauth_url)
             .header("Authorization", &format!("Bearer {access_token}"))
-            .header("User-Agent", &self.user_agent)
+            .header("User-Agent", ua.as_ref())
             .call()
             .map_err(|e| e.to_string())?
             .into_body()
@@ -159,17 +161,21 @@ impl RedditFeedProvider {
     }
 
     fn fetch_public_subreddit(&self, subreddit: &str, limit: usize) -> Vec<RawNewsItem> {
-        let default_host = "https://www.reddit.com".to_string();
-        let base = self.base_url.as_ref().unwrap_or(&default_host);
+        let default_host = "https://www.reddit.com";
+        let base = self.base_url.as_deref().unwrap_or(default_host);
+        if !crate::url::is_safe_url(base, None) {
+            return Vec::new();
+        }
         let endpoint = format!(
             "{}/r/{subreddit}/hot.json?limit={limit}",
             base.trim_end_matches('/')
         );
+        let ua = effective_user_agent(&self.user_agent);
 
-        let val: Value = match crate::arctic::http_agent()
+        let val: Value = match http_agent()
             .get(&endpoint)
             .header("Accept", "application/json")
-            .header("User-Agent", &self.user_agent)
+            .header("User-Agent", ua.as_ref())
             .call()
         {
             Ok(res) => res.into_body().read_json().unwrap_or_default(),
@@ -300,7 +306,7 @@ pub fn parse_reddit_json(val: &Value, subreddit: &str) -> Vec<RawNewsItem> {
 
 fn simple_base64_encode(input: &[u8]) -> String {
     const CHARSET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let mut i = 0;
     while i < input.len() {
         let b0 = input[i] as usize;

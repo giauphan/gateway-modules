@@ -3,6 +3,7 @@
 //! Provides on-demand thread inspection (comments tree, authors, upvotes,
 //! discussion hierarchy) using Arctic Shift's zero-key APIs.
 
+use crate::arctic::{effective_user_agent, http_agent, is_safe_feed_slug};
 use crate::domain::{extract_hn_item_id, format_utc_timestamp};
 use crate::hn::fetch_hn_discussion_thread;
 use crate::ports::DiscussionFetcherPort;
@@ -48,41 +49,25 @@ pub fn extract_post_id(url_or_id: &str) -> Option<String> {
         return None;
     }
 
-    if let Some(rest) = s.strip_prefix("reddit_") {
-        if let Some((_, post_id)) = rest.split_once('_') {
-            return Some(post_id.to_string());
-        }
-    }
+    let candidate = if let Some(rest) = s.strip_prefix("reddit_") {
+        rest.split_once('_').map(|(_, post_id)| post_id)
+    } else if let Some(rest) = s.strip_prefix("t3_") {
+        Some(rest)
+    } else if let Some(pos) = s.find("/comments/") {
+        s.get(pos + "/comments/".len()..)
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            .map(str::trim)
+    } else if let Some(pos) = s.find("redd.it/") {
+        s.get(pos + "redd.it/".len()..)
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            .map(str::trim)
+    } else if !s.contains('/') && !s.contains('?') && !s.contains('&') && s.len() <= 20 {
+        Some(s)
+    } else {
+        None
+    }?;
 
-    if let Some(rest) = s.strip_prefix("t3_") {
-        return Some(rest.to_string());
-    }
-
-    if s.contains("/comments/") {
-        if let Some(pos) = s.find("/comments/") {
-            let rest = &s[pos + "/comments/".len()..];
-            let id = rest.split('/').next().unwrap_or("").trim();
-            if !id.is_empty() {
-                return Some(id.to_string());
-            }
-        }
-    }
-
-    if s.contains("redd.it/") {
-        if let Some(pos) = s.find("redd.it/") {
-            let rest = &s[pos + "redd.it/".len()..];
-            let id = rest.split('/').next().unwrap_or("").trim();
-            if !id.is_empty() {
-                return Some(id.to_string());
-            }
-        }
-    }
-
-    if !s.contains('/') && !s.contains('?') && !s.contains('&') && s.len() <= 20 {
-        return Some(s.to_string());
-    }
-
-    None
+    (is_safe_feed_slug(candidate)).then(|| candidate.to_string())
 }
 
 /// Fetch discussion thread from Arctic Shift on demand.
@@ -109,14 +94,17 @@ pub fn fetch_discussion_thread_with_base(
         .ok_or_else(|| format!("Could not extract post ID from '{url_or_id}'"))?;
 
     let base = base_url.unwrap_or(DEFAULT_ARCTIC_BASE_URL);
-    let ua = user_agent.unwrap_or(DEFAULT_USER_AGENT);
+    if !crate::url::is_safe_url(base, None) {
+        return Err("Unsafe discussion base URL".to_string());
+    }
+    let ua = effective_user_agent(user_agent.unwrap_or(DEFAULT_USER_AGENT));
     let max_comments = limit.unwrap_or(50);
 
     // 1. Fetch post metadata
     let post_endpoint = format!("{}/api/posts/ids?ids={post_id}", base.trim_end_matches('/'));
-    let post_val: Value = crate::arctic::http_agent()
+    let post_val: Value = http_agent()
         .get(&post_endpoint)
-        .header("User-Agent", ua)
+        .header("User-Agent", ua.as_ref())
         .header("Accept", "application/json")
         .call()
         .map_err(|e| format!("HTTP request to fetch post metadata failed: {e}"))?
@@ -131,9 +119,9 @@ pub fn fetch_discussion_thread_with_base(
         "{}/api/comments/tree?link_id=t3_{post_id}",
         base.trim_end_matches('/')
     );
-    let comments_val: Value = match crate::arctic::http_agent()
+    let comments_val: Value = match http_agent()
         .get(&comments_endpoint)
-        .header("User-Agent", ua)
+        .header("User-Agent", ua.as_ref())
         .header("Accept", "application/json")
         .call()
     {

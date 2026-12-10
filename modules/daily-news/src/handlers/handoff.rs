@@ -2,6 +2,7 @@
 
 use crate::rpc::make_json_resp;
 use crate::service::DailyNewsService;
+use crate::source_capture::sanitize_snapshot_hash;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -21,12 +22,17 @@ pub fn handle_verify_research_readiness(
     };
     let state_dir = crate::storage::file::resolve_state_dir(base_dir);
     let evidence_dir = state_dir.join("evidence");
+    let audit_dir = state_dir.join("audit");
     let resolver = |evidence_ref: &str| -> Option<String> {
-        let hash = evidence_ref
+        let stripped = evidence_ref
             .strip_prefix("snapshot://")
             .unwrap_or(evidence_ref);
+        let hash = sanitize_snapshot_hash(stripped)?;
         let file_path = evidence_dir.join(format!("{hash}.txt"));
-        std::fs::read_to_string(file_path).ok()
+        if let Ok(text) = std::fs::read_to_string(file_path) {
+            return Some(text);
+        }
+        std::fs::read_to_string(audit_dir.join(format!("{hash}.txt"))).ok()
     };
     match service.verify_research_readiness(cid, Some(&resolver)) {
         Ok(readiness) => make_json_resp(200, json!(readiness)),

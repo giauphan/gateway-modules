@@ -144,7 +144,7 @@ impl ModuleConfig {
             let h = val
                 .as_f64()
                 .ok_or_else(|| "'freshness_window_hours' must be a positive number".to_string())?;
-            if h <= 0.0 || h > 8760.0 {
+            if !h.is_finite() || h <= 0.0 || h > 8760.0 {
                 return Err(
                     "'freshness_window_hours' must be between 0.1 and 8760.0 hours".to_string(),
                 );
@@ -198,17 +198,23 @@ impl ModuleConfig {
         }
 
         if let Some(val) = obj.get("redis_url") {
-            self.redis_url = val
+            let r_url = val
                 .as_str()
-                .ok_or_else(|| "'redis_url' must be a string".to_string())?
-                .to_string();
+                .ok_or_else(|| "'redis_url' must be a string".to_string())?;
+            if r_url.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+                return Err("'redis_url' contains forbidden control characters".to_string());
+            }
+            self.redis_url = r_url.to_string();
         }
 
         if let Some(val) = obj.get("redis_key") {
-            self.redis_key = val
+            let r_key = val
                 .as_str()
-                .ok_or_else(|| "'redis_key' must be a string".to_string())?
-                .to_string();
+                .ok_or_else(|| "'redis_key' must be a string".to_string())?;
+            if r_key.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+                return Err("'redis_key' contains forbidden CRLF/control characters".to_string());
+            }
+            self.redis_key = r_key.to_string();
         }
 
         if let Some(val) = obj.get("redis_type") {
@@ -252,10 +258,24 @@ impl ModuleConfig {
         }
 
         if let Some(val) = obj.get("reddit_base_url") {
-            self.reddit_base_url = val
-                .as_str()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            if !val.is_null() {
+                let raw = val
+                    .as_str()
+                    .ok_or_else(|| "'reddit_base_url' must be a string or null".to_string())?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    self.reddit_base_url = None;
+                } else {
+                    if !crate::url::is_safe_url(trimmed, None) {
+                        return Err(format!(
+                            "'reddit_base_url' is invalid or not an allowed URL: {trimmed}"
+                        ));
+                    }
+                    self.reddit_base_url = Some(trimmed.to_string());
+                }
+            } else {
+                self.reddit_base_url = None;
+            }
         }
 
         Ok(())

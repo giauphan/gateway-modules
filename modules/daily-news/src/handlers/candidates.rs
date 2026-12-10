@@ -8,10 +8,12 @@ use std::path::Path;
 
 pub fn handle_chat_completions(service: &DailyNewsService, limit: usize) -> Value {
     let content = service.chat_completion(limit);
+    let uid = uuid::Uuid::new_v4().simple().to_string();
+    let suffix = uid.get(..8).unwrap_or("00000000");
     make_json_resp(
         200,
         json!({
-            "id": format!("chatcmpl-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+            "id": format!("chatcmpl-{suffix}"),
             "object": "chat.completion",
             "model": "daily-news",
             "choices": [{
@@ -62,12 +64,22 @@ pub fn handle_candidates(
         let raw_items: Vec<RawNewsItem> =
             serde_json::from_value(body["items"].clone()).unwrap_or_default();
         let (from_date, to_date) = extract_date_range(body);
-        let from_epoch = from_date
-            .as_deref()
-            .and_then(|d| crate::date::parse_boundary_datetime(d, false).ok());
-        let to_epoch = to_date
-            .as_deref()
-            .and_then(|d| crate::date::parse_boundary_datetime(d, true).ok());
+        let (from_epoch, to_epoch) = match crate::discovery::validate_date_bounds(
+            from_date.as_deref(),
+            to_date.as_deref(),
+        ) {
+            Ok(bounds) => bounds,
+            Err((status_code, err_msg)) => {
+                return make_json_resp(
+                    400,
+                    json!({
+                        "status": status_code,
+                        "error": err_msg,
+                        "candidates": []
+                    }),
+                );
+            }
+        };
         let topics = extract_topics(body);
 
         let ranked =
@@ -137,10 +149,12 @@ pub fn handle_consume(service: &DailyNewsService, body: &Value) -> Value {
 }
 
 pub fn handle_discussion(service: &DailyNewsService, body: &Value) -> Value {
+    let numeric_id = body["id"].as_u64().map(|n| format!("hn_{n}"));
     let url_or_id = body["url"]
         .as_str()
         .or_else(|| body["discussion_url"].as_str())
         .or_else(|| body["id"].as_str())
+        .or(numeric_id.as_deref())
         .unwrap_or("");
 
     if url_or_id.trim().is_empty() {

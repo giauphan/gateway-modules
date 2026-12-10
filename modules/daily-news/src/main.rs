@@ -21,20 +21,22 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("daily-news {}", env!("CARGO_PKG_VERSION"));
-        return;
-    }
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!(
-            "Daily News & Content Discovery Service v{}",
-            env!("CARGO_PKG_VERSION")
-        );
-        println!("Usage: daily-news [options]");
-        println!("Options:");
-        println!("  -V, --version    Print version information");
-        println!("  -h, --help       Print help information");
+    let mut cli_args = std::env::args().skip(1);
+    if let Some(flag) =
+        cli_args.find(|a| matches!(a.as_str(), "--version" | "-V" | "--help" | "-h"))
+    {
+        if flag == "--version" || flag == "-V" {
+            println!("daily-news {}", env!("CARGO_PKG_VERSION"));
+        } else {
+            println!(
+                "Daily News & Content Discovery Service v{}",
+                env!("CARGO_PKG_VERSION")
+            );
+            println!("Usage: daily-news [options]");
+            println!("Options:");
+            println!("  -V, --version    Print version information");
+            println!("  -h, --help       Print help information");
+        }
         return;
     }
 

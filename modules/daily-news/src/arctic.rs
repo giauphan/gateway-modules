@@ -4,25 +4,50 @@
 //! are blocked (e.g. HTTP 403 on cloud datacenter IP ranges).
 
 use crate::domain::RawNewsItem;
+use crate::source_capture::SsrfSafeResolver;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::sync::OnceLock;
+use ureq::unversioned::transport::DefaultConnector;
 use ureq::Agent;
 
 const DEFAULT_ARCTIC_BASE_URL: &str = "https://arctic-shift.photon-reddit.com";
 const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
 
+pub fn effective_user_agent(default_ua: &str) -> Cow<'_, str> {
+    if let Ok(override_ua) = std::env::var("DAILY_NEWS_HTTP_USER_AGENT") {
+        let trimmed = override_ua.trim();
+        if !trimmed.is_empty() {
+            return Cow::Owned(trimmed.to_string());
+        }
+    }
+    Cow::Borrowed(default_ua)
+}
+
+pub fn is_safe_feed_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        && !slug.contains("..")
+}
+
 pub fn http_agent() -> &'static Agent {
     static AGENT: OnceLock<Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
-        Agent::config_builder()
+        let config = Agent::config_builder()
             .tls_config(
                 ureq::tls::TlsConfig::builder()
                     .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                     .build(),
             )
-            .build()
-            .new_agent()
+            .build();
+        let resolver = SsrfSafeResolver {
+            allow_loopback: true,
+        };
+        Agent::with_parts(config, DefaultConnector::default(), resolver)
     })
 }
 
@@ -41,12 +66,15 @@ pub fn fetch_arctic_subreddit_with_base(
     user_agent: Option<&str>,
 ) -> Vec<RawNewsItem> {
     let clean_sub = subreddit.trim().trim_start_matches("r/");
-    if clean_sub.is_empty() {
+    if !is_safe_feed_slug(clean_sub) {
         return Vec::new();
     }
 
     let base = base_url.unwrap_or(DEFAULT_ARCTIC_BASE_URL);
-    let ua = user_agent.unwrap_or(DEFAULT_USER_AGENT);
+    if !crate::url::is_safe_url(base, None) {
+        return Vec::new();
+    }
+    let ua = effective_user_agent(user_agent.unwrap_or(DEFAULT_USER_AGENT));
     let endpoint = format!(
         "{}/api/posts/search?subreddit={clean_sub}&limit={limit}",
         base.trim_end_matches('/')
@@ -54,7 +82,7 @@ pub fn fetch_arctic_subreddit_with_base(
 
     let val: Value = match http_agent()
         .get(&endpoint)
-        .header("User-Agent", ua)
+        .header("User-Agent", ua.as_ref())
         .header("Accept", "application/json")
         .call()
     {

@@ -119,7 +119,11 @@ fn handle_verify_research_readiness(
             .or_else(|| read_snapshot_from_fs(base_dir, hash))
     };
 
-    let asset_reader = |hash: &str| -> Option<Vec<u8>> { read_asset_bytes_from_fs(base_dir, hash) };
+    let asset_reader = |hash: &str| -> Option<Vec<u8>> {
+        service
+            .read_snapshot_bytes(hash)
+            .or_else(|| read_asset_bytes_from_fs(base_dir, hash))
+    };
 
     let readiness = evaluate_readiness_full(
         candidate.research.primary_source.as_ref(),
@@ -150,7 +154,7 @@ fn handle_get_evidence_snapshot(base_dir: &Path, args: &Value) -> McpToolRespons
     }
     let sha256 = sha256_raw.to_ascii_lowercase();
 
-    match read_snapshot_from_fs(base_dir, &sha256) {
+    match read_evidence_only_from_fs(base_dir, &sha256) {
         Some(content) => McpToolResponse::success(
             json!({
                 "sha256": sha256,
@@ -164,10 +168,15 @@ fn handle_get_evidence_snapshot(base_dir: &Path, args: &Value) -> McpToolRespons
 }
 
 fn handle_get_discussion(service: &DailyNewsService, args: &Value) -> McpToolResponse {
+    let numeric_id = args["id"]
+        .as_u64()
+        .or_else(|| args["url_or_id"].as_u64())
+        .map(|n| format!("hn_{n}"));
     let url_or_id = args["url_or_id"]
         .as_str()
         .or_else(|| args["url"].as_str())
         .or_else(|| args["id"].as_str())
+        .or(numeric_id.as_deref())
         .unwrap_or("")
         .trim();
 
@@ -326,6 +335,12 @@ fn handle_register_publish_idempotency(
     }
 }
 
+fn read_evidence_only_from_fs(base_dir: &Path, sha256: &str) -> Option<String> {
+    let state_dir = crate::storage::resolve_state_dir(base_dir);
+    let evidence_path = state_dir.join("evidence").join(format!("{sha256}.txt"));
+    std::fs::read_to_string(evidence_path).ok()
+}
+
 fn read_snapshot_from_fs(base_dir: &Path, ref_or_hash: &str) -> Option<String> {
     let clean_hash = ref_or_hash
         .trim_end_matches(".txt")
@@ -337,7 +352,11 @@ fn read_snapshot_from_fs(base_dir: &Path, ref_or_hash: &str) -> Option<String> {
     }
     let state_dir = crate::storage::resolve_state_dir(base_dir);
     let evidence_path = state_dir.join("evidence").join(format!("{clean_hash}.txt"));
-    std::fs::read_to_string(evidence_path).ok()
+    if let Ok(text) = std::fs::read_to_string(evidence_path) {
+        return Some(text);
+    }
+    let audit_path = state_dir.join("audit").join(format!("{clean_hash}.txt"));
+    std::fs::read_to_string(audit_path).ok()
 }
 
 fn read_asset_bytes_from_fs(base_dir: &Path, ref_or_hash: &str) -> Option<Vec<u8>> {

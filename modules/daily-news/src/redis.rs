@@ -1,14 +1,52 @@
 //! Redis Queue & Stream Feed Provider.
 //!
-//! Synchronous, non-panicking RESP-compatible client over `std::net::TcpStream`.
-//! Implements support for Redis Streams (XREVRANGE) and Redis Lists (LRANGE).
+//! Synchronous, non-panicking RESP2-compatible client over `std::net::TcpStream`.
+//! Implements binary-safe framing, partial-read handling, `-ERR` / `$-1` safety,
+//! CRLF injection defense, and support for Redis Streams (`XREVRANGE`) and Lists (`LRANGE`).
 
 use crate::domain::{format_utc_timestamp, RawNewsItem, StoryboardEvidence};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
+
+const MAX_RESP_LINE_BYTES: usize = 64 * 1024;
+const MAX_RESP_BULK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RESP_ARRAY_LEN: usize = 10_000;
+const MAX_RESP_DEPTH: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RespValue {
+    SimpleString(String),
+    Error(String),
+    Integer(i64),
+    BulkString(Option<Vec<u8>>),
+    Array(Option<Vec<RespValue>>),
+}
+
+impl RespValue {
+    pub fn into_lossy_string(self) -> Option<String> {
+        match self {
+            Self::SimpleString(s) => Some(s),
+            Self::Integer(n) => Some(n.to_string()),
+            Self::BulkString(Some(bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            Self::BulkString(None) | Self::Error(_) | Self::Array(_) => None,
+        }
+    }
+}
+
+pub fn is_safe_redis_key(s: &str) -> bool {
+    !s.is_empty() && !s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RedisEndpoint {
+    host: String,
+    port: u16,
+    username: Option<String>,
+    password: Option<String>,
+}
 
 pub struct RedisFeedProvider {
     pub redis_url: String,
@@ -31,11 +69,55 @@ impl RedisFeedProvider {
         }
     }
 
-    fn parse_addr(&self) -> (String, u16) {
-        let clean = self.redis_url.trim_start_matches("redis://");
-        let host_port = clean.split('/').next().unwrap_or(clean);
-        if let Some((h, p)) = host_port.split_once(':') {
-            let port = p.parse().unwrap_or(6379);
+    fn parse_endpoint(&self) -> Option<RedisEndpoint> {
+        if self
+            .redis_url
+            .bytes()
+            .any(|b| matches!(b, b'\r' | b'\n' | 0))
+        {
+            return None;
+        }
+        let trimmed = self.redis_url.trim();
+        let clean = trimmed
+            .strip_prefix("redis://")
+            .or_else(|| trimmed.strip_prefix("rediss://"))
+            .unwrap_or(trimmed);
+        let authority = clean.split(['/', '?', '#']).next().unwrap_or(clean);
+
+        let (userinfo, host_port) = match authority.rsplit_once('@') {
+            Some((u, hp)) => (Some(u), hp),
+            None => (None, authority),
+        };
+
+        let (username, password) = match userinfo {
+            Some(u) => match u.split_once(':') {
+                Some((user, pass)) => (
+                    (!user.is_empty()).then(|| user.to_string()),
+                    (!pass.is_empty()).then(|| pass.to_string()),
+                ),
+                None => (None, (!u.is_empty()).then(|| u.to_string())),
+            },
+            None => (None, None),
+        };
+
+        let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+            let end = rest.find(']')?;
+            let h = rest.get(..end).unwrap_or("::1");
+            let tail = rest.get(end + 1..).unwrap_or("");
+            let p = tail
+                .strip_prefix(':')
+                .and_then(|ps| ps.parse::<u16>().ok())
+                .unwrap_or(6379);
+            (
+                if h.is_empty() {
+                    "::1".to_string()
+                } else {
+                    format!("[{h}]")
+                },
+                p,
+            )
+        } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+            let port = p_str.parse::<u16>().unwrap_or(6379);
             (
                 if h.is_empty() {
                     "127.0.0.1".to_string()
@@ -53,12 +135,30 @@ impl RedisFeedProvider {
                 },
                 6379,
             )
-        }
+        };
+
+        Some(RedisEndpoint {
+            host,
+            port,
+            username,
+            password,
+        })
+    }
+
+    pub fn parse_addr(&self) -> (String, u16) {
+        self.parse_endpoint()
+            .map(|ep| (ep.host, ep.port))
+            .unwrap_or_else(|| ("127.0.0.1".to_string(), 6379))
     }
 
     pub fn fetch_items(&self, limit: usize) -> Vec<RawNewsItem> {
-        let (host, port) = self.parse_addr();
-        let addrs = format!("{host}:{port}");
+        if !is_safe_redis_key(&self.key) {
+            return Vec::new();
+        }
+        let Some(endpoint) = self.parse_endpoint() else {
+            return Vec::new();
+        };
+        let addrs = format!("{}:{}", endpoint.host, endpoint.port);
         let socket_addrs = match addrs.to_socket_addrs() {
             Ok(iter) => iter.collect::<Vec<_>>(),
             Err(_) => return Vec::new(),
@@ -68,13 +168,30 @@ impl RedisFeedProvider {
             return Vec::new();
         };
 
-        let stream = match TcpStream::connect_timeout(target_addr, self.timeout) {
+        let mut stream = match TcpStream::connect_timeout(target_addr, self.timeout) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
 
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
+
+        if let Some(ref pass) = endpoint.password {
+            let auth_args: Vec<&[u8]> = if let Some(ref user) = endpoint.username {
+                vec![b"AUTH", user.as_bytes(), pass.as_bytes()]
+            } else {
+                vec![b"AUTH", pass.as_bytes()]
+            };
+            let auth_cmd = encode_resp_command(&auth_args);
+            if stream.write_all(&auth_cmd).is_err() || stream.flush().is_err() {
+                return Vec::new();
+            }
+            let mut auth_reader = BufReader::new(&mut stream);
+            match read_resp_value(&mut auth_reader) {
+                Ok(RespValue::Error(_)) | Err(_) => return Vec::new(),
+                Ok(_) => {}
+            }
+        }
 
         if self.channel_type == "list" {
             self.fetch_list(stream, limit)
@@ -84,21 +201,18 @@ impl RedisFeedProvider {
     }
 
     fn fetch_list(&self, mut stream: TcpStream, limit: usize) -> Vec<RawNewsItem> {
-        let stop = if limit > 0 { limit - 1 } else { 0 };
-        let cmd = format!(
-            "*4\r\n$6\r\nLRANGE\r\n${}\r\n{}\r\n$1\r\n0\r\n${}\r\n{}\r\n",
-            self.key.len(),
-            self.key,
-            stop.to_string().len(),
-            stop
-        );
-        if stream.write_all(cmd.as_bytes()).is_err() {
+        if limit == 0 || !is_safe_redis_key(&self.key) {
+            return Vec::new();
+        }
+        let stop_str = (limit - 1).to_string();
+        let cmd = encode_resp_command(&[b"LRANGE", self.key.as_bytes(), b"0", stop_str.as_bytes()]);
+        if stream.write_all(&cmd).is_err() || stream.flush().is_err() {
             return Vec::new();
         }
 
         let mut reader = BufReader::new(stream);
         let entries = read_resp_array_strings(&mut reader).unwrap_or_default();
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(entries.len());
         for (i, entry) in entries.into_iter().enumerate() {
             if let Some(item) = parse_raw_entry(&entry, &format!("idx_{i}"), &self.key, "list") {
                 items.push(item);
@@ -108,21 +222,25 @@ impl RedisFeedProvider {
     }
 
     fn fetch_stream(&self, mut stream: TcpStream, limit: usize) -> Vec<RawNewsItem> {
+        if limit == 0 || !is_safe_redis_key(&self.key) {
+            return Vec::new();
+        }
         let count_str = limit.to_string();
-        let cmd = format!(
-            "*6\r\n$9\r\nXREVRANGE\r\n${}\r\n{}\r\n$1\r\n+\r\n$1\r\n-\r\n$5\r\nCOUNT\r\n${}\r\n{}\r\n",
-            self.key.len(),
-            self.key,
-            count_str.len(),
-            count_str
-        );
-        if stream.write_all(cmd.as_bytes()).is_err() {
+        let cmd = encode_resp_command(&[
+            b"XREVRANGE",
+            self.key.as_bytes(),
+            b"+",
+            b"-",
+            b"COUNT",
+            count_str.as_bytes(),
+        ]);
+        if stream.write_all(&cmd).is_err() || stream.flush().is_err() {
             return Vec::new();
         }
 
         let mut reader = BufReader::new(stream);
         let entries = read_resp_stream_entries(&mut reader).unwrap_or_default();
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(entries.len());
         for (msg_id, json_payload) in entries {
             if let Some(item) = parse_raw_entry(&json_payload, &msg_id, &self.key, "stream") {
                 items.push(item);
@@ -130,6 +248,200 @@ impl RedisFeedProvider {
         }
         items
     }
+}
+
+pub fn encode_resp_command(args: &[&[u8]]) -> Vec<u8> {
+    let total_payload: usize = args.iter().map(|a| a.len() + 16).sum();
+    let mut buf = Vec::with_capacity(16 + total_payload);
+    buf.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
+    for arg in args {
+        buf.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
+        buf.extend_from_slice(arg);
+        buf.extend_from_slice(b"\r\n");
+    }
+    buf
+}
+
+fn read_resp_header_line<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::with_capacity(64);
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| format!("RESP socket read error: {e}"))?;
+        if available.is_empty() {
+            return Err("Unexpected EOF while reading RESP line".to_string());
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            if buf.len() + nl_pos + 1 > MAX_RESP_LINE_BYTES {
+                return Err("RESP header line exceeded maximum length".to_string());
+            }
+            buf.extend_from_slice(&available[..=nl_pos]);
+            reader.consume(nl_pos + 1);
+            break;
+        }
+        if buf.len() + available.len() > MAX_RESP_LINE_BYTES {
+            return Err("RESP header line exceeded maximum length".to_string());
+        }
+        let n = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(n);
+    }
+
+    if !buf.ends_with(b"\r\n") {
+        return Err("Malformed RESP line: missing CRLF terminator".to_string());
+    }
+    buf.truncate(buf.len() - 2);
+    Ok(buf)
+}
+
+pub fn read_resp_value<R: BufRead>(reader: &mut R) -> Result<RespValue, String> {
+    read_resp_value_bounded(reader, 0)
+}
+
+fn read_resp_value_bounded<R: BufRead>(reader: &mut R, depth: usize) -> Result<RespValue, String> {
+    if depth > MAX_RESP_DEPTH {
+        return Err("RESP nesting depth exceeded maximum limit".to_string());
+    }
+    let line = read_resp_header_line(reader)?;
+    let Some((&prefix, rest_bytes)) = line.split_first() else {
+        return Err("Empty RESP frame header".to_string());
+    };
+    let rest_str = String::from_utf8_lossy(rest_bytes);
+
+    match prefix {
+        b'+' => Ok(RespValue::SimpleString(rest_str.into_owned())),
+        b'-' => Ok(RespValue::Error(rest_str.into_owned())),
+        b':' => {
+            let val: i64 = rest_str
+                .parse()
+                .map_err(|e| format!("Invalid RESP integer '{rest_str}': {e}"))?;
+            Ok(RespValue::Integer(val))
+        }
+        b'$' => {
+            let len: i64 = rest_str
+                .parse()
+                .map_err(|e| format!("Invalid RESP bulk length '{rest_str}': {e}"))?;
+            if len == -1 {
+                return Ok(RespValue::BulkString(None));
+            }
+            if len < -1 {
+                return Err(format!("Negative RESP bulk length '{len}' is invalid"));
+            }
+            let byte_len =
+                usize::try_from(len).map_err(|_| "RESP bulk length overflow".to_string())?;
+            if byte_len > MAX_RESP_BULK_BYTES {
+                return Err(format!("RESP bulk string length {byte_len} exceeds cap"));
+            }
+            let mut payload = vec![0u8; byte_len];
+            Read::read_exact(reader, &mut payload)
+                .map_err(|e| format!("Truncated RESP bulk payload: {e}"))?;
+            let mut crlf = [0u8; 2];
+            Read::read_exact(reader, &mut crlf)
+                .map_err(|e| format!("Missing RESP bulk CRLF trailer: {e}"))?;
+            if crlf != *b"\r\n" {
+                return Err("Invalid RESP bulk string trailer (expected CRLF)".to_string());
+            }
+            Ok(RespValue::BulkString(Some(payload)))
+        }
+        b'*' => {
+            let count: i64 = rest_str
+                .parse()
+                .map_err(|e| format!("Invalid RESP array length '{rest_str}': {e}"))?;
+            if count == -1 {
+                return Ok(RespValue::Array(None));
+            }
+            if count < -1 {
+                return Err(format!("Negative RESP array length '{count}' is invalid"));
+            }
+            let len =
+                usize::try_from(count).map_err(|_| "RESP array length overflow".to_string())?;
+            if len > MAX_RESP_ARRAY_LEN {
+                return Err(format!("RESP array length {len} exceeds cap"));
+            }
+            let mut items = Vec::with_capacity(len);
+            for _ in 0..len {
+                items.push(read_resp_value_bounded(reader, depth + 1)?);
+            }
+            Ok(RespValue::Array(Some(items)))
+        }
+        other => Err(format!("Unknown RESP type byte: 0x{other:02x}")),
+    }
+}
+
+pub fn read_resp_array_strings<R: BufRead>(reader: &mut R) -> Option<Vec<String>> {
+    match read_resp_value(reader).ok()? {
+        RespValue::Array(Some(items)) => {
+            let mut result = Vec::with_capacity(items.len());
+            for item in items {
+                if matches!(item, RespValue::Error(_)) {
+                    return None;
+                }
+                if let Some(s) = item.into_lossy_string() {
+                    result.push(s);
+                }
+            }
+            Some(result)
+        }
+        RespValue::Array(None) => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+fn stream_map_to_payload_json(map: &HashMap<String, String>) -> String {
+    if !map.contains_key("title") {
+        for candidate_key in ["payload", "data", "json", "message"] {
+            if let Some(inner) = map.get(candidate_key) {
+                if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(inner) {
+                    if obj.contains_key("title") {
+                        return inner.clone();
+                    }
+                }
+            }
+        }
+        if map.len() == 1 {
+            if let Some(only_val) = map.values().next() {
+                if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(only_val) {
+                    if obj.contains_key("title") {
+                        return only_val.clone();
+                    }
+                }
+            }
+        }
+    }
+    serde_json::to_string(map).unwrap_or_default()
+}
+
+pub fn read_resp_stream_entries<R: BufRead>(reader: &mut R) -> Option<Vec<(String, String)>> {
+    let RespValue::Array(Some(outer)) = read_resp_value(reader).ok()? else {
+        return None;
+    };
+    let mut entries = Vec::with_capacity(outer.len());
+    for entry in outer {
+        let RespValue::Array(Some(mut pair)) = entry else {
+            continue;
+        };
+        if pair.len() != 2 {
+            continue;
+        }
+        let fields_val = pair.pop()?;
+        let id_val = pair.pop()?;
+        let Some(msg_id) = id_val.into_lossy_string() else {
+            continue;
+        };
+        let RespValue::Array(Some(fields)) = fields_val else {
+            continue;
+        };
+        let mut map = HashMap::with_capacity(fields.len() / 2);
+        let mut iter = fields.into_iter();
+        while let (Some(k_val), Some(v_val)) = (iter.next(), iter.next()) {
+            if let (Some(k), Some(v)) = (k_val.into_lossy_string(), v_val.into_lossy_string()) {
+                map.insert(k, v);
+            }
+        }
+        let json_str = stream_map_to_payload_json(&map);
+        entries.push((msg_id, json_str));
+    }
+    Some(entries)
 }
 
 pub fn parse_raw_entry(raw: &str, msg_id: &str, key: &str, ch_type: &str) -> Option<RawNewsItem> {
@@ -251,81 +563,6 @@ pub fn parse_raw_entry(raw: &str, msg_id: &str, key: &str, ch_type: &str) -> Opt
     })
 }
 
-fn read_line<R: BufRead>(reader: &mut R) -> Option<String> {
-    let mut line = String::new();
-    if reader.read_line(&mut line).ok()? == 0 {
-        return None;
-    }
-    Some(
-        line.trim_end_matches("\r\n")
-            .trim_end_matches('\n')
-            .to_string(),
-    )
-}
-
-fn read_resp_bulk_string<R: BufRead>(reader: &mut R) -> Option<String> {
-    let line = read_line(reader)?;
-    if !line.starts_with('$') {
-        return None;
-    }
-    let len: i64 = line[1..].parse().ok()?;
-    if len < 0 {
-        return None;
-    }
-    let len = len as usize;
-    let mut buf = vec![0u8; len];
-    std::io::Read::read_exact(reader, &mut buf).ok()?;
-    let mut crlf = [0u8; 2];
-    std::io::Read::read_exact(reader, &mut crlf).ok()?;
-    String::from_utf8(buf).ok()
-}
-
-fn read_resp_array_strings<R: BufRead>(reader: &mut R) -> Option<Vec<String>> {
-    let line = read_line(reader)?;
-    if !line.starts_with('*') {
-        return None;
-    }
-    let count: usize = line[1..].parse().ok()?;
-    let mut result = Vec::with_capacity(count);
-    for _ in 0..count {
-        if let Some(s) = read_resp_bulk_string(reader) {
-            result.push(s);
-        }
-    }
-    Some(result)
-}
-
-fn read_resp_stream_entries<R: BufRead>(reader: &mut R) -> Option<Vec<(String, String)>> {
-    let line = read_line(reader)?;
-    if !line.starts_with('*') {
-        return None;
-    }
-    let count: usize = line[1..].parse().ok()?;
-    let mut entries = Vec::with_capacity(count);
-    for _ in 0..count {
-        let entry_line = read_line(reader)?;
-        if !entry_line.starts_with("*2") {
-            continue;
-        }
-        let msg_id = read_resp_bulk_string(reader).unwrap_or_default();
-        let fields_line = read_line(reader)?;
-        let num_fields: usize = if let Some(stripped) = fields_line.strip_prefix('*') {
-            stripped.parse().unwrap_or(0)
-        } else {
-            0
-        };
-        let mut map = HashMap::new();
-        for _ in 0..(num_fields / 2) {
-            let k = read_resp_bulk_string(reader).unwrap_or_default();
-            let v = read_resp_bulk_string(reader).unwrap_or_default();
-            map.insert(k, v);
-        }
-        let json_str = serde_json::to_string(&map).unwrap_or_default();
-        entries.push((msg_id, json_str));
-    }
-    Some(entries)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,6 +574,9 @@ mod tests {
 
         let p2 = RedisFeedProvider::new("redis://127.0.0.1:6380", "news:queue", "list");
         assert_eq!(p2.parse_addr(), ("127.0.0.1".to_string(), 6380));
+
+        let p3 = RedisFeedProvider::new("redis://default:s3cr3t@10.0.0.5:6381/2", "k", "stream");
+        assert_eq!(p3.parse_addr(), ("10.0.0.5".to_string(), 6381));
     }
 
     #[test]

@@ -58,16 +58,7 @@ pub fn clean_html_text(raw: &str) -> String {
             out.push(ch);
         }
     }
-    let decoded = out
-        .replace("&#x27;", "'")
-        .replace("&#39;", "'")
-        .replace("&quot;", "\"")
-        .replace("&#x2F;", "/")
-        .replace("&#47;", "/")
-        .replace("&gt;", ">")
-        .replace("&lt;", "<")
-        .replace("&amp;", "&")
-        .replace("&nbsp;", " ");
+    let decoded = crate::domain::clean_html_entities(&out);
     decoded.split_whitespace().collect::<Vec<&str>>().join(" ")
 }
 
@@ -88,37 +79,47 @@ pub fn extract_hn_item_id(s: &str) -> Option<u64> {
     None
 }
 
+fn strip_http_scheme(url: &str) -> Option<(&str, bool)> {
+    let bytes = url.as_bytes();
+    if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        url.get(8..).map(|rest| (rest, true))
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        url.get(7..).map(|rest| (rest, false))
+    } else {
+        None
+    }
+}
+
 pub fn extract_domain(url: &str) -> String {
     let trimmed = url.trim();
-    let without_scheme = if let Some(stripped) = trimmed.strip_prefix("https://") {
-        stripped
-    } else if let Some(stripped) = trimmed.strip_prefix("http://") {
-        stripped
-    } else {
-        trimmed
-    };
+    let without_scheme = strip_http_scheme(trimmed)
+        .map(|(rest, _)| rest)
+        .unwrap_or(trimmed);
     let host_part = without_scheme
-        .split(['/', '?', '#'])
+        .split(['/', '?', '#', '\\'])
         .next()
         .unwrap_or(without_scheme);
     let host_without_user = host_part.rsplit('@').next().unwrap_or(host_part);
     if host_without_user.starts_with('[') {
         if let Some(end) = host_without_user.find(']') {
-            return host_without_user[..=end].to_lowercase();
+            if let Some(v6_bracketed) = host_without_user.get(..=end) {
+                return v6_bracketed.to_lowercase();
+            }
         }
     }
     let domain = host_without_user
         .split(':')
         .next()
-        .unwrap_or(host_without_user);
-    domain.trim_start_matches("www.").to_lowercase()
+        .unwrap_or(host_without_user)
+        .trim_end_matches('.');
+    domain.to_lowercase().trim_start_matches("www.").to_string()
 }
 
 pub fn normalize_publisher(publisher: Option<&str>) -> String {
     match publisher {
         None => "Unknown".to_string(),
         Some(s) => {
-            let trimmed = s.trim();
+            let trimmed = s.trim().trim_end_matches('.');
             if trimmed.is_empty() {
                 return "Unknown".to_string();
             }
@@ -249,33 +250,162 @@ pub fn classify_topic_family(title: &str, text: &str) -> String {
     "unclassified".to_string()
 }
 
-pub fn is_safe_url(url: &str, allowed_domains: Option<&HashSet<String>>) -> bool {
-    let trimmed = url.trim();
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        return false;
+fn parse_inet_part(part: &str) -> Option<u32> {
+    if part.is_empty() {
+        return None;
     }
-    let host = extract_domain(trimmed);
-    if host.is_empty() {
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else if part.len() > 1 && part.starts_with('0') {
+        u32::from_str_radix(part, 8).ok()
+    } else {
+        part.parse::<u32>().ok()
+    }
+}
+
+/// Parses standard dotted-quad as well as `inet_aton` hex, octal, and 1/2/3-part IPv4 forms.
+pub fn parse_flexible_ipv4(host: &str) -> Option<Ipv4Addr> {
+    let clean = host.trim().trim_end_matches('.');
+    if clean.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = clean.parse::<Ipv4Addr>() {
+        return Some(ip);
+    }
+    let parts: Vec<&str> = clean.split('.').collect();
+    if parts.len() > 4 {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(parts.len());
+    for p in parts {
+        vals.push(parse_inet_part(p)?);
+    }
+    let num = match vals.as_slice() {
+        [a] => *a,
+        [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => (*a << 24) | *b,
+        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (*a << 24) | (*b << 16) | *c,
+        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+            (*a << 24) | (*b << 16) | (*c << 8) | *d
+        }
+        _ => return None,
+    };
+    Some(Ipv4Addr::from(num))
+}
+
+pub fn is_local_hostname(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    h == "localhost"
+        || h.ends_with(".localhost")
+        || h == "local"
+        || h.ends_with(".local")
+        || h == "internal"
+        || h.ends_with(".internal")
+}
+
+/// Validates URL scheme/authority and returns normalized `(host_without_brackets_or_trailing_dot, raw_authority)`.
+pub fn parse_url_host_strict(url: &str, allow_http: bool) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.chars().any(char::is_control) {
+        return Err("URL contains forbidden control characters".to_string());
+    }
+    let Some((after_scheme, is_https)) = strip_http_scheme(trimmed) else {
+        return Err("URL violates security boundary: must be HTTP/HTTPS".to_string());
+    };
+    if !is_https && !allow_http {
+        return Err("Capture URL violates security boundary: must be HTTPS".to_string());
+    }
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = after_scheme.get(..authority_end).unwrap_or("");
+    if authority.is_empty() {
+        return Err("URL host cannot be empty".to_string());
+    }
+    if authority.contains('\\') || authority.chars().any(char::is_whitespace) {
+        return Err("URL authority contains invalid characters".to_string());
+    }
+    if authority.contains('@') {
+        return Err("Capture target blocked: userinfo (@) is forbidden in URL".to_string());
+    }
+
+    let raw_host = if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err("Malformed IPv6 bracket in URL authority".to_string());
+        };
+        let v6_host = rest.get(..end).unwrap_or("");
+        let tail = rest.get(end + 1..).unwrap_or("");
+        if let Some(port_str) = tail.strip_prefix(':') {
+            let port: u16 = port_str
+                .parse()
+                .map_err(|_| "Invalid port in URL authority".to_string())?;
+            if port == 0 {
+                return Err("Port 0 is forbidden in URL authority".to_string());
+            }
+        } else if !tail.is_empty() {
+            return Err("Unexpected characters after IPv6 literal".to_string());
+        }
+        if v6_host.contains('%') {
+            return Err("Capture target blocked: IPv6 zone identifier is forbidden".to_string());
+        }
+        v6_host
+    } else {
+        if let Some((h, port_str)) = authority.split_once(':') {
+            if port_str.contains(':') {
+                return Err("Unbracketed IPv6 literal in URL authority".to_string());
+            }
+            let port: u16 = port_str
+                .parse()
+                .map_err(|_| "Invalid port in URL authority".to_string())?;
+            if port == 0 {
+                return Err("Port 0 is forbidden in URL authority".to_string());
+            }
+            h
+        } else {
+            authority
+        }
+    };
+
+    let normalized = raw_host.trim_end_matches('.').to_lowercase();
+    if normalized.is_empty() {
+        return Err("URL host cannot be empty".to_string());
+    }
+    Ok(normalized)
+}
+
+pub fn is_safe_url(url: &str, allowed_domains: Option<&HashSet<String>>) -> bool {
+    let Ok(host) = parse_url_host_strict(url, true) else {
+        return false;
+    };
+
+    if host == "local"
+        || host.ends_with(".local")
+        || host == "internal"
+        || host.ends_with(".internal")
+    {
         return false;
     }
 
-    if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        if is_restricted_ipv4(ip, true).is_err() {
+    let allow_loopback = allowed_domains.is_none();
+
+    if let Some(ip) = parse_flexible_ipv4(&host) {
+        if is_restricted_ipv4(ip, allow_loopback).is_err() {
             return false;
         }
     }
 
-    let clean_v6 = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = clean_v6.parse::<Ipv6Addr>() {
-        if is_restricted_ipv6(ip, true).is_err() {
+    if let Ok(ip) = host.parse::<Ipv6Addr>() {
+        if is_restricted_ipv6(ip, allow_loopback).is_err() {
             return false;
         }
     }
 
     if let Some(allowed) = allowed_domains {
-        return allowed
-            .iter()
-            .any(|d| host == *d || host.ends_with(&format!(".{d}")));
+        let host_no_www = host.trim_start_matches("www.");
+        return allowed.iter().any(|d| {
+            let clean_d = d.trim().trim_end_matches('.').to_lowercase();
+            !clean_d.is_empty()
+                && (host_no_www == clean_d || host_no_www.ends_with(&format!(".{clean_d}")))
+        });
     }
     true
 }
@@ -291,7 +421,7 @@ pub fn is_restricted_ipv4(ip: Ipv4Addr, allow_loopback: bool) -> Result<(), Stri
         || (o[0] == 172 && (16..=31).contains(&o[1]))
         || (o[0] == 192 && o[1] == 168)
         || (o[0] == 169 && o[1] == 254)
-        || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
         || (o[0] == 198 && (18..=19).contains(&o[1]))
         || (o[0] == 198 && o[1] == 51 && o[2] == 100)
         || (o[0] == 203 && o[1] == 0 && o[2] == 113)
@@ -318,13 +448,20 @@ pub fn is_restricted_ipv6(ip: Ipv6Addr, allow_loopback: bool) -> Result<(), Stri
     if ip.is_unspecified() {
         return Err("Capture target blocked: IPv6 unspecified ::".to_string());
     }
-    if !allow_loopback && ip.is_loopback() {
+    if ip.is_loopback() {
+        if allow_loopback {
+            return Ok(());
+        }
         return Err("Capture target blocked: IPv6 loopback ::1".to_string());
     }
     let s = ip.segments();
     let mapped_v4 = match (s[0], s[1], s[2], s[3], s[4], s[5]) {
-        (0, 0, 0, 0, 0, 0xffff) => Some(ipv4_from_segments(s[6], s[7])),
-        (0x0064, 0xff9b, 0, 0, 0, 0) => Some(ipv4_from_segments(s[6], s[7])),
+        (0, 0, 0, 0, 0, 0xffff) | (0, 0, 0, 0, 0xffff, 0) | (0, 0, 0, 0, 0, 0) => {
+            Some(ipv4_from_segments(s[6], s[7]))
+        }
+        (0x0064, 0xff9b, 0, 0, 0, 0) | (0x0064, 0xff9b, 0x0001, _, _, _) => {
+            Some(ipv4_from_segments(s[6], s[7]))
+        }
         (0x2002, ..) => Some(ipv4_from_segments(s[1], s[2])),
         _ => None,
     };

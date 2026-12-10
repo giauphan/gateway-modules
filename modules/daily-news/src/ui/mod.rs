@@ -28,12 +28,17 @@ pub fn html_escape(input: &str) -> String {
     out
 }
 
-/// URL sanitizer restricting links to safe HTTP and HTTPS schemes.
+/// URL sanitizer restricting links to safe HTTP and HTTPS schemes without control characters.
 /// Defangs dangerous schemes such as `javascript:`, `data:`, and `vbscript:`.
 pub fn sanitize_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    let lower = trimmed.to_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("http://") {
+    if trimmed.chars().any(char::is_control) {
+        return "#".to_string();
+    }
+    let bytes = trimmed.as_bytes();
+    let is_http = (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
+        || (bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://"));
+    if is_http {
         html_escape(trimmed)
     } else {
         "#".to_string()

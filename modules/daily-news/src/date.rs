@@ -14,6 +14,12 @@ fn parse_date_part(date_part: &str) -> Result<i64, String> {
     if d_parts.len() != 3 {
         return Err(format!("Invalid date part: {date_part}"));
     }
+    if d_parts
+        .iter()
+        .any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Err(format!("Invalid date digits: {date_part}"));
+    }
     let year: i64 = d_parts[0]
         .parse()
         .map_err(|e| format!("Invalid year: {e}"))?;
@@ -52,13 +58,28 @@ fn parse_date_part(date_part: &str) -> Result<i64, String> {
 }
 
 fn parse_timezone_offset(tz_info: Option<&str>) -> Result<i64, String> {
-    let tz = match tz_info {
-        Some(t) => t,
-        None => return Ok(0),
+    let Some(tz) = tz_info else {
+        return Ok(0);
     };
-    let sign = if tz.starts_with('-') { -1i64 } else { 1i64 };
-    let raw_tz = tz.trim_start_matches(['+', '-']);
+    let (sign, raw_tz) = if let Some(rest) = tz.strip_prefix('-') {
+        (-1i64, rest)
+    } else if let Some(rest) = tz.strip_prefix('+') {
+        (1i64, rest)
+    } else {
+        return Err(format!("Invalid timezone offset prefix: {tz}"));
+    };
+    if raw_tz.is_empty() {
+        return Err("Empty timezone offset".to_string());
+    }
+
     let (off_h, off_m) = if let Some((h_str, m_str)) = raw_tz.split_once(':') {
+        if h_str.is_empty()
+            || m_str.len() != 2
+            || !h_str.chars().all(|c| c.is_ascii_digit())
+            || !m_str.chars().all(|c| c.is_ascii_digit())
+        {
+            return Err(format!("Invalid timezone offset format: {tz}"));
+        }
         let h: i64 = h_str
             .parse()
             .map_err(|e| format!("Invalid timezone hour: {e}"))?;
@@ -66,23 +87,32 @@ fn parse_timezone_offset(tz_info: Option<&str>) -> Result<i64, String> {
             .parse()
             .map_err(|e| format!("Invalid timezone minute: {e}"))?;
         (h, m)
-    } else if raw_tz.len() >= 4 {
-        let h: i64 = raw_tz
+    } else if raw_tz.len() == 4 {
+        let h_slice = raw_tz
             .get(..2)
-            .ok_or_else(|| format!("Invalid timezone offset: {raw_tz}"))?
+            .ok_or_else(|| format!("Invalid timezone offset: {raw_tz}"))?;
+        let m_slice = raw_tz
+            .get(2..4)
+            .ok_or_else(|| format!("Invalid timezone offset: {raw_tz}"))?;
+        if !h_slice.chars().all(|c| c.is_ascii_digit())
+            || !m_slice.chars().all(|c| c.is_ascii_digit())
+        {
+            return Err(format!("Invalid timezone offset digits: {raw_tz}"));
+        }
+        let h: i64 = h_slice
             .parse()
             .map_err(|e| format!("Invalid timezone hour: {e}"))?;
-        let m: i64 = raw_tz
-            .get(2..4)
-            .ok_or_else(|| format!("Invalid timezone offset: {raw_tz}"))?
+        let m: i64 = m_slice
             .parse()
             .map_err(|e| format!("Invalid timezone minute: {e}"))?;
         (h, m)
-    } else {
+    } else if raw_tz.len() <= 2 && raw_tz.chars().all(|c| c.is_ascii_digit()) {
         let h: i64 = raw_tz
             .parse()
             .map_err(|e| format!("Invalid timezone hour: {e}"))?;
         (h, 0)
+    } else {
+        return Err(format!("Invalid timezone offset: {tz}"));
     };
     if !(0..=23).contains(&off_h) {
         return Err(format!("Timezone hour offset {off_h} out of range (0-23)"));
@@ -96,9 +126,17 @@ fn parse_timezone_offset(tz_info: Option<&str>) -> Result<i64, String> {
 }
 
 fn parse_time_of_day(time_sub: &str) -> Result<i64, String> {
-    let t_parts: Vec<&str> = time_sub.trim().split(':').collect();
-    if t_parts.len() < 2 {
+    let trimmed = time_sub.trim();
+    let t_parts: Vec<&str> = trimmed.split(':').collect();
+    if !(2..=3).contains(&t_parts.len()) {
         return Err(format!("Invalid time part: {time_sub}"));
+    }
+    if t_parts[0].is_empty()
+        || t_parts[1].is_empty()
+        || !t_parts[0].chars().all(|c| c.is_ascii_digit())
+        || !t_parts[1].chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(format!("Invalid hour/minute digits: {time_sub}"));
     }
     let h: i64 = t_parts[0]
         .parse()
@@ -112,8 +150,19 @@ fn parse_time_of_day(time_sub: &str) -> Result<i64, String> {
     if !(0..=59).contains(&m) {
         return Err(format!("Minute {m} out of range (0-59)"));
     }
-    let s_val: i64 = if t_parts.len() >= 3 {
-        let s_str = t_parts[2].split('.').next().unwrap_or("0");
+    let s_val: i64 = if t_parts.len() == 3 {
+        let sec_raw = t_parts[2];
+        let s_str = if let Some((whole, frac)) = sec_raw.split_once('.') {
+            if frac.is_empty() || !frac.chars().all(|c| c.is_ascii_digit()) {
+                return Err(format!("Invalid fractional seconds: {sec_raw}"));
+            }
+            whole
+        } else {
+            sec_raw
+        };
+        if s_str.is_empty() || !s_str.chars().all(|c| c.is_ascii_digit()) {
+            return Err(format!("Invalid second digits: {sec_raw}"));
+        }
         let s: i64 = s_str.parse().map_err(|e| format!("Invalid second: {e}"))?;
         if !(0..=60).contains(&s) {
             return Err(format!("Second {s} out of range (0-60)"));
@@ -131,16 +180,18 @@ pub fn parse_iso_to_epoch(ts: &str) -> Result<u64, String> {
         return Err("Empty timestamp".to_string());
     }
 
-    if let Ok(num) = s.parse::<u64>() {
-        let secs = if num > 100_000_000_000 {
-            num / 1000
-        } else {
-            num
-        };
-        return Ok(secs);
+    if s.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(num) = s.parse::<u64>() {
+            let secs = if num > 100_000_000_000 {
+                num / 1000
+            } else {
+                num
+            };
+            return Ok(secs);
+        }
     }
 
-    let (date_part, time_part) = if let Some((d, t)) = s.split_once('T') {
+    let (date_part, time_part) = if let Some((d, t)) = s.split_once(['T', 't']) {
         (d, Some(t))
     } else if let Some((d, t)) = s.split_once(' ') {
         (d, Some(t))
@@ -149,22 +200,36 @@ pub fn parse_iso_to_epoch(ts: &str) -> Result<u64, String> {
     };
 
     let days = parse_date_part(date_part)?;
-    let mut local_seconds: i64 = days * 86400;
+    let mut local_seconds: i64 = days
+        .checked_mul(86400)
+        .ok_or_else(|| "Date timestamp overflow".to_string())?;
     let mut offset_seconds: i64 = 0;
 
     if let Some(t_str) = time_part {
         let t_clean = t_str.trim();
         let (time_sub, tz_info) = if let Some(idx) = t_clean.find(['+', '-']) {
-            (&t_clean[..idx], Some(&t_clean[idx..]))
+            let head = t_clean
+                .get(..idx)
+                .ok_or_else(|| format!("Invalid time segment: {t_clean}"))?;
+            let tail = t_clean
+                .get(idx..)
+                .ok_or_else(|| format!("Invalid timezone segment: {t_clean}"))?;
+            (head, Some(tail))
+        } else if let Some(stripped) = t_clean.strip_suffix(['Z', 'z']) {
+            (stripped, None)
         } else {
-            (t_clean.trim_end_matches(['Z', 'z']), None)
+            (t_clean, None)
         };
 
         offset_seconds = parse_timezone_offset(tz_info)?;
-        local_seconds += parse_time_of_day(time_sub)?;
+        local_seconds = local_seconds
+            .checked_add(parse_time_of_day(time_sub)?)
+            .ok_or_else(|| "Timestamp seconds overflow".to_string())?;
     }
 
-    let utc_seconds = local_seconds - offset_seconds;
+    let utc_seconds = local_seconds
+        .checked_sub(offset_seconds)
+        .ok_or_else(|| "UTC timestamp overflow".to_string())?;
     if utc_seconds < 0 {
         return Err("Pre-1970 timestamp".to_string());
     }
@@ -176,10 +241,11 @@ pub fn parse_boundary_datetime(val: &str, is_end_of_day: bool) -> Result<u64, St
     if s.is_empty() {
         return Err("Empty date boundary".to_string());
     }
-    if s.len() == 10 && s.chars().filter(|&c| c == '-').count() == 2 {
+    let is_date_only = !s.contains(['T', 't', ' ', ':']) && !s.chars().all(|c| c.is_ascii_digit());
+    if is_date_only && s.chars().filter(|&c| c == '-').count() == 2 {
         let base_epoch = parse_iso_to_epoch(s)?;
         return if is_end_of_day {
-            Ok(base_epoch + 86399)
+            Ok(base_epoch.saturating_add(86399))
         } else {
             Ok(base_epoch)
         };

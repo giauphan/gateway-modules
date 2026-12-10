@@ -4,14 +4,62 @@
 //! framework dependencies, so both domain/application logic and infrastructure
 //! adapters can share them without violating the dependency rule.
 
+fn decode_html_entity(entity: &str) -> Option<char> {
+    if let Some(num_str) = entity.strip_prefix('#') {
+        let code = if let Some(hex) = num_str
+            .strip_prefix('x')
+            .or_else(|| num_str.strip_prefix('X'))
+        {
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            num_str.parse::<u32>().ok()?
+        };
+        return (code > 0).then(|| char::from_u32(code)).flatten();
+    }
+    match entity {
+        "lt" | "LT" => Some('<'),
+        "gt" | "GT" => Some('>'),
+        "quot" | "QUOT" => Some('"'),
+        "apos" | "APOS" => Some('\''),
+        "nbsp" | "NBSP" => Some(' '),
+        "amp" | "AMP" => Some('&'),
+        "mdash" => Some('\u{2014}'),
+        "ndash" => Some('\u{2013}'),
+        "rsquo" => Some('\u{2019}'),
+        "lsquo" => Some('\u{2018}'),
+        "rdquo" => Some('\u{201D}'),
+        "ldquo" => Some('\u{201C}'),
+        _ => None,
+    }
+}
+
 pub fn clean_html_entities(text: &str) -> String {
-    text.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp_idx) = rest.find('&') {
+        if let Some(prefix) = rest.get(..amp_idx) {
+            out.push_str(prefix);
+        }
+        let after_amp = rest.get(amp_idx + 1..).unwrap_or("");
+        let semi_opt = after_amp
+            .get(..after_amp.len().min(12))
+            .and_then(|w| w.find(';'));
+        if let Some(semi_idx) = semi_opt {
+            let entity = after_amp.get(..semi_idx).unwrap_or("");
+            if let Some(decoded) = decode_html_entity(entity) {
+                out.push(decoded);
+                rest = after_amp.get(semi_idx + 1..).unwrap_or("");
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_block_tag(t: &str) -> bool {
@@ -51,91 +99,131 @@ fn skip_comment(chars: &[char], mut index: usize) -> usize {
     chars.len()
 }
 
+fn skip_past_gt(chars: &[char], mut index: usize) -> usize {
+    while index < chars.len() && chars[index] != '>' {
+        index += 1;
+    }
+    (index + 1).min(chars.len())
+}
+
+fn raw_text_closing_tag(raw_tag: &'static str) -> &'static str {
+    if raw_tag == "script" {
+        "</script"
+    } else {
+        "</style"
+    }
+}
+
+fn classify_completed_tag(tag_buf: &str) -> (Option<&'static str>, bool) {
+    let tag_lower = tag_buf.to_ascii_lowercase();
+    let tag_name = tag_lower
+        .trim_start_matches('/')
+        .trim_end_matches('/')
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    let is_closing = tag_lower.starts_with('/');
+    let is_self_closing = tag_lower.trim_end().ends_with('/');
+    if !is_closing && !is_self_closing {
+        if tag_name == "script" {
+            return (Some("script"), false);
+        }
+        if tag_name == "style" {
+            return (Some("style"), false);
+        }
+    }
+    (None, is_block_tag(tag_name))
+}
+
+#[derive(Default)]
+struct HtmlScanState {
+    tag_buf: String,
+    quote: Option<char>,
+    in_tag: bool,
+    raw_text_tag: Option<&'static str>,
+}
+
+impl HtmlScanState {
+    fn step_raw_text(
+        &mut self,
+        chars: &[char],
+        index: usize,
+        raw_tag: &'static str,
+        cleaned: &mut String,
+    ) -> usize {
+        let closing = raw_text_closing_tag(raw_tag);
+        if chars[index] == '<' && starts_with_tag_ci(&chars[index..], closing) {
+            self.raw_text_tag = None;
+            cleaned.push(' ');
+            skip_past_gt(chars, index)
+        } else {
+            index + 1
+        }
+    }
+
+    fn step_in_tag(&mut self, c: char, cleaned: &mut String) {
+        if let Some(active_quote) = self.quote {
+            if c == active_quote {
+                self.quote = None;
+            }
+            return;
+        }
+        if c == '"' || c == '\'' {
+            self.quote = Some(c);
+        } else if c == '>' {
+            self.in_tag = false;
+            let (next_raw, add_space) = classify_completed_tag(&self.tag_buf);
+            self.raw_text_tag = next_raw;
+            if add_space {
+                cleaned.push(' ');
+            }
+            self.tag_buf.clear();
+        } else {
+            self.tag_buf.push(c);
+        }
+    }
+
+    fn step_text(&mut self, chars: &[char], index: usize, cleaned: &mut String) -> usize {
+        let c = chars[index];
+        if c != '<' {
+            cleaned.push(c);
+            return index + 1;
+        }
+        if starts_with_ci(&chars[index..], "<!--") {
+            return skip_comment(chars, index);
+        }
+        let starts_tag = chars
+            .get(index + 1)
+            .is_some_and(|next| next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?'));
+        if starts_tag {
+            self.in_tag = true;
+            self.tag_buf.clear();
+            self.quote = None;
+        } else {
+            cleaned.push(c);
+        }
+        index + 1
+    }
+}
+
 pub fn extract_main_text(html: &str) -> String {
     let chars: Vec<char> = html.chars().collect();
     let mut cleaned = String::with_capacity(html.len());
-    let mut tag_buf = String::with_capacity(32);
-    let mut quote: Option<char> = None;
-    let mut in_tag = false;
-    let mut raw_text_tag: Option<&'static str> = None;
+    let mut state = HtmlScanState {
+        tag_buf: String::with_capacity(32),
+        ..Default::default()
+    };
     let mut index = 0;
 
     while index < chars.len() {
-        let c = chars[index];
-
-        if let Some(raw_tag) = raw_text_tag {
-            let closing = format!("</{raw_tag}");
-            if c == '<' && starts_with_tag_ci(&chars[index..], &closing) {
-                while index < chars.len() && chars[index] != '>' {
-                    index += 1;
-                }
-                index = (index + 1).min(chars.len());
-                raw_text_tag = None;
-                cleaned.push(' ');
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-
-        if in_tag {
-            if let Some(active_quote) = quote {
-                if c == active_quote {
-                    quote = None;
-                }
-            } else if c == '"' || c == '\'' {
-                quote = Some(c);
-            } else if c == '>' {
-                in_tag = false;
-                let tag_lower = tag_buf.to_ascii_lowercase();
-                let tag_name = tag_lower
-                    .trim_start_matches('/')
-                    .trim_end_matches('/')
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("");
-                let is_closing = tag_lower.starts_with('/');
-                let is_self_closing = tag_lower.trim_end().ends_with('/');
-                if !is_closing && !is_self_closing && (tag_name == "script" || tag_name == "style")
-                {
-                    raw_text_tag = Some(if tag_name == "script" {
-                        "script"
-                    } else {
-                        "style"
-                    });
-                } else if is_block_tag(tag_name) {
-                    cleaned.push(' ');
-                }
-                tag_buf.clear();
-            } else {
-                tag_buf.push(c);
-            }
+        if let Some(raw_tag) = state.raw_text_tag {
+            index = state.step_raw_text(&chars, index, raw_tag, &mut cleaned);
+        } else if state.in_tag {
+            state.step_in_tag(chars[index], &mut cleaned);
             index += 1;
-            continue;
+        } else {
+            index = state.step_text(&chars, index, &mut cleaned);
         }
-
-        if c == '<' {
-            if starts_with_ci(&chars[index..], "<!--") {
-                index = skip_comment(&chars, index);
-                continue;
-            }
-            let starts_tag = chars
-                .get(index + 1)
-                .is_some_and(|next| next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?'));
-            if !starts_tag {
-                cleaned.push(c);
-                index += 1;
-                continue;
-            }
-            in_tag = true;
-            tag_buf.clear();
-            quote = None;
-            index += 1;
-            continue;
-        }
-
-        cleaned.push(c);
-        index += 1;
     }
 
     let decoded = clean_html_entities(&cleaned);
@@ -201,5 +289,9 @@ mod tests {
         assert_eq!(clean_html_entities("&amp;lt;"), "&lt;");
         assert_eq!(clean_html_entities("&amp;amp;"), "&amp;");
         assert_eq!(clean_html_entities("&amp;"), "&");
+        assert_eq!(
+            clean_html_entities("Rust&#x27;s &#8212; fast"),
+            "Rust's — fast"
+        );
     }
 }

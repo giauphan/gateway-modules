@@ -1,11 +1,13 @@
 //! Hacker News Firebase API client, comment enrichment, and discussion thread parser.
 
+use crate::arctic::{effective_user_agent, http_agent};
 use crate::discussion::{DiscussionComment, DiscussionThread};
 use crate::domain::{clean_html_text, extract_domain, format_utc_timestamp, RawNewsItem};
 use serde_json::Value;
 use std::collections::HashMap;
 
 pub const DEFAULT_HN_BASE_URL: &str = "https://hacker-news.firebaseio.com/v0";
+const HN_USER_AGENT: &str = concat!("ToolcaseGateway-DailyNews/", env!("CARGO_PKG_VERSION"));
 
 pub fn fetch_hn_item(id: u64) -> Option<RawNewsItem> {
     fetch_hn_item_with_base(None, id)
@@ -13,7 +15,12 @@ pub fn fetch_hn_item(id: u64) -> Option<RawNewsItem> {
 
 fn fetch_single_comment(base: &str, kid: u64) -> Option<String> {
     let kid_url = format!("{base}/item/{kid}.json");
-    let res = crate::arctic::http_agent().get(&kid_url).call().ok()?;
+    let ua = effective_user_agent(HN_USER_AGENT);
+    let res = http_agent()
+        .get(&kid_url)
+        .header("User-Agent", ua.as_ref())
+        .call()
+        .ok()?;
     let c_val: Value = res.into_body().read_json().ok()?;
     if c_val["deleted"].as_bool() == Some(true) || c_val["dead"].as_bool() == Some(true) {
         return None;
@@ -55,9 +62,14 @@ pub fn fetch_hn_item_with_base(base_url: Option<&str>, id: u64) -> Option<RawNew
     let base = base_url
         .unwrap_or(DEFAULT_HN_BASE_URL)
         .trim_end_matches('/');
+    if !crate::url::is_safe_url(base, None) {
+        return None;
+    }
     let item_url = format!("{base}/item/{id}.json");
-    let val: Value = crate::arctic::http_agent()
+    let ua = effective_user_agent(HN_USER_AGENT);
+    let val: Value = http_agent()
         .get(&item_url)
+        .header("User-Agent", ua.as_ref())
         .call()
         .ok()?
         .into_body()
@@ -73,7 +85,12 @@ pub fn fetch_hackernews_top(limit: usize) -> Vec<RawNewsItem> {
         return Vec::new();
     }
     let endpoint = format!("{DEFAULT_HN_BASE_URL}/topstories.json");
-    let ids: Vec<u64> = match crate::arctic::http_agent().get(&endpoint).call() {
+    let ua = effective_user_agent(HN_USER_AGENT);
+    let ids: Vec<u64> = match http_agent()
+        .get(&endpoint)
+        .header("User-Agent", ua.as_ref())
+        .call()
+    {
         Ok(res) => res.into_body().read_json().unwrap_or_default(),
         Err(_) => Vec::new(),
     };
@@ -262,10 +279,15 @@ pub fn fetch_hn_discussion_thread(
     let base = base_url
         .unwrap_or(DEFAULT_HN_BASE_URL)
         .trim_end_matches('/');
+    if !crate::url::is_safe_url(base, None) {
+        return Err("Unsafe Hacker News base URL".to_string());
+    }
     let item_endpoint = format!("{base}/item/{hn_id}.json");
-    let val: Value = crate::arctic::http_agent()
+    let ua = effective_user_agent(HN_USER_AGENT);
+    let val: Value = http_agent()
         .get(&item_endpoint)
         .header("Accept", "application/json")
+        .header("User-Agent", ua.as_ref())
         .call()
         .map_err(|e| format!("HTTP request to fetch Hacker News item failed: {e}"))?
         .into_body()
@@ -315,9 +337,11 @@ pub fn parse_hn_story_metadata(val: &Value, hn_id: u64) -> DiscussionThread {
 
 fn fetch_hn_comment_node(base: &str, id: u64, depth: usize) -> Option<DiscussionComment> {
     let endpoint = format!("{base}/item/{id}.json");
-    let val: Value = crate::arctic::http_agent()
+    let ua = effective_user_agent(HN_USER_AGENT);
+    let val: Value = http_agent()
         .get(&endpoint)
         .header("Accept", "application/json")
+        .header("User-Agent", ua.as_ref())
         .call()
         .ok()?
         .into_body()

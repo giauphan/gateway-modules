@@ -27,6 +27,39 @@ pub fn make_html_resp(status: u16, html: &str) -> Value {
     })
 }
 
+fn percent_decode_query_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_numeric_query_param(key: &str) -> bool {
+    matches!(
+        key,
+        "limit" | "count" | "max_age_days" | "lease_seconds" | "freshness_window_hours"
+    )
+}
+
 fn extract_string_list(body: &Value, plural_key: &str, singular_key: &str) -> Option<Vec<String>> {
     if let Some(arr) = body[plural_key]
         .as_array()
@@ -108,10 +141,18 @@ pub fn try_parse_request_body(req: &Value, query: &str) -> Result<Value, String>
 
     if !query.is_empty() {
         for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if body.get(k).is_none() {
-                    if let Ok(num) = v.parse::<i64>() {
-                        body[k] = json!(num);
+            if let Some((raw_k, raw_v)) = pair.split_once('=') {
+                let k = percent_decode_query_component(raw_k);
+                let v = percent_decode_query_component(raw_v);
+                if !k.is_empty() && body.get(&k).is_none() {
+                    if is_numeric_query_param(&k) {
+                        if let Ok(num) = v.parse::<i64>() {
+                            body[k] = json!(num);
+                        } else if let Ok(flt) = v.parse::<f64>() {
+                            body[k] = json!(flt);
+                        } else {
+                            body[k] = json!(v);
+                        }
                     } else {
                         body[k] = json!(v);
                     }

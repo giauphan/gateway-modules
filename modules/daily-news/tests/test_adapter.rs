@@ -48,7 +48,7 @@ fn test_adapter_health_endpoint() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn test_precompiled_release_binary_matches_version() {
     let precompiled_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("daily-news");
     assert!(

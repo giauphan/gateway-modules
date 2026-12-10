@@ -2,6 +2,7 @@
 //!
 //! Enforces strict trust boundaries: mock signatures and unverified tokens fail closed.
 
+use crate::source_capture::find_ascii_ci;
 use ring::hmac;
 use ring::signature::{UnparsedPublicKey, ED25519};
 use std::collections::HashMap;
@@ -193,7 +194,11 @@ pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
     }
     (0..clean.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(&clean[i..i + 2], 16).ok())
+        .map(|i| {
+            clean
+                .get(i..i + 2)
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+        })
         .collect()
 }
 
@@ -220,19 +225,16 @@ pub fn compute_canonical_attestation_payload(
 }
 
 pub fn parse_attestation_envelope(text: &str) -> Option<ParsedAttestation> {
-    let lower = text.to_lowercase();
-    let start_idx = lower
-        .find("-----begin gateway fetch attestation-----")
-        .or_else(|| lower.find("-----begin trusted attestation-----"))?;
-    let end_idx = lower
-        .find("-----end gateway fetch attestation-----")
-        .or_else(|| lower.find("-----end trusted attestation-----"))?;
+    let start_idx = find_ascii_ci(text, "-----begin gateway fetch attestation-----")
+        .or_else(|| find_ascii_ci(text, "-----begin trusted attestation-----"))?;
+    let end_idx = find_ascii_ci(text, "-----end gateway fetch attestation-----")
+        .or_else(|| find_ascii_ci(text, "-----end trusted attestation-----"))?;
 
     if start_idx >= end_idx {
         return None;
     }
 
-    let block = &text[start_idx..end_idx];
+    let block = text.get(start_idx..end_idx)?;
     let mut version = 1u32;
     let mut url = String::new();
     let mut final_url = String::new();
@@ -298,8 +300,9 @@ pub fn parse_attestation_envelope(text: &str) -> Option<ParsedAttestation> {
 }
 
 fn extract_kv<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
-    if line.len() >= prefix.len() && line[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(line[prefix.len()..].trim())
+    let head = line.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(line.get(prefix.len()..)?.trim())
     } else {
         None
     }
@@ -323,24 +326,32 @@ pub fn verify_parsed_attestation(
 }
 
 fn verify_redirect_domain(orig_domain: &str, final_domain: &str) -> bool {
-    if final_domain.is_empty() || final_domain == "localhost" || final_domain == "127.0.0.1" {
+    let clean_final = final_domain.trim_end_matches('.');
+    if clean_final.is_empty() || crate::url::is_local_hostname(clean_final) {
         return false;
     }
 
-    // SSRF boundary protection: block loopback and private/reserved IPv4
-    if let Ok(ip) = final_domain.parse::<std::net::Ipv4Addr>() {
+    if let Some(ip) = crate::url::parse_flexible_ipv4(clean_final) {
         if crate::url::is_restricted_ipv4(ip, false).is_err() {
             return false;
         }
     }
 
+    let clean_v6 = clean_final.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean_v6.parse::<std::net::Ipv6Addr>() {
+        if crate::url::is_restricted_ipv6(ip, false).is_err() {
+            return false;
+        }
+    }
+
     // Redirect domain binding: final_domain must match or be a subdomain of orig_domain, or vice versa
-    if orig_domain.is_empty() || final_domain == orig_domain {
+    let clean_orig = orig_domain.trim_end_matches('.');
+    if clean_orig.is_empty() || clean_final == clean_orig {
         return true;
     }
 
-    final_domain.ends_with(&format!(".{orig_domain}"))
-        || orig_domain.ends_with(&format!(".{final_domain}"))
+    clean_final.ends_with(&format!(".{clean_orig}"))
+        || clean_orig.ends_with(&format!(".{clean_final}"))
 }
 
 fn verify_attestation_freshness(fetched_at: u64) -> bool {
@@ -443,6 +454,9 @@ pub fn verify_parsed_attestation_with_body(
     }
 
     // 2. Verify redirect domain integrity: final_url must be on authoritative domain and not SSRF
+    if crate::url::parse_url_host_strict(&attestation.final_url, false).is_err() {
+        return false;
+    }
     let orig_domain = crate::url::extract_domain(&attestation.url);
     let final_domain = crate::url::extract_domain(&attestation.final_url);
     if !verify_redirect_domain(&orig_domain, &final_domain) {

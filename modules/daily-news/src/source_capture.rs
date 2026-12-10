@@ -8,11 +8,14 @@
 pub use crate::domain::{clean_html_entities, extract_main_text};
 use crate::domain::{current_utc_timestamp, PrimarySourceEvidence};
 use crate::ports::SourceCapturePort;
-use crate::url::{is_restricted_ipv4, is_restricted_ipv6};
+use crate::url::{
+    is_local_hostname, is_restricted_ipv4, is_restricted_ipv6, parse_flexible_ipv4,
+    parse_url_host_strict,
+};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use ureq::config::Config;
@@ -83,57 +86,17 @@ impl HttpSourceCaptureAdapter {
     }
 
     pub fn is_safe_capture_url(&self, url: &str) -> Result<(), String> {
-        let trimmed = url.trim();
-        let after_scheme = if let Some(stripped) = trimmed.strip_prefix("https://") {
-            stripped
-        } else if self.allow_http_for_tests && trimmed.starts_with("http://") {
-            &trimmed[7..]
-        } else {
-            return Err("Capture URL violates security boundary: must be HTTPS".to_string());
-        };
+        let host = parse_url_host_strict(url, self.allow_http_for_tests)?;
 
-        let host_part = after_scheme
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or("")
-            .trim();
-
-        if host_part.contains('@') {
-            return Err("Capture target blocked: userinfo (@) is forbidden in URL".to_string());
-        }
-
-        let host = if host_part.starts_with('[') {
-            host_part.find(']').map_or_else(
-                || host_part.to_lowercase(),
-                |end| host_part[1..end].to_lowercase(),
-            )
-        } else {
-            host_part.split(':').next().unwrap_or("").to_lowercase()
-        };
-
-        if host.is_empty() {
-            return Err("Capture URL host cannot be empty".to_string());
-        }
-
-        let lower_host = host.to_lowercase();
-        if !self.allow_http_for_tests
-            && (lower_host == "localhost"
-                || lower_host.ends_with(".localhost")
-                || lower_host.ends_with(".local")
-                || lower_host.ends_with(".internal"))
-        {
+        if !self.allow_http_for_tests && is_local_hostname(&host) {
             return Err(format!("Capture target blocked: local host name '{host}'"));
         }
 
-        if let Ok(num) = host.parse::<u32>() {
-            return is_restricted_ipv4(Ipv4Addr::from(num), self.allow_http_for_tests);
-        }
-        if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        if let Some(ip) = parse_flexible_ipv4(&host) {
             return is_restricted_ipv4(ip, self.allow_http_for_tests);
         }
 
-        let clean_ipv6 = host.trim_start_matches('[').trim_end_matches(']');
-        if let Ok(ip) = clean_ipv6.parse::<Ipv6Addr>() {
+        if let Ok(ip) = host.parse::<Ipv6Addr>() {
             return is_restricted_ipv6(ip, self.allow_http_for_tests);
         }
 
@@ -193,18 +156,7 @@ impl HttpSourceCaptureAdapter {
     }
 }
 
-pub fn extract_article_title(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let start_idx = lower.find("<title")?;
-    let tag_end = lower[start_idx..].find('>')?;
-    let content_start = start_idx + tag_end + 1;
-    let end_idx = lower[content_start..].find("</title>")?;
-    let raw_title = &html[content_start..content_start + end_idx];
-    let cleaned = clean_html_entities(raw_title.trim());
-    (!cleaned.is_empty()).then_some(cleaned)
-}
-
-fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+pub(crate) fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
     let n_bytes = needle.as_bytes();
     if n_bytes.is_empty() {
         return Some(0);
@@ -218,6 +170,47 @@ fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
             .zip(n_bytes)
             .all(|(&a, &b)| a.eq_ignore_ascii_case(&b))
     })
+}
+
+fn find_tag_end_outside_quotes(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (idx, b) in s.bytes().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+pub fn extract_article_title(html: &str) -> Option<String> {
+    let mut search_offset = 0;
+    while let Some(rel_start) = find_ascii_ci(html.get(search_offset..)?, "<title") {
+        let start_idx = search_offset + rel_start;
+        let after_tag_name = start_idx + "<title".len();
+        let valid_boundary = html
+            .as_bytes()
+            .get(after_tag_name)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/');
+        if !valid_boundary {
+            search_offset = after_tag_name;
+            continue;
+        }
+        let rest = html.get(after_tag_name..)?;
+        let tag_end_rel = find_tag_end_outside_quotes(rest)?;
+        let content_start = after_tag_name + tag_end_rel + 1;
+        let after_open = html.get(content_start..)?;
+        let close_rel = find_ascii_ci(after_open, "</title>")?;
+        let raw_title = after_open.get(..close_rel)?;
+        let cleaned = clean_html_entities(raw_title.trim());
+        return (!cleaned.is_empty()).then_some(cleaned);
+    }
+    None
 }
 
 fn safe_char_floor(s: &str, mut idx: usize) -> usize {
@@ -240,6 +233,19 @@ fn safe_char_ceil(s: &str, mut idx: usize) -> usize {
     idx
 }
 
+fn extract_meta_content_attr(meta_el: &str) -> Option<&str> {
+    for c_quote in ['"', '\''] {
+        let c_pat = format!("content={c_quote}");
+        if let Some(c_pos) = find_ascii_ci(meta_el, &c_pat) {
+            let val_start = safe_char_ceil(meta_el, c_pos + c_pat.len());
+            let after = meta_el.get(val_start..)?;
+            let end_quote = after.find(c_quote)?;
+            return Some(after.get(..end_quote)?.trim());
+        }
+    }
+    None
+}
+
 fn extract_meta_tag_published_at(html: &str) -> Option<String> {
     const META_TAGS: &[&str] = &[
         "article:published_time",
@@ -250,16 +256,31 @@ fn extract_meta_tag_published_at(html: &str) -> Option<String> {
         "date",
     ];
     for &tag in META_TAGS {
-        let pattern = format!("\"{tag}\"");
-        if let Some(pos) = find_ascii_ci(html, &pattern) {
-            let window_start = safe_char_floor(html, pos.saturating_sub(150));
-            let window_end = safe_char_ceil(html, (pos + 200).min(html.len()));
-            let window = &html[window_start..window_end];
-            if let Some(c_pos) = find_ascii_ci(window, "content=\"") {
-                let val_start = safe_char_ceil(window, c_pos + 9);
-                let after = &window[val_start..];
-                if let Some(end_quote) = after.find('"') {
-                    let val = after[..end_quote].trim();
+        for quote_ch in ['"', '\''] {
+            let pattern = format!("{quote_ch}{tag}{quote_ch}");
+            let mut search_from = 0;
+            while let Some(rel_pos) = html
+                .get(search_from..)
+                .and_then(|s| find_ascii_ci(s, &pattern))
+            {
+                let pos = search_from + rel_pos;
+                search_from = pos + pattern.len();
+                let Some(tag_start) = html.get(..pos).and_then(|before| before.rfind('<')) else {
+                    continue;
+                };
+                let Some(after_pos) = html.get(pos..) else {
+                    continue;
+                };
+                let Some(end_rel) = find_tag_end_outside_quotes(after_pos) else {
+                    continue;
+                };
+                let Some(meta_el) = html.get(tag_start..=pos + end_rel) else {
+                    continue;
+                };
+                if !find_ascii_ci(meta_el, "<meta").is_some_and(|idx| idx == 0) {
+                    continue;
+                }
+                if let Some(val) = extract_meta_content_attr(meta_el) {
                     if crate::date::parse_iso_to_epoch(val).is_ok() {
                         return Some(val.to_string());
                     }
@@ -274,32 +295,28 @@ fn extract_time_tag_published_at(html: &str) -> Option<String> {
     let time_pos = find_ascii_ci(html, "<time")?;
     let window_start = safe_char_floor(html, time_pos);
     let window_end = safe_char_ceil(html, (time_pos + 200).min(html.len()));
-    let window = &html[window_start..window_end];
+    let window = html.get(window_start..window_end)?;
     let dt_pos = find_ascii_ci(window, "datetime=\"")?;
     let val_start = safe_char_ceil(window, dt_pos + 10);
-    let after = &window[val_start..];
+    let after = window.get(val_start..)?;
     let end_quote = after.find('"')?;
-    let val = after[..end_quote].trim();
-    if crate::date::parse_iso_to_epoch(val).is_ok() {
-        Some(val.to_string())
-    } else {
-        None
-    }
+    let val = after.get(..end_quote)?.trim();
+    crate::date::parse_iso_to_epoch(val)
+        .ok()
+        .map(|_| val.to_string())
 }
 
 fn extract_jsonld_published_at(html: &str) -> Option<String> {
     let dp_pos = find_ascii_ci(html, "\"datepublished\":")?;
     let after_start = safe_char_ceil(html, dp_pos + 16);
-    let after = &html[after_start..];
+    let after = html.get(after_start..)?;
     let trimmed = after.trim_start();
     let rest = trimmed.strip_prefix('"')?;
     let end_quote = rest.find('"')?;
-    let val = &rest[..end_quote];
-    if crate::date::parse_iso_to_epoch(val).is_ok() {
-        Some(val.to_string())
-    } else {
-        None
-    }
+    let val = rest.get(..end_quote)?;
+    crate::date::parse_iso_to_epoch(val)
+        .ok()
+        .map(|_| val.to_string())
 }
 
 pub fn extract_html_published_at(html: &str) -> Option<String> {
@@ -309,8 +326,8 @@ pub fn extract_html_published_at(html: &str) -> Option<String> {
 }
 
 #[derive(Debug, Clone)]
-struct SsrfSafeResolver {
-    allow_loopback: bool,
+pub(crate) struct SsrfSafeResolver {
+    pub(crate) allow_loopback: bool,
 }
 
 impl Resolver for SsrfSafeResolver {
@@ -322,9 +339,29 @@ impl Resolver for SsrfSafeResolver {
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
         let scheme = uri.scheme().ok_or(ureq::Error::HostNotFound)?;
         let authority = uri.authority().ok_or(ureq::Error::HostNotFound)?;
+        let host = authority
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.');
+        if !self.allow_loopback && is_local_hostname(host) {
+            return Err(ureq::Error::HostNotFound);
+        }
+        if host == "local"
+            || host.ends_with(".local")
+            || host == "internal"
+            || host.ends_with(".internal")
+        {
+            return Err(ureq::Error::HostNotFound);
+        }
+        if let Some(v4) = parse_flexible_ipv4(host) {
+            if is_restricted_ipv4(v4, self.allow_loopback).is_err() {
+                return Err(ureq::Error::HostNotFound);
+            }
+        }
+
         let addr =
             DefaultResolver::host_and_port(scheme, authority).ok_or(ureq::Error::HostNotFound)?;
-
         let iter = addr.to_socket_addrs().map_err(ureq::Error::Io)?;
         let mut result = self.empty();
         for socket_addr in iter {
@@ -346,10 +383,30 @@ impl Resolver for SsrfSafeResolver {
     }
 }
 
-fn resolve_redirect_url(current_url: &str, loc: &str) -> Result<String, String> {
-    if loc.starts_with("http://") || loc.starts_with("https://") {
-        Ok(loc.to_string())
-    } else if loc.starts_with('/') {
+pub(crate) fn resolve_redirect_url(current_url: &str, loc: &str) -> Result<String, String> {
+    let trimmed = loc.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(format!("INVALID_REDIRECT_LOCATION: {loc}"));
+    }
+    let bytes = trimmed.as_bytes();
+    if (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
+        || (bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
+    {
+        return Ok(trimmed.to_string());
+    }
+    let scheme = if current_url
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
+        "https://"
+    } else {
+        "http://"
+    };
+    if let Some(proto_rel) = trimmed.strip_prefix("//") {
+        return Ok(format!("{scheme}{proto_rel}"));
+    }
+    if trimmed.starts_with('/') {
         let authority = current_url
             .split_once("://")
             .map(|(_, rest)| rest)
@@ -357,15 +414,28 @@ fn resolve_redirect_url(current_url: &str, loc: &str) -> Result<String, String> 
             .split(['/', '?', '#'])
             .next()
             .unwrap_or("");
-        let scheme = if current_url.starts_with("https://") {
-            "https://"
-        } else {
-            "http://"
-        };
-        Ok(format!("{scheme}{authority}{loc}"))
-    } else {
-        Err(format!("INVALID_REDIRECT_LOCATION: {loc}"))
+        return Ok(format!("{scheme}{authority}{trimmed}"));
     }
+    Err(format!("INVALID_REDIRECT_LOCATION: {loc}"))
+}
+
+pub(crate) fn sanitize_snapshot_hash(snapshot_ref: &str) -> Option<&str> {
+    let hash = snapshot_ref
+        .trim()
+        .trim_end_matches(".bin")
+        .trim_end_matches(".txt")
+        .split(['/', '\\'])
+        .next_back()?;
+    if hash.is_empty()
+        || hash == "."
+        || hash.contains("..")
+        || !hash
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some(hash)
 }
 
 impl SourceCapturePort for HttpSourceCaptureAdapter {
@@ -373,13 +443,14 @@ impl SourceCapturePort for HttpSourceCaptureAdapter {
         self.is_safe_capture_url(url)?;
 
         let agent = &self.agent;
+        let ua = crate::arctic::effective_user_agent(USER_AGENT);
         let mut current_url = url.to_string();
         let mut redirects_followed = 0;
 
         loop {
             let res = match agent
                 .get(&current_url)
-                .header("User-Agent", USER_AGENT)
+                .header("User-Agent", ua.as_ref())
                 .header("Accept", "text/html, text/plain, application/json")
                 .call()
             {
@@ -423,7 +494,6 @@ impl SourceCapturePort for HttpSourceCaptureAdapter {
                     }
                 };
 
-                // Re-validate SSRF on redirect target!
                 if let Err(e) = self.is_safe_capture_url(&next_url) {
                     return Ok(PrimarySourceEvidence {
                         url: next_url,
@@ -520,10 +590,7 @@ impl SourceCapturePort for HttpSourceCaptureAdapter {
     }
 
     fn read_snapshot_text(&self, snapshot_ref: &str) -> Option<String> {
-        let hash = snapshot_ref
-            .trim_end_matches(".txt")
-            .split('/')
-            .next_back()?;
+        let hash = sanitize_snapshot_hash(snapshot_ref)?;
         let path = self.evidence_dir.join(format!("{hash}.txt"));
         if let Ok(content) = fs::read_to_string(path) {
             return Some(content);
@@ -537,11 +604,7 @@ impl SourceCapturePort for HttpSourceCaptureAdapter {
     }
 
     fn read_snapshot_bytes(&self, snapshot_ref: &str) -> Option<Vec<u8>> {
-        let hash = snapshot_ref
-            .trim_end_matches(".bin")
-            .trim_end_matches(".txt")
-            .split('/')
-            .next_back()?;
+        let hash = sanitize_snapshot_hash(snapshot_ref)?;
         let bin_path = match self.evidence_dir.parent() {
             Some(p) => p.join("assets").join(format!("{hash}.bin")),
             None => self.evidence_dir.join("assets").join(format!("{hash}.bin")),
