@@ -258,13 +258,9 @@ impl ProviderDistributionStore {
                 if !key.is_empty() && *ck == key {
                     return false;
                 }
-                if session_id.is_none()
-                    && !cip.is_empty()
-                    && (*ck == cip || ck.starts_with(&format!("{cip}#")))
-                {
-                    return false;
-                }
-                true
+                session_id.is_some()
+                    || cip.is_empty()
+                    || (*ck != cip && !ck.starts_with(&format!("{cip}#")))
             });
         }
     }

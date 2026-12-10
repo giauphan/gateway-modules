@@ -161,10 +161,7 @@ pub(super) fn is_expected_client_udp_source(
             return false;
         }
     }
-    if hint.expected_port != 0 && src.port() != hint.expected_port {
-        return false;
-    }
-    true
+    hint.expected_port == 0 || src.port() == hint.expected_port
 }
 
 pub(super) fn bind_client_udp_socket(client: &TcpStream) -> Option<UdpSocket> {

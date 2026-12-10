@@ -659,6 +659,7 @@ fn test_v1_51_0_asus_windows_fonts_telemetry_and_sheerid_preservation() {
         "https://update.googleapis.com/a",
         "https://aa.online-metrix.net/a",
         "https://h64.online-metrix.net/a",
+        "https://6s33lpnewiyu4mu5ag3o2w47sdemqcphwd2sc6y49ee0e8ed42bd619falp.g.aa.online-metrix.net/fp/tags.js",
     ] {
         let d = engine.evaluate(url, "GET", None);
         assert!(d.is_blocked(), "Expected waste domain to be blocked: {url}");
@@ -677,6 +678,8 @@ fn test_v1_51_0_asus_windows_fonts_telemetry_and_sheerid_preservation() {
         "https://substrate.office.com/",
         "https://www.instagram.com/",
         "https://www.facebook.com/",
+        "https://www.google.com/",
+        "https://www.youtube.com/",
         "https://auth.meta.com/",
         "https://auth.muse.ai/",
         "https://api.muse.ai/",
