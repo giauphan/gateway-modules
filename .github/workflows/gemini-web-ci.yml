@@ -1,0 +1,82 @@
+name: gemini-web-module CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+    paths:
+      - "modules/gemini-web-module/**"
+      - ".github/workflows/gemini-web-ci.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "modules/gemini-web-module/**"
+      - ".github/workflows/gemini-web-ci.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gemini-web-module:
+    name: gemini-web-module (fmt, clippy, test, release)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: modules/gemini-web-module
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: modules/gemini-web-module
+
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (strict, locked)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Run unit, integration, and stdio E2E tests (locked)
+        run: cargo test --locked --all-targets
+
+      - name: Build release binary (locked)
+        run: cargo build --locked --release
+
+      - name: Verify launcher and manifest version sync
+        run: |
+          chmod +x ./run.sh
+          RUN_VER="$(./run.sh --version)"
+          echo "Launcher version: $RUN_VER"
+          RUN_VER="$RUN_VER" python3 -c '
+          import json, os, pathlib, sys, tomllib
+          for p in sorted(pathlib.Path("src").rglob("*.rs")):
+              lines = len(p.read_text(encoding="utf-8").splitlines())
+              assert lines <= 800, f"{p} exceeds 800-line ceiling ({lines})"
+          with open("Cargo.toml", "rb") as f:
+              cargo_ver = tomllib.load(f)["package"]["version"]
+          with open("module.json", "r", encoding="utf-8") as f:
+              manifest = json.load(f)
+          ver = manifest["version"]
+          assert ver == cargo_ver, f"{ver} != {cargo_ver}"
+          expected_bin = f"gemini-web-module {cargo_ver}"
+          run_ver = os.environ["RUN_VER"].strip()
+          assert run_ver == expected_bin, f"{run_ver} != {expected_bin}"
+          tables = [t["name"] for t in manifest.get("database", {}).get("tables", [])]
+          assert "task" in tables, f"missing task table in {tables}"
+          print(f"Manifest & launcher OK: version={cargo_ver}, tables={tables}")
+          '
