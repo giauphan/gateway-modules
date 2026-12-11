@@ -74,7 +74,8 @@ jobs:
           ver = manifest["version"]
           assert ver == cargo_ver, f"{ver} != {cargo_ver}"
           expected_bin = f"gemini-web-module {cargo_ver}"
-          assert os.environ["RUN_VER"].strip() == expected_bin, f"{os.environ[\"RUN_VER\"]} != {expected_bin}"
+          run_ver = os.environ["RUN_VER"].strip()
+          assert run_ver == expected_bin, f"{run_ver} != {expected_bin}"
           tables = [t["name"] for t in manifest.get("database", {}).get("tables", [])]
           assert "task" in tables, f"missing task table in {tables}"
           print(f"Manifest & launcher OK: version={cargo_ver}, tables={tables}")
