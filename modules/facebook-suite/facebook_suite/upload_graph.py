@@ -15,13 +15,6 @@ import urllib.request
 import uuid
 
 from . import client as _client
-from .client import (
-    _safe_urlopen,
-    execute_graphql,
-    fetch_page_access_token,
-    read_bounded_http_error,
-    redact_tokens,
-)
 from .domain import (
     PublishSpec,
     build_translated_audio_metadata,
@@ -282,7 +275,7 @@ def publish_reel_or_post(
     if sched_ts is not None:
         variables["input"]["base"]["publish_time"] = sched_ts
 
-    return execute_graphql(
+    return _client.execute_graphql(
         cfg,
         "BusinessComposerStoryCreationMutation",
         doc_id,
@@ -319,7 +312,7 @@ def upload_video_graph(
     except ValueError as exc:
         return {"error": {"code": 400, "message": str(exc)}}
 
-    token = page_token or cfg.get("access_token") or fetch_page_access_token(cfg)
+    token = page_token or cfg.get("access_token") or _client.fetch_page_access_token(cfg)
     if not token:
         return {"error": {"code": 401, "message": "Could not acquire valid Page Access Token."}}
 
@@ -380,13 +373,13 @@ def upload_video_graph(
                 },
                 method="POST",
             )
-            with _safe_urlopen(req, timeout=60) as r:
+            with _client._safe_urlopen(req, timeout=60) as r:
                 parsed = json.loads(r.read().decode("utf-8", errors="replace"))
                 return parsed if isinstance(parsed, dict) else {"data": parsed}
     except urllib.error.HTTPError as exc:
-        body_err = read_bounded_http_error(exc)
-        return {"error": {"code": exc.code, "message": redact_tokens(exc), "details": body_err}}
+        body_err = _client.read_bounded_http_error(exc)
+        return {"error": {"code": exc.code, "message": _client.redact_tokens(exc), "details": body_err}}
     except ValueError as exc:
-        return {"error": {"code": 400, "message": redact_tokens(exc)}}
+        return {"error": {"code": 400, "message": _client.redact_tokens(exc)}}
     except Exception as exc:
-        return {"error": {"code": 500, "message": redact_tokens(exc)}}
+        return {"error": {"code": 500, "message": _client.redact_tokens(exc)}}
