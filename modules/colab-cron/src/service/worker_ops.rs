@@ -30,7 +30,8 @@ impl ColabCronService {
             let (result_worker, was_existing) =
                 if let Some(existing) = state.workers.iter_mut().find(|w| w.id == worker_id) {
                     let new_session = existing.status == WorkerStatus::Offline
-                        || existing.transport_mode == TransportMode::PullAgent;
+                        || existing.transport_mode == TransportMode::PullAgent
+                        || new_worker.transport_mode == TransportMode::PullAgent;
                     apply_re_registration(existing, new_worker, now, new_session);
                     (existing.clone(), true)
                 } else {
