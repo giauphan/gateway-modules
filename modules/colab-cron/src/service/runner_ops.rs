@@ -20,12 +20,7 @@ impl ColabCronService {
         let worker_id = WorkerId::parse(raw_worker_id)?;
         let now = self.now();
 
-        let (payload_opt, snapshot_opt) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-
+        self.mutate_and_persist(|guard| {
             let w_idx = guard
                 .workers
                 .iter()
@@ -46,8 +41,7 @@ impl ColabCronService {
                     .is_none_or(|until| now >= until);
 
             if !eligible_base {
-                let snap = guard.to_snapshot();
-                return self.persist_snapshot(&snap).map(|()| None);
+                return Ok(None);
             }
 
             let worker_clone = guard.workers[w_idx].clone();
@@ -74,8 +68,7 @@ impl ColabCronService {
             }
 
             let Some((r_idx, j_idx)) = matched_indices else {
-                let snap = guard.to_snapshot();
-                return self.persist_snapshot(&snap).map(|()| None);
+                return Ok(None);
             };
 
             guard.workers[w_idx].active_jobs = guard.workers[w_idx].active_jobs.saturating_add(1);
@@ -119,13 +112,8 @@ impl ColabCronService {
             };
 
             run.recompute_status(now);
-            (Some(payload), Some(guard.to_snapshot()))
-        };
-
-        if let Some(snap) = snapshot_opt {
-            self.persist_snapshot(&snap)?;
-        }
-        Ok(payload_opt)
+            Ok(Some(payload))
+        })
     }
 
     /// Appends log lines to a running job after redacting all stored CI/CD secrets.
@@ -141,12 +129,7 @@ impl ColabCronService {
     ) -> Result<usize, DomainError> {
         let run_id = RunId::parse(raw_run_id)?;
         let now = self.now();
-        let (appended, snapshot) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-
+        self.mutate_and_persist(|guard| {
             let secret_values: Vec<String> = guard
                 .secrets
                 .iter()
@@ -185,10 +168,8 @@ impl ColabCronService {
                 });
                 count += 1;
             }
-            (count, guard.to_snapshot())
-        };
-        self.persist_snapshot(&snapshot)?;
-        Ok(appended)
+            Ok(count)
+        })
     }
 
     /// Lists pipeline runs filtered optionally by `pipeline_id` and `status`.

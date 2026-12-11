@@ -409,9 +409,9 @@ fn is_issuer_authorized(trusted_entry: &TrustedKeyEntry, attestation_issuer: &st
     if trusted_entry.allowed_issuer == "*" {
         return true;
     }
-    let allowed = trusted_entry.allowed_issuer.to_lowercase();
-    let issuer = attestation_issuer.to_lowercase();
-    issuer.contains(&allowed) || allowed.contains(&issuer)
+    let allowed = trusted_entry.allowed_issuer.trim();
+    let issuer = attestation_issuer.trim();
+    !issuer.is_empty() && issuer.eq_ignore_ascii_case(allowed)
 }
 
 fn verify_crypto_signature(

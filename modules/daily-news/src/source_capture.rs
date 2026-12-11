@@ -134,7 +134,7 @@ impl HttpSourceCaptureAdapter {
         if !path.exists() {
             let tmp = self
                 .evidence_dir
-                .join(format!("{sha256_hex}.{}.tmp", std::process::id()));
+                .join(format!("{sha256_hex}.{}.tmp", uuid::Uuid::new_v4()));
             let mut file = File::create(&tmp)
                 .map_err(|e| format!("Failed to create snapshot file {tmp:?}: {e}"))?;
             file.write_all(bytes)

@@ -369,7 +369,12 @@ fn verify_webhook_hmac<'a>(
             SecretName::parse(secret_ref)
                 .ok()
                 .and_then(|sn| service.get_secret_value(&sn).ok().flatten())
-                .or_else(|| std::env::var(secret_ref).ok())
+                .or_else(|| {
+                    secret_ref
+                        .starts_with("COLAB_CRON_WEBHOOK_SECRET_")
+                        .then(|| std::env::var(secret_ref).ok())
+                        .flatten()
+                })
                 .filter(|s| !s.is_empty())
                 .ok_or("pipeline webhook secret not configured")?
         } else {

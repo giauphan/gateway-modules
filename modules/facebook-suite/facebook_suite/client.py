@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import threading
 from typing import Any, Dict, Optional, Tuple
 import urllib.error
 import urllib.parse
@@ -28,6 +29,7 @@ from .domain import (
 
 
 CONFIG_FILE_NAME = "config.json"
+_RUNTIME_CONFIG_LOCK = threading.RLock()
 _RUNTIME_CONFIG_CACHE: Optional[Dict[str, Any]] = None
 _RUNTIME_CONFIG_META: Optional[Tuple[str, Optional[int]]] = None
 _ORIG_URLOPEN = urllib.request.urlopen
@@ -132,74 +134,80 @@ def _stat_mtime_ns(path: Path) -> Optional[int]:
 def load_module_config() -> Dict[str, Any]:
     """Loads module configuration from config.json with safe fallbacks and mtime invalidation."""
     global _RUNTIME_CONFIG_CACHE, _RUNTIME_CONFIG_META
-    path = get_config_path()
-    current_mtime = _stat_mtime_ns(path)
-    current_meta = (str(path), current_mtime)
+    with _RUNTIME_CONFIG_LOCK:
+        path = get_config_path()
+        current_mtime = _stat_mtime_ns(path)
+        current_meta = (str(path), current_mtime)
 
-    if _RUNTIME_CONFIG_CACHE is not None and _RUNTIME_CONFIG_META == current_meta:
-        return dict(_RUNTIME_CONFIG_CACHE)
+        if _RUNTIME_CONFIG_CACHE is not None and _RUNTIME_CONFIG_META == current_meta:
+            return dict(_RUNTIME_CONFIG_CACHE)
 
-    default_cfg: Dict[str, Any] = {
-        "base_url": "https://business.facebook.com",
-        "enabled": True,
-        "user_id": "",
-        "actor_id": "",
-        "target_id": "",
-        "business_id": "",
-        "fb_dtsg": "",
-        "jazoest": "",
-        "lsd": "",
-        "cookie": "",
-        "access_token": "",
-        "auto_translate": True,
-        "user_agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        ),
-    }
+        default_cfg: Dict[str, Any] = {
+            "base_url": "https://business.facebook.com",
+            "enabled": True,
+            "user_id": "",
+            "actor_id": "",
+            "target_id": "",
+            "business_id": "",
+            "fb_dtsg": "",
+            "jazoest": "",
+            "lsd": "",
+            "cookie": "",
+            "access_token": "",
+            "auto_translate": True,
+            "user_agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            ),
+        }
 
-    if path.is_file():
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                for k in default_cfg:
-                    if k not in data or data[k] is None:
-                        continue
-                    if k in ("enabled", "auto_translate"):
-                        try:
-                            default_cfg[k] = bool(parse_bool(data[k], default=default_cfg[k]))
-                        except ValueError:
-                            pass
-                    elif k == "base_url":
-                        if isinstance(data[k], str):
+        loaded_mtime = current_mtime
+        if path.is_file():
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    try:
+                        loaded_mtime = os.fstat(f.fileno()).st_mtime_ns
+                    except OSError:
+                        pass
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    for k in default_cfg:
+                        if k not in data or data[k] is None:
+                            continue
+                        if k in ("enabled", "auto_translate"):
                             try:
-                                default_cfg["base_url"] = validate_base_url(data[k])
+                                default_cfg[k] = bool(parse_bool(data[k], default=default_cfg[k]))
                             except ValueError:
                                 pass
-                    elif isinstance(data[k], str):
-                        try:
-                            default_cfg[k] = reject_crlf(data[k], k).strip()
-                        except ValueError:
-                            pass
-        except Exception:
-            pass
-
-    if not default_cfg.get("access_token"):
-        env_tok = (
-            os.environ.get("TOKEN_FACEBOOK")
-            or os.environ.get("FB_ACCESS_TOKEN")
-            or os.environ.get("FACEBOOK_ACCESS_TOKEN")
-        )
-        if env_tok:
-            try:
-                default_cfg["access_token"] = reject_crlf(env_tok, "access_token").strip()
-            except ValueError:
+                        elif k == "base_url":
+                            if isinstance(data[k], str):
+                                try:
+                                    default_cfg["base_url"] = validate_base_url(data[k])
+                                except ValueError:
+                                    pass
+                        elif isinstance(data[k], str):
+                            try:
+                                default_cfg[k] = reject_crlf(data[k], k).strip()
+                            except ValueError:
+                                pass
+            except Exception:
                 pass
 
-    _RUNTIME_CONFIG_CACHE = dict(default_cfg)
-    _RUNTIME_CONFIG_META = (str(path), _stat_mtime_ns(path))
-    return dict(default_cfg)
+        if not default_cfg.get("access_token"):
+            env_tok = (
+                os.environ.get("TOKEN_FACEBOOK")
+                or os.environ.get("FB_ACCESS_TOKEN")
+                or os.environ.get("FACEBOOK_ACCESS_TOKEN")
+            )
+            if env_tok:
+                try:
+                    default_cfg["access_token"] = reject_crlf(env_tok, "access_token").strip()
+                except ValueError:
+                    pass
+
+        _RUNTIME_CONFIG_CACHE = dict(default_cfg)
+        _RUNTIME_CONFIG_META = (str(path), loaded_mtime)
+        return dict(default_cfg)
 
 
 def _validate_base_url(url: str) -> str:
@@ -213,85 +221,92 @@ def save_module_config(updates: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(updates, dict):
         raise ValueError("Configuration payload must be a JSON object")
 
-    current = load_module_config()
-    allowed_keys = {
-        "base_url", "enabled", "user_id", "actor_id", "target_id",
-        "business_id", "fb_dtsg", "jazoest", "lsd", "cookie", "access_token",
-        "user_agent", "auto_translate", "c_user", "xs",
-    }
-    id_keys = {"user_id", "actor_id", "target_id", "business_id", "c_user"}
+    with _RUNTIME_CONFIG_LOCK:
+        current = load_module_config()
+        allowed_keys = {
+            "base_url", "enabled", "user_id", "actor_id", "target_id",
+            "business_id", "fb_dtsg", "jazoest", "lsd", "cookie", "access_token",
+            "user_agent", "auto_translate", "c_user", "xs",
+        }
+        id_keys = {"user_id", "actor_id", "target_id", "business_id", "c_user"}
 
-    for k, v in updates.items():
-        if k not in allowed_keys or v is None:
-            continue
-        if k in ("enabled", "auto_translate"):
-            current[k] = bool(parse_bool(v, strict=True))
-        elif isinstance(v, str):
-            reject_crlf(v, k)
-            v_clean = v.strip()
-            if not v_clean:
+        for k, v in updates.items():
+            if k not in allowed_keys or v is None:
                 continue
-            if k == "base_url":
-                current["base_url"] = validate_base_url(v_clean)
-            elif k in id_keys:
-                valid_id = validate_fb_identifier(v_clean, k)
-                if k == "c_user":
-                    if not updates.get("user_id"):
-                        current["user_id"] = valid_id
+            if k in ("enabled", "auto_translate"):
+                current[k] = bool(parse_bool(v, strict=True))
+            elif isinstance(v, str):
+                reject_crlf(v, k)
+                v_clean = v.strip()
+                if not v_clean:
+                    continue
+                if k == "base_url":
+                    current["base_url"] = validate_base_url(v_clean)
+                elif k in id_keys:
+                    valid_id = validate_fb_identifier(v_clean, k)
+                    if k == "c_user":
+                        if not updates.get("user_id"):
+                            current["user_id"] = valid_id
+                    else:
+                        current[k] = valid_id
+                elif k == "xs":
+                    if ";" in v_clean:
+                        raise ValueError("Invalid 'xs': semicolons are not permitted")
+                    if not updates.get("cookie"):
+                        uid = current.get("user_id")
+                        current["cookie"] = f"c_user={uid}; xs={v_clean};" if uid else f"xs={v_clean};"
                 else:
-                    current[k] = valid_id
-            elif k == "xs":
-                if ";" in v_clean:
-                    raise ValueError("Invalid 'xs': semicolons are not permitted")
-                if not updates.get("cookie"):
-                    uid = current.get("user_id")
-                    current["cookie"] = f"c_user={uid}; xs={v_clean};" if uid else f"xs={v_clean};"
+                    current[k] = v_clean
             else:
-                current[k] = v_clean
-        else:
-            raise ValueError(f"Invalid type for '{k}': expected string")
+                raise ValueError(f"Invalid type for '{k}': expected string")
 
-    dtsg_changed = isinstance(updates.get("fb_dtsg"), str) and updates["fb_dtsg"].strip()
-    jazoest_supplied = isinstance(updates.get("jazoest"), str) and updates["jazoest"].strip()
-    if current.get("fb_dtsg") and (not current.get("jazoest") or (dtsg_changed and not jazoest_supplied)):
-        current["jazoest"] = derive_jazoest(current["fb_dtsg"])
+        dtsg_changed = isinstance(updates.get("fb_dtsg"), str) and updates["fb_dtsg"].strip()
+        jazoest_supplied = isinstance(updates.get("jazoest"), str) and updates["jazoest"].strip()
+        if current.get("fb_dtsg") and (not current.get("jazoest") or (dtsg_changed and not jazoest_supplied)):
+            current["jazoest"] = derive_jazoest(current["fb_dtsg"])
 
-    path = get_config_path()
-    fd = -1
-    tmp_name = ""
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=str(path.parent))
-        try:
-            os.fchmod(fd, 0o600)
-        except AttributeError:
-            os.chmod(tmp_name, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            fd = -1
-            json.dump(current, f, indent=2)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, path)
+        path = get_config_path()
+        fd = -1
         tmp_name = ""
-    except OSError as exc:
-        sys.stderr.write(f"facebook-suite: config not persisted to disk: {exc}\n")
-    finally:
-        if fd >= 0:
+        saved_mtime: Optional[int] = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=str(path.parent))
             try:
-                os.close(fd)
-            except OSError:
-                pass
-        if tmp_name:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+                os.fchmod(fd, 0o600)
+            except AttributeError:
+                os.chmod(tmp_name, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fd = -1
+                json.dump(current, f, indent=2)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+                try:
+                    saved_mtime = os.fstat(f.fileno()).st_mtime_ns
+                except OSError:
+                    saved_mtime = None
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, path)
+            tmp_name = ""
+        except OSError as exc:
+            sys.stderr.write(f"facebook-suite: config not persisted to disk: {exc}\n")
+            raise RuntimeError(f"Failed to persist config to disk: {exc}") from exc
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
 
-    _RUNTIME_CONFIG_CACHE = dict(current)
-    _RUNTIME_CONFIG_META = (str(path), _stat_mtime_ns(path))
-    return dict(current)
+        _RUNTIME_CONFIG_CACHE = dict(current)
+        _RUNTIME_CONFIG_META = (str(path), saved_mtime if saved_mtime is not None else _stat_mtime_ns(path))
+        return dict(current)
 
 
 def build_masked_config_view(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -513,19 +528,71 @@ class StandardFacebookTransport:
             validate_outbound_url(url, require_facebook_domain=True)
             req = urllib.request.Request(url, data=data, headers=headers, method="POST")
             with _safe_urlopen(req, timeout=timeout) as resp:
+                http_status = getattr(resp, "status", 200)
                 raw_body = resp.read().decode("utf-8", errors="replace").strip()
+                if not (200 <= http_status <= 299):
+                    return {
+                        "error": {
+                            "code": http_status,
+                            "message": f"Unexpected HTTP {http_status} from rupload endpoint",
+                            "details": raw_body[:400],
+                        }
+                    }
                 if raw_body.startswith("for (;;);"):
                     raw_body = raw_body[9:].strip()
+                if not raw_body.startswith("{"):
+                    return {
+                        "error": {
+                            "code": 502,
+                            "message": "Unexpected non-JSON response from rupload endpoint",
+                            "details": raw_body[:400],
+                        }
+                    }
+                try:
+                    parsed = json.loads(raw_body)
+                except json.JSONDecodeError:
+                    return {
+                        "error": {
+                            "code": 502,
+                            "message": "Invalid JSON response from rupload endpoint",
+                            "details": raw_body[:400],
+                        }
+                    }
+                if not isinstance(parsed, dict):
+                    return {
+                        "error": {
+                            "code": 502,
+                            "message": "Malformed rupload response payload",
+                            "details": raw_body[:400],
+                        }
+                    }
+                if "error" in parsed:
+                    return {
+                        "error": parsed["error"]
+                        if isinstance(parsed["error"], dict)
+                        else {"code": 502, "message": str(parsed["error"])}
+                    }
+                if parsed.get("success") is False:
+                    return {
+                        "error": {
+                            "code": 502,
+                            "message": "Upload rejected by rupload endpoint (success=false)",
+                            "details": raw_body[:400],
+                        }
+                    }
+                if (
+                    not any(k in parsed for k in ("h", "start_offset", "offset", "media_id", "debug_info"))
+                    and parsed.get("success") is not True
+                ):
+                    return {
+                        "error": {
+                            "code": 502,
+                            "message": "Missing rupload status fields in response",
+                            "details": raw_body[:400],
+                        }
+                    }
                 result: Dict[str, Any] = {"status": 200, "bytes_written": len(data)}
-                if raw_body.startswith("{"):
-                    try:
-                        parsed = json.loads(raw_body)
-                        if isinstance(parsed, dict):
-                            if "error" in parsed:
-                                return {"error": parsed["error"] if isinstance(parsed["error"], dict) else {"code": 502, "message": str(parsed["error"])}}
-                            result.update(parsed)
-                    except json.JSONDecodeError:
-                        pass
+                result.update(parsed)
                 return result
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
@@ -542,233 +609,10 @@ class StandardFacebookTransport:
             return {"error": {"code": 500, "message": str(exc)}}
 
 
-def execute_graphql(
-    cfg: Dict[str, Any],
-    friendly_name: str,
-    doc_id: str,
-    variables: Dict[str, Any],
-    extra_form: Optional[Dict[str, Any]] = None,
-    transport: Optional[StandardFacebookTransport] = None,
-) -> Dict[str, Any]:
-    """Executes a POST request against <base_url>/api/graphql/."""
-    try:
-        base_url = validate_base_url(cfg.get("base_url") or "https://business.facebook.com")
-        dtsg = reject_crlf(str(cfg.get("fb_dtsg") or ""), "fb_dtsg").strip()
-        headers = build_authenticated_headers(cfg, {"Content-Type": "application/x-www-form-urlencoded"})
-    except ValueError as exc:
-        return {"error": {"code": 400, "message": str(exc)}}
-
-    url = f"{base_url}/api/graphql/"
-    user_id = str(cfg.get("user_id") or "0").strip()
-    actor_id = str(cfg.get("actor_id") or user_id).strip()
-    jazoest = str(cfg.get("jazoest") or derive_jazoest(dtsg)).strip()
-
-    form_data: Dict[str, Any] = {
-        "av": actor_id,
-        "__user": user_id,
-        "__a": "1",
-        "__req": "1",
-        "fb_dtsg": dtsg,
-        "jazoest": jazoest,
-        "fb_api_req_friendly_name": friendly_name,
-        "variables": json.dumps(variables),
-        "doc_id": doc_id,
-    }
-
-    if cfg.get("business_id"):
-        form_data["__bid"] = str(cfg["business_id"]).strip()
-    if cfg.get("lsd"):
-        form_data["lsd"] = str(cfg["lsd"]).strip()
-    if extra_form:
-        form_data.update(extra_form)
-
-    tp = transport or StandardFacebookTransport()
-    res = tp.post_form(url, form_data, headers, timeout=30)
-    if isinstance(res, dict) and "error" not in res and res.get("errors"):
-        errs = res["errors"]
-        first = errs[0] if isinstance(errs, list) and errs else {}
-        message = first.get("message") if isinstance(first, dict) else str(first or "")
-        return {"error": {"code": 502, "message": message or "GraphQL request returned errors", "details": errs}}
-    return res if isinstance(res, dict) else {"data": res}
-
-
-def fetch_profile_or_scopes(
-    cfg: Dict[str, Any],
-    headers: Optional[Dict[str, str]] = None,
-    transport: Optional[StandardFacebookTransport] = None,
-) -> Dict[str, Any]:
-    """Fetches the authenticated Page and User scoping info from Meta Business Suite."""
-    actor_id = cfg.get("actor_id") or cfg.get("user_id")
-    if not actor_id:
-        return {"error": {"code": 400, "message": "No actor_id or user_id configured."}}
-    target_id = cfg.get("target_id") or actor_id
-
-    if cfg.get("fb_dtsg"):
-        doc_id = "28183223691347905"
-        res = execute_graphql(
-            cfg,
-            "NorthStarBusinessUnifiedScopingSelectorPopoverContainerAllFirstLevelScopesQuery",
-            doc_id,
-            {},
-            transport=transport,
-        )
-        if isinstance(res, dict):
-            if "error" in res:
-                return res
-            if "data" in res:
-                return res
-
-    return {
-        "status": "ok",
-        "user_id": cfg.get("user_id", ""),
-        "actor_id": actor_id,
-        "default_target_id": target_id,
-        "business_id": cfg.get("business_id", ""),
-        "scopes": [
-            {
-                "id": target_id,
-                "name": "Configured Meta Business Suite Target",
-                "type": "PAGE",
-                "capabilities": ["video_upload", "reels_publish", "story_publish"],
-            }
-        ],
-    }
-
-
-def fetch_page_access_token(
-    cfg: Dict[str, Any],
-    transport: Optional[Any] = None,
-) -> Optional[str]:
-    """Discovers the live Page Access Token from Meta Business Suite composer HTML."""
-    if cfg.get("access_token"):
-        try:
-            return reject_crlf(str(cfg["access_token"]), "access_token").strip()
-        except ValueError:
-            return None
-
-    actor_id = cfg.get("actor_id") or cfg.get("target_id")
-    business_id = cfg.get("business_id", "")
-    if not actor_id or not cfg.get("cookie"):
-        return None
-
-    try:
-        base_url = validate_base_url(cfg.get("base_url") or "https://business.facebook.com")
-        clean_actor = validate_fb_identifier(actor_id, "actor_id")
-        query_dict = {"asset_id": clean_actor}
-        if business_id:
-            query_dict["business_id"] = validate_fb_identifier(business_id, "business_id")
-        page_url = f"{base_url}/latest/reels_composer/?{urllib.parse.urlencode(query_dict)}"
-        headers = build_authenticated_headers(cfg, {"Accept": "text/html,*/*"})
-    except ValueError:
-        return None
-
-    req = urllib.request.Request(page_url, headers=headers)
-    try:
-        with _safe_urlopen(req, timeout=15) as resp:
-            html = resp.read().decode("utf-8", errors="replace")
-    except Exception:
-        return None
-
-    graph_base = validate_base_url(cfg.get("graph_base_url") or "https://graph.facebook.com")
-    candidates = sorted(set(re.findall(r"EAA[A-Za-z0-9]+", html)), key=len, reverse=True)
-    for token in candidates[:5]:
-        if len(token) > 50:
-            me_url = f"{graph_base}/v21.0/me?{urllib.parse.urlencode({'access_token': token})}"
-            try:
-                me_req = urllib.request.Request(me_url, headers={"Accept": "application/json"})
-                with _safe_urlopen(me_req, timeout=5) as r:
-                    data = json.loads(r.read().decode("utf-8", errors="replace"))
-                    if isinstance(data, dict) and str(data.get("id")) == clean_actor:
-                        return token
-            except Exception:
-                continue
-    return None
-
-
-def publish_feed_status(
-    cfg: Dict[str, Any],
-    message: str,
-    target_id: Optional[str] = None,
-    page_token: Optional[str] = None,
-    scheduled_publish_time: Optional[int] = None,
-    transport: Optional[Any] = None,
-) -> Dict[str, Any]:
-    """Publishes a status message directly to Facebook Page Feed via Graph API."""
-    raw_tid = target_id or cfg.get("target_id") or cfg.get("actor_id")
-    if not raw_tid:
-        return {"error": {"code": 400, "message": "No target_id or actor_id configured."}}
-
-    try:
-        tid = validate_fb_identifier(raw_tid, "target_id")
-        graph_base = validate_base_url(cfg.get("graph_base_url") or "https://graph.facebook.com")
-        sched_ts = parse_schedule_time(scheduled_publish_time)
-    except ValueError as exc:
-        return {"error": {"code": 400, "message": str(exc)}}
-
-    token = page_token or cfg.get("access_token") or fetch_page_access_token(cfg, transport=transport)
-    if not token:
-        return {"error": {"code": 401, "message": "Could not acquire valid Page Access Token."}}
-
-    try:
-        clean_token = reject_crlf(str(token), "access_token").strip()
-    except ValueError as exc:
-        return {"error": {"code": 400, "message": str(exc)}}
-
-    feed_url = f"{graph_base}/v21.0/{tid}/feed"
-    params = {"message": str(message), "access_token": clean_token}
-    if sched_ts is not None:
-        params["published"] = "false"
-        params["scheduled_publish_time"] = str(sched_ts)
-    payload = urllib.parse.urlencode(params).encode("utf-8")
-    req = urllib.request.Request(feed_url, data=payload, method="POST")
-    try:
-        with _safe_urlopen(req, timeout=15) as r:
-            parsed = json.loads(r.read().decode("utf-8", errors="replace"))
-            return parsed if isinstance(parsed, dict) else {"data": parsed}
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        return {"error": {"code": exc.code, "message": str(exc), "details": body}}
-    except ValueError as exc:
-        return {"error": {"code": 400, "message": str(exc)}}
-    except Exception as exc:
-        return {"error": {"code": 500, "message": str(exc)}}
-
-
-def delete_object(
-    cfg: Dict[str, Any],
-    object_id: str,
-    page_token: Optional[str] = None,
-    transport: Optional[Any] = None,
-) -> Dict[str, Any]:
-    """Deletes a post or video from Facebook via Graph API."""
-    if not object_id:
-        return {"error": {"code": 400, "message": "No object_id specified for deletion."}}
-
-    try:
-        clean_oid = validate_fb_identifier(object_id, "object_id")
-        graph_base = validate_base_url(cfg.get("graph_base_url") or "https://graph.facebook.com")
-    except ValueError as exc:
-        return {"error": {"code": 400, "message": str(exc)}}
-
-    token = page_token or cfg.get("access_token") or fetch_page_access_token(cfg, transport=transport)
-    if not token:
-        return {"error": {"code": 401, "message": "Could not acquire valid Page Access Token."}}
-
-    try:
-        clean_token = reject_crlf(str(token), "access_token").strip()
-    except ValueError as exc:
-        return {"error": {"code": 400, "message": str(exc)}}
-
-    del_url = f"{graph_base}/v21.0/{clean_oid}?{urllib.parse.urlencode({'access_token': clean_token})}"
-    req = urllib.request.Request(del_url, method="DELETE")
-    try:
-        with _safe_urlopen(req, timeout=15) as r:
-            parsed = json.loads(r.read().decode("utf-8", errors="replace"))
-            return parsed if isinstance(parsed, dict) else {"data": parsed}
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        return {"error": {"code": exc.code, "message": str(exc), "details": body}}
-    except ValueError as exc:
-        return {"error": {"code": 400, "message": str(exc)}}
-    except Exception as exc:
-        return {"error": {"code": 500, "message": str(exc)}}
+from .graph_ops import (  # noqa: E402, F401
+    delete_object,
+    execute_graphql,
+    fetch_page_access_token,
+    fetch_profile_or_scopes,
+    publish_feed_status,
+)

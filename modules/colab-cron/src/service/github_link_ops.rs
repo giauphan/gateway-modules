@@ -14,11 +14,7 @@ impl ColabCronService {
         mut link: GitHubRepoLink,
     ) -> Result<GitHubRepoLink, DomainError> {
         let now = self.now();
-        let (saved, snapshot) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.mutate_and_persist(|guard| {
             link.validate(guard.config.allow_private_endpoints)?;
             if !guard.pipelines.iter().any(|p| p.id == link.pipeline_id) {
                 return Err(DomainError::NotFound {
@@ -44,10 +40,8 @@ impl ColabCronService {
                 }
                 guard.github_links.push(link.clone());
             }
-            (link, guard.to_snapshot())
-        };
-        self.persist_snapshot(&snapshot)?;
-        Ok(saved)
+            Ok(link)
+        })
     }
 
     /// Lists all configured GitHub self-hosted repo <-> Colab account links.
@@ -68,11 +62,7 @@ impl ColabCronService {
     /// Returns `DomainError::NotFound` if the link does not exist.
     pub fn delete_github_link(&self, raw_id: &str) -> Result<(), DomainError> {
         let id = GitHubRepoLinkId::parse(raw_id)?;
-        let snapshot = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.mutate_and_persist(|guard| {
             let before = guard.github_links.len();
             guard.github_links.retain(|l| l.id != id);
             if guard.github_links.len() == before {
@@ -81,9 +71,8 @@ impl ColabCronService {
                     id: id.to_string(),
                 });
             }
-            guard.to_snapshot()
-        };
-        self.persist_snapshot(&snapshot)
+            Ok(())
+        })
     }
 
     /// Resolves a matching `GitHubRepoLink` for `repo_full_name` (`owner/repo`) and `branch`.

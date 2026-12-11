@@ -46,6 +46,7 @@ struct RedisEndpoint {
     port: u16,
     username: Option<String>,
     password: Option<String>,
+    db: Option<u32>,
 }
 
 pub struct RedisFeedProvider {
@@ -78,11 +79,34 @@ impl RedisFeedProvider {
             return None;
         }
         let trimmed = self.redis_url.trim();
-        let clean = trimmed
-            .strip_prefix("redis://")
-            .or_else(|| trimmed.strip_prefix("rediss://"))
-            .unwrap_or(trimmed);
-        let authority = clean.split(['/', '?', '#']).next().unwrap_or(clean);
+        if trimmed
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case("rediss://"))
+        {
+            // Fail closed: TLS connector is not supported on raw TcpStream; never downgrade to plaintext.
+            return None;
+        }
+        let clean = if trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("redis://"))
+        {
+            &trimmed[8..]
+        } else {
+            trimmed
+        };
+        let (authority, rest) = match clean.split_once(['/', '?', '#']) {
+            Some((auth, tail)) => {
+                let sep = clean.as_bytes()[auth.len()];
+                (auth, if sep == b'/' { tail } else { "" })
+            }
+            None => (clean, ""),
+        };
+        let db_part = rest.split(['?', '#']).next().unwrap_or("").trim();
+        let db = if db_part.is_empty() {
+            None
+        } else {
+            Some(db_part.parse::<u32>().ok()?)
+        };
 
         let (userinfo, host_port) = match authority.rsplit_once('@') {
             Some((u, hp)) => (Some(u), hp),
@@ -142,6 +166,7 @@ impl RedisFeedProvider {
             port,
             username,
             password,
+            db,
         })
     }
 
@@ -168,13 +193,15 @@ impl RedisFeedProvider {
             return Vec::new();
         };
 
-        let mut stream = match TcpStream::connect_timeout(target_addr, self.timeout) {
+        let stream = match TcpStream::connect_timeout(target_addr, self.timeout) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
 
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
+
+        let mut reader = BufReader::new(stream);
 
         if let Some(ref pass) = endpoint.password {
             let auth_args: Vec<&[u8]> = if let Some(ref user) = endpoint.username {
@@ -183,35 +210,46 @@ impl RedisFeedProvider {
                 vec![b"AUTH", pass.as_bytes()]
             };
             let auth_cmd = encode_resp_command(&auth_args);
-            if stream.write_all(&auth_cmd).is_err() || stream.flush().is_err() {
+            if reader.get_mut().write_all(&auth_cmd).is_err() || reader.get_mut().flush().is_err() {
                 return Vec::new();
             }
-            let mut auth_reader = BufReader::new(&mut stream);
-            match read_resp_value(&mut auth_reader) {
+            match read_resp_value(&mut reader) {
+                Ok(RespValue::Error(_)) | Err(_) => return Vec::new(),
+                Ok(_) => {}
+            }
+        }
+
+        if let Some(db) = endpoint.db.filter(|&d| d != 0) {
+            let db_str = db.to_string();
+            let select_cmd = encode_resp_command(&[b"SELECT", db_str.as_bytes()]);
+            if reader.get_mut().write_all(&select_cmd).is_err() || reader.get_mut().flush().is_err()
+            {
+                return Vec::new();
+            }
+            match read_resp_value(&mut reader) {
                 Ok(RespValue::Error(_)) | Err(_) => return Vec::new(),
                 Ok(_) => {}
             }
         }
 
         if self.channel_type == "list" {
-            self.fetch_list(stream, limit)
+            self.fetch_list(&mut reader, limit)
         } else {
-            self.fetch_stream(stream, limit)
+            self.fetch_stream(&mut reader, limit)
         }
     }
 
-    fn fetch_list(&self, mut stream: TcpStream, limit: usize) -> Vec<RawNewsItem> {
+    fn fetch_list(&self, reader: &mut BufReader<TcpStream>, limit: usize) -> Vec<RawNewsItem> {
         if limit == 0 || !is_safe_redis_key(&self.key) {
             return Vec::new();
         }
         let stop_str = (limit - 1).to_string();
         let cmd = encode_resp_command(&[b"LRANGE", self.key.as_bytes(), b"0", stop_str.as_bytes()]);
-        if stream.write_all(&cmd).is_err() || stream.flush().is_err() {
+        if reader.get_mut().write_all(&cmd).is_err() || reader.get_mut().flush().is_err() {
             return Vec::new();
         }
 
-        let mut reader = BufReader::new(stream);
-        let entries = read_resp_array_strings(&mut reader).unwrap_or_default();
+        let entries = read_resp_array_strings(reader).unwrap_or_default();
         let mut items = Vec::with_capacity(entries.len());
         for (i, entry) in entries.into_iter().enumerate() {
             if let Some(item) = parse_raw_entry(&entry, &format!("idx_{i}"), &self.key, "list") {
@@ -221,7 +259,7 @@ impl RedisFeedProvider {
         items
     }
 
-    fn fetch_stream(&self, mut stream: TcpStream, limit: usize) -> Vec<RawNewsItem> {
+    fn fetch_stream(&self, reader: &mut BufReader<TcpStream>, limit: usize) -> Vec<RawNewsItem> {
         if limit == 0 || !is_safe_redis_key(&self.key) {
             return Vec::new();
         }
@@ -234,12 +272,11 @@ impl RedisFeedProvider {
             b"COUNT",
             count_str.as_bytes(),
         ]);
-        if stream.write_all(&cmd).is_err() || stream.flush().is_err() {
+        if reader.get_mut().write_all(&cmd).is_err() || reader.get_mut().flush().is_err() {
             return Vec::new();
         }
 
-        let mut reader = BufReader::new(stream);
-        let entries = read_resp_stream_entries(&mut reader).unwrap_or_default();
+        let entries = read_resp_stream_entries(reader).unwrap_or_default();
         let mut items = Vec::with_capacity(entries.len());
         for (msg_id, json_payload) in entries {
             if let Some(item) = parse_raw_entry(&json_payload, &msg_id, &self.key, "stream") {

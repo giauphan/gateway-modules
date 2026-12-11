@@ -96,7 +96,7 @@ fn stdio_binary_e2e_har_import_task_crud_and_mcp() {
     assert_eq!(lines[0]["status"], 200);
     let health_body: Value = serde_json::from_str(lines[0]["body"].as_str().unwrap()).unwrap();
     assert_eq!(health_body["status"], "healthy");
-    assert_eq!(health_body["version"], "0.1.1");
+    assert_eq!(health_body["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(health_body["table"], "mod_gemini_web_module__task");
 
     // 2. First /har/import seeds 1 task

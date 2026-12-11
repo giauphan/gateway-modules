@@ -39,12 +39,7 @@ impl ColabCronService {
         let parsed_worker_id = WorkerId::parse(caller_worker_id)?;
         let now = self.now();
 
-        let (updated_run, notify_url, snapshot) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-
+        let (updated_run, notify_url) = self.mutate_and_persist(|guard| {
             let secret_values: Vec<String> = guard
                 .secrets
                 .iter()
@@ -109,10 +104,8 @@ impl ColabCronService {
                 None
             };
 
-            (updated_run, notify_url, guard.to_snapshot())
-        };
-
-        self.persist_snapshot(&snapshot)?;
+            Ok((updated_run, notify_url))
+        })?;
         if let Some(url) = notify_url {
             let payload = serde_json::json!({
                 "event": "pipeline_run_completed",
@@ -136,13 +129,7 @@ impl ColabCronService {
     pub fn cancel_run(&self, raw_run_id: &str) -> Result<PipelineRun, DomainError> {
         let run_id = RunId::parse(raw_run_id)?;
         let now = self.now();
-        let (run_copy, snapshot) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-            let state = &mut *guard;
-
+        self.mutate_and_persist(|state| {
             let run_idx = state
                 .runs
                 .iter()
@@ -153,12 +140,8 @@ impl ColabCronService {
                 })?;
 
             cancel_run_and_release_workers(&mut state.runs[run_idx], &mut state.workers, now);
-            let copy = state.runs[run_idx].clone();
-            (copy, state.to_snapshot())
-        };
-
-        self.persist_snapshot(&snapshot)?;
-        Ok(run_copy)
+            Ok(state.runs[run_idx].clone())
+        })
     }
 
     /// Registers and stores a build artifact produced by a Colab job.
@@ -183,11 +166,7 @@ impl ColabCronService {
             created_at: now,
         };
 
-        let snapshot = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.mutate_and_persist(|guard| {
             let run = guard
                 .runs
                 .iter_mut()
@@ -205,10 +184,8 @@ impl ColabCronService {
                     id: exec_id.to_string(),
                 })?;
             job.artifacts.push(artifact.clone());
-            guard.to_snapshot()
-        };
-        self.persist_snapshot(&snapshot)?;
-        Ok(artifact)
+            Ok(artifact)
+        })
     }
 
     /// Reads an artifact's raw bytes.

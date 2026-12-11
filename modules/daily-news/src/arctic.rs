@@ -38,6 +38,7 @@ pub fn http_agent() -> &'static Agent {
     static AGENT: OnceLock<Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         let config = Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(15)))
             .tls_config(
                 ureq::tls::TlsConfig::builder()
                     .root_certs(ureq::tls::RootCerts::PlatformVerifier)
@@ -45,7 +46,7 @@ pub fn http_agent() -> &'static Agent {
             )
             .build();
         let resolver = SsrfSafeResolver {
-            allow_loopback: true,
+            allow_loopback: false,
         };
         Agent::with_parts(config, DefaultConnector::default(), resolver)
     })

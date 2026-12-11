@@ -2,10 +2,11 @@
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REL="$SCRIPT_DIR/target/release/gemini-web-module"
 PRE="$SCRIPT_DIR/gemini-web-module"
+HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
 HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
 
 is_arm64() {
-    [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]
+    [ "$HOST_OS" = "Linux" ] && { [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]; }
 }
 
 if [ -f "$REL" ] && [ ! -x "$REL" ]; then
@@ -30,5 +31,5 @@ if command -v cargo >/dev/null 2>&1; then
     exec cargo run --release --manifest-path "$SCRIPT_DIR/Cargo.toml" -- "$@"
 fi
 
-echo '{"status": 500, "body": "{\"error\": \"gemini-web-module native Rust binary not found and cargo is not installed\"}"}' >&2
+echo '{"status": 500, "body": "{\"error\": \"gemini-web-module native Rust binary not found and cargo is not installed\"}"}'
 exit 1

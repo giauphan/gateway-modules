@@ -2,7 +2,7 @@
 
 use crate::domain::{
     expand_matrix, validate_commit_sha, validate_git_branch, DomainError, JobExecution, JobStatus,
-    Pipeline, PipelineId, PipelineRun, RunId, RunStatus, TriggerSource,
+    Pipeline, PipelineId, PipelineRun, RunId, RunStatus, TriggerSource, WorkerStatus,
 };
 use crate::service::{ColabCronService, MAX_STORED_RUNS};
 use std::collections::{BTreeMap, HashMap};
@@ -14,12 +14,7 @@ impl ColabCronService {
     /// Returns `DomainError` if DAG validation fails, URL is unsafe, or storage fails.
     pub fn upsert_pipeline(&self, mut pipeline: Pipeline) -> Result<Pipeline, DomainError> {
         let now = self.now();
-        let (saved, snapshot) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-
+        self.mutate_and_persist(|guard| {
             pipeline.validate(guard.config.allow_private_endpoints)?;
             pipeline.updated_at = now;
 
@@ -33,10 +28,8 @@ impl ColabCronService {
                 guard.pipelines.push(pipeline.clone());
             }
 
-            (pipeline, guard.to_snapshot())
-        };
-        self.persist_snapshot(&snapshot)?;
-        Ok(saved)
+            Ok(pipeline)
+        })
     }
 
     /// Lists all configured pipelines.
@@ -78,11 +71,7 @@ impl ColabCronService {
     /// Returns `DomainError::NotFound` if the pipeline does not exist.
     pub fn delete_pipeline(&self, raw_id: &str) -> Result<(), DomainError> {
         let id = PipelineId::parse(raw_id)?;
-        let snapshot = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.mutate_and_persist(|guard| {
             let before = guard.pipelines.len();
             guard.pipelines.retain(|p| p.id != id);
             if guard.pipelines.len() == before {
@@ -92,9 +81,8 @@ impl ColabCronService {
                 });
             }
             guard.cron_jobs.retain(|c| c.pipeline_id != id);
-            guard.to_snapshot()
-        };
-        self.persist_snapshot(&snapshot)
+            Ok(())
+        })
     }
 
     /// Triggers a new `PipelineRun` by validating Git refs, expanding job matrices, and wiring DAG dependencies.
@@ -129,12 +117,7 @@ impl ColabCronService {
         let uuid_short = uuid::Uuid::new_v4().simple().to_string();
         let run_id = RunId::parse(format!("run_{now}_{}", &uuid_short[..10]))?;
 
-        let (run, snapshot) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-
+        self.mutate_and_persist(|guard| {
             let pipeline = guard
                 .pipelines
                 .iter()
@@ -170,16 +153,26 @@ impl ColabCronService {
             if guard.runs.len() > MAX_STORED_RUNS {
                 if let Some(drop_idx) = guard.runs.iter().rposition(|r| r.status.is_terminal()) {
                     guard.runs.remove(drop_idx);
-                } else {
-                    guard.runs.pop();
+                } else if let Some(evicted) = guard.runs.pop() {
+                    for job in &evicted.job_executions {
+                        if matches!(job.status, JobStatus::Dispatched | JobStatus::Running) {
+                            if let Some(ref wid) = job.assigned_worker_id {
+                                if let Some(w) = guard.workers.iter_mut().find(|w| &w.id == wid) {
+                                    w.active_jobs = w.active_jobs.saturating_sub(1);
+                                    if w.status == WorkerStatus::Busy
+                                        && w.active_jobs < w.max_concurrent_jobs
+                                    {
+                                        w.status = WorkerStatus::Online;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
-            (run, guard.to_snapshot())
-        };
-
-        self.persist_snapshot(&snapshot)?;
-        Ok(run)
+            Ok(run)
+        })
     }
 }
 

@@ -48,6 +48,7 @@ import shutil
 import string
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.error
@@ -156,6 +157,10 @@ def run_git_checkout(job, workdir, env, step_timeout, log_line):
             rc = run_argv(["git", "checkout", branch], workdir, env, step_timeout, log_line)
     if rc == 0 and sha:
         rc = run_argv(["git", "checkout", sha], workdir, env, step_timeout, log_line)
+        if rc != 0:
+            rc = run_argv(["git", "fetch", "--depth=1", "origin", sha], workdir, env, step_timeout, log_line)
+            if rc == 0:
+                rc = run_argv(["git", "checkout", sha], workdir, env, step_timeout, log_line)
     return rc
 
 def execute_job(job):
@@ -192,6 +197,17 @@ def execute_job(job):
     step_name = "init"
     step_timeout = job.get("timeout_secs", 1800)
     continue_on_err = False
+
+    hb_stop = threading.Event()
+    def _heartbeat_loop():
+        while not hb_stop.wait(HEARTBEAT_INTERVAL_SECS):
+            try:
+                api_call("/workers/heartbeat", {"worker_id": WORKER_ID, "hardware": probe_hardware()})
+            except Exception as hb_exc:
+                print(f"[colab-cron] Background heartbeat error: {hb_exc}", flush=True)
+
+    hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
+    hb_thread.start()
 
     try:
         for step in job.get("steps", []):
@@ -277,6 +293,8 @@ def execute_job(job):
         for tb_line in traceback.format_exc().splitlines():
             log_line(tb_line)
     finally:
+        hb_stop.set()
+        hb_thread.join(timeout=2)
         try:
             api_call("/jobs/complete", {
                 "run_id": run_id,
@@ -289,6 +307,8 @@ def execute_job(job):
             })
         except Exception as comp_exc:
             print(f"[colab-cron] Failed to report job completion for {exec_id}: {comp_exc}", flush=True)
+        if workdir.startswith("/tmp/colab-ci/"):
+            shutil.rmtree(workdir, ignore_errors=True)
 
 def main():
     hw = probe_hardware()

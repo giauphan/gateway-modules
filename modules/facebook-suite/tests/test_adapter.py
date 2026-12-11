@@ -13,6 +13,7 @@ from unittest import mock
 import adapter
 from adapter import handle_request
 import facebook_suite.client as client
+from facebook_suite.domain import MODULE_VERSION
 from facebook_suite.ui import render_module_ui_html
 
 
@@ -42,7 +43,7 @@ class TestFacebookAdapter(unittest.TestCase):
         self.assertEqual(resp["status"], 200)
         body = json.loads(resp["body"])
         self.assertEqual(body["module"], "facebook-suite")
-        self.assertEqual(body["version"], "1.1.1")
+        self.assertEqual(body["version"], MODULE_VERSION)
         self.assertIn("status", body)
         self.assertIn("configured", body)
 
@@ -55,7 +56,7 @@ class TestFacebookAdapter(unittest.TestCase):
         self.assertTrue(body["ok"])
         self.assertTrue(body["healthy"])
         self.assertEqual(body["module"], "facebook-suite")
-        self.assertEqual(body["version"], "1.1.1")
+        self.assertEqual(body["version"], MODULE_VERSION)
 
     def test_health_endpoint_with_namespace(self):
         req = {"method": "GET", "path": "/custom/facebook/health", "headers": {}, "body": ""}
@@ -344,7 +345,7 @@ class TestFacebookAdapter(unittest.TestCase):
         self.assertIn("pubVideoType", body)
         self.assertIn("dub-lang-chk", body)
         self.assertIn("discoverPageToken", body)
-        self.assertIn("v1.1.1", body)
+        self.assertIn(f"v{MODULE_VERSION}", body)
 
         xss_html = render_module_ui_html(
             '/custom/facebook"></script><script>alert(1)</script>',
@@ -377,7 +378,7 @@ class TestFacebookAdapter(unittest.TestCase):
         payload = json.loads(call_resp["body"])
         self.assertFalse(payload["isError"])
         inner = json.loads(payload["content"][0]["text"])
-        self.assertEqual(inner["version"], "1.1.1")
+        self.assertEqual(inner["version"], MODULE_VERSION)
 
         # Non-object JSON body or non-object arguments must return HTTP 400 cleanly
         arr_resp = handle_request({

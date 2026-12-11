@@ -260,15 +260,21 @@ impl CandidateScorer {
                 .raw_provenance
                 .extra
                 .get("score")
-                .and_then(|v| v.as_f64());
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite());
             let comments = candidate
                 .raw_provenance
                 .extra
                 .get("comments")
-                .and_then(|v| v.as_f64());
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite());
             if let (Some(u), Some(c)) = (upvotes, comments) {
                 let engagement = (u + c * 2.0) / 100.0;
-                ((kw_score * 0.7) + (engagement.clamp(0.2, 1.0) * 0.3)).min(1.0)
+                if engagement.is_finite() {
+                    ((kw_score * 0.7) + (engagement.clamp(0.2, 1.0) * 0.3)).min(1.0)
+                } else {
+                    ((kw_score * 0.7) + 0.3).min(1.0)
+                }
             } else {
                 kw_score
             }
@@ -327,11 +333,21 @@ impl CandidateScorer {
         }
 
         candidates.sort_by(|a, b| {
-            let sa = a.scoring.as_ref().map(|s| s.total_score).unwrap_or(0.0);
-            let sb = b.scoring.as_ref().map(|s| s.total_score).unwrap_or(0.0);
-            match sb.partial_cmp(&sa) {
-                Some(std::cmp::Ordering::Equal) | None => a.candidate_id.cmp(&b.candidate_id),
-                Some(ord) => ord,
+            let sa = a
+                .scoring
+                .as_ref()
+                .map(|s| s.total_score)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            let sb = b
+                .scoring
+                .as_ref()
+                .map(|s| s.total_score)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            match sb.total_cmp(&sa) {
+                std::cmp::Ordering::Equal => a.candidate_id.cmp(&b.candidate_id),
+                ord => ord,
             }
         });
 

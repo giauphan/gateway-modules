@@ -232,11 +232,7 @@ impl ColabCronService {
                 .refresh_access_token(&client_id, client_secret.as_deref(), &refresh_tok)?;
 
         let now = self.now();
-        let (summary, snapshot) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.mutate_and_persist(|guard| {
             let acc = guard
                 .colab_accounts
                 .iter_mut()
@@ -251,10 +247,8 @@ impl ColabCronService {
             }
             acc.last_verified_at = Some(now);
             acc.updated_at = now;
-            (ColabAccountSummary::from(&*acc), guard.to_snapshot())
-        };
-        self.persist_snapshot(&snapshot)?;
-        Ok(summary)
+            Ok(ColabAccountSummary::from(&*acc))
+        })
     }
 
     /// Scans local `google-colab-cli` profile directories and imports/updates matching accounts.

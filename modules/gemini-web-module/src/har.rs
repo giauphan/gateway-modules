@@ -124,6 +124,7 @@ impl HarAccumulator {
         let Some(headers) = req.get("headers").and_then(Value::as_array) else {
             return;
         };
+        let mut cookie_parts: Vec<String> = Vec::new();
         for h in headers {
             let name = h.get("name").and_then(Value::as_str).unwrap_or("");
             let value = sanitize_header_val(h.get("value").and_then(Value::as_str).unwrap_or(""));
@@ -131,7 +132,7 @@ impl HarAccumulator {
                 continue;
             }
             if name.eq_ignore_ascii_case("cookie") {
-                self.set_cookie(&value);
+                cookie_parts.push(value);
             } else if name.eq_ignore_ascii_case("x-goog-authuser") {
                 if let Ok(u) = value.parse::<i64>() {
                     self.detected_authuser = Some(u);
@@ -139,6 +140,9 @@ impl HarAccumulator {
             } else if name.eq_ignore_ascii_case("x-goog-api-key") {
                 self.cfg.api_key = value;
             }
+        }
+        if !cookie_parts.is_empty() {
+            self.set_cookie(&cookie_parts.join("; "));
         }
     }
 

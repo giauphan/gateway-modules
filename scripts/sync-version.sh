@@ -203,7 +203,7 @@ detect_build_target() {
 }
 
 BUILD_TARGET="$(detect_build_target)"
-BUILD_DIR="${MODULE_BUILD_DIR:-${DAILY_NEWS_BUILD_DIR:-/tmp/target}}"
+BUILD_DIR="${MODULE_BUILD_DIR:-${DAILY_NEWS_BUILD_DIR:-$MODULE_DIR/target}}"
 
 echo "==> Rebuilding '$PKG_NAME' release binary for v$VERSION (target: $BUILD_TARGET)..."
 CARGO_TARGET_DIR="$BUILD_DIR" cargo build --release --target "$BUILD_TARGET" --manifest-path "$CARGO_TOML"

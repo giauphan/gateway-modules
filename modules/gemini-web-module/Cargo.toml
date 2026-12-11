@@ -1,6 +1,6 @@
 [package]
 name = "gemini-web-module"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Native Rust Gemini Web adapter, HAR session importer, and SQLite task manager for Toolcase Gateway"
 license = "MIT"

@@ -5,6 +5,7 @@ Clean Architecture Layer: Presentation Layer.
 
 import html
 import json
+import re
 from typing import Any, Dict, Optional
 
 from .client import build_masked_config_view, load_module_config
@@ -27,13 +28,22 @@ def safe_json_for_script(value: Any) -> str:
     )
 
 
+_SAFE_NS_RE = re.compile(r"^/[A-Za-z0-9/_-]*$")
+
+
 def _normalize_ui_namespace(namespace: Optional[str]) -> str:
     raw = str(namespace or "/custom/facebook").replace("\r", "").replace("\n", "").replace("\x00", "").strip()
-    if not raw or raw.lower().startswith(("http://", "https://", "javascript:", "data:", "vbscript:")):
+    if (
+        not raw
+        or "\\" in raw
+        or raw.lower().startswith(("http://", "https://", "javascript:", "data:", "vbscript:"))
+    ):
         return "/custom/facebook"
     normalized = "/" + raw.lstrip("/")
     normalized = normalized.rstrip("/")
-    return normalized or "/custom/facebook"
+    if not normalized or not _SAFE_NS_RE.match(normalized):
+        return "/custom/facebook"
+    return normalized
 
 
 def render_module_ui_html(
