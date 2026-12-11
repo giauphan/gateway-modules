@@ -346,6 +346,39 @@ pub(super) fn detect_heavy_media_http_response(
     None
 }
 
+/// True when `chunk` ends exactly at the header terminator while the response can still carry
+/// a body, so media sniffing needs one more upstream read. TCP may split headers and body into
+/// separate reads; the magic-byte guard must not depend on both landing in the first chunk.
+pub(super) fn needs_first_body_probe(chunk: &[u8], method: &str) -> bool {
+    if method.eq_ignore_ascii_case("HEAD") {
+        return false;
+    }
+    let Some(hdr_end) = find_header_end(chunk) else {
+        return false;
+    };
+    if hdr_end != chunk.len() {
+        return false;
+    }
+    let Ok(hdr_str) = std::str::from_utf8(&chunk[..hdr_end]) else {
+        return false;
+    };
+    let mut lines = hdr_str.lines();
+    let Some(status_line) = lines.next() else {
+        return false;
+    };
+    if !(status_line.contains(" 200 ") || status_line.contains(" 206 ")) {
+        return false;
+    }
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") && val.trim() == "0" {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Pipes upstream HTTP response bytes to the client with optional cache capture and
 /// optional `max_rx_bytes` circuit breaker (returns `(total_rx, captured_opt, saw_407, budget_aborted)`).
 pub(super) fn pipe_response_with_prefix<R: Read>(

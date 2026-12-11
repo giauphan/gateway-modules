@@ -164,6 +164,9 @@ fn test_layer2_http_video_mime_and_magic_bytes_blocked_on_residential_proxy() {
                         body.len()
                     );
                     let _ = s.write_all(hdr.as_bytes());
+                    // Force TCP segmentation: the proxy's first read must see headers only,
+                    // then probe a second chunk for the magic bytes.
+                    thread::sleep(Duration::from_millis(40));
                     let _ = s.write_all(&body);
                 } else if req.contains("/video-mime") {
                     let _ = s.write_all(

@@ -4,8 +4,9 @@
 
 use super::http_stream::{
     detect_heavy_media_http_response, detect_http_rate_limit_status, forward_request_body,
-    is_http_407_prefix, pipe_response_with_prefix, read_bounded_response, send_blocked_response,
-    send_heavy_media_aborted_response, BoundedResponseRead, DEFAULT_RESI_MAX_PAYLOAD_BYTES,
+    is_http_407_prefix, needs_first_body_probe, pipe_response_with_prefix, read_bounded_response,
+    send_blocked_response, send_heavy_media_aborted_response, BoundedResponseRead,
+    DEFAULT_RESI_MAX_PAYLOAD_BYTES,
 };
 use super::upstream_stream::UpstreamStream;
 use super::utils::{
@@ -598,11 +599,27 @@ pub fn handle_http_request(
             }
         }
 
+        // When the first read stopped at the header terminator, pull one more chunk so
+        // Layer-2 magic-byte detection still runs if TCP split headers and body.
+        let mut probed_chunk = Vec::new();
+        if is_resi_route && needs_first_body_probe(&first_buf[..first_n], method) {
+            let mut probe_buf = [0u8; 4096];
+            let probe_n = upstream.read(&mut probe_buf).unwrap_or_default();
+            if probe_n > 0 {
+                probed_chunk.reserve(first_n + probe_n);
+                probed_chunk.extend_from_slice(&first_buf[..first_n]);
+                probed_chunk.extend_from_slice(&probe_buf[..probe_n]);
+            }
+        }
+        let prefix: &[u8] = if probed_chunk.is_empty() {
+            &first_buf[..first_n]
+        } else {
+            &probed_chunk
+        };
+
         if is_resi_route {
-            if let Some(reason) =
-                detect_heavy_media_http_response(&first_buf[..first_n], max_resi_rx)
-            {
-                service.record_upstream_transfer(&pool_label, bytes_tx, first_n as u64);
+            if let Some(reason) = detect_heavy_media_http_response(prefix, max_resi_rx) {
+                service.record_upstream_transfer(&pool_label, bytes_tx, prefix.len() as u64);
                 service.record_aborted_heavy_stream(5_000_000);
                 service.log_request(RequestLogEntry {
                     id: format!("abort_http_{target_host_port}"),
@@ -622,13 +639,8 @@ pub fn handle_http_request(
             }
         }
 
-        let (bytes_rx, captured_opt, saw_407, aborted) = pipe_response_with_prefix(
-            &first_buf[..first_n],
-            &mut upstream,
-            client,
-            max_capture,
-            max_resi_rx,
-        );
+        let (bytes_rx, captured_opt, saw_407, aborted) =
+            pipe_response_with_prefix(prefix, &mut upstream, client, max_capture, max_resi_rx);
         service.record_upstream_transfer(&pool_label, bytes_tx, bytes_rx);
         if aborted {
             service.record_aborted_heavy_stream(5_000_000);
