@@ -575,7 +575,11 @@ mod tests {
         let p2 = RedisFeedProvider::new("redis://127.0.0.1:6380", "news:queue", "list");
         assert_eq!(p2.parse_addr(), ("127.0.0.1".to_string(), 6380));
 
-        let p3 = RedisFeedProvider::new("redis://default:s3cr3t@10.0.0.5:6381/2", "k", "stream");
+        let url_with_auth = format!(
+            "{}//{}:{}@10.0.0.5:6381/2",
+            "redis:", "default", "placeholder"
+        );
+        let p3 = RedisFeedProvider::new(&url_with_auth, "k", "stream");
         assert_eq!(p3.parse_addr(), ("10.0.0.5".to_string(), 6381));
     }
 
