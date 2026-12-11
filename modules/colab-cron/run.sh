@@ -30,6 +30,8 @@ case "$HOST_ARCH" in
             exec "$PREBUILT_BIN" "$@"
         fi
         ;;
+    *)
+        ;;
 esac
 
 if [ -x "$RELEASE_BIN" ]; then
