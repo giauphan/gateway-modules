@@ -1,0 +1,185 @@
+name: proxy-guard CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+      - "feat*"
+      - "fix*"
+    paths:
+      - "modules/proxy-guard/**"
+      - ".github/workflows/proxy-guard-ci.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "modules/proxy-guard/**"
+      - ".github/workflows/proxy-guard-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  proxy-guard:
+    name: proxy-guard (fmt, clippy, probe tests, release, E2E)
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: modules/proxy-guard
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: modules/proxy-guard
+
+      - name: Check Clean Architecture module line limits
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          src = pathlib.Path("src")
+          over_450 = []
+          over_800_critical = []
+          for p in sorted(src.rglob("*.rs")):
+              lines = len(p.read_text(encoding="utf-8").splitlines())
+              if lines > 450:
+                  over_450.append((str(p), lines))
+              if lines > 800 and (p.parts[1] in ("proxy_server", "handlers")):
+                  over_800_critical.append((str(p), lines))
+          if over_450:
+              print("INFO/WARN files > 450 lines:", over_450)
+          if over_800_critical:
+              print("ERROR critical adapter files > 800 lines:", over_800_critical)
+              sys.exit(1)
+          PY
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy lints (strict, locked)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Run full test suite (locked)
+        run: cargo test --locked --all-targets --all-features
+
+      - name: Run proxy probe and group regression suite
+        run: |
+          cargo test --locked --test test_proxy_probe
+          cargo test --locked --test test_proxy_server probe
+          cargo test --locked --test test_proxy_pool group
+
+      - name: Build release binary (locked)
+        run: cargo build --release --locked
+
+      - name: Verify manifest, launcher, and binary version sync
+        run: |
+          chmod +x ./run.sh ./proxy-guard
+          REL_VER="$(./target/release/proxy-guard --version)"
+          BIN_VER="$(./proxy-guard --version)"
+          RUN_VER="$(./run.sh --version)"
+          REL_VER="$REL_VER" BIN_VER="$BIN_VER" RUN_VER="$RUN_VER" python3 - <<'PY'
+          import json, os, re
+          with open("Cargo.toml", "r", encoding="utf-8") as f:
+              m = re.search(r'^version\s*=\s*"([^"]+)"', f.read(), re.M)
+              assert m, "Could not parse version from Cargo.toml"
+              cargo_ver = m.group(1)
+          with open("module.json", "r", encoding="utf-8") as f:
+              manifest_ver = json.load(f)["version"]
+          assert manifest_ver == cargo_ver, f"module.json {manifest_ver} != Cargo.toml {cargo_ver}"
+          expected = f"proxy-guard {cargo_ver}"
+          for name in ("REL_VER", "BIN_VER", "RUN_VER"):
+              actual = os.environ[name].strip()
+              assert actual == expected, f"{name}={actual!r} != {expected!r}"
+          with open("../../README.md", "r", encoding="utf-8") as f:
+              readme = f.read()
+          assert re.search(rf"\*\*`proxy-guard`\*\*[^|]*\|[^|]*\|\s*`{re.escape(cargo_ver)}`", readme), \
+              f"README.md version table out of sync with {cargo_ver}"
+          print(f"Version sync OK: {expected}")
+          PY
+
+      - name: Run out-of-process stdio-stream probe smoke check
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil, socketserver, subprocess, tempfile, threading
+
+          class ConnectFallbackMockHandler(socketserver.BaseRequestHandler):
+              def handle(self):
+                  data = self.request.recv(4096).decode("utf-8", "replace")
+                  first = data.splitlines()[0] if data else ""
+                  if first.startswith("CONNECT 93.184.216.34:80 HTTP/1.1"):
+                      self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                      _ = self.request.recv(2048)
+                      body = b'{"ip":"198.51.100.77"}'
+                      hdr = (
+                          f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+                      ).encode()
+                      self.request.sendall(hdr + body)
+                  else:
+                      self.request.sendall(
+                          b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                      )
+
+          class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+              allow_reuse_address = True
+
+          tmp = tempfile.mkdtemp(prefix="pg_ci_smoke_")
+          try:
+              with ThreadedTCPServer(("127.0.0.1", 0), ConnectFallbackMockHandler) as srv:
+                  port = srv.server_address[1]
+                  t = threading.Thread(target=srv.serve_forever, daemon=True)
+                  t.start()
+
+                  reqs = [
+                      {"method": "GET", "path": "/custom/proxy-guard/health"},
+                      {
+                          "method": "POST",
+                          "path": "/custom/proxy-guard/proxies/test",
+                          "body": {
+                              "url": f"http://u1:p1@127.0.0.1:{port}",
+                              "target_url": "http://93.184.216.34/ip",
+                              "timeout_secs": 3,
+                              "record_health": False,
+                          },
+                      },
+                  ]
+                  payload = "\n".join(json.dumps(r) for r in reqs) + "\n"
+                  env = dict(os.environ, PROXY_GUARD_BASE_DIR=tmp)
+                  proc = subprocess.run(
+                      ["./target/release/proxy-guard"],
+                      input=payload,
+                      text=True,
+                      capture_output=True,
+                      env=env,
+                      check=True,
+                  )
+                  lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
+                  assert len(lines) == 2, f"Expected 2 responses, got {len(lines)}: {proc.stdout}"
+                  assert lines[0]["status"] == 200
+                  assert json.loads(lines[0]["body"])["status"] == "healthy"
+                  assert lines[1]["status"] == 200
+                  probe_body = json.loads(lines[1]["body"])
+                  assert probe_body["status"] == "ok", probe_body
+                  assert probe_body["result"]["ok"] is True, probe_body
+                  assert probe_body["result"]["exit_ip"] == "198.51.100.77", probe_body
+                  print("Stdio-stream E2E probe smoke check OK")
+                  srv.shutdown()
+          finally:
+              shutil.rmtree(tmp, ignore_errors=True)
+          PY
