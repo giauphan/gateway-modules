@@ -583,6 +583,27 @@ class StandardFacebookTransport:
         except Exception as exc:
             return {"error": {"code": 500, "message": redact_tokens(exc)}}
 
+    def post_stream(
+        self,
+        url: str,
+        data: Any,
+        headers: Dict[str, str],
+        timeout: int = 60,
+    ) -> Dict[str, Any]:
+        try:
+            validate_outbound_url(url, require_facebook_domain=True)
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            with _safe_urlopen(req, timeout=timeout) as resp:
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+                return parsed if isinstance(parsed, dict) else {"data": parsed}
+        except urllib.error.HTTPError as exc:
+            body = read_bounded_http_error(exc)
+            return {"error": {"code": exc.code, "message": redact_tokens(exc), "details": body}}
+        except ValueError as exc:
+            return {"error": {"code": 400, "message": redact_tokens(exc)}}
+        except Exception as exc:
+            return {"error": {"code": 500, "message": redact_tokens(exc)}}
+
 
 from .graph_ops import (  # noqa: E402, F401
     delete_object,

@@ -5,7 +5,6 @@ Clean Architecture Layer: Application Services.
 
 import json
 import re
-import sys
 from typing import Any, Callable, Dict, Optional
 import urllib.error
 import urllib.parse
@@ -24,10 +23,10 @@ _EAA_TOKEN_RE = re.compile(r"EAA[A-Za-z0-9_-]+")
 
 
 def _urlopen() -> Callable[..., Any]:
-    client_mod = sys.modules.get("facebook_suite.client")
-    if client_mod is not None and hasattr(client_mod, "_safe_urlopen"):
-        return client_mod._safe_urlopen
+    # Imported at call time: breaks the client <-> graph_ops import cycle and still resolves a
+    # monkeypatched facebook_suite.client._safe_urlopen.
     from .client import _safe_urlopen
+
     return _safe_urlopen
 
 

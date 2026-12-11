@@ -350,6 +350,7 @@ def upload_and_publish_video(
             scheduled_publish_time=sched_ts,
             video_path=eff_path,
             allowed_roots=allowed_roots,
+            transport=transport,
         )
         if isinstance(graph_res, dict) and "id" in graph_res and "error" not in graph_res:
             return {"status": "success", "video_id": graph_res["id"], "target_id": tid, "publish_result": graph_res}

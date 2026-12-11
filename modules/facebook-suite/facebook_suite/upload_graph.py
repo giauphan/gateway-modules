@@ -5,13 +5,10 @@ Clean Architecture Layer: Application Use Cases & Graph Helpers.
 
 from contextlib import contextmanager
 import io
-import json
 import os
 from pathlib import Path
 import stat
 from typing import Any, BinaryIO, Dict, Iterator, List, Optional, Sequence, Tuple, Union
-import urllib.error
-import urllib.request
 import uuid
 
 from . import client as _client
@@ -296,6 +293,7 @@ def upload_video_graph(
     *,
     video_path: Optional[Union[str, Path]] = None,
     allowed_roots: Optional[Sequence[Path]] = None,
+    transport: Optional[FacebookTransportPort] = None,
 ) -> Dict[str, Any]:
     """Uploads and publishes a Feed video directly via Facebook Graph Video API without OOM buffering."""
     raw_tid = target_id or cfg.get("target_id") or cfg.get("actor_id")
@@ -363,22 +361,17 @@ def upload_video_graph(
                 data_payload = mp_stream
                 content_length = mp_stream.total_length
 
-            req = urllib.request.Request(
+            tp = transport or _client.StandardFacebookTransport()
+            return tp.post_stream(
                 upload_url,
-                data=data_payload,
-                headers={
+                data_payload,
+                {
                     "Authorization": f"Bearer {clean_token}",
                     "Content-Type": f"multipart/form-data; boundary={boundary}",
                     "Content-Length": str(content_length),
                 },
-                method="POST",
+                timeout=60,
             )
-            with _client._safe_urlopen(req, timeout=60) as r:
-                parsed = json.loads(r.read().decode("utf-8", errors="replace"))
-                return parsed if isinstance(parsed, dict) else {"data": parsed}
-    except urllib.error.HTTPError as exc:
-        body_err = _client.read_bounded_http_error(exc)
-        return {"error": {"code": exc.code, "message": _client.redact_tokens(exc), "details": body_err}}
     except ValueError as exc:
         return {"error": {"code": 400, "message": _client.redact_tokens(exc)}}
     except Exception as exc:
