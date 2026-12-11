@@ -272,7 +272,7 @@ impl GeminiClientPort for LiveGeminiClient {
             cfg,
             &origin,
             Some("application/x-www-form-urlencoded"),
-            false,
+            true,
         );
         self.transport
             .post(
@@ -292,7 +292,7 @@ impl GeminiClientPort for LiveGeminiClient {
             cfg.authuser,
             url_encode(&sid)
         );
-        let poll_headers = Self::build_headers(cfg, &origin, None, false);
+        let poll_headers = Self::build_headers(cfg, &origin, None, true);
         let poll_resp = self
             .transport
             .get(&poll_url, &poll_headers, cfg.timeout_secs)

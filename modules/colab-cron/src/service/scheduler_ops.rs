@@ -56,12 +56,7 @@ impl ColabCronService {
         let now = self.now();
         let next_run_at = input.schedule.next_fire_after(now)?;
 
-        let (saved, snapshot) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-
+        self.mutate_and_persist(|guard| {
             if !guard.pipelines.iter().any(|p| p.id == input.pipeline_id) {
                 return Err(DomainError::NotFound {
                     kind: "pipeline",
@@ -102,11 +97,8 @@ impl ColabCronService {
                 created
             };
 
-            (job, guard.to_snapshot())
-        };
-
-        self.persist_snapshot(&snapshot)?;
-        Ok(saved)
+            Ok(job)
+        })
     }
 
     /// Lists all configured cronjobs.
@@ -128,11 +120,7 @@ impl ColabCronService {
     pub fn toggle_cron_job(&self, raw_id: &str, enabled: bool) -> Result<CronJob, DomainError> {
         let id = CronJobId::parse(raw_id)?;
         let now = self.now();
-        let (updated, snapshot) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.mutate_and_persist(|guard| {
             let job = guard
                 .cron_jobs
                 .iter_mut()
@@ -146,10 +134,8 @@ impl ColabCronService {
             if enabled && job.next_run_at <= now {
                 job.next_run_at = job.schedule.next_fire_after(now)?;
             }
-            (job.clone(), guard.to_snapshot())
-        };
-        self.persist_snapshot(&snapshot)?;
-        Ok(updated)
+            Ok(job.clone())
+        })
     }
 
     /// Deletes a cronjob schedule.
@@ -158,11 +144,7 @@ impl ColabCronService {
     /// Returns `DomainError::NotFound` if the cronjob does not exist.
     pub fn delete_cron_job(&self, raw_id: &str) -> Result<(), DomainError> {
         let id = CronJobId::parse(raw_id)?;
-        let snapshot = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.mutate_and_persist(|guard| {
             let before = guard.cron_jobs.len();
             guard.cron_jobs.retain(|c| c.id != id);
             if guard.cron_jobs.len() == before {
@@ -171,9 +153,8 @@ impl ColabCronService {
                     id: id.to_string(),
                 });
             }
-            guard.to_snapshot()
-        };
-        self.persist_snapshot(&snapshot)
+            Ok(())
+        })
     }
 
     /// Executes one full orchestrator tick:
@@ -224,19 +205,10 @@ impl ColabCronService {
         &self,
         now: u64,
     ) -> Result<(Vec<PendingCronTrigger>, usize), DomainError> {
-        let (triggers, promoted, snap_opt) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-            let (triggers, promoted, changed) = evaluate_crons_and_dags_in_state(&mut guard, now)?;
-            (triggers, promoted, changed.then(|| guard.to_snapshot()))
-        };
-
-        if let Some(snap) = snap_opt {
-            self.persist_snapshot(&snap)?;
-        }
-        Ok((triggers, promoted))
+        self.mutate_and_persist_if(|guard| {
+            let (triggers, promoted, changed) = evaluate_crons_and_dags_in_state(guard, now)?;
+            Ok(((triggers, promoted), changed))
+        })
     }
 }
 
@@ -320,41 +292,49 @@ fn evaluate_single_due_cron(
 }
 
 pub(crate) fn advance_run_dag(run: &mut PipelineRun, now: u64) -> usize {
-    let status_map: HashMap<String, (JobStatus, bool)> = run
+    let mut status_map: HashMap<String, (JobStatus, bool)> = run
         .job_executions
         .iter()
         .map(|j| (j.exec_id.clone(), (j.status, j.allow_failure)))
         .collect();
 
-    let mut promoted = 0_usize;
-    for job in &mut run.job_executions {
-        if job.status != JobStatus::WaitingDeps {
-            continue;
+    let mut total_promoted = 0_usize;
+    loop {
+        let mut round_promoted = 0_usize;
+        for job in &mut run.job_executions {
+            if job.status != JobStatus::WaitingDeps {
+                continue;
+            }
+            let Some((any_failed, any_hard_failed)) = evaluate_job_dependencies(job, &status_map)
+            else {
+                continue;
+            };
+
+            let should_run = match job.condition {
+                StepCondition::OnSuccess => !any_hard_failed,
+                StepCondition::OnFailure => any_failed,
+                StepCondition::Always => true,
+            };
+
+            job.status = if should_run {
+                JobStatus::Queued
+            } else {
+                job.finished_at = Some(now);
+                JobStatus::Skipped
+            };
+            status_map.insert(job.exec_id.clone(), (job.status, job.allow_failure));
+            round_promoted += 1;
         }
-        let Some((any_failed, any_hard_failed)) = evaluate_job_dependencies(job, &status_map)
-        else {
-            continue;
-        };
-
-        let should_run = match job.condition {
-            StepCondition::OnSuccess => !any_hard_failed,
-            StepCondition::OnFailure => any_failed,
-            StepCondition::Always => true,
-        };
-
-        job.status = if should_run {
-            JobStatus::Queued
-        } else {
-            job.finished_at = Some(now);
-            JobStatus::Skipped
-        };
-        promoted += 1;
+        if round_promoted == 0 {
+            break;
+        }
+        total_promoted += round_promoted;
     }
 
-    if promoted > 0 {
+    if total_promoted > 0 {
         run.recompute_status(now);
     }
-    promoted
+    total_promoted
 }
 
 fn evaluate_job_dependencies(

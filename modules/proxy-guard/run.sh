@@ -16,11 +16,14 @@ if [ -f "$REL_BIN" ] && [ ! -x "$REL_BIN" ]; then
     chmod +x "$REL_BIN" 2>/dev/null
 fi
 
+HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
 HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
-case "$HOST_ARCH" in
-    aarch64|arm64) PRE_ARCH_OK=1 ;;
-    *) PRE_ARCH_OK=0 ;;
-esac
+PRE_ARCH_OK=0
+if [ "$HOST_OS" = "Linux" ]; then
+    case "$HOST_ARCH" in
+        aarch64|arm64) PRE_ARCH_OK=1 ;;
+    esac
+fi
 
 # 1. Prefer target/release binary when newer than precompiled binary or on non-ARM64 hosts
 if [ -x "$REL_BIN" ]; then
@@ -46,5 +49,5 @@ if command -v cargo >/dev/null 2>&1; then
     exec cargo run --release --manifest-path "$SCRIPT_DIR/Cargo.toml" -- "$@"
 fi
 
-echo '{"status": 500, "body": "{\"error\": \"Proxy Guard native Rust binary (proxy-guard) not found and cargo is not installed\"}"}' >&2
+echo '{"status": 500, "body": "{\"error\": \"Proxy Guard native Rust binary (proxy-guard) not found and cargo is not installed\"}"}'
 exit 1

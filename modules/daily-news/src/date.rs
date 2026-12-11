@@ -23,6 +23,9 @@ fn parse_date_part(date_part: &str) -> Result<i64, String> {
     let year: i64 = d_parts[0]
         .parse()
         .map_err(|e| format!("Invalid year: {e}"))?;
+    if !(1970..=9999).contains(&year) {
+        return Err(format!("Year out of supported range (1970-9999): {year}"));
+    }
     let month: u64 = d_parts[1]
         .parse()
         .map_err(|e| format!("Invalid month: {e}"))?;
@@ -262,8 +265,10 @@ pub fn current_utc_timestamp() -> String {
 }
 
 pub fn format_utc_timestamp(epoch_secs: u64) -> String {
-    let days = epoch_secs / 86400;
-    let rem_secs = epoch_secs % 86400;
+    // Clamp to 9999-12-31T23:59:59Z (253402300799) to prevent billion-iteration DoS loops
+    let clamped = epoch_secs.min(253_402_300_799);
+    let days = clamped / 86400;
+    let rem_secs = clamped % 86400;
     let hours = rem_secs / 3600;
     let minutes = (rem_secs % 3600) / 60;
     let seconds = rem_secs % 60;

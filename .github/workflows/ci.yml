@@ -24,6 +24,8 @@ jobs:
         module:
           - proxy-guard
           - daily-news
+          - colab-cron
+          - gemini-web-module
     defaults:
       run:
         working-directory: modules/${{ matrix.module }}

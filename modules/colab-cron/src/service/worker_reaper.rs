@@ -16,12 +16,7 @@ impl ColabCronService {
     /// Returns `DomainError::Storage` on lock or persistence failure.
     pub fn reap_stale_workers(&self) -> Result<u64, DomainError> {
         let now = self.now();
-        let (failovers, snapshot_opt) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-            let state = &mut *guard;
+        self.mutate_and_persist_if(|state| {
             let hb_timeout = state.config.heartbeat_timeout_secs;
             let (dead_ids, mut changed) =
                 sweep_worker_liveness(&mut state.workers, now, hb_timeout);
@@ -32,13 +27,8 @@ impl ColabCronService {
                 failover_count = fo;
                 changed = changed || touched;
             }
-            (failover_count, changed.then(|| state.to_snapshot()))
-        };
-
-        if let Some(snap) = snapshot_opt {
-            self.persist_snapshot(&snap)?;
-        }
-        Ok(failovers)
+            Ok((failover_count, changed))
+        })
     }
 
     /// Reaps `Dispatched`/`Running` jobs whose runtime exceeds `started_at + timeout_secs`,
@@ -48,20 +38,7 @@ impl ColabCronService {
     /// Returns `DomainError::Storage` on lock or persistence failure.
     pub fn reap_timed_out_jobs(&self) -> Result<u64, DomainError> {
         let now = self.now();
-        let (reaped, snapshot_opt) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-            let state = &mut *guard;
-            let (count, changed) = reap_timed_out_jobs_in_state(state, now);
-            (count, changed.then(|| state.to_snapshot()))
-        };
-
-        if let Some(snap) = snapshot_opt {
-            self.persist_snapshot(&snap)?;
-        }
-        Ok(reaped)
+        self.mutate_and_persist_if(|state| Ok(reap_timed_out_jobs_in_state(state, now)))
     }
 }
 
@@ -82,7 +59,7 @@ fn sweep_worker_liveness(
                 changed = true;
             }
         }
-        if !matches!(w.status, WorkerStatus::Online | WorkerStatus::Busy) {
+        if w.status == WorkerStatus::Offline {
             continue;
         }
         if now.saturating_sub(w.last_heartbeat_at) > hb_timeout {
@@ -90,7 +67,9 @@ fn sweep_worker_liveness(
             w.active_jobs = 0;
             dead_ids.push(w.id.clone());
             changed = true;
-        } else if w.should_drain_for_ttl(now) {
+        } else if matches!(w.status, WorkerStatus::Online | WorkerStatus::Busy)
+            && w.should_drain_for_ttl(now)
+        {
             w.status = WorkerStatus::Draining;
             changed = true;
         }
@@ -122,7 +101,7 @@ fn transition_interrupted_job(
     false
 }
 
-fn reap_jobs_for_dead_workers(
+pub(crate) fn reap_jobs_for_dead_workers(
     state: &mut ClusterState,
     dead_ids: &[WorkerId],
     now: u64,

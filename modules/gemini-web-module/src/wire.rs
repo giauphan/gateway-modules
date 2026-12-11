@@ -104,8 +104,12 @@ pub fn encode_prompt_frame(prompt: &str, continuation: Option<&ConversationConte
             .as_bytes();
         let mut cont = Vec::with_capacity(cid.len() + rid.len() + rcid.len() + 9);
         push_delimited(&mut cont, 0x0a, cid);
-        push_delimited(&mut cont, 0x12, rid);
-        push_delimited(&mut cont, 0x1a, rcid);
+        if !rid.is_empty() {
+            push_delimited(&mut cont, 0x12, rid);
+        }
+        if !rcid.is_empty() {
+            push_delimited(&mut cont, 0x1a, rcid);
+        }
         push_delimited(&mut wrapper, 0x1a, &cont);
     }
     push_delimited(&mut wrapper, 0x4a, &inner);
@@ -219,6 +223,15 @@ fn find_string_field(fields: &[ProtoField<'_>], target: u64) -> Option<String> {
     })
 }
 
+fn is_printable_utf8_text(bytes: &[u8]) -> Option<&str> {
+    let s = std::str::from_utf8(bytes).ok()?;
+    (!s.is_empty()
+        && !s
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+    .then_some(s)
+}
+
 fn collect_proto_strings(data: &[u8], out: &mut Vec<String>, depth: usize) -> bool {
     if depth > 12 {
         return false;
@@ -226,18 +239,27 @@ fn collect_proto_strings(data: &[u8], out: &mut Vec<String>, depth: usize) -> bo
     let Some(fields) = parse_proto_fields(data).filter(|f| !f.is_empty()) else {
         return false;
     };
+    let start_len = out.len();
     for (_, val) in fields {
         let Some(bytes) = val else {
             continue;
         };
-        if !bytes.is_empty() && collect_proto_strings(bytes, out, depth + 1) {
+        if bytes.is_empty() {
+            continue;
+        }
+        if let Some(text) = is_printable_utf8_text(bytes) {
+            out.push(text.to_string());
+            continue;
+        }
+        let before = out.len();
+        if collect_proto_strings(bytes, out, depth + 1) && out.len() > before {
             continue;
         }
         if let Ok(s) = std::str::from_utf8(bytes) {
             out.push(s.to_string());
         }
     }
-    true
+    out.len() > start_len
 }
 
 /// Extracts `conversation_id`, `response_id`, `candidate_id`, and readable text from WebChannel chunks.

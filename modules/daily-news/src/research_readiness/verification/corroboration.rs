@@ -2,7 +2,7 @@
 
 use super::attribution::has_auditor_attribution;
 use super::issuers::{is_verification_record_valid, ACCREDITED_ORGANIZATIONS, MOCK_ORGANIZATIONS};
-use super::provenance::has_untrusted_audit_markers;
+use super::provenance::{extract_verified_audit_body, has_untrusted_audit_markers};
 use crate::research_readiness::types::{AuditResolver, ClaimEvidence, VerificationRecord};
 
 pub fn is_audit_artifact_corroborated(
@@ -10,7 +10,10 @@ pub fn is_audit_artifact_corroborated(
     rec: &VerificationRecord,
     claim: &ClaimEvidence,
 ) -> bool {
-    let trimmed = audit_text.trim();
+    let Some(verified_body) = extract_verified_audit_body(audit_text) else {
+        return false;
+    };
+    let trimmed = verified_body.trim();
     if trimmed.len() < 100 {
         return false;
     }

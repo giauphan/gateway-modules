@@ -194,13 +194,12 @@ pub(crate) fn verify_cryptographic_provenance(
 
     // Attempt cryptographic attestation verification
     if let Some(parsed) = super::crypto::parse_attestation_envelope(audit_text) {
-        let actual_body = extract_audit_body(audit_text);
-        if actual_body.is_empty() {
+        let Some(actual_body) = extract_verified_audit_body(audit_text) else {
             return false;
-        }
+        };
         let audit_text_sha = crate::url::compute_sha256(audit_text);
         let actual_body_sha = crate::url::compute_sha256(actual_body);
-        if parsed.issuer.to_lowercase().contains(accred)
+        if parsed.issuer.trim().eq_ignore_ascii_case(accred)
             && super::crypto::verify_parsed_attestation_with_body(
                 &parsed,
                 sec_ref,
@@ -218,16 +217,25 @@ pub(crate) fn verify_cryptographic_provenance(
     false
 }
 
-fn extract_audit_body(audit_text: &str) -> &str {
+pub(crate) fn extract_verified_audit_body(audit_text: &str) -> Option<&str> {
     let lower = audit_text.to_ascii_lowercase();
-    if let Some(pos) = lower
-        .find("-----begin gateway fetch attestation-----")
-        .or_else(|| lower.find("-----begin trusted attestation-----"))
-    {
-        audit_text[..pos].trim()
-    } else {
-        audit_text.trim()
+    let (begin_pos, end_marker) =
+        if let Some(pos) = lower.find("-----begin gateway fetch attestation-----") {
+            (pos, "-----end gateway fetch attestation-----")
+        } else if let Some(pos) = lower.find("-----begin trusted attestation-----") {
+            (pos, "-----end trusted attestation-----")
+        } else {
+            let trimmed = audit_text.trim();
+            return (!trimmed.is_empty()).then_some(trimmed);
+        };
+
+    let end_rel = lower[begin_pos..].find(end_marker)?;
+    let after_end = begin_pos + end_rel + end_marker.len();
+    if !audit_text[after_end..].trim().is_empty() {
+        return None;
     }
+    let body = audit_text[..begin_pos].trim();
+    (!body.is_empty()).then_some(body)
 }
 
 pub(crate) fn verify_trusted_fetch_attestation(
@@ -261,14 +269,13 @@ pub(crate) fn verify_trusted_fetch_attestation(
         return false;
     };
 
-    if !parsed.issuer.to_lowercase().contains(accred) {
+    if !parsed.issuer.trim().eq_ignore_ascii_case(accred) {
         return false;
     }
 
-    let actual_body = extract_audit_body(audit_text);
-    if actual_body.is_empty() {
+    let Some(actual_body) = extract_verified_audit_body(audit_text) else {
         return false;
-    }
+    };
     let audit_text_sha = crate::url::compute_sha256(audit_text);
     let actual_body_sha = crate::url::compute_sha256(actual_body);
     super::crypto::verify_parsed_attestation_with_body(

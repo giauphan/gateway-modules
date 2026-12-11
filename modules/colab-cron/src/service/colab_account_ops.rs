@@ -17,11 +17,7 @@ impl ColabCronService {
         mut account: ColabAccount,
     ) -> Result<ColabAccountSummary, DomainError> {
         let now = self.now();
-        let (summary, snapshot) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.mutate_and_persist(|guard| {
             account.updated_at = now;
 
             if let Some(existing) = guard.colab_accounts.iter_mut().find(|a| a.id == account.id) {
@@ -39,10 +35,8 @@ impl ColabCronService {
                 }
                 guard.colab_accounts.push(account.clone());
             }
-            (ColabAccountSummary::from(&account), guard.to_snapshot())
-        };
-        self.persist_snapshot(&snapshot)?;
-        Ok(summary)
+            Ok(ColabAccountSummary::from(&account))
+        })
     }
 
     /// Lists all configured Google Colab accounts with tokens masked.
@@ -67,11 +61,7 @@ impl ColabCronService {
     /// Returns `DomainError::NotFound` if the account does not exist.
     pub fn delete_colab_account(&self, raw_id: &str) -> Result<(), DomainError> {
         let id = AccountId::parse(raw_id)?;
-        let snapshot = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.mutate_and_persist(|guard| {
             let before = guard.colab_accounts.len();
             guard.colab_accounts.retain(|a| a.id != id);
             if guard.colab_accounts.len() == before {
@@ -80,9 +70,8 @@ impl ColabCronService {
                     id: id.to_string(),
                 });
             }
-            guard.to_snapshot()
-        };
-        self.persist_snapshot(&snapshot)
+            Ok(())
+        })
     }
 
     pub(crate) fn get_colab_account_cloned(
@@ -113,11 +102,7 @@ impl ColabCronService {
         let account = self.get_colab_account_cloned(raw_id)?;
         let tier = self.colab_api.check_auth_status(&account)?;
         let now = self.now();
-        let (summary, snapshot) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.mutate_and_persist(|guard| {
             let acc = guard
                 .colab_accounts
                 .iter_mut()
@@ -130,10 +115,8 @@ impl ColabCronService {
             acc.last_verified_at = Some(now);
             acc.cooldown_until = None;
             acc.updated_at = now;
-            (ColabAccountSummary::from(&*acc), guard.to_snapshot())
-        };
-        self.persist_snapshot(&snapshot)?;
-        Ok(summary)
+            Ok(ColabAccountSummary::from(&*acc))
+        })
     }
 
     /// Provisions a new Colab runtime for `raw_account_id` via Colab API (`v1beta/runtimes`) or `colab-cli`.
@@ -163,36 +146,26 @@ impl ColabCronService {
         {
             Ok(rt) => {
                 let is_gpu = rt.classify_is_gpu().unwrap_or_else(|| !target_gpu.is_cpu());
-                let snapshot = {
-                    let mut guard = self
-                        .state
-                        .write()
-                        .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+                self.mutate_and_persist(|guard| {
                     if let Some(acc) = guard.colab_accounts.iter_mut().find(|a| a.id == account.id)
                     {
                         acc.record_runtime_provisioned(rt.name.clone(), is_gpu);
                         acc.cooldown_until = None;
                         acc.updated_at = now;
                     }
-                    guard.to_snapshot()
-                };
-                self.persist_snapshot(&snapshot)?;
+                    Ok(())
+                })?;
                 Ok(rt)
             }
             Err(e) => {
-                let snapshot = {
-                    let mut guard = self
-                        .state
-                        .write()
-                        .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+                self.mutate_and_persist(|guard| {
                     if let Some(acc) = guard.colab_accounts.iter_mut().find(|a| a.id == account.id)
                     {
                         acc.cooldown_until = Some(now.saturating_add(300));
                         acc.updated_at = now;
                     }
-                    guard.to_snapshot()
-                };
-                self.persist_snapshot(&snapshot)?;
+                    Ok(())
+                })?;
                 Err(e)
             }
         }
@@ -213,18 +186,13 @@ impl ColabCronService {
             .map(|r| (r.name.clone(), r.classify_is_gpu()))
             .collect();
         let now = self.now();
-        let snapshot = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.mutate_and_persist(|guard| {
             if let Some(acc) = guard.colab_accounts.iter_mut().find(|a| a.id == account.id) {
                 acc.resync_active_runtimes(&classified);
                 acc.updated_at = now;
             }
-            guard.to_snapshot()
-        };
-        self.persist_snapshot(&snapshot)?;
+            Ok(())
+        })?;
         Ok(runtimes)
     }
 
@@ -240,18 +208,13 @@ impl ColabCronService {
         let account = self.get_colab_account_cloned(raw_account_id)?;
         self.colab_api.delete_runtime(&account, runtime_name)?;
         let now = self.now();
-        let snapshot = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.mutate_and_persist(|guard| {
             if let Some(acc) = guard.colab_accounts.iter_mut().find(|a| a.id == account.id) {
                 acc.record_runtime_deleted(runtime_name);
                 acc.updated_at = now;
             }
-            guard.to_snapshot()
-        };
-        self.persist_snapshot(&snapshot)
+            Ok(())
+        })
     }
 }
 

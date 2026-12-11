@@ -2,7 +2,7 @@
   "id": "gemini-web-module",
   "name": "Gemini Web Module",
   "short_name": "Gemini Web",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "namespace": "/custom/gemini-web",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",

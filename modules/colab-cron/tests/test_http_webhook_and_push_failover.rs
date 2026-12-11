@@ -234,7 +234,7 @@ fn github_webhook_hmac_and_direct_http_listener() -> Result<(), Box<dyn Error>> 
         Arc::new(StaticClock(1_767_225_600)),
     )?);
 
-    std::env::set_var("TEST_GH_WH_SECRET", "top_secret_wh");
+    std::env::set_var("COLAB_CRON_WEBHOOK_SECRET_TEST_GH", "top_secret_wh");
     svc.upsert_pipeline(Pipeline {
         id: PipelineId::parse("gh-ci")?,
         name: "GH CI".to_string(),
@@ -242,7 +242,7 @@ fn github_webhook_hmac_and_direct_http_listener() -> Result<(), Box<dyn Error>> 
         repo_url: Some("https://github.com/example/gh-ci".to_string()),
         default_branch: "main".to_string(),
         env: BTreeMap::new(),
-        webhook_secret_ref: Some("TEST_GH_WH_SECRET".to_string()),
+        webhook_secret_ref: Some("COLAB_CRON_WEBHOOK_SECRET_TEST_GH".to_string()),
         notify_webhook_url: None,
         jobs: vec![PipelineJob {
             id: "test".to_string(),

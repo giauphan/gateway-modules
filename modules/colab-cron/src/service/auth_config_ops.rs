@@ -28,20 +28,11 @@ impl ColabCronService {
     /// # Errors
     /// Returns `DomainError` if configuration values are invalid or persistence fails.
     pub fn update_config(&self, patch: &Value) -> Result<ClusterConfig, DomainError> {
-        let (updated, snapshot) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-
+        self.mutate_and_persist(|guard| {
             apply_scalar_config_patch(&mut guard.config, patch)?;
             apply_secret_config_patch(&mut guard.config, patch);
-
-            (guard.config.clone(), guard.to_snapshot())
-        };
-
-        self.persist_snapshot(&snapshot)?;
-        Ok(updated)
+            Ok(guard.config.clone())
+        })
     }
 
     /// Verifies a worker registration/auth token when configured (trusted gateway mode).

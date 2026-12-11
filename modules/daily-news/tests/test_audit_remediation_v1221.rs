@@ -77,9 +77,13 @@ fn test_run_sh_cross_arch_selection_and_cargo_fallback() {
     fs::write(&rel_bin, "#!/bin/sh\necho TARGET_RELEASE_EXEC\n").unwrap();
     fs::set_permissions(&rel_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Fake `uname` reporting x86_64
+    // Fake `uname` reporting Linux x86_64
     let fake_uname = bin_dir.join("uname");
-    fs::write(&fake_uname, "#!/bin/sh\necho x86_64\n").unwrap();
+    fs::write(
+        &fake_uname,
+        "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; *) echo x86_64 ;; esac\n",
+    )
+    .unwrap();
     fs::set_permissions(&fake_uname, fs::Permissions::from_mode(0o755)).unwrap();
 
     // Fake `cargo` stub
@@ -120,8 +124,12 @@ fn test_run_sh_cross_arch_selection_and_cargo_fallback() {
     assert!(out_x86_fallback.status.success());
     assert!(String::from_utf8_lossy(&out_x86_fallback.stdout).contains("CARGO_FALLBACK_EXEC"));
 
-    // Case 3: On aarch64, when ./daily-news exists and no target/release exists, exec ./daily-news
-    fs::write(&fake_uname, "#!/bin/sh\necho aarch64\n").unwrap();
+    // Case 3: On Linux aarch64, when ./daily-news exists and no target/release exists, exec ./daily-news
+    fs::write(
+        &fake_uname,
+        "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; *) echo aarch64 ;; esac\n",
+    )
+    .unwrap();
     fs::set_permissions(&fake_uname, fs::Permissions::from_mode(0o755)).unwrap();
     let out_arm = Command::new("/bin/sh")
         .arg(&run_sh)

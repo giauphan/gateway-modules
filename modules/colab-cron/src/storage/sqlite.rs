@@ -122,7 +122,7 @@ impl ClusterStoragePort for SqliteClusterStorage {
             .lock()
             .map_err(|_| DomainError::Storage("sqlite lock poisoned".to_string()))?;
         let tx = guard
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| DomainError::Storage(format!("sqlite tx start failed: {e}")))?;
 
         tx.execute(

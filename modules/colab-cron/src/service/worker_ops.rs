@@ -4,6 +4,7 @@ use crate::domain::{
     ColabWorker, DomainError, RegisterWorkerInput, TransportMode, WorkerHardwareStats, WorkerId,
     WorkerStatus,
 };
+use crate::service::worker_reaper::reap_jobs_for_dead_workers;
 use crate::service::ColabCronService;
 
 impl ColabCronService {
@@ -13,12 +14,7 @@ impl ColabCronService {
     /// Returns `DomainError` if validation/SSRF fails or snapshot persistence fails.
     pub fn register_worker(&self, input: RegisterWorkerInput) -> Result<ColabWorker, DomainError> {
         let now = self.now();
-        let (worker, snapshot) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-
+        self.mutate_and_persist(|guard| {
             let mut effective = input;
             effective.allow_private_endpoints = guard.config.allow_private_endpoints;
             if effective.max_session_secs == 0 {
@@ -26,20 +22,23 @@ impl ColabCronService {
             }
 
             let new_worker = ColabWorker::register(effective, now)?;
+            let mut re_registered_id: Option<WorkerId> = None;
             let result_worker =
                 if let Some(existing) = guard.workers.iter_mut().find(|w| w.id == new_worker.id) {
                     apply_re_registration(existing, new_worker, now);
+                    re_registered_id = Some(existing.id.clone());
                     existing.clone()
                 } else {
                     guard.workers.push(new_worker.clone());
                     new_worker
                 };
 
-            (result_worker, guard.to_snapshot())
-        };
+            if let Some(wid) = re_registered_id {
+                let _ = reap_jobs_for_dead_workers(guard, &[wid], now);
+            }
 
-        self.persist_snapshot(&snapshot)?;
-        Ok(worker)
+            Ok(result_worker)
+        })
     }
 
     /// Lists all registered Google Colab workers.
@@ -60,11 +59,7 @@ impl ColabCronService {
     /// Returns `DomainError::NotFound` if worker doesn't exist.
     pub fn remove_worker(&self, raw_id: &str) -> Result<(), DomainError> {
         let id = WorkerId::parse(raw_id)?;
-        let snapshot = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.mutate_and_persist(|guard| {
             let before = guard.workers.len();
             guard.workers.retain(|w| w.id != id);
             if guard.workers.len() == before {
@@ -73,9 +68,8 @@ impl ColabCronService {
                     id: id.to_string(),
                 });
             }
-            guard.to_snapshot()
-        };
-        self.persist_snapshot(&snapshot)
+            Ok(())
+        })
     }
 
     /// Records a worker heartbeat, updates GPU/RAM telemetry, and clears expired cooldowns.
@@ -90,11 +84,7 @@ impl ColabCronService {
     ) -> Result<ColabWorker, DomainError> {
         let id = WorkerId::parse(raw_id)?;
         let now = self.now();
-        let (worker, snapshot) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.mutate_and_persist(|guard| {
             let worker = guard
                 .workers
                 .iter_mut()
@@ -104,10 +94,8 @@ impl ColabCronService {
                     id: id.to_string(),
                 })?;
             worker.apply_heartbeat(now, hardware, reset_session);
-            (worker.clone(), guard.to_snapshot())
-        };
-        self.persist_snapshot(&snapshot)?;
-        Ok(worker)
+            Ok(worker.clone())
+        })
     }
 
     /// Probes active `PushTunnel` workers lock-free and refreshes `last_heartbeat_at` on healthy nodes.
@@ -142,11 +130,7 @@ impl ColabCronService {
             return Ok(0);
         }
 
-        let snap_opt = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.mutate_and_persist_if(|guard| {
             let mut refreshed = 0_usize;
             for (wid, hw) in healthy {
                 if let Some(w) = guard.workers.iter_mut().find(|w| w.id == wid) {
@@ -154,14 +138,8 @@ impl ColabCronService {
                     refreshed += 1;
                 }
             }
-            (refreshed > 0).then(|| (refreshed, guard.to_snapshot()))
-        };
-
-        if let Some((count, snap)) = snap_opt {
-            self.persist_snapshot(&snap)?;
-            return Ok(count);
-        }
-        Ok(0)
+            Ok((refreshed, refreshed > 0))
+        })
     }
 }
 
@@ -179,11 +157,6 @@ fn apply_re_registration(existing: &mut ColabWorker, new_worker: ColabWorker, no
     existing.session_started_at = now;
     existing.cooldown_until = None;
     existing.consecutive_failures = 0;
-    existing.status = if existing.transport_mode == TransportMode::PullAgent
-        && existing.active_jobs >= existing.max_concurrent_jobs
-    {
-        WorkerStatus::Busy
-    } else {
-        WorkerStatus::Online
-    };
+    existing.active_jobs = 0;
+    existing.status = WorkerStatus::Online;
 }

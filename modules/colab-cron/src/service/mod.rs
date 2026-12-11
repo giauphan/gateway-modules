@@ -139,8 +139,35 @@ impl ColabCronService {
         self.clock.now_secs()
     }
 
-    pub(crate) fn persist_snapshot(&self, snapshot: &ClusterSnapshot) -> Result<(), DomainError> {
-        self.storage.save_snapshot(snapshot)
+    pub(crate) fn mutate_and_persist<T, F>(&self, f: F) -> Result<T, DomainError>
+    where
+        F: FnOnce(&mut ClusterState) -> Result<T, DomainError>,
+    {
+        self.mutate_and_persist_if(|state| f(state).map(|out| (out, true)))
+    }
+
+    pub(crate) fn mutate_and_persist_if<T, F>(&self, f: F) -> Result<T, DomainError>
+    where
+        F: FnOnce(&mut ClusterState) -> Result<(T, bool), DomainError>,
+    {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        let backup = guard.to_snapshot();
+        let (out, should_persist) = f(&mut guard)?;
+        if should_persist {
+            let next_snapshot = guard.to_snapshot();
+            if let Err(err) = self.storage.save_snapshot(&next_snapshot) {
+                let pending_oauth = std::mem::take(&mut guard.pending_oauth);
+                let rr_cursor = guard.rr_cursor;
+                *guard = ClusterState::from(backup);
+                guard.pending_oauth = pending_oauth;
+                guard.rr_cursor = rr_cursor;
+                return Err(err);
+            }
+        }
+        Ok(out)
     }
 
     /// Stores or updates a write-only CI/CD secret.
@@ -155,12 +182,7 @@ impl ColabCronService {
             ));
         }
         let now = self.now();
-        let (meta, snapshot) = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-
+        self.mutate_and_persist(|guard| {
             if let Some(existing) = guard.secrets.iter_mut().find(|s| s.name == name) {
                 existing.encrypted_or_stored_value = value.to_string();
                 existing.updated_at = now;
@@ -172,15 +194,12 @@ impl ColabCronService {
                 });
             }
 
-            let meta = SecretMetadata {
+            Ok(SecretMetadata {
                 name,
                 updated_at: now,
                 value_length: value.len(),
-            };
-            (meta, guard.to_snapshot())
-        };
-        self.persist_snapshot(&snapshot)?;
-        Ok(meta)
+            })
+        })
     }
 
     /// Deletes a stored secret by name.
@@ -189,11 +208,7 @@ impl ColabCronService {
     /// Returns `DomainError::NotFound` if the secret does not exist.
     pub fn delete_secret(&self, raw_name: &str) -> Result<(), DomainError> {
         let name = SecretName::parse(raw_name)?;
-        let snapshot = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.mutate_and_persist(|guard| {
             let before = guard.secrets.len();
             guard.secrets.retain(|s| s.name != name);
             if guard.secrets.len() == before {
@@ -202,9 +217,8 @@ impl ColabCronService {
                     id: name.to_string(),
                 });
             }
-            guard.to_snapshot()
-        };
-        self.persist_snapshot(&snapshot)
+            Ok(())
+        })
     }
 
     /// Lists secret metadata without ever exposing secret values.

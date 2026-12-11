@@ -340,17 +340,21 @@ impl SqliteStorageAdapter {
     }
 
     pub fn try_is_consumed(&self, candidate_id: &str) -> Result<bool, String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
         let conn = self
             .conn
             .lock()
             .map_err(|e| format!("SQLite lock poisoned in is_consumed: {e}"))?;
         let count: i64 = conn.query_row(
             "SELECT count(*) FROM (
-                SELECT candidate_id FROM consumed WHERE candidate_id = ?
+                SELECT candidate_id FROM consumed WHERE candidate_id = ?1
                 UNION
-                SELECT candidate_id FROM reservations WHERE candidate_id = ? AND status = 'PUBLISHED'
+                SELECT candidate_id FROM reservations WHERE candidate_id = ?1 AND (status = 'PUBLISHED' OR (status = 'RESERVED' AND expires_at > ?2))
             )",
-            params![candidate_id, candidate_id],
+            params![candidate_id, now],
             |r| r.get(0),
         ).map_err(|e| format!("Query failed in is_consumed for '{candidate_id}': {e}"))?;
         Ok(count > 0)
