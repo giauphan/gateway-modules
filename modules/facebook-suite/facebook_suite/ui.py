@@ -31,7 +31,6 @@ def safe_json_for_script(value: Any) -> str:
     )
 
 
-
 def _normalize_ui_namespace(namespace: Optional[str]) -> str:
     if namespace is None:
         return "/custom/facebook"

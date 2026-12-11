@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Union
 import urllib.parse
 
 
-MODULE_VERSION = "1.1.3"
+MODULE_VERSION = "1.2.0"
 
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _FB_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")

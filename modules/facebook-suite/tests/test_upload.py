@@ -36,6 +36,7 @@ class MockFacebookTransport(FacebookTransportPort):
     ):
         self.calls = []
         self.binary_headers = []
+        self.stream_payloads = []
         self.uploaded_chunks = bytearray()
         self._start_payload = start_payload
         self._binary_response_fn = binary_response_fn
@@ -81,6 +82,17 @@ class MockFacebookTransport(FacebookTransportPort):
         if self._binary_response_fn is not None:
             return self._binary_response_fn(len(self.calls), data, headers)
         return {"status": 200, "bytes_written": len(data)}
+
+    def post_stream(
+        self,
+        url: str,
+        data: Any,
+        headers: Dict[str, str],
+        timeout: int = 60,
+    ) -> Dict[str, Any]:
+        self.calls.append(("post_stream", url, dict(headers)))
+        self.stream_payloads.append(data)
+        return {"id": "graph_vid_mock_1"}
 
 
 class TestFacebookUpload(unittest.TestCase):
@@ -394,6 +406,37 @@ class TestFacebookUpload(unittest.TestCase):
         self.assertEqual(err_res["error"]["code"], 401)
         self.assertEqual(len(fallback_spy_tp.calls), 0, "must not fall through to cookie init_video_upload")
         self.assertTrue(callable(upload_video_graph))
+
+    @mock.patch("urllib.request.urlopen")
+    def test_upload_video_graph_routes_through_injected_transport_port(self, mock_urlopen):
+        cfg = {
+            "actor_id": "987654321",
+            "target_id": "987654321",
+            "access_token": "EAAtest_token_123",
+        }
+        tp = MockFacebookTransport()
+        res = upload_and_publish_video(
+            cfg,
+            b"INJECTED_TRANSPORT_BYTES",
+            file_name="injected.mp4",
+            publish_type="FEED",
+            transport=tp,
+        )
+        self.assertEqual(res["status"], "success")
+        self.assertEqual(res["video_id"], "graph_vid_mock_1")
+
+        stream_calls = [c for c in tp.calls if c[0] == "post_stream"]
+        self.assertEqual(len(stream_calls), 1, f"expected one post_stream call, got {tp.calls}")
+        self.assertEqual(stream_calls[0][2]["Authorization"], "Bearer EAAtest_token_123")
+        payload = tp.stream_payloads[0]
+        if hasattr(payload, "read"):
+            payload = payload.read()
+        self.assertIn(b"INJECTED_TRANSPORT_BYTES", payload)
+        self.assertEqual(
+            mock_urlopen.call_count,
+            0,
+            "an injected transport must not fall back to urllib",
+        )
 
     def test_publish_reel_or_post_includes_auto_translate_by_default(self):
         mock_tp = MockFacebookTransport()
