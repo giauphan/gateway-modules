@@ -992,8 +992,7 @@ fn test_round_robin_header_and_username_routing() {
     assert!(q_auth_plain.round_robin);
     assert_eq!(q_auth_plain.session_id, None);
 
-    let b64_rr_tilde =
-        proxy_guard::proxy_server::utils::base64_encode(b"~JP~worker1~rr:secret");
+    let b64_rr_tilde = proxy_guard::proxy_server::utils::base64_encode(b"~JP~worker1~rr:secret");
     let q_auth_tilde = extract_proxy_query_from_headers(&format!(
         "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {b64_rr_tilde}\r\n\r\n"
     ));
@@ -1005,7 +1004,10 @@ fn test_round_robin_header_and_username_routing() {
     for plain_tok in ["rr", "round_robin", "roundrobin", "round-robin"] {
         let q = extract_proxy_query_from_socks5_username(plain_tok);
         assert!(q.round_robin, "{plain_tok} should activate round_robin");
-        assert_eq!(q.session_id, None, "{plain_tok} must not be treated as session_id");
+        assert_eq!(
+            q.session_id, None,
+            "{plain_tok} must not be treated as session_id"
+        );
     }
 
     let q_socks_cc = extract_proxy_query_from_socks5_username("rr-de");

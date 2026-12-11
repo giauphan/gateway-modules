@@ -273,36 +273,54 @@ impl ProxyPoolManagementPort for ProxyPool {
             .provider_dist
             .next_cursor(&caller_key, query.provider.as_deref());
 
-        let selected = if let Some(pref_id) = query
-            .preferred_id
-            .as_deref()
-            .filter(|_| !query.round_robin)
-        {
-            if let Some(found) = guard.iter().find(|p| {
-                (p.id == pref_id || same_proxy_identity(p, pref_id))
-                    && query.country.as_deref().is_none_or(|c| {
-                        p.country
-                            .as_deref()
-                            .is_some_and(|pc| countries_match(pc, c))
-                    })
-                    && p.enabled
-                    && !p.has_malformed_auth_username()
-                    && !p.is_auth_quarantined(now_secs)
-                    && !p.is_in_cooldown(now_secs)
-                    && !provider_snap.is_in_provider_cooldown(p)
-                    && !is_proxy_saturated(&p.id, &slots, max_concurrent)
-                    && !is_proxy_blocked_for_client_ids(p, &blocked_for_client)
-                    && !query
-                        .exclude_ids
-                        .iter()
-                        .any(|ex| same_proxy_identity(p, ex))
-            }) {
-                let preferred = found.clone();
-                drop(guard);
-                if strategy == ProxyRotationStrategy::StickySession {
-                    self.ensure_sticky_preferred_assignment(&preferred, query);
+        let selected =
+            if let Some(pref_id) = query.preferred_id.as_deref().filter(|_| !query.round_robin) {
+                if let Some(found) = guard.iter().find(|p| {
+                    (p.id == pref_id || same_proxy_identity(p, pref_id))
+                        && query.country.as_deref().is_none_or(|c| {
+                            p.country
+                                .as_deref()
+                                .is_some_and(|pc| countries_match(pc, c))
+                        })
+                        && p.enabled
+                        && !p.has_malformed_auth_username()
+                        && !p.is_auth_quarantined(now_secs)
+                        && !p.is_in_cooldown(now_secs)
+                        && !provider_snap.is_in_provider_cooldown(p)
+                        && !is_proxy_saturated(&p.id, &slots, max_concurrent)
+                        && !is_proxy_blocked_for_client_ids(p, &blocked_for_client)
+                        && !query
+                            .exclude_ids
+                            .iter()
+                            .any(|ex| same_proxy_identity(p, ex))
+                }) {
+                    let preferred = found.clone();
+                    drop(guard);
+                    if strategy == ProxyRotationStrategy::StickySession {
+                        self.ensure_sticky_preferred_assignment(&preferred, query);
+                    }
+                    preferred
+                } else {
+                    let candidates = filter_candidates(
+                        &guard,
+                        query,
+                        strategy,
+                        &slots,
+                        max_concurrent,
+                        &blocked_for_client,
+                        &provider_snap,
+                    );
+                    let sel = self.apply_strategy(
+                        strategy,
+                        &candidates,
+                        query,
+                        &slots,
+                        &provider_snap,
+                        client_cursor,
+                    )?;
+                    drop(guard);
+                    sel
                 }
-                preferred
             } else {
                 let candidates = filter_candidates(
                     &guard,
@@ -313,6 +331,9 @@ impl ProxyPoolManagementPort for ProxyPool {
                     &blocked_for_client,
                     &provider_snap,
                 );
+                if candidates.is_empty() {
+                    return None;
+                }
                 let sel = self.apply_strategy(
                     strategy,
                     &candidates,
@@ -323,31 +344,7 @@ impl ProxyPoolManagementPort for ProxyPool {
                 )?;
                 drop(guard);
                 sel
-            }
-        } else {
-            let candidates = filter_candidates(
-                &guard,
-                query,
-                strategy,
-                &slots,
-                max_concurrent,
-                &blocked_for_client,
-                &provider_snap,
-            );
-            if candidates.is_empty() {
-                return None;
-            }
-            let sel = self.apply_strategy(
-                strategy,
-                &candidates,
-                query,
-                &slots,
-                &provider_snap,
-                client_cursor,
-            )?;
-            drop(guard);
-            sel
-        };
+            };
 
         let materialized = self.materialize_selected_proxy(selected, query, strategy);
         self.provider_dist

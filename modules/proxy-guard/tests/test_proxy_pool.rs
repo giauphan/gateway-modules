@@ -4615,7 +4615,8 @@ fn test_round_robin_flag_overrides_sticky_dynamic_clean_and_lease_affinity() {
     );
     assert_eq!(mcp_resp["status"], 200);
     let mcp_outer: serde_json::Value =
-        serde_json::from_str(mcp_resp["body"].as_str().expect("mcp outer")).expect("mcp outer json");
+        serde_json::from_str(mcp_resp["body"].as_str().expect("mcp outer"))
+            .expect("mcp outer json");
     let mcp_inner: serde_json::Value =
         serde_json::from_str(mcp_outer["content"][0]["text"].as_str().expect("mcp text"))
             .expect("mcp inner json");
@@ -4626,7 +4627,10 @@ fn test_round_robin_flag_overrides_sticky_dynamic_clean_and_lease_affinity() {
         &service,
     );
     assert_eq!(ui_resp["status"], 200);
-    assert!(ui_resp["body"].as_str().unwrap_or("").contains("mpRoundRobin"));
+    assert!(ui_resp["body"]
+        .as_str()
+        .unwrap_or("")
+        .contains("mpRoundRobin"));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

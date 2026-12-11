@@ -494,9 +494,8 @@ fn probe_via_http_connect_tunnel(
     let mut stream = connect_upstream_proxy_stream(proxy, timeout, use_tls).ok()?;
     let auth_hdr = build_proxy_auth_header(proxy);
     let connect_target = format_host_header(target.host, target.port, 0);
-    let connect_req = format!(
-        "CONNECT {connect_target} HTTP/1.1\r\nHost: {connect_target}\r\n{auth_hdr}\r\n"
-    );
+    let connect_req =
+        format!("CONNECT {connect_target} HTTP/1.1\r\nHost: {connect_target}\r\n{auth_hdr}\r\n");
     stream
         .write_all(connect_req.as_bytes())
         .and_then(|()| stream.flush())

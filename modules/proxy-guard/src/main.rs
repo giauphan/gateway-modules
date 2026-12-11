@@ -576,10 +576,7 @@ mod tests {
         assert!(cfg.round_robin);
         assert_eq!(cfg.configured_strategy.as_deref(), Some("round_robin"));
 
-        let args_alias = vec![
-            "proxy-guard".to_string(),
-            "--round-robin-proxy".to_string(),
-        ];
+        let args_alias = vec!["proxy-guard".to_string(), "--round-robin-proxy".to_string()];
         let cfg_alias = parse_cli_and_env(&args_alias)
             .expect("parse alias args")
             .expect("config alias");
