@@ -4,8 +4,8 @@
 
 use super::{make_mcp_error, make_mcp_success};
 use crate::domain::{
-    parse_proxy_input_with_mode, prefers_group_proxy, ProxyProtocol, ProxyRotationStrategy,
-    ProxySelectionQuery, UpstreamProxyUpdate,
+    is_resi_allowed_for_provider, parse_proxy_input_with_mode, prefers_group_proxy, ProxyProtocol,
+    ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxyUpdate,
 };
 use crate::handlers::proxy_lease::{
     apply_server_protocol, build_module_proxy_credentials, build_module_proxy_json,
@@ -122,9 +122,11 @@ pub(super) fn tool_list_upstream_proxies(service: &ProxyGuardService) -> Value {
         .map(|p| p.to_masked())
         .collect();
     let strategy = service.get_strategy();
+    let resi_allowed_providers = service.get_resi_allowed_providers();
     make_mcp_success(&json!({
         "status": "success",
         "strategy": strategy,
+        "resi_allowed_providers": resi_allowed_providers,
         "total_proxies": list.len(),
         "proxies": list
     }))
@@ -276,10 +278,19 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
             }))
         }
         None => {
-            let msg = match &query.country {
+            let mut msg = match &query.country {
                 Some(c) => format!("No available upstream proxy for country '{c}' in pool"),
                 None => "No available upstream proxy in pool".to_string(),
             };
+            let resi_allowed = service.get_resi_allowed_providers();
+            if !resi_allowed.is_empty()
+                && !is_resi_allowed_for_provider(query.provider.as_deref(), &resi_allowed)
+            {
+                msg.push_str(&format!(
+                    " (RESI proxies restricted to fixed providers: [{}])",
+                    resi_allowed.join(", ")
+                ));
+            }
             make_mcp_error(&msg)
         }
     }

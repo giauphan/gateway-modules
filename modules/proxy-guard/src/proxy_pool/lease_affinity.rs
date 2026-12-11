@@ -8,8 +8,8 @@ use super::provider_distribution::ProviderDistributionSnapshot;
 use super::selection::is_proxy_saturated;
 use super::ProxyPool;
 use crate::domain::{
-    countries_match, extract_country_from_username, normalize_iso_country, ProxyRotationStrategy,
-    ProxySelectionQuery, UpstreamProxy,
+    countries_match, extract_country_from_username, is_proxy_allowed_for_resi_policy,
+    normalize_iso_country, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
 };
 use std::collections::HashMap;
 
@@ -25,6 +25,7 @@ impl ProxyPool {
         max_concurrent: usize,
         blocked_for_client: &[String],
         provider_snap: &ProviderDistributionSnapshot,
+        resi_allowed_providers: &[String],
     ) -> Option<UpstreamProxy> {
         let should_reuse = query.lease_affinity
             && !query.round_robin
@@ -52,6 +53,11 @@ impl ProxyPool {
                 && !provider_snap.is_in_provider_cooldown(p)
                 && !is_proxy_saturated(&p.id, slots, max_concurrent)
                 && !is_proxy_blocked_for_client_ids(p, blocked_for_client)
+                && is_proxy_allowed_for_resi_policy(
+                    p,
+                    query.provider.as_deref(),
+                    resi_allowed_providers,
+                )
                 && query
                     .pool
                     .as_deref()

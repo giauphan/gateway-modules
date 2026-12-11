@@ -14,6 +14,7 @@ pub(super) struct ModuleProxyView<'a> {
     pub behind_cloudflare: bool,
     pub password_required: bool,
     pub client_allowlist_csv: &'a str,
+    pub resi_allowed_providers_csv: &'a str,
     pub max_concurrent_per_proxy: usize,
     pub filter_items: &'a [String],
 }
@@ -28,6 +29,7 @@ pub(super) fn render_module_proxy_section(view: &ModuleProxyView<'_>) -> String 
     let mp_server = view.mp_server;
     let mp_status_badge = view.mp_status_badge;
     let client_allowlist_csv = view.client_allowlist_csv;
+    let resi_allowed_providers_csv = view.resi_allowed_providers_csv;
     let max_concurrent_per_proxy = view.max_concurrent_per_proxy;
     let cf_notice = if view.behind_cloudflare {
         format!(
@@ -142,6 +144,12 @@ pub(super) fn render_module_proxy_section(view: &ModuleProxyView<'_>) -> String 
       <label class="muted" for="mpMaxConcurrent" style="font-size:12px;white-space:nowrap;">⚖️ Max / Proxy:</label>
       <input type="number" id="mpMaxConcurrent" value="{max_concurrent_per_proxy}" min="0" max="1024" title="0 = unlimited" style="max-width:90px;font-family:monospace;font-size:12px;">
       <button class="btn btn-sm" type="button" onclick="saveMaxConcurrentPerProxy()">Save</button>
+    </div>
+    <div class="row-flex" style="align-items:center;margin-bottom:10px;">
+      <label class="muted" for="mpResiAllowedProviders" style="font-size:12px;white-space:nowrap;">🏠 RESI Allowed Providers:</label>
+      <input type="text" id="mpResiAllowedProviders" value="{resi_allowed_providers_csv}" placeholder="Fixed providers for RESI (blank = allow all, e.g. meta, domain, muse)" style="flex:2;min-width:260px;font-family:monospace;font-size:12px;">
+      <button class="btn btn-sm" type="button" onclick="saveResiAllowedProviders(false)">Save</button>
+      <button class="btn btn-secondary btn-sm" type="button" onclick="saveResiAllowedProviders(true)">Allow All</button>
     </div>
     <div class="row-flex" style="align-items:center;margin-bottom:12px;">
       <input type="text" id="mpFullUrl" value="http://auto:{pw_preview}@{mp_host}:{mp_port}" readonly style="flex:1;min-width:260px;font-family:monospace;font-size:12px;">

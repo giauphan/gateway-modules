@@ -20,8 +20,9 @@ use client_blocks::{is_proxy_blocked_for_client_ids, ClientIpBlockStore};
 use provider_distribution::{effective_client_key, ProviderDistributionStore};
 
 use crate::domain::{
-    countries_match, PlaywrightProxyConfig, ProxyRotationStrategy, ProxySelectionQuery,
-    UpstreamProxy, UpstreamProxyUpdate,
+    countries_match, is_proxy_allowed_for_resi_policy, normalize_resi_allowed_providers,
+    PlaywrightProxyConfig, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
+    UpstreamProxyUpdate,
 };
 use crate::ports::{ProxyPoolManagementPort, ProxyPoolStoragePort};
 use identity::{
@@ -29,7 +30,8 @@ use identity::{
 };
 use runtime_settings::normalize_allowlist;
 use selection::{
-    filter_candidates, is_proxy_saturated, select_fallback_candidate, FallbackContext,
+    filter_candidates, is_proxy_saturated, select_fallback_candidate, CandidateFilterContext,
+    FallbackContext,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
@@ -64,6 +66,8 @@ pub struct ProxyPool {
     max_concurrent_env_override: AtomicBool,
     client_ip_allowlist: RwLock<Vec<String>>,
     allowlist_env_override: AtomicBool,
+    resi_allowed_providers: RwLock<Vec<String>>,
+    resi_providers_env_override: AtomicBool,
     client_ip_blocks: ClientIpBlockStore,
     provider_dist: ProviderDistributionStore,
     group_unhealthy_hosts: RwLock<HashMap<String, HashMap<String, u64>>>,
@@ -81,6 +85,8 @@ impl ProxyPool {
         let initial_auth_pw = storage.load_proxy_auth_password();
         let initial_reset_seq = storage.load_health_reset_seq();
         let initial_allowlist = normalize_allowlist(storage.load_client_ip_allowlist());
+        let initial_resi_providers =
+            normalize_resi_allowed_providers(storage.load_resi_allowed_providers());
         let initial_max_concurrent = storage.load_max_concurrent_per_proxy().unwrap_or(0);
         let provider_dist = ProviderDistributionStore::new();
         provider_dist.merge_health_records(&storage.load_provider_health());
@@ -110,6 +116,8 @@ impl ProxyPool {
             max_concurrent_env_override: AtomicBool::new(false),
             client_ip_allowlist: RwLock::new(initial_allowlist),
             allowlist_env_override: AtomicBool::new(false),
+            resi_allowed_providers: RwLock::new(initial_resi_providers),
+            resi_providers_env_override: AtomicBool::new(false),
             client_ip_blocks: ClientIpBlockStore::new(),
             provider_dist,
             group_unhealthy_hosts: RwLock::new(HashMap::new()),
@@ -248,6 +256,7 @@ impl ProxyPoolManagementPort for ProxyPool {
         let provider_snap = self
             .provider_dist
             .snapshot_for_provider(query.provider.as_deref(), &caller_key);
+        let resi_allowed_providers = self.get_resi_allowed_providers();
 
         if let Some(leased_proxy) = self.try_resolve_active_lease(
             &guard,
@@ -258,6 +267,7 @@ impl ProxyPoolManagementPort for ProxyPool {
             max_concurrent,
             &blocked_for_client,
             &provider_snap,
+            &resi_allowed_providers,
         ) {
             drop(guard);
             let effective_session =
@@ -272,6 +282,14 @@ impl ProxyPoolManagementPort for ProxyPool {
         let client_cursor = self
             .provider_dist
             .next_cursor(&caller_key, query.provider.as_deref());
+        let filter_ctx = CandidateFilterContext {
+            strategy,
+            active_slots: &slots,
+            max_concurrent,
+            blocked_for_client: &blocked_for_client,
+            provider_snap: &provider_snap,
+            resi_allowed_providers: &resi_allowed_providers,
+        };
 
         let selected =
             if let Some(pref_id) = query.preferred_id.as_deref().filter(|_| !query.round_robin) {
@@ -289,6 +307,11 @@ impl ProxyPoolManagementPort for ProxyPool {
                         && !provider_snap.is_in_provider_cooldown(p)
                         && !is_proxy_saturated(&p.id, &slots, max_concurrent)
                         && !is_proxy_blocked_for_client_ids(p, &blocked_for_client)
+                        && is_proxy_allowed_for_resi_policy(
+                            p,
+                            query.provider.as_deref(),
+                            &resi_allowed_providers,
+                        )
                         && !query
                             .exclude_ids
                             .iter()
@@ -301,15 +324,7 @@ impl ProxyPoolManagementPort for ProxyPool {
                     }
                     preferred
                 } else {
-                    let candidates = filter_candidates(
-                        &guard,
-                        query,
-                        strategy,
-                        &slots,
-                        max_concurrent,
-                        &blocked_for_client,
-                        &provider_snap,
-                    );
+                    let candidates = filter_candidates(&guard, query, &filter_ctx);
                     let sel = self.apply_strategy(
                         strategy,
                         &candidates,
@@ -322,15 +337,7 @@ impl ProxyPoolManagementPort for ProxyPool {
                     sel
                 }
             } else {
-                let candidates = filter_candidates(
-                    &guard,
-                    query,
-                    strategy,
-                    &slots,
-                    max_concurrent,
-                    &blocked_for_client,
-                    &provider_snap,
-                );
+                let candidates = filter_candidates(&guard, query, &filter_ctx);
                 if candidates.is_empty() {
                     return None;
                 }
@@ -391,6 +398,7 @@ impl ProxyPoolManagementPort for ProxyPool {
             .provider_dist
             .snapshot_for_provider(query.provider.as_deref(), &caller_key);
 
+        let resi_allowed_providers = self.get_resi_allowed_providers();
         let client_cursor = self
             .provider_dist
             .next_cursor(&caller_key, query.provider.as_deref());
@@ -403,6 +411,7 @@ impl ProxyPoolManagementPort for ProxyPool {
             blocked_for_client: &blocked_for_client,
             provider_snap: &provider_snap,
             client_cursor,
+            resi_allowed_providers: &resi_allowed_providers,
         };
         if let Some(fallback) = select_fallback_candidate(&guard, failed_id, query, &fallback_ctx) {
             drop(guard);
@@ -430,6 +439,11 @@ impl ProxyPoolManagementPort for ProxyPool {
                     && !provider_snap.is_in_provider_cooldown(p)
                     && !is_proxy_saturated(&p.id, &slots, max_concurrent)
                     && !is_proxy_blocked_for_client_ids(p, &blocked_for_client)
+                    && is_proxy_allowed_for_resi_policy(
+                        p,
+                        query.provider.as_deref(),
+                        &resi_allowed_providers,
+                    )
                     && p.group_size() > 1
             })
             .cloned()?;
@@ -551,6 +565,21 @@ impl ProxyPoolManagementPort for ProxyPool {
 
     fn set_runtime_client_ip_allowlist(&self, entries: Vec<String>) {
         self.set_runtime_client_ip_allowlist_impl(entries);
+    }
+
+    fn get_resi_allowed_providers(&self) -> Vec<String> {
+        self.resi_allowed_providers
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_resi_allowed_providers(&self, entries: Vec<String>) -> Result<(), String> {
+        self.set_resi_allowed_providers_impl(entries)
+    }
+
+    fn set_runtime_resi_allowed_providers(&self, entries: Vec<String>) {
+        self.set_runtime_resi_allowed_providers_impl(entries);
     }
 
     fn get_max_concurrent_per_proxy(&self) -> usize {

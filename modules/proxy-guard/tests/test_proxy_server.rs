@@ -4495,3 +4495,169 @@ fn test_https_target_probe_sends_connect_with_port_and_verifies_tls() {
     stop_flag.store(true, Ordering::Relaxed);
     let _ = proxy_thread.join();
 }
+
+#[test]
+fn test_live_proxy_server_enforces_resi_allowed_providers_over_http_connect_and_socks5() {
+    use proxy_guard::proxy_server::utils::base64_encode;
+
+    let workspace = TestWorkspace::new("pg_live_resi_allowed_providers");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::DynamicClean,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (resi_port, resi_hits, _resi_targets, resi_thread) =
+        spawn_mock_http_connect_tunnel_upstream("RESI", Arc::clone(&stop_flag));
+    let (static_port, static_hits, _static_targets, static_thread) =
+        spawn_mock_http_connect_tunnel_upstream("STATIC", Arc::clone(&stop_flag));
+
+    // Register RESI (DE) and Static (US) upstreams
+    let mut resi_proxy = UpstreamProxy::parse(
+        &format!("http://customer-resi_u1:pass@127.0.0.1:{resi_port}"),
+        Some("Live Resi"),
+        Some("DE"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse resi");
+    resi_proxy.pool_name = Some("residential".to_string());
+    service.add_proxy(resi_proxy).expect("add resi");
+
+    let mut static_proxy = UpstreamProxy::parse(
+        &format!("http://static_u1:pass@127.0.0.1:{static_port}"),
+        Some("Live Static"),
+        Some("US"),
+        Some(vec!["static_ip".to_string()]),
+    )
+    .expect("parse static");
+    static_proxy.pool_name = Some("static_ip".to_string());
+    service.add_proxy(static_proxy).expect("add static");
+
+    // Restrict RESI strictly to fixed providers ["meta", "domain"]
+    service
+        .set_resi_allowed_providers(vec!["meta".to_string(), "domain".to_string()])
+        .expect("set resi allowed providers");
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (_handle, listen_port) = server.start_background().expect("start proxy server");
+    thread::sleep(Duration::from_millis(40));
+
+    let read_connect_head = |stream: &mut TcpStream| -> String {
+        let mut buf = Vec::with_capacity(256);
+        let mut b = [0u8; 1];
+        while buf.len() < 4096 {
+            match stream.read(&mut b) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    buf.push(b[0]);
+                    if buf.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    };
+
+    // 1. Disallowed provider ("muse") requesting RESI pool via HTTP CONNECT -> 502 Bad Gateway, 0 RESI hits
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{listen_port}")).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        let auth = base64_encode(b"residential~DE~w1~muse:x");
+        let req = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).expect("write");
+        let resp = read_connect_head(&mut c);
+        assert!(
+            resp.starts_with("HTTP/1.1 502"),
+            "Disallowed provider must fail closed on RESI pool, got: {resp}"
+        );
+        assert_eq!(resi_hits.load(Ordering::Relaxed), 0);
+    }
+
+    // 2. Disallowed provider via SOCKS5 `provider-muse` requesting target -> routes to STATIC (not RESI)
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{listen_port}")).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        c.write_all(&[0x05, 0x01, 0x02]).unwrap();
+        let mut method_rep = [0u8; 2];
+        c.read_exact(&mut method_rep).unwrap();
+        assert_eq!(method_rep, [0x05, 0x02]);
+        let auth_rep = socks5_send_rfc1929_auth(&mut c, "provider-muse", "x");
+        assert_eq!(auth_rep, [0x01, 0x00]);
+        let rep = socks5_connect_domain(&mut c, "example.com", 443);
+        assert_eq!(rep[1], 0x00, "Static fallback should succeed");
+        c.write_all(b"ping").unwrap();
+        let mut echo = [0u8; 32];
+        let n = c.read(&mut echo).unwrap_or(0);
+        let echo_str = String::from_utf8_lossy(&echo[..n]);
+        assert!(
+            echo_str.starts_with("STATIC:"),
+            "Disallowed provider must route via STATIC, got: {echo_str}"
+        );
+        assert_eq!(resi_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(static_hits.load(Ordering::Relaxed), 1);
+    }
+
+    // 3. Allowed provider via HTTP CONNECT (`X-Proxy-Provider: domain` + pool=residential) -> hits RESI
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{listen_port}")).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        let auth = base64_encode(b"residential~DE~w1:x");
+        let req = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic {auth}\r\nX-Proxy-Provider: domain\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).expect("write");
+        let resp = read_connect_head(&mut c);
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "Allowed provider must connect via RESI, got: {resp}"
+        );
+        c.write_all(b"hello").unwrap();
+        let mut echo = [0u8; 32];
+        let n = c.read(&mut echo).unwrap_or(0);
+        let echo_str = String::from_utf8_lossy(&echo[..n]);
+        assert!(
+            echo_str.starts_with("RESI:"),
+            "Allowed provider must tunnel via RESI, got: {echo_str}"
+        );
+        assert_eq!(resi_hits.load(Ordering::Relaxed), 1);
+    }
+
+    // 4. Allowed provider inferred directly from target host (`auth.meta.com:443`) over SOCKS5 -> hits RESI when DE requested
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{listen_port}")).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        c.write_all(&[0x05, 0x01, 0x02]).unwrap();
+        let mut method_rep = [0u8; 2];
+        c.read_exact(&mut method_rep).unwrap();
+        assert_eq!(method_rep, [0x05, 0x02]);
+        let auth_rep = socks5_send_rfc1929_auth(&mut c, "cc-DE", "x");
+        assert_eq!(auth_rep, [0x01, 0x00]);
+        let rep = socks5_connect_domain(&mut c, "auth.meta.com", 443);
+        assert_eq!(rep[1], 0x00, "Inferred 'meta' provider must allow RESI DE");
+        c.write_all(b"meta").unwrap();
+        let mut echo = [0u8; 32];
+        let n = c.read(&mut echo).unwrap_or(0);
+        let echo_str = String::from_utf8_lossy(&echo[..n]);
+        assert!(
+            echo_str.starts_with("RESI:"),
+            "Inferred meta target must route via RESI DE, got: {echo_str}"
+        );
+        assert_eq!(resi_hits.load(Ordering::Relaxed), 2);
+    }
+
+    shutdown.store(true, Ordering::Relaxed);
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = resi_thread.join();
+    let _ = static_thread.join();
+}

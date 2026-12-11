@@ -16,7 +16,11 @@ pub mod rules;
 pub use metrics::{
     FlowMetrics, FlowOptimizationResult, PoolTrafficStats, ProxyReportMetrics, RequestLogEntry,
 };
-pub use provider::{infer_provider_from_host, is_shared_captcha_host, ProviderHealthRecord};
+pub use provider::{
+    infer_provider_from_host, is_proxy_allowed_for_resi_policy, is_resi_allowed_for_provider,
+    is_shared_captcha_host, normalize_resi_allowed_providers, parse_provider_entry,
+    ProviderHealthRecord,
+};
 pub use proxy::{
     parse_country_input, PlaywrightProxyConfig, ProxyAuth, ProxyProtocol, ProxyRotationStrategy,
     ProxySelectionQuery, StickySessionConfig, UpstreamProxy,

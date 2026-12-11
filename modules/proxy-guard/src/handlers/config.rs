@@ -3,8 +3,9 @@
 //! Clean Architecture: Interface Adapters Layer.
 
 use crate::domain::{
-    parse_country_input, parse_proxy_input_with_mode, parse_proxy_line_with_mode,
-    prefers_group_proxy, DefaultRoute, ProxyRotationStrategy, RuleCategory, UpstreamProxy,
+    normalize_resi_allowed_providers, parse_country_input, parse_provider_entry,
+    parse_proxy_input_with_mode, parse_proxy_line_with_mode, prefers_group_proxy, DefaultRoute,
+    ProxyRotationStrategy, RuleCategory, UpstreamProxy,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use crate::rpc::{extract_request_body, make_error_resp, make_json_resp, make_text_resp};
@@ -70,6 +71,7 @@ pub fn get_config_json(service: &ProxyGuardService) -> Value {
         "proxy_listener_port": service.get_proxy_listener_port(),
         "proxy_password_configured": service.get_proxy_auth_password().is_some(),
         "client_ip_allowlist": service.get_client_ip_allowlist(),
+        "resi_allowed_providers": service.get_resi_allowed_providers(),
         "max_concurrent_per_proxy": service.get_max_concurrent_per_proxy(),
         "block_analytics": has_enabled(RuleCategory::Analytics),
         "block_ads": has_enabled(RuleCategory::Advertising),
@@ -339,6 +341,17 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
         }
     }
 
+    // 11. Optional RESI Allowed Providers (array or comma/newline-separated string; empty/null allows all)
+    if let Some(resi_val) = body.get("resi_allowed_providers") {
+        let parsed = match parse_resi_allowed_providers_value(resi_val) {
+            Ok(list) => list,
+            Err(e) => return make_error_resp(400, &e),
+        };
+        if let Err(e) = service.set_resi_allowed_providers(parsed) {
+            return make_error_resp(500, &e);
+        }
+    }
+
     make_json_resp(
         200,
         json!({
@@ -347,6 +360,42 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
             "config": get_config_json(service)
         }),
     )
+}
+
+pub(crate) fn parse_resi_allowed_providers_value(val: &Value) -> Result<Vec<String>, String> {
+    let mut parsed_entries = Vec::new();
+    if val.is_null() {
+        return Ok(parsed_entries);
+    }
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            let Some(raw) = item.as_str() else {
+                return Err(
+                    "Invalid resi_allowed_providers: expected array of provider strings"
+                        .to_string(),
+                );
+            };
+            if let Some(norm) = parse_provider_entry(raw)
+                .map_err(|e| format!("Invalid resi_allowed_providers entry: {e}"))?
+            {
+                parsed_entries.push(norm);
+            }
+        }
+    } else if let Some(raw_str) = val.as_str() {
+        for token in raw_str.split([',', '\n', ';']) {
+            if let Some(norm) = parse_provider_entry(token)
+                .map_err(|e| format!("Invalid resi_allowed_providers entry: {e}"))?
+            {
+                parsed_entries.push(norm);
+            }
+        }
+    } else {
+        return Err(
+            "Invalid resi_allowed_providers: expected array of strings, comma-separated string, or null"
+                .to_string(),
+        );
+    }
+    Ok(normalize_resi_allowed_providers(parsed_entries))
 }
 
 fn wants_html(req: &Value) -> bool {

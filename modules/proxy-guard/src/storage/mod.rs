@@ -160,6 +160,12 @@ impl FileStorageAdapter {
             .join("client_ip_allowlist.json")
     }
 
+    fn resi_allowed_providers_file(&self) -> PathBuf {
+        self.base_dir
+            .join(".state")
+            .join("resi_allowed_providers.json")
+    }
+
     fn max_concurrent_per_proxy_file(&self) -> PathBuf {
         self.base_dir
             .join(".state")
@@ -509,6 +515,18 @@ impl ProxyPoolStoragePort for FileStorageAdapter {
     fn save_client_ip_allowlist(&self, entries: &[String]) -> Result<(), String> {
         let json = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
         atomic_write_file_opts(&self.client_ip_allowlist_file(), &json, true)
+    }
+
+    fn load_resi_allowed_providers(&self) -> Vec<String> {
+        fs::read_to_string(self.resi_allowed_providers_file())
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_resi_allowed_providers(&self, entries: &[String]) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
+        atomic_write_file_opts(&self.resi_allowed_providers_file(), &json, true)
     }
 
     fn load_max_concurrent_per_proxy(&self) -> Option<usize> {

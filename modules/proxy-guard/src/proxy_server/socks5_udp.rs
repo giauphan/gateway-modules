@@ -16,7 +16,9 @@ use super::socks5_udp_upstream::{
     select_and_dial_upstream_udp, spawn_upstream_udp_reader, UpstreamUdpAssociation,
 };
 use super::utils::{is_private_or_restricted, resolve_cached_addrs};
-use crate::domain::{DefaultRoute, ProxySelectionQuery, RequestLogEntry, RuleAction};
+use crate::domain::{
+    infer_provider_from_host, DefaultRoute, ProxySelectionQuery, RequestLogEntry, RuleAction,
+};
 use crate::ports::{MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use crate::service::{current_utc_time_str, ProxyGuardService};
 use std::collections::{HashMap, HashSet};
@@ -86,9 +88,11 @@ impl<'a> UpstreamPoolRouter<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_or_dial(
         &mut self,
         pool_key: Option<&str>,
+        target_host_port: &str,
         service: &'a ProxyGuardService,
         fallback_upstream: Option<&str>,
         client_udp: &UdpSocket,
@@ -109,6 +113,11 @@ impl<'a> UpstreamPoolRouter<'a> {
             let mut pool_query = self.default_query.clone();
             if let Some(explicit_pool) = pool_key {
                 pool_query.pool = Some(explicit_pool.to_string());
+            }
+            if pool_query.provider.is_none() {
+                if let Some(inferred) = infer_provider_from_host(target_host_port) {
+                    pool_query.provider = Some(inferred.into_owned());
+                }
             }
             if let Some(mut assoc) =
                 select_and_dial_upstream_udp(service, &pool_query, fallback_upstream)
@@ -480,6 +489,7 @@ pub(super) fn handle_socks5_udp_associate(
                     RuleAction::RoutePool(ref pool_name) => {
                         if let Some(relay) = upstream_router.get_or_dial(
                             Some(pool_name),
+                            &host_port,
                             service,
                             fallback_upstream,
                             &client_udp,
@@ -500,6 +510,7 @@ pub(super) fn handle_socks5_udp_associate(
                         if !direct_allowed_by_default {
                             if let Some(relay) = upstream_router.get_or_dial(
                                 None,
+                                &host_port,
                                 service,
                                 fallback_upstream,
                                 &client_udp,

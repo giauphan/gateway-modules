@@ -2,7 +2,7 @@
   "id": "proxy-guard",
   "name": "Proxy Guard",
   "short_name": "Proxy Guard",
-  "version": "1.53.1",
+  "version": "1.54.0",
   "namespace": "/custom/proxy-guard",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -108,6 +108,14 @@
         "type": "number",
         "default": 3.5,
         "description": "Price per Gigabyte of your paid upstream proxy for cost calculation"
+      },
+      {
+        "key": "resi_allowed_providers",
+        "label": "RESI Allowed Providers (comma-separated)",
+        "type": "text",
+        "default": "",
+        "placeholder": "meta, domain, muse (blank = allow all)",
+        "description": "Fixed list of client providers allowed to use RESI (residential) proxies. When set, only requests using one of these providers can route through RESI proxies."
       }
     ]
   },
@@ -266,6 +274,11 @@
           "cache": {
             "type": "object",
             "description": "Opt-in bounded HTTP response cache settings (enabled, max_entries, max_body_bytes, default_ttl_secs)"
+          },
+          "resi_allowed_providers": {
+            "type": "array",
+            "description": "Fixed list of client providers allowed to use RESI (residential) proxies (empty array allows all)",
+            "items": { "type": "string" }
           }
         }
       }

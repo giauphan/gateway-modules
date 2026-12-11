@@ -810,3 +810,78 @@ fn test_provider_health_persists_and_syncs_across_sqlite_instances() {
         "p1 must stay restored for muse after reload_from_storage"
     );
 }
+
+#[test]
+fn test_resi_allowed_providers_persists_in_file_and_sqlite_with_legacy_migration() {
+    use proxy_guard::domain::ProxyRotationStrategy;
+    use proxy_guard::ports::{ProxyPoolManagementPort, ProxyPoolStoragePort};
+    use proxy_guard::proxy_pool::ProxyPool;
+    use proxy_guard::storage::GatewaySqliteStorage;
+    use std::sync::Arc;
+
+    // 1. FileStorageAdapter round-trip + normalization
+    let temp_file = TempStorageDir::new("pg_file_resi_providers");
+    {
+        let storage = FileStorageAdapter::new(&temp_file.path);
+        let pool = ProxyPool::new(
+            Arc::new(FileStorageAdapter::new(&temp_file.path)),
+            ProxyRotationStrategy::RoundRobin,
+        );
+        pool.set_resi_allowed_providers(vec![
+            " Meta ".to_string(),
+            "DOMAIN".to_string(),
+            "meta".to_string(),
+            "".to_string(),
+        ])
+        .expect("save resi providers");
+        assert_eq!(
+            storage.load_resi_allowed_providers(),
+            vec!["meta".to_string(), "domain".to_string()]
+        );
+    }
+    let reloaded_pool = ProxyPool::new(
+        Arc::new(FileStorageAdapter::new(&temp_file.path)),
+        ProxyRotationStrategy::RoundRobin,
+    );
+    assert_eq!(
+        reloaded_pool.get_resi_allowed_providers(),
+        vec!["meta".to_string(), "domain".to_string()]
+    );
+
+    // 2. GatewaySqliteStorage migrates legacy .state/resi_allowed_providers.json and syncs across instances
+    let temp_sqlite = TempStorageDir::new("pg_sqlite_resi_providers");
+    let state_dir = temp_sqlite.path.join(".state");
+    fs::create_dir_all(&state_dir).expect("mkdir .state");
+    fs::write(
+        state_dir.join("resi_allowed_providers.json"),
+        r#"["Meta","Muse"]"#,
+    )
+    .expect("write legacy resi_allowed_providers.json");
+
+    let db_path = temp_sqlite.path.join("gateway.db");
+    let sqlite_a =
+        Arc::new(GatewaySqliteStorage::open(&db_path, &temp_sqlite.path).expect("open A"));
+    let pool_a = ProxyPool::new(
+        Arc::clone(&sqlite_a) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    );
+    assert_eq!(
+        pool_a.get_resi_allowed_providers(),
+        vec!["meta".to_string(), "muse".to_string()]
+    );
+
+    let sqlite_b =
+        Arc::new(GatewaySqliteStorage::open(&db_path, &temp_sqlite.path).expect("open B"));
+    let pool_b = ProxyPool::new(
+        Arc::clone(&sqlite_b) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    );
+    pool_a
+        .set_resi_allowed_providers(vec!["domain".to_string()])
+        .expect("update in A");
+    pool_b.reload_from_storage();
+    assert_eq!(
+        pool_b.get_resi_allowed_providers(),
+        vec!["domain".to_string()]
+    );
+}

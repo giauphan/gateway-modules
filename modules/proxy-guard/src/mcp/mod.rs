@@ -6,7 +6,7 @@
 mod proxy_tools;
 
 use crate::domain::{DefaultRoute, FlowRequestDto, RuleCategory};
-use crate::ports::{FlowOptimizerPort, MetricsPort, RuleManagementPort};
+use crate::ports::{FlowOptimizerPort, MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use crate::service::ProxyGuardService;
 use proxy_tools::{
     tool_add_upstream_proxy, tool_batch_update_proxies, tool_chat, tool_get_next_proxy,
@@ -278,6 +278,15 @@ fn tool_configure_rules(arguments: &Value, service: &ProxyGuardService) -> Value
     }
     if let Some(rate) = arguments.get("cost_per_gb_usd").and_then(|v| v.as_f64()) {
         if let Err(e) = service.set_cost_per_gb(rate) {
+            return make_mcp_error(&e);
+        }
+    }
+    if let Some(resi_val) = arguments.get("resi_allowed_providers") {
+        let parsed = match crate::handlers::config::parse_resi_allowed_providers_value(resi_val) {
+            Ok(list) => list,
+            Err(e) => return make_mcp_error(&e),
+        };
+        if let Err(e) = service.set_resi_allowed_providers(parsed) {
             return make_mcp_error(&e);
         }
     }
