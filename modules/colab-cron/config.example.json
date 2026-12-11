@@ -1,0 +1,22 @@
+{
+  "http_port": 3190,
+  "tick_interval_secs": 5,
+  "heartbeat_timeout_secs": 90,
+  "default_max_session_secs": 39600,
+  "worker_selection_strategy": "gpu_priority",
+  "public_orchestrator_url": "https://ci.example.com/custom/colab-cron",
+  "proxy_url": "",
+  "allow_private_endpoints": false,
+  "workers": [
+    {
+      "id": "colab-t4-primary",
+      "name": "Colab T4 Primary",
+      "account_label": "acct-alpha",
+      "gpu_type": "T4",
+      "transport_mode": "pull_agent",
+      "labels": ["colab", "gpu", "t4", "linux-amd64", "python", "rust"],
+      "max_concurrent_jobs": 1,
+      "max_session_secs": 39600
+    }
+  ]
+}

@@ -1,0 +1,102 @@
+{
+  "id": "gateway-modules-self-hosted-ci",
+  "name": "Gateway Modules Multi-Colab CI/CD",
+  "description": "Self-hosted Rust CI/CD pipeline executing fmt, clippy, integration tests, and release build across multiple Google Colab workers.",
+  "repo_url": "https://github.com/giauphan/gateway-modules",
+  "default_branch": "main",
+  "env": {
+    "CARGO_TERM_COLOR": "never",
+    "RUST_BACKTRACE": "1"
+  },
+  "jobs": [
+    {
+      "id": "lint_and_fmt",
+      "name": "Rustfmt & Clippy Gate",
+      "needs": [],
+      "runs_on": ["colab", "rust"],
+      "timeout_secs": 900,
+      "max_retries": 1,
+      "steps": [
+        {
+          "name": "Checkout Repository",
+          "kind": "checkout"
+        },
+        {
+          "name": "Restore Cargo Cache",
+          "kind": "cache_restore",
+          "params": {
+            "key": "cargo-registry",
+            "path": ".cargo-cache"
+          }
+        },
+        {
+          "name": "Check Rustfmt",
+          "kind": "shell",
+          "command": "cargo fmt --manifest-path modules/colab-cron/Cargo.toml --check"
+        },
+        {
+          "name": "Run Strict Clippy",
+          "kind": "shell",
+          "command": "cargo clippy --manifest-path modules/colab-cron/Cargo.toml --all-targets --all-features -- -D warnings"
+        }
+      ]
+    },
+    {
+      "id": "test_matrix",
+      "name": "Integration Test Matrix",
+      "needs": ["lint_and_fmt"],
+      "runs_on": ["colab", "rust"],
+      "matrix": {
+        "suite": ["test_cron_and_dag", "test_colab_fleet_and_failover", "test_storage_security_and_mcp"]
+      },
+      "timeout_secs": 1200,
+      "max_retries": 2,
+      "steps": [
+        {
+          "name": "Checkout Repository",
+          "kind": "checkout"
+        },
+        {
+          "name": "Run Test Suite",
+          "kind": "shell",
+          "command": "cargo test --manifest-path modules/colab-cron/Cargo.toml --test \"$MATRIX_SUITE\""
+        }
+      ]
+    },
+    {
+      "id": "build_and_archive",
+      "name": "Build Release Binary & Upload Artifact",
+      "needs": ["test_matrix"],
+      "runs_on": ["colab", "rust"],
+      "timeout_secs": 1800,
+      "max_retries": 1,
+      "steps": [
+        {
+          "name": "Checkout Repository",
+          "kind": "checkout"
+        },
+        {
+          "name": "Build Release Binary",
+          "kind": "shell",
+          "command": "cargo build --release --manifest-path modules/colab-cron/Cargo.toml"
+        },
+        {
+          "name": "Save Cargo Cache",
+          "kind": "cache_save",
+          "params": {
+            "key": "cargo-registry",
+            "path": ".cargo-cache"
+          }
+        },
+        {
+          "name": "Upload Binary Artifact",
+          "kind": "upload_artifact",
+          "params": {
+            "path": "modules/colab-cron/target/release/colab-cron",
+            "name": "colab-cron-linux"
+          }
+        }
+      ]
+    }
+  ]
+}

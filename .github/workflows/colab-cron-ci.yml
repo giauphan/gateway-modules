@@ -1,0 +1,81 @@
+name: colab-cron CI
+
+on:
+  push:
+    branches: [main, "feat*", "fix*"]
+    paths:
+      - "modules/colab-cron/**"
+      - ".github/workflows/colab-cron-ci.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "modules/colab-cron/**"
+      - ".github/workflows/colab-cron-ci.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quality_and_tests:
+    name: Format, Clippy, Architecture & Integration Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            modules/colab-cron/target
+          key: ${{ runner.os }}-colab-cron-${{ hashFiles('modules/colab-cron/Cargo.lock') }}
+
+      - name: Check Clean Architecture file-size ceilings (<= 450 lines target, <= 800 hard limit)
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          src = pathlib.Path("modules/colab-cron/src")
+          over_hard = []
+          over_target = []
+          for p in sorted(src.rglob("*.rs")):
+              lines = len(p.read_text().splitlines())
+              print(f"{lines:4d}  {p}")
+              if lines > 800:
+                  over_hard.append((p, lines))
+              elif lines > 450:
+                  over_target.append((p, lines))
+          if over_target:
+              print("WARNING: files over 450-line target:", over_target)
+          if over_hard:
+              print("ERROR: files over 800-line hard ceiling:", over_hard)
+              sys.exit(1)
+          PY
+
+      - name: Check rustfmt
+        run: cargo fmt --manifest-path modules/colab-cron/Cargo.toml --check
+
+      - name: Run Clippy with strict lints (-D warnings)
+        run: cargo clippy --manifest-path modules/colab-cron/Cargo.toml --locked --all-targets --all-features -- -D warnings
+
+      - name: Run all unit & E2E integration tests
+        run: cargo test --manifest-path modules/colab-cron/Cargo.toml --locked --all-features
+
+      - name: Build release binary & run stdio-stream smoke check
+        run: |
+          cargo build --release --manifest-path modules/colab-cron/Cargo.toml --locked
+          modules/colab-cron/target/release/colab-cron --version
+          printf '{"method":"GET","path":"/custom/colab-cron/health"}\n' | \
+            COLAB_CRON_BASE_DIR=/tmp/ci_smoke modules/colab-cron/target/release/colab-cron --http-port 0 | \
+            python3 -c 'import sys, json; d = json.load(sys.stdin); assert d["status"] == 200; assert json.loads(d["body"])["status"] == "healthy"'
