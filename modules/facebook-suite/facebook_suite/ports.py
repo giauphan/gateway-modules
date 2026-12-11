@@ -44,6 +44,16 @@ class FacebookTransportPort(Protocol):
         """Streams binary octet payload to Meta rupload endpoints."""
         ...
 
+    def post_stream(
+        self,
+        url: str,
+        data: Any,
+        headers: Dict[str, str],
+        timeout: int = 60,
+    ) -> Dict[str, Any]:
+        """Posts a bytes or file-like body (multipart Graph video) and returns decoded JSON."""
+        ...
+
 
 @runtime_checkable
 class FacebookUploadUseCasePort(Protocol):

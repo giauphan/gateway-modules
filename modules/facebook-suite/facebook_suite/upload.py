@@ -1,5 +1,5 @@
 """
-Resumable chunked video upload pipeline and Reel publishing for Meta Business Suite.
+Multi-Step Video Upload (rupload.facebook.com), Graph Video API, and Reels/Stories Publishing.
 Clean Architecture Layer: Application Use Cases & Pipeline Orchestration.
 """
 
@@ -47,14 +47,14 @@ _SUPPORTED_PUBLISH_TYPES = frozenset({"REEL", "REELS", "STORY", "STORIES", "FEED
 
 
 def _resolve_rupload_base(cfg: Dict[str, Any], rupload_domain: str) -> str:
-    custom_url = cfg.get("rupload_url")
-    if custom_url:
-        return validate_base_url(str(custom_url))
+    override_url = cfg.get("rupload_base_url") or cfg.get("rupload_url")
+    if override_url:
+        return validate_base_url(str(override_url))
     domain_clean = reject_crlf(str(rupload_domain or "rupload.facebook.com"), "rupload_domain").strip()
-    if "://" in domain_clean:
+    if domain_clean.startswith(("https://", "http://")):
         return validate_base_url(domain_clean)
     if not is_trusted_facebook_host(domain_clean):
-        raise ValueError("rupload_domain must be facebook.com or a *.facebook.com subdomain")
+        raise ValueError(f"Untrusted rupload domain: {domain_clean!r}")
     return f"https://{domain_clean.lower()}"
 
 
@@ -86,7 +86,7 @@ def init_video_upload(
         parse_strict_int(file_size, "file_size", min_value=0)
         ext = reject_crlf(str(file_extension or "mp4"), "file_extension").strip().lstrip(".") or "mp4"
         if not _EXT_RE.match(ext):
-            return {"error": {"code": 400, "message": "Invalid file_extension"}}
+            raise ValueError(f"Invalid file_extension: {file_extension!r}")
     except ValueError as exc:
         return {"error": {"code": 400, "message": str(exc)}}
 
@@ -128,6 +128,7 @@ def start_video_upload(
         "source": "composer_cs_reel_composer",
         "composer_entry_point_ref": "biz_web_home",
         "file_size": str(valid_size),
+        "file_name": safe_name,
         "file_extension": ext,
         "supports_chunking": "true",
         "supports_file_api": "true",
@@ -148,6 +149,7 @@ def start_video_upload(
         return {"error": {"code": 502, "message": "Upstream payload must be a JSON object"}}
 
     payload = raw_payload or {}
+
     if payload:
         try:
             raw_vid = payload.get("video_id", "")
@@ -189,11 +191,8 @@ def upload_video_chunk(
         return {"error": {"code": 400, "message": "chunk_bytes must be non-empty bytes"}}
 
     try:
-        valid_offset = parse_strict_int(offset, "offset", min_value=0)
-        valid_file_size = parse_strict_int(session.file_size, "file_size", min_value=1)
-        if valid_offset >= valid_file_size or valid_offset + len(chunk_bytes) > valid_file_size:
-            return {"error": {"code": 400, "message": "Chunk offset exceeds total file_size"}}
-
+        valid_file_size = parse_strict_int(session.file_size, "file_size", min_value=len(chunk_bytes))
+        valid_offset = parse_strict_int(offset, "offset", min_value=0, max_value=valid_file_size - len(chunk_bytes))
         raw_upload_id = session.upload_session_id or session.video_id
         if not raw_upload_id:
             return {"error": {"code": 400, "message": "Missing upload_session_id or video_id"}}
@@ -226,7 +225,7 @@ def upload_video_chunk(
     tp = transport or StandardFacebookTransport()
     res = tp.post_binary(full_url, bytes(chunk_bytes), headers, timeout=60)
     if not isinstance(res, dict):
-        return {"error": {"code": 502, "message": "Invalid rupload response type"}}
+        return {"error": {"code": 502, "message": "Invalid rupload chunk response structure"}}
     if "error" in res:
         return res
 
@@ -291,14 +290,14 @@ def finish_video_upload(
 def upload_and_publish_video(
     cfg: Dict[str, Any],
     video_bytes: Optional[Union[bytes, bytearray, memoryview, Path, str, BinaryIO]] = None,
-    file_name: str = "video.mp4",
+    file_name: str = "reel.mp4",
     title: str = "New Reel",
     description: str = "",
+    publish_type: str = "REEL",
     target_id: Optional[str] = None,
     scheduled_publish_time: Optional[int] = None,
-    enable_auto_translate: Optional[bool] = None,
+    enable_auto_translate: bool = True,
     translated_languages: Optional[List[str]] = None,
-    publish_type: str = "REEL",
     transport: Optional[FacebookTransportPort] = None,
     *,
     video_path: Optional[Union[str, Path]] = None,
@@ -321,15 +320,11 @@ def upload_and_publish_video(
     try:
         tid = validate_fb_identifier(raw_tid, "target_id")
         safe_name = sanitize_filename(file_name)
+        valid_chunk_size = parse_strict_int(chunk_size, "chunk_size", min_value=1024, max_value=64 * 1024 * 1024)
         sched_ts = parse_schedule_time(scheduled_publish_time)
-        auto_trans = (
-            bool(parse_bool(cfg.get("auto_translate"), default=True))
-            if enable_auto_translate is None
-            else bool(parse_bool(enable_auto_translate, default=True))
-        )
-        if translated_languages is not None:
-            build_translated_audio_metadata(auto_trans, translated_languages)
-        valid_chunk_size = parse_strict_int(chunk_size, "chunk_size", min_value=1)
+        auto_trans = bool(parse_bool(enable_auto_translate, default=True))
+        if auto_trans:
+            build_translated_audio_metadata(True, translated_languages)
     except ValueError as exc:
         return {"status": "error", "step": "validation", "details": {"error": str(exc)}}
 
@@ -355,6 +350,7 @@ def upload_and_publish_video(
             scheduled_publish_time=sched_ts,
             video_path=eff_path,
             allowed_roots=allowed_roots,
+            transport=transport,
         )
         if isinstance(graph_res, dict) and "id" in graph_res and "error" not in graph_res:
             return {"status": "success", "video_id": graph_res["id"], "target_id": tid, "publish_result": graph_res}
@@ -426,12 +422,12 @@ def upload_and_publish_video(
             )
             pub_res = publish_reel_or_post(cfg, spec, transport=transport)
             if "error" in pub_res:
-                return {"status": "error", "step": "publish", "details": pub_res}
+                return {"status": "error", "step": "publish", "video_id": session.video_id, "details": pub_res}
 
             return {
                 "status": "success",
-                "video_id": session.video_id,
                 "waterfall_id": waterfall,
+                "video_id": session.video_id,
                 "target_id": tid,
                 "publish_result": pub_res,
             }
@@ -445,8 +441,12 @@ upload_and_publish_reel = upload_and_publish_video
 class FacebookUploadUseCase:
     """Application use case service implementing FacebookUploadUseCasePort."""
 
-    def __init__(self, cfg: Optional[Dict[str, Any]] = None, transport: Optional[FacebookTransportPort] = None):
-        self.cfg = cfg or load_module_config()
+    def __init__(
+        self,
+        cfg: Optional[Dict[str, Any]] = None,
+        transport: Optional[FacebookTransportPort] = None,
+    ):
+        self.cfg = cfg if cfg is not None else load_module_config()
         self.transport = transport or StandardFacebookTransport()
 
     def upload_and_publish(
@@ -457,24 +457,29 @@ class FacebookUploadUseCase:
         description: str = "",
         target_id: Optional[str] = None,
         scheduled_publish_time: Optional[int] = None,
-        enable_auto_translate: Optional[bool] = None,
+        enable_auto_translate: Optional[bool] = True,
         translated_languages: Optional[List[str]] = None,
         publish_type: str = "REEL",
         video_path: Optional[Union[str, Path]] = None,
+        *,
+        cfg: Optional[Dict[str, Any]] = None,
+        allowed_roots: Optional[Sequence[Path]] = None,
     ) -> Dict[str, Any]:
+        active_cfg = cfg if cfg is not None else self.cfg
         return upload_and_publish_video(
-            self.cfg,
+            active_cfg,
             video_bytes,
             file_name=file_name,
             title=title,
             description=description,
             target_id=target_id,
             scheduled_publish_time=scheduled_publish_time,
-            enable_auto_translate=enable_auto_translate,
+            enable_auto_translate=True if enable_auto_translate is None else enable_auto_translate,
             translated_languages=translated_languages,
             publish_type=publish_type,
             transport=self.transport,
             video_path=video_path,
+            allowed_roots=allowed_roots,
         )
 
 
@@ -497,7 +502,10 @@ __all__ = [
     "DEFAULT_CHUNK_SIZE",
     "FacebookUploadUseCase",
     "_MultipartVideoStream",
+    "_extract_reported_offsets",
     "_open_video_stream",
+    "_post_form_request",
+    "_resolve_rupload_base",
     "finish_video_upload",
     "init_video_upload",
     "publish_reel_or_post",

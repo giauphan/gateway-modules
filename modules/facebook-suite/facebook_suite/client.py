@@ -36,6 +36,17 @@ _MAX_HTTP_ERROR_BYTES = 65536
 _EAA_TOKEN_RE = re.compile(r"EAA[A-Za-z0-9_-]+")
 _QUERY_TOKEN_RE = re.compile(r"(?i)(access_token=)[^&\s\"']+")
 _SENSITIVE_REDIRECT_HEADERS = frozenset({"cookie", "authorization", "proxy-authorization", "x-fb-lsd"})
+# rupload replies vary by endpoint; any of these proves the chunk was accepted and positioned.
+_RUPLOAD_STATUS_FIELDS = (
+    "h",
+    "start_offset",
+    "end_offset",
+    "offset",
+    "media_id",
+    "video_id",
+    "debug_info",
+    "payload",
+)
 
 
 def redact_tokens(text: Any) -> str:
@@ -73,9 +84,11 @@ class SafeFacebookRedirectHandler(urllib.request.HTTPRedirectHandler):
         self.allow_untrusted_hosts = allow_untrusted_hosts
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        resolved_url = urllib.parse.urljoin(req.full_url, newurl)
+        resolved_url = urllib.parse.urljoin(req.full_url, str(newurl or ""))
         try:
-            validate_outbound_url(resolved_url, require_facebook_domain=False)
+            validate_outbound_url(
+                resolved_url, require_facebook_domain=not self.allow_untrusted_hosts
+            )
         except ValueError as exc:
             raise urllib.error.URLError(f"Blocked unsafe redirect target: {exc}") from exc
 
@@ -281,7 +294,7 @@ def save_module_config(updates: Dict[str, Any]) -> Dict[str, Any]:
                 os.chmod(tmp_name, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 fd = -1
-                json.dump(current, f, indent=2)
+                json.dump(current, f, indent=2, allow_nan=False)
                 f.write("\n")
                 f.flush()
                 os.fsync(f.fileno())
@@ -549,10 +562,7 @@ class StandardFacebookTransport:
                         }
                     }
                 if (
-                    not any(
-                        k in parsed
-                        for k in ("h", "start_offset", "offset", "media_id", "debug_info")
-                    )
+                    not any(k in parsed for k in _RUPLOAD_STATUS_FIELDS)
                     and parsed.get("success") is not True
                 ):
                     return {
@@ -568,6 +578,27 @@ class StandardFacebookTransport:
         except urllib.error.HTTPError as exc:
             body = read_bounded_http_error(exc)
             return {"error": {"code": exc.code, "message": redact_tokens(exc), "details": body[:400]}}
+        except ValueError as exc:
+            return {"error": {"code": 400, "message": redact_tokens(exc)}}
+        except Exception as exc:
+            return {"error": {"code": 500, "message": redact_tokens(exc)}}
+
+    def post_stream(
+        self,
+        url: str,
+        data: Any,
+        headers: Dict[str, str],
+        timeout: int = 60,
+    ) -> Dict[str, Any]:
+        try:
+            validate_outbound_url(url, require_facebook_domain=True)
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            with _safe_urlopen(req, timeout=timeout) as resp:
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+                return parsed if isinstance(parsed, dict) else {"data": parsed}
+        except urllib.error.HTTPError as exc:
+            body = read_bounded_http_error(exc)
+            return {"error": {"code": exc.code, "message": redact_tokens(exc), "details": body}}
         except ValueError as exc:
             return {"error": {"code": 400, "message": redact_tokens(exc)}}
         except Exception as exc:

@@ -5,7 +5,6 @@ Clean Architecture Layer: Application Services.
 
 import json
 import re
-import sys
 from typing import Any, Callable, Dict, Optional
 import urllib.error
 import urllib.parse
@@ -19,12 +18,15 @@ from .domain import (
     parse_schedule_time,
 )
 
+# Page tokens also carry `_` and `-`; keep discovery aligned with the redaction pattern.
+_EAA_TOKEN_RE = re.compile(r"EAA[A-Za-z0-9_-]+")
+
 
 def _urlopen() -> Callable[..., Any]:
-    client_mod = sys.modules.get("facebook_suite.client")
-    if client_mod is not None and hasattr(client_mod, "_safe_urlopen"):
-        return client_mod._safe_urlopen
+    # Imported at call time: breaks the client <-> graph_ops import cycle and still resolves a
+    # monkeypatched facebook_suite.client._safe_urlopen.
     from .client import _safe_urlopen
+
     return _safe_urlopen
 
 
@@ -149,6 +151,7 @@ def fetch_page_access_token(
             query_dict["business_id"] = validate_fb_identifier(business_id, "business_id")
         page_url = f"{base_url}/latest/reels_composer/?{urllib.parse.urlencode(query_dict)}"
         headers = build_authenticated_headers(cfg, {"Accept": "text/html,*/*"})
+        graph_base = validate_base_url(cfg.get("graph_base_url") or "https://graph.facebook.com")
     except ValueError:
         return None
 
@@ -160,9 +163,8 @@ def fetch_page_access_token(
     except Exception:
         return None
 
-    graph_base = validate_base_url(cfg.get("graph_base_url") or "https://graph.facebook.com")
     me_url = f"{graph_base}/v21.0/me"
-    candidates = sorted(set(re.findall(r"EAA[A-Za-z0-9]+", html)), key=len, reverse=True)
+    candidates = sorted(set(_EAA_TOKEN_RE.findall(html)), key=len, reverse=True)
     for token in candidates[:5]:
         if len(token) > 50:
             try:
