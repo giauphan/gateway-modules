@@ -93,7 +93,7 @@ fn cc01_storage_failure_rolls_back_in_memory_state() -> Result<(), Box<dyn Error
         svc.set_secret("API_KEY", "secret-val"),
         Err(DomainError::Storage(_))
     ));
-    assert!(svc.list_secrets()?.is_empty());
+    assert_eq!(svc.list_secrets()?.len(), 0);
     Ok(())
 }
 
