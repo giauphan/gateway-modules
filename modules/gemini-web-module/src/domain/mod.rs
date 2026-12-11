@@ -6,9 +6,9 @@ mod validation;
 
 pub use validation::{
     compute_sapisidhash, compute_turn_fingerprint, derive_title_from_prompt,
-    extract_candidate_id_from_metadata, extract_sapisid_from_cookie,
+    extract_candidate_id_from_metadata, extract_https_origin, extract_sapisid_from_cookie,
     merge_candidate_id_into_metadata, normalize_opt_str, now_iso_or_epoch, truncate_chars,
-    validate_header_safe, validate_metadata_json, validate_upstream_url,
+    validate_base_origin, validate_header_safe, validate_metadata_json, validate_upstream_url,
 };
 
 use serde::{Deserialize, Serialize};
@@ -303,9 +303,9 @@ impl Default for GeminiConfig {
 }
 
 impl GeminiConfig {
-    /// Validates upstream URLs against SSRF and ensures header/cookie tokens contain no CRLF bytes.
+    /// Validates upstream URLs against SSRF/domain allowlist and ensures header tokens contain no CRLF bytes.
     pub fn validate(&self) -> Result<(), DomainError> {
-        validate_upstream_url(&self.base_url)?;
+        validate_base_origin(&self.base_url)?;
         validate_upstream_url(&self.process_session_url)?;
         validate_header_safe("cookie", &self.cookie)?;
         validate_header_safe("api_key", &self.api_key)?;

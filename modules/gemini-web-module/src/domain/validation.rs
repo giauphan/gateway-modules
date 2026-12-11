@@ -1,4 +1,4 @@
-//! Pure Domain Validation, Hashing, Cookie Parsing, and SSRF Rules.
+//! Pure Domain Validation, Hashing, Cookie Parsing, and Trusted Google Domain SSRF Rules.
 
 use super::DomainError;
 use serde_json::Value;
@@ -103,13 +103,43 @@ fn encode_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Computes Google's `SAPISIDHASH <ts>_<sha1(ts + " " + sapisid + " " + origin)>_u` value.
-pub fn compute_sapisidhash(sapisid: &str, origin: &str, timestamp_secs: u64) -> Option<String> {
-    let sid = sapisid.trim();
-    let orig = origin.trim().trim_end_matches('/');
-    if sid.is_empty() || orig.is_empty() {
+/// Normalizes an `https://` or `http://` URL/origin string into a strict RFC 6454 origin (`scheme://host[:port]`).
+fn normalize_rfc6454_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
         return None;
     }
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else {
+        let r = trimmed.strip_prefix("http://")?;
+        ("http", r)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = parse_host_and_port(authority).ok()?;
+    let lower_host = host.to_ascii_lowercase();
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    match port {
+        Some(p) if p != default_port => Some(format!("{scheme}://{lower_host}:{p}")),
+        _ => Some(format!("{scheme}://{lower_host}")),
+    }
+}
+
+/// Computes Google's `SAPISIDHASH <ts>_<sha1(ts + " " + sapisid + " " + origin)>_u` value
+/// using a strict RFC 6454 origin (`https://host[:port]`, never including paths).
+pub fn compute_sapisidhash(sapisid: &str, origin: &str, timestamp_secs: u64) -> Option<String> {
+    let sid = sapisid.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    let orig = normalize_rfc6454_origin(origin)?;
     let mut hasher = Sha1::new(); // NOSONAR: Google's SAPISIDHASH wire protocol strictly mandates SHA-1
     hasher.update(format!("{timestamp_secs} {sid} {orig}").as_bytes());
     let hex = encode_lower_hex(&hasher.finalize());
@@ -150,12 +180,52 @@ pub fn extract_sapisid_from_cookie(cookie: &str) -> Option<String> {
     None
 }
 
-/// SSRF validation: requires `https://` and blocks loopback, link-local, metadata, and private IPv4/IPv6 hosts.
+/// Validates an upstream URL and restricts it to trusted Google Gemini domains
+/// (`gemini.google.com`, `*.google.com`, `*.googleapis.com`) over `https://`.
 pub fn validate_upstream_url(raw_url: &str) -> Result<String, DomainError> {
+    let _ = parse_validated_google_origin(raw_url)?;
+    Ok(raw_url.trim().to_string())
+}
+
+/// Validates a `base_url` against trusted Google domains, rejects non-root paths/queries/fragments,
+/// and returns its canonical RFC 6454 origin (`https://host[:port]`).
+pub fn validate_base_origin(raw_url: &str) -> Result<String, DomainError> {
+    let trimmed = raw_url.trim();
+    let origin = parse_validated_google_origin(trimmed)?;
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or_else(|| DomainError::Validation("base_url must start with https://".to_string()))?;
+    if rest.contains(['?', '#']) {
+        return Err(DomainError::Validation(
+            "base_url must not contain query parameters or fragments".to_string(),
+        ));
+    }
+    if let Some((_, path_tail)) = rest.split_once('/') {
+        if !path_tail.is_empty() {
+            return Err(DomainError::Validation(
+                "base_url must be a pure origin (https://host[:port]) without a path".to_string(),
+            ));
+        }
+    }
+    Ok(origin)
+}
+
+/// Extracts a validated RFC 6454 origin (`https://host[:port]`) from a trusted Google URL,
+/// stripping any path, query, or fragment.
+pub fn extract_https_origin(raw_url: &str) -> Result<String, DomainError> {
+    parse_validated_google_origin(raw_url)
+}
+
+fn parse_validated_google_origin(raw_url: &str) -> Result<String, DomainError> {
     let trimmed = raw_url.trim();
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(DomainError::Validation(
             "Upstream URL must not contain whitespace or control characters".to_string(),
+        ));
+    }
+    if trimmed.contains('\\') {
+        return Err(DomainError::Validation(
+            "Upstream URL must not contain backslashes".to_string(),
         ));
     }
     let rest = trimmed.strip_prefix("https://").ok_or_else(|| {
@@ -163,14 +233,19 @@ pub fn validate_upstream_url(raw_url: &str) -> Result<String, DomainError> {
             "Upstream URL must start with https://: '{trimmed}'"
         ))
     })?;
-    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.contains('@') {
         return Err(DomainError::Validation(
             "Upstream URL must not contain userinfo '@'".to_string(),
         ));
     }
-    let host = extract_host_from_authority(authority)?;
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    let (host, port) = parse_host_and_port(authority)?;
+    if host.ends_with('.') {
+        return Err(DomainError::Validation(format!(
+            "Upstream URL host must not have a trailing dot: '{host}'"
+        )));
+    }
+    let lower = host.to_ascii_lowercase();
     if lower.is_empty() {
         return Err(DomainError::Validation(
             "Upstream URL has an empty host".to_string(),
@@ -187,34 +262,91 @@ pub fn validate_upstream_url(raw_url: &str) -> Result<String, DomainError> {
         )));
     }
     if let Ok(ip) = lower.parse::<IpAddr>() {
-        if is_non_public_ip(ip) {
-            return Err(DomainError::Validation(format!(
-                "Blocked non-public IP upstream host: '{host}'"
-            )));
-        }
+        let kind = if is_non_public_ip(ip) {
+            "non-public IP"
+        } else {
+            "IP literal"
+        };
+        return Err(DomainError::Validation(format!(
+            "Blocked {kind} upstream host: '{host}'"
+        )));
     }
-    Ok(trimmed.to_string())
+    if !is_trusted_google_domain(&lower) {
+        return Err(DomainError::Validation(format!(
+            "Untrusted upstream host '{host}': only gemini.google.com, *.google.com, and *.googleapis.com are permitted"
+        )));
+    }
+    match port {
+        Some(p) if p != 443 => Ok(format!("https://{lower}:{p}")),
+        _ => Ok(format!("https://{lower}")),
+    }
 }
 
-fn extract_host_from_authority(authority: &str) -> Result<&str, DomainError> {
+fn is_trusted_google_domain(lower_host: &str) -> bool {
+    if !lower_host.split('.').all(is_valid_dns_label) {
+        return false;
+    }
+    lower_host == "gemini.google.com"
+        || (lower_host.ends_with(".google.com") && lower_host.len() > ".google.com".len())
+        || (lower_host.ends_with(".googleapis.com") && lower_host.len() > ".googleapis.com".len())
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 63
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+}
+
+fn parse_host_and_port(authority: &str) -> Result<(&str, Option<u16>), DomainError> {
     if let Some(after_open) = authority.strip_prefix('[') {
         let (ipv6_host, remainder) = after_open.split_once(']').ok_or_else(|| {
             DomainError::Validation("Malformed bracketed IPv6 host in upstream URL".to_string())
         })?;
-        if !remainder.is_empty() && !remainder.starts_with(':') {
-            return Err(DomainError::Validation(
-                "Invalid port suffix after IPv6 literal in upstream URL".to_string(),
-            ));
-        }
-        return Ok(ipv6_host);
+        let port = parse_optional_port(remainder)?;
+        return Ok((ipv6_host, port));
     }
-    let host = authority.split(':').next().unwrap_or("");
+    let (host, port) = if let Some((h, p_str)) = authority.split_once(':') {
+        let p = p_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p >= 1)
+            .ok_or_else(|| {
+                DomainError::Validation("Invalid port in upstream URL authority".to_string())
+            })?;
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
     if host.is_empty() {
         return Err(DomainError::Validation(
             "Upstream URL has an empty host".to_string(),
         ));
     }
-    Ok(host)
+    Ok((host, port))
+}
+
+fn parse_optional_port(remainder: &str) -> Result<Option<u16>, DomainError> {
+    if remainder.is_empty() {
+        return Ok(None);
+    }
+    let port_str = remainder.strip_prefix(':').ok_or_else(|| {
+        DomainError::Validation(
+            "Invalid port suffix after IPv6 literal in upstream URL".to_string(),
+        )
+    })?;
+    let p = port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p >= 1)
+        .ok_or_else(|| {
+            DomainError::Validation("Invalid port in upstream URL authority".to_string())
+        })?;
+    Ok(Some(p))
 }
 
 fn is_non_public_ip(ip: IpAddr) -> bool {

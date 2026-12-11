@@ -167,11 +167,15 @@ fn push_varint(buf: &mut Vec<u8>, mut val: usize) {
     }
 }
 
-fn read_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
+/// Reads an unsigned 64-bit base-128 varint, rejecting 10th-byte overflow (`shift == 63 && byte > 1`).
+pub fn read_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
     let mut result = 0u64;
     let mut shift = 0u32;
     while *pos < data.len() && shift < 64 {
         let byte = data[*pos];
+        if shift == 63 && byte > 1 {
+            return None;
+        }
         *pos += 1;
         result |= u64::from(byte & 0x7f) << shift;
         if (byte & 0x80) == 0 {
@@ -223,13 +227,11 @@ fn find_string_field(fields: &[ProtoField<'_>], target: u64) -> Option<String> {
     })
 }
 
-fn is_printable_utf8_text(bytes: &[u8]) -> Option<&str> {
-    let s = std::str::from_utf8(bytes).ok()?;
-    (!s.is_empty()
-        && !s
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
-    .then_some(s)
+fn is_printable_utf8_text(s: &str) -> bool {
+    !s.is_empty()
+        && s.as_bytes()[0] >= 0x20
+        && s.chars()
+            .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
 }
 
 fn collect_proto_strings(data: &[u8], out: &mut Vec<String>, depth: usize) -> bool {
@@ -239,7 +241,24 @@ fn collect_proto_strings(data: &[u8], out: &mut Vec<String>, depth: usize) -> bo
     let Some(fields) = parse_proto_fields(data).filter(|f| !f.is_empty()) else {
         return false;
     };
-    let start_len = out.len();
+    // Never treat pure varint/fixed32/fixed64 parses (e.g. "hi", "error", "is great!") as submessages.
+    if fields.iter().all(|(_, val)| val.is_none()) {
+        return false;
+    }
+    if depth > 0 {
+        if let Ok(s) = std::str::from_utf8(data) {
+            if is_printable_utf8_text(s) {
+                if fields.iter().any(|(_, val)| val.is_none()) {
+                    return false;
+                }
+                if s.chars().all(|c| !c.is_control()) && data[0].is_ascii_alphabetic() {
+                    return false;
+                }
+            }
+        }
+    }
+
+    let before = out.len();
     for (_, val) in fields {
         let Some(bytes) = val else {
             continue;
@@ -247,34 +266,46 @@ fn collect_proto_strings(data: &[u8], out: &mut Vec<String>, depth: usize) -> bo
         if bytes.is_empty() {
             continue;
         }
-        if let Some(text) = is_printable_utf8_text(bytes) {
-            out.push(text.to_string());
-            continue;
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            if is_printable_utf8_text(text) {
+                out.push(text.to_string());
+                continue;
+            }
         }
         let before = out.len();
         if collect_proto_strings(bytes, out, depth + 1) && out.len() > before {
             continue;
         }
         if let Ok(s) = std::str::from_utf8(bytes) {
-            out.push(s.to_string());
+            if !s.is_empty() {
+                out.push(s.to_string());
+            }
         }
     }
-    out.len() > start_len
+    out.len() > before
 }
 
 /// Extracts `conversation_id`, `response_id`, `candidate_id`, and readable text from WebChannel chunks.
 pub fn decode_process_session_response(stream_body: &str, model: &str) -> ChatReply {
-    let mut state = ReplyDecodeState::default();
+    let mut state = ReplyDecodeState::new(model);
     for_each_json_array(stream_body, |packets| {
         for pkt in packets {
             let Some(payload) = pkt.get(1).and_then(Value::as_array) else {
                 continue;
             };
-            let Some(first) = payload.first().and_then(Value::as_str) else {
+            if payload
+                .first()
+                .and_then(Value::as_str)
+                .is_some_and(|tag| matches!(tag, "noop" | "close" | "c"))
+            {
                 continue;
-            };
-            if !matches!(first, "noop" | "close" | "c") {
-                state.ingest_payload_entry(first);
+            }
+            for item in payload {
+                match item {
+                    Value::String(s) => state.ingest_payload_entry(s),
+                    Value::Array(_) => state.walk_json_value(item),
+                    _ => {}
+                }
             }
         }
     });
@@ -288,8 +319,8 @@ pub fn decode_process_session_response(stream_body: &str, model: &str) -> ChatRe
     }
 }
 
-#[derive(Default)]
 struct ReplyDecodeState {
+    active_model: String,
     conversation_id: Option<String>,
     response_id: Option<String>,
     candidate_id: Option<String>,
@@ -297,8 +328,21 @@ struct ReplyDecodeState {
 }
 
 impl ReplyDecodeState {
+    fn new(model: &str) -> Self {
+        Self {
+            active_model: model.trim().to_string(),
+            conversation_id: None,
+            response_id: None,
+            candidate_id: None,
+            best_text: String::new(),
+        }
+    }
+
     fn ingest_payload_entry(&mut self, entry: &str) {
         let trimmed = entry.trim();
+        if trimmed.is_empty() || matches!(trimmed, "noop" | "close" | "wrb.fr") {
+            return;
+        }
         if trimmed.starts_with('[') {
             if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
                 self.walk_json_value(&val);
@@ -315,8 +359,13 @@ impl ReplyDecodeState {
             }
             return;
         }
+        if raw.len() <= 3 && std::str::from_utf8(&raw).is_err() {
+            return;
+        }
         let lossy = String::from_utf8_lossy(&raw);
-        for word in lossy.split(|c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+        for word in lossy.split(|c: char| {
+            c == '\u{fffd}' || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        }) {
             self.classify_token(word);
         }
     }
@@ -343,13 +392,14 @@ impl ReplyDecodeState {
 
     fn classify_token(&mut self, raw: &str) {
         let w = raw.trim();
-        if is_prefixed_id(w, "c_") && self.conversation_id.is_none() {
+        if is_prefixed_id(w, "c_") {
             self.conversation_id = Some(w.to_string());
-        } else if is_prefixed_id(w, "r_") && self.response_id.is_none() {
+        } else if is_prefixed_id(w, "r_") {
             self.response_id = Some(w.to_string());
-        } else if is_prefixed_id(w, "rc_") && self.candidate_id.is_none() {
+        } else if is_prefixed_id(w, "rc_") {
             self.candidate_id = Some(w.to_string());
-        } else if is_candidate_reply_text(w) && w.len() > self.best_text.len() {
+        } else if is_candidate_reply_text(w, &self.active_model) && w.len() >= self.best_text.len()
+        {
             self.best_text = w.to_string();
         }
     }
@@ -359,13 +409,27 @@ fn is_prefixed_id(w: &str, prefix: &str) -> bool {
     w.starts_with(prefix) && w.len() > 8 && !w.chars().any(char::is_whitespace)
 }
 
-fn is_candidate_reply_text(w: &str) -> bool {
-    w.len() >= 2
+fn is_model_identifier(w: &str, active_model: &str) -> bool {
+    if w.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if !active_model.is_empty() && w.eq_ignore_ascii_case(active_model) {
+        return true;
+    }
+    let lower = w.to_ascii_lowercase();
+    lower.starts_with("gemini-") || lower.starts_with("models/gemini-")
+}
+
+fn is_candidate_reply_text(w: &str, active_model: &str) -> bool {
+    !w.is_empty()
+        && !matches!(w, "noop" | "close" | "wrb.fr")
         && !w.starts_with("boq_")
         && !w.contains("response_committed")
         && !w.starts_with("c_")
         && !w.starts_with("r_")
         && !w.starts_with("rc_")
+        && !is_model_identifier(w, active_model)
+        && !w.contains('\u{fffd}')
         && w.chars().any(char::is_alphanumeric)
 }
 

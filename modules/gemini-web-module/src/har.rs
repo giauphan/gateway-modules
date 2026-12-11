@@ -1,7 +1,7 @@
 //! HAR Capture Parser for `gemini.google.com.har`.
 //!
 //! Extracts Gemini Web session metadata (`authuser`, `at` token, `bl` build label,
-//! `X-Goog-Api-Key`, cookies/SAPISID), `batchexecute` RPCs, and captured conversation turns.
+//! `X-Goog-Api-Key`, cookies/SAPISID), `WIZ_global_data`, `batchexecute` RPCs, and conversation turns.
 
 use crate::domain::{
     extract_sapisid_from_cookie, ConversationTurn, DomainError, GeminiConfig, HarImportSummary,
@@ -25,19 +25,35 @@ pub fn parse_har_file(
             "HAR file path cannot be empty".to_string(),
         ));
     }
-    let meta = std::fs::metadata(path).map_err(|e| {
+    let ext_ok = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("har") || e.eq_ignore_ascii_case("json"));
+    if !ext_ok {
+        return Err(DomainError::Validation(format!(
+            "HAR path '{}' must have a .har or .json extension",
+            path.display()
+        )));
+    }
+    let sym_meta = std::fs::symlink_metadata(path).map_err(|e| {
         DomainError::Validation(format!(
             "Failed to inspect HAR file '{}': {e}",
             path.display()
         ))
     })?;
-    if !meta.is_file() {
+    if sym_meta.file_type().is_symlink() {
+        return Err(DomainError::Validation(format!(
+            "HAR path '{}' must not be a symlink",
+            path.display()
+        )));
+    }
+    if !sym_meta.is_file() {
         return Err(DomainError::Validation(format!(
             "HAR path '{}' is not a regular file",
             path.display()
         )));
     }
-    if meta.len() > MAX_HAR_FILE_BYTES {
+    if sym_meta.len() > MAX_HAR_FILE_BYTES {
         return Err(DomainError::Validation(format!(
             "HAR file '{}' exceeds 128 MiB safety limit",
             path.display()
@@ -70,9 +86,16 @@ pub fn parse_har_str(
     Ok(acc.finalize(entries.len()))
 }
 
+struct CookieSlot {
+    name: String,
+    value: String,
+    from_primary_origin: bool,
+}
+
 struct HarAccumulator {
     cfg: GeminiConfig,
-    replaced_cookie: bool,
+    cookie_jar: Vec<CookieSlot>,
+    raw_fallback_cookie: Option<String>,
     batchexecute_count: usize,
     process_session_count: usize,
     detected_authuser: Option<i64>,
@@ -87,7 +110,8 @@ impl HarAccumulator {
     fn new(cfg: GeminiConfig) -> Self {
         Self {
             cfg,
-            replaced_cookie: false,
+            cookie_jar: Vec::new(),
+            raw_fallback_cookie: None,
             batchexecute_count: 0,
             process_session_count: 0,
             detected_authuser: None,
@@ -104,27 +128,32 @@ impl HarAccumulator {
             return;
         };
         let url = req.get("url").and_then(Value::as_str).unwrap_or("");
-        if !is_gemini_origin(url) {
+        let Some(host) = extract_gemini_host(url) else {
             return;
+        };
+        let is_primary = host == "gemini.google.com";
+        if is_primary && self.detected_authuser.is_none() {
+            self.detected_authuser = extract_authuser_from_path(url);
         }
-        self.extract_cookies_and_headers(req);
+        self.extract_cookies_and_headers(req, is_primary);
+
         if url.contains("/_/BardChatUi/data/batchexecute") {
             self.process_batchexecute(url, req, entry);
         } else if url.contains("/v1/processSession") {
             self.process_session(url);
+        } else if is_primary {
+            self.process_html_wiz_data(entry);
         }
     }
 
-    fn extract_cookies_and_headers(&mut self, req: &Value) {
-        if !self.replaced_cookie {
-            if let Some(cookie_str) = join_har_cookies(req) {
-                self.set_cookie(&cookie_str);
-            }
+    fn extract_cookies_and_headers(&mut self, req: &Value, is_primary: bool) {
+        if let Some(cookie_str) = join_har_cookies(req) {
+            self.merge_cookie_header(&cookie_str, is_primary);
         }
         let Some(headers) = req.get("headers").and_then(Value::as_array) else {
             return;
         };
-        let mut cookie_parts: Vec<String> = Vec::new();
+        let mut h2_cookie_parts: Vec<String> = Vec::new();
         for h in headers {
             let name = h.get("name").and_then(Value::as_str).unwrap_or("");
             let value = sanitize_header_val(h.get("value").and_then(Value::as_str).unwrap_or(""));
@@ -132,7 +161,10 @@ impl HarAccumulator {
                 continue;
             }
             if name.eq_ignore_ascii_case("cookie") {
-                cookie_parts.push(value);
+                let cleaned = value.trim_end_matches(';').trim();
+                if !cleaned.is_empty() {
+                    h2_cookie_parts.push(cleaned.to_string());
+                }
             } else if name.eq_ignore_ascii_case("x-goog-authuser") {
                 if let Ok(u) = value.parse::<i64>() {
                     self.detected_authuser = Some(u);
@@ -141,15 +173,75 @@ impl HarAccumulator {
                 self.cfg.api_key = value;
             }
         }
-        if !cookie_parts.is_empty() {
-            self.set_cookie(&cookie_parts.join("; "));
+        if !h2_cookie_parts.is_empty() {
+            let coalesced = h2_cookie_parts.join("; ");
+            self.merge_cookie_header(&coalesced, is_primary);
         }
     }
 
-    fn set_cookie(&mut self, cookie: &str) {
-        self.cfg.cookie = cookie.to_string();
-        self.cfg.sapisid = extract_sapisid_from_cookie(&self.cfg.cookie).unwrap_or_default();
-        self.replaced_cookie = true;
+    fn merge_cookie_header(&mut self, cookie_header: &str, is_primary: bool) {
+        let mut parsed_any = false;
+        for part in cookie_header.split(';') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((raw_k, raw_v)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let k = raw_k.trim();
+            let v = raw_v.trim();
+            if k.is_empty() || v.is_empty() {
+                continue;
+            }
+            parsed_any = true;
+            if let Some(existing) = self.cookie_jar.iter_mut().find(|slot| slot.name == k) {
+                // Never allow secondary origins (e.g. clients6.google.com) to clobber
+                // auth/session cookies captured from gemini.google.com.
+                if is_primary || (!existing.from_primary_origin && !is_google_auth_cookie(k)) {
+                    existing.value = v.to_string();
+                    if is_primary {
+                        existing.from_primary_origin = true;
+                    }
+                }
+            } else {
+                self.cookie_jar.push(CookieSlot {
+                    name: k.to_string(),
+                    value: v.to_string(),
+                    from_primary_origin: is_primary,
+                });
+            }
+        }
+        if !parsed_any && self.cookie_jar.is_empty() && !cookie_header.trim().is_empty() {
+            self.raw_fallback_cookie = Some(cookie_header.trim().to_string());
+        }
+    }
+
+    fn process_html_wiz_data(&mut self, entry: &Value) {
+        let Some(res_text) = entry
+            .get("response")
+            .and_then(|r| r.get("content"))
+            .and_then(decode_har_content_text)
+        else {
+            return;
+        };
+        let Some(wiz_idx) = res_text.find("WIZ_global_data") else {
+            return;
+        };
+        let wiz_slice = &res_text[wiz_idx..];
+        if let Some(at) = extract_wiz_json_string(wiz_slice, "SNlM0e")
+            .map(|s| sanitize_header_val(&s))
+            .filter(|s| !s.is_empty())
+        {
+            if self.cfg.at_token.is_empty() {
+                self.cfg.at_token = at;
+            }
+        }
+        if self.detected_bl.is_none() {
+            self.detected_bl = extract_wiz_json_string(wiz_slice, "cfb2h")
+                .map(|s| sanitize_header_val(&s))
+                .filter(|s| !s.is_empty());
+        }
     }
 
     fn process_batchexecute(&mut self, url: &str, req: &Value, entry: &Value) {
@@ -195,17 +287,21 @@ impl HarAccumulator {
 
     fn process_session(&mut self, url: &str) {
         self.process_session_count += 1;
-        let Some(http_headers) = extract_query_param(url, "$httpHeaders") else {
+        let Some(http_headers) = extract_query_param_ci(url, "$httpHeaders") else {
             return;
         };
         for line in http_headers.lines().map(str::trim) {
-            if let Some(val) = line.strip_prefix("X-Goog-Api-Key:") {
-                let k = sanitize_header_val(val);
+            let Some((raw_name, raw_val)) = line.split_once(':') else {
+                continue;
+            };
+            let name = raw_name.trim();
+            if name.eq_ignore_ascii_case("x-goog-api-key") {
+                let k = sanitize_header_val(raw_val);
                 if !k.is_empty() {
                     self.cfg.api_key = k;
                 }
-            } else if let Some(val) = line.strip_prefix("X-Goog-AuthUser:") {
-                if let Ok(u) = val.trim().parse::<i64>() {
+            } else if name.eq_ignore_ascii_case("x-goog-authuser") {
+                if let Ok(u) = raw_val.trim().parse::<i64>() {
                     self.detected_authuser = Some(u);
                 }
             }
@@ -213,6 +309,19 @@ impl HarAccumulator {
     }
 
     fn finalize(mut self, entries_total: usize) -> (GeminiConfig, HarImportSummary) {
+        if !self.cookie_jar.is_empty() {
+            let pairs: Vec<String> = self
+                .cookie_jar
+                .iter()
+                .map(|slot| format!("{}={}", slot.name, slot.value))
+                .collect();
+            self.cfg.cookie = pairs.join("; ");
+            self.cfg.sapisid = extract_sapisid_from_cookie(&self.cfg.cookie).unwrap_or_default();
+        } else if let Some(raw_cookie) = self.raw_fallback_cookie {
+            self.cfg.cookie = raw_cookie;
+            self.cfg.sapisid = extract_sapisid_from_cookie(&self.cfg.cookie).unwrap_or_default();
+        }
+
         if let Some(u) = self.detected_authuser {
             self.cfg.authuser = u;
         }
@@ -248,6 +357,54 @@ impl HarAccumulator {
     }
 }
 
+fn is_google_auth_cookie(name: &str) -> bool {
+    name.starts_with("__Secure-1PSID")
+        || name.starts_with("__Secure-3PSID")
+        || matches!(
+            name,
+            "SAPISID"
+                | "__Secure-1PAPISID"
+                | "__Secure-3PAPISID"
+                | "SID"
+                | "HSID"
+                | "SSID"
+                | "APISID"
+        )
+}
+
+fn extract_query_param_ci(url: &str, key: &str) -> Option<String> {
+    let (_, query) = url.split_once('?')?;
+    let query_no_frag = query.split('#').next().unwrap_or(query);
+    for pair in query_no_frag.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(k).eq_ignore_ascii_case(key) {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+fn extract_wiz_json_string(wiz_slice: &str, key: &str) -> Option<String> {
+    let quoted_key = format!("\"{key}\"");
+    let mut search_from = 0usize;
+    while let Some(rel) = wiz_slice[search_from..].find(&quoted_key) {
+        let after_key_idx = search_from + rel + quoted_key.len();
+        let after_key = wiz_slice[after_key_idx..].trim_start();
+        if let Some(after_colon) = after_key.strip_prefix(':') {
+            let val_start = after_colon.trim_start();
+            if val_start.starts_with('"') {
+                let mut stream =
+                    serde_json::Deserializer::from_str(val_start).into_iter::<String>();
+                if let Some(Ok(parsed)) = stream.next() {
+                    return Some(parsed);
+                }
+            }
+        }
+        search_from = after_key_idx;
+    }
+    None
+}
+
 fn sanitize_header_val(raw: &str) -> String {
     raw.chars()
         .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
@@ -263,22 +420,28 @@ fn join_har_cookies(req: &Value) -> Option<String> {
         .filter_map(|c| {
             let name = sanitize_header_val(c.get("name")?.as_str()?);
             let value = sanitize_header_val(c.get("value")?.as_str()?);
-            (!name.is_empty()).then(|| format!("{name}={value}"))
+            (!name.is_empty() && !value.is_empty()).then(|| format!("{name}={value}"))
         })
         .collect();
     (!pairs.is_empty()).then(|| pairs.join("; "))
 }
 
-fn is_gemini_origin(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let host = rest
-        .split(['/', '?', '#', ':'])
+fn extract_gemini_host(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    if authority.contains('@') {
+        return None;
+    }
+    let host = authority
+        .split(':')
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    host == "gemini.google.com" || host == "geminiweb-pa.clients6.google.com"
+    if host == "gemini.google.com" || host == "geminiweb-pa.clients6.google.com" {
+        Some(host)
+    } else {
+        None
+    }
 }
 
 fn decode_har_content_text(content: &Value) -> Option<String> {
@@ -299,7 +462,7 @@ fn decode_har_content_text(content: &Value) -> Option<String> {
 
 fn extract_authuser_from_path(url: &str) -> Option<i64> {
     let (_, rest) = url.split_once("/u/")?;
-    rest.split('/').next()?.parse::<i64>().ok()
+    rest.split(['/', '?', '#']).next()?.parse::<i64>().ok()
 }
 
 fn extract_models_from_freq(post_text: &str, models: &mut Vec<String>) {

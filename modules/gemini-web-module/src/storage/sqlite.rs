@@ -6,7 +6,7 @@ use crate::domain::{
     MODULE_ID, PHYSICAL_TABLE_TASK, TABLE_TASK,
 };
 use crate::ports::TaskRepository;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -53,6 +53,7 @@ impl SqliteTaskRepository {
         conn.busy_timeout(Duration::from_millis(5000))
             .map_err(|e| DomainError::Storage(format!("Failed to set SQLite busy_timeout: {e}")))?;
         init_schema(&conn)?;
+        enforce_private_db_permissions(db_path)?;
         Ok(Self {
             conn: Mutex::new(conn),
             db_path: db_path.to_path_buf(),
@@ -68,6 +69,43 @@ impl SqliteTaskRepository {
             .lock()
             .map_err(|_| DomainError::Storage("SQLite mutex poisoned".to_string()))
     }
+}
+
+#[cfg(unix)]
+fn enforce_private_db_permissions(db_path: &Path) -> Result<(), DomainError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if db_path.as_os_str().is_empty() || db_path == Path::new(":memory:") {
+        return Ok(());
+    }
+    let private_mode = std::fs::Permissions::from_mode(0o600);
+    if db_path.exists() {
+        std::fs::set_permissions(db_path, private_mode.clone()).map_err(|e| {
+            DomainError::Storage(format!(
+                "Failed to set 0600 permissions on SQLite DB '{}': {e}",
+                db_path.display()
+            ))
+        })?;
+    }
+    for suffix in ["-wal", "-shm"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        let sidecar = PathBuf::from(os);
+        if sidecar.exists() {
+            if let Err(e) = std::fs::set_permissions(&sidecar, private_mode.clone()) {
+                eprintln!(
+                    "[gemini-web-module] warning: could not set 0600 permissions on '{}': {e}",
+                    sidecar.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn enforce_private_db_permissions(_db_path: &Path) -> Result<(), DomainError> {
+    Ok(())
 }
 
 /// Resolves the SQLite database path from environment variables, `config.json`, or `base_dir/.state/gemini-web.db`.
@@ -293,10 +331,12 @@ impl TaskRepository for SqliteTaskRepository {
 
     fn update_task(&self, id: &str, patch: &UpdateTaskInput) -> Result<GeminiTask, DomainError> {
         let valid = TaskId::parse(id)?;
-        let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction().map_err(|e| {
-            DomainError::Storage(format!("Failed to begin SQLite transaction: {e}"))
-        })?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                DomainError::Storage(format!("Failed to begin SQLite IMMEDIATE transaction: {e}"))
+            })?;
         let mut current = query_task_by_id(&tx, &valid)?;
         current.apply_patch(patch)?;
 
@@ -440,6 +480,7 @@ impl TaskRepository for SqliteTaskRepository {
             params![json_str, now],
         )
         .map_err(|e| DomainError::Storage(format!("Failed to save config: {e}")))?;
+        enforce_private_db_permissions(&self.db_path)?;
         Ok(())
     }
 }
