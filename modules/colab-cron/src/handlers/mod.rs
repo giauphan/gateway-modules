@@ -10,7 +10,8 @@ pub mod workers;
 use crate::mcp::handle_mcp_tool_request;
 use crate::rpc::{
     domain_error_resp, extract_admin_token, extract_header_value, extract_request_body,
-    extract_worker_token, make_error_resp, make_json_resp, make_text_resp,
+    extract_worker_token, make_error_resp, make_json_resp, make_method_not_allowed_resp,
+    make_text_resp,
 };
 use crate::service::ColabCronService;
 use serde_json::{json, Value};
@@ -75,13 +76,7 @@ fn require_methods(method: &str, allowed: &[&str], clean_path: &str) -> Option<V
     if allowed.contains(&method) {
         None
     } else {
-        Some(make_error_resp(
-            405,
-            &format!(
-                "Method Not Allowed: {method} {clean_path} (allowed: {})",
-                allowed.join(", ")
-            ),
-        ))
+        Some(make_method_not_allowed_resp(clean_path, method, allowed))
     }
 }
 

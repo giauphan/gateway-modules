@@ -34,6 +34,21 @@ pub fn make_error_resp(status: u16, message: &str) -> Value {
     make_json_resp(status, &json!({ "error": message }))
 }
 
+/// RFC 9110 requires a `405 Method Not Allowed` response to advertise the permitted methods
+/// in an `Allow` header, not only in the error text.
+#[must_use]
+pub fn make_method_not_allowed_resp(clean_path: &str, method: &str, allowed: &[&str]) -> Value {
+    let allow = allowed.join(", ");
+    let mut resp = make_error_resp(
+        405,
+        &format!("Method Not Allowed: {method} {clean_path} (allowed: {allow})"),
+    );
+    if let Some(headers) = resp.get_mut("headers").and_then(Value::as_object_mut) {
+        headers.insert("allow".to_string(), json!(allow));
+    }
+    resp
+}
+
 #[must_use]
 pub fn domain_error_resp(err: &DomainError) -> Value {
     let status = match err {
@@ -217,4 +232,20 @@ pub fn parse_query_params(query_str: &str) -> serde_json::Map<String, Value> {
         }
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::make_method_not_allowed_resp;
+
+    #[test]
+    fn method_not_allowed_response_advertises_allow_header() {
+        let resp = make_method_not_allowed_resp("/pipelines/trigger", "GET", &["POST"]);
+        assert_eq!(resp["status"], 405);
+        assert_eq!(resp["headers"]["allow"], "POST");
+        assert!(resp["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Method Not Allowed"));
+    }
 }
