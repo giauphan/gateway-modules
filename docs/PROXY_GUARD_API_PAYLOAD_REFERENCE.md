@@ -1,6 +1,6 @@
 # Proxy Guard & Multi-Proxy API Payload Reference
 
-> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.52.0).**
+> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.53.0).**
 > Covers REST endpoints, query parameters, JSON payloads, Toolcase Gateway `gateway.db` persistence (`mod_proxy_guard__*` tables), auto-detection rules, dashboard UI, and MCP tool arguments.
 
 ---
@@ -44,8 +44,8 @@ All REST endpoints are served via **Toolcase Gateway** under the `/custom/proxy-
 
 | Method | Endpoint Path | Purpose | Request Body / Query |
 | :--- | :--- | :--- | :--- |
-| **GET** | `/health` | Diagnostic module health check (`{"status": "healthy", "module": "proxy-guard", "version": "1.52.0"}`) | *(none)* |
-| **POST** / **GET** | `/module-proxy` | Get 4-field module proxy connection info (`protocol`, `server_address`, `port`, `account`, `password`, `socks5_proxy`), `password_required`, `local_url`, `ssh_tunnel`, & Cloudflare note (alias `/proxy/connection`) | Query `?protocol=http\|socks5&pool=&country=&session_id=&provider=&dynamic_clean=true&preferred_id=` |
+| **GET** | `/health` | Diagnostic module health check (`{"status": "healthy", "module": "proxy-guard", "version": "1.53.0"}`) | *(none)* |
+| **POST** / **GET** | `/module-proxy` | Get 4-field module proxy connection info (`protocol`, `server_address`, `port`, `account`, `password`, `socks5_proxy`), `password_required`, `local_url`, `ssh_tunnel`, & Cloudflare note (alias `/proxy/connection`) | Query `?protocol=http\|socks5&pool=&country=&session_id=&provider=&round_robin=true&dynamic_clean=true&preferred_id=` |
 | **GET** / **POST** | `/config` | Read or update module config (`upstream_proxy_pool`, 4-field proxy, `proxy_listener_port`, `proxy_password`, `client_ip_allowlist`, `max_concurrent_per_proxy`, rules, cache) | JSON config fields (`proxy_password: null` clears auth) |
 | **POST** / **GET** | `/proxies/next` | Select next upstream proxy with strategy, country, pool, & provider filtering | JSON or Query Params |
 | **POST** | `/proxies/add` | Register a single proxy (`url` or `server_address`+`port`+`account`+`password`) or batch | JSON (`url`, 4-field object, or `proxies`) |
@@ -101,6 +101,7 @@ This is the primary endpoint used by automation runners, web crawlers, and headl
 | :--- | :--- | :---: | :---: | :--- |
 | `country` | `string` | Optional | `null` | Two-letter ISO 3166-1 alpha-2 country code (e.g. `"VN"`, `"US"`, `"DE"`, `"SG"`). **Case-insensitive**. Filters to proxies tagged with this country or dynamically adapts multi-country provider usernames; fails closed (`404`) if no matching/adaptable healthy proxy exists. |
 | `strategy` | `string` | Optional | Global pool strategy | Per-request balancing algorithm (`"round_robin"`, `"sticky_session"` / `"sticky_10m"` / `"timed_10m"`, `"lowest_failures"`, `"random"`, or `"dynamic_clean"` / `"clean_balance"` / `"clean"` / `"static_then_resi"`). |
+| `round_robin` | `boolean` | Optional | `false` | When `true`, forces strict `"round_robin"` rotation on every request instead of keeping a sticky, leased, or `dynamic_clean`-pinned proxy (alias: `round_robin_proxy`). |
 | `dynamic_clean` | `boolean` | Optional | `false` | When `true`, overrides strategy to `"dynamic_clean"` for this request (prioritizes high-success-rate `static_ip` / Surfshark proxies, then overflows to `residential` round-robin). |
 | `client_ip` | `string` | Optional | `null` | Optional client IP address for session-aware load balancing, per-`(client_ip, provider)` failure isolation, and request audit logs. |
 | `provider` | `string` | Optional | `null` | Target provider/service scope (aliases: `service`, `target_provider`; e.g. `"meta"`, `"muse"`). Enables per-`(client_ip, provider)` failure isolation and provider-scoped cooldowns. |
@@ -575,7 +576,7 @@ Reports proxy health feedback (`success: true | false`) from clients so routing 
 
 ### 4.5 `GET /module-proxy` & Local `:3128` Routing Auth (HTTP + Inbound SOCKS5)
 
-Returns 4-field module proxy connection info (`protocol`, `server_address`, `port`, `account`, `password`, `socks5_proxy`) plus Cloudflare awareness (`behind_cloudflare`, `cloudflare_note`), `local_url`, and `ssh_tunnel`. Supports query parameters `?protocol=http|socks5&pool=&country=&session_id=&provider=&dynamic_clean=true&preferred_id=`.
+Returns 4-field module proxy connection info (`protocol`, `server_address`, `port`, `account`, `password`, `socks5_proxy`) plus Cloudflare awareness (`behind_cloudflare`, `cloudflare_note`), `local_url`, and `ssh_tunnel`. Supports query parameters `?protocol=http|socks5&pool=&country=&session_id=&provider=&round_robin=true&dynamic_clean=true&preferred_id=`.
 
 Port `:3128` auto-detects both **HTTP/HTTPS CONNECT** and **inbound SOCKS5 (RFC 1928 + RFC 1929 username/password)** on the same listener. When a public password is configured (via Dashboard `🔒 Set Password`, `POST /config` `{"proxy_password": "..."}`, or `PROXY_GUARD_PROXY_PASSWORD`), API responses set `password_required: true` and return `"<PROXY_PASSWORD>"` without leaking secrets; invalid credentials fail closed (`HTTP 407` or SOCKS5 auth failure `0x01`).
 
@@ -584,6 +585,8 @@ Port `:3128` auto-detects both **HTTP/HTTPS CONNECT** and **inbound SOCKS5 (RFC 
 | Account Pattern | Example | Behavior |
 | :--- | :--- | :--- |
 | `auto` (or empty when auth disabled) | `http://auto:<pw>@host:3128` | Uses configured pool & rotation strategy across all healthy upstream proxies. |
+| **`rr` / `round_robin` / `rr-<CC>` / `rr-<CC>-<provider>`** | `http://rr:<pw>@host:3128`, `socks5h://rr-US-muse:<pw>@host:3128` | Forces strict per-request Round-Robin rotation across healthy proxies instead of keeping a sticky/leased proxy, optionally filtered to `<CC>` and `<provider>`. |
+| **`<pool>~<CC>~<session>[~<provider>]~rr`** | `http://~US~w1~rr:<pw>@host:3128`, `socks5h://residential~US~worker~domain~rr:<pw>@host:3128` | Forces strict Round-Robin rotation with optional pool, country, and provider scope (disables `:3128` lease affinity and sticky session pinning). |
 | **`clean` / `clean-<CC>` / `clean-<CC>-<provider>`** | `http://clean:<pw>@host:3128`, `socks5h://clean-US-muse:<pw>@host:3128` | Activates `dynamic_clean` tiered load balancing (high-success-rate `static_ip` → `residential` RR), optionally filtered to `<CC>` and scoped to `<provider>`. |
 | **`<pool>~<CC>~<session>[~<provider>]~clean`** | `http://~US~w1~domain~clean:<pw>@host:3128`, `socks5h://residential~US~worker~east~domain~clean:<pw>@host:3128` | Activates `dynamic_clean` with optional pool, country, session, and provider scope (preserves `~` inside `<session>` when trailing `~<provider>~clean` is used; keeps literal pool names like `clean` distinct when `~clean` is omitted). |
 | **Bare 2-letter ISO code** (`CC`) | `http://us:<pw>@host:3128`, `http://jp:<pw>@host:3128` | Filters to proxies matching country `US` / `JP` and applies the active rotation strategy (`round_robin` cycles all matching proxies for that country automatically; does **not** treat 2-letter codes as `session_id`; fails closed if none match). |
@@ -591,7 +594,7 @@ Port `:3128` auto-detects both **HTTP/HTTPS CONNECT** and **inbound SOCKS5 (RFC 
 | `id-<proxy_id>` | `http://id-proxy.example.com:8080:<pw>@host:3128` | Pins traffic directly to the specific upstream proxy ID (available in 1 click via **Use Module** in the dashboard). |
 | `<session_id>` (length != 2) | `http://worker1:<pw>@host:3128` | Treats custom token as sticky `session_id`. |
 
-*(For plain-HTTP requests or HTTP `CONNECT` handshakes sent directly to `:3128`, you can also pass `X-Proxy-Dynamic-Clean: true`, `X-Proxy-Strategy: dynamic_clean`, and `X-Proxy-Provider: <name>` proxy headers; in Playwright/Puppeteer, prefer `proxy.username` so custom headers are never leaked to target websites over HTTPS.)*
+*(For plain-HTTP requests or HTTP `CONNECT` handshakes sent directly to `:3128`, you can also pass `X-Proxy-Round-Robin: true`, `X-Proxy-Dynamic-Clean: true`, `X-Proxy-Strategy: round_robin|dynamic_clean`, and `X-Proxy-Provider: <name>` proxy headers; in Playwright/Puppeteer, prefer `proxy.username` so custom headers are never leaked to target websites over HTTPS.)*
 
 ### 4.6 `GET` / `POST /config`
 

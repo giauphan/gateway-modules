@@ -109,6 +109,13 @@ curl -x "http://~US~worker1~domain~clean:<PROXY_PASSWORD>@127.0.0.1:3128" https:
 curl -x "http://clean-US-muse:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.app.example
 curl -x "http://auto:<PROXY_PASSWORD>@127.0.0.1:3128" -H "X-Proxy-Dynamic-Clean: true" https://api.ipify.org
 
+# Force Round-Robin proxy rotation instead of keeping a sticky/leased proxy (CLI, header, or account)
+./proxy-guard --proxy-port 3128 --round-robin
+curl -x "http://rr:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
+curl -x "http://rr-US:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
+curl -x "http://~US~worker1~rr:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
+curl -x "http://auto:<PROXY_PASSWORD>@127.0.0.1:3128" -H "X-Proxy-Round-Robin: true" https://api.ipify.org
+
 # Pool / country / sticky session / provider routing via Proxy-Authorization (<pool>~<CC>~<session>[~<provider>] or id-<proxy_id>)
 curl -x "http://surfshark~US~worker1:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
 ```
@@ -118,7 +125,7 @@ curl -x "http://surfshark~US~worker1:<PROXY_PASSWORD>@127.0.0.1:3128" https://ap
 - **Max Concurrent Connections per Upstream Proxy (`max_concurrent_per_proxy` / `PROXY_GUARD_MAX_CONCURRENT_PER_PROXY`)**: Enforces a per-proxy concurrency cap (`0` = unlimited) with RAII slot guards, automatically skipping saturated proxies during selection and failover so no single IP gets hammered.
 - **Auto-Cooldown on HTTP `429` / `403`**: Rate-limited or anti-bot rejected upstream proxies automatically enter a **60-second cooldown** with transparent failover to the next healthy proxy (also triggerable via `POST /proxies/report` with `status_code: 429 | 403` or `rate_limited: true`).
 
-Pass `protocol` (`http` / `socks5`), `country`, `pool`, `session_id`, `provider`, `dynamic_clean=true`, or `preferred_id` to `GET /module-proxy` for ready-to-use 4-field JSON (`server_address`, `port`, `account`, `password`) plus `socks5_proxy`, `local_url`, and `ssh_tunnel`.
+Pass `protocol` (`http` / `socks5`), `country`, `pool`, `session_id`, `provider`, `round_robin=true`, `dynamic_clean=true`, or `preferred_id` to `GET /module-proxy` for ready-to-use 4-field JSON (`server_address`, `port`, `account`, `password`) plus `socks5_proxy`, `local_url`, and `ssh_tunnel`.
 
 ### Mode B: Upstream Multi-Proxy Pool & `Dynamic Clean` Load Balancer
 Proxy Guard manages a pool of paid upstream proxies with automatic rotation and cleanliness-first load balancing:
@@ -134,7 +141,7 @@ Proxy Guard manages a pool of paid upstream proxies with automatic rotation and 
 - **Dynamic Country & Sticky Residential Templates**: Supports Oxylabs (`-cc-us`, `-sessid-<hex>-sesstime-10`), Bifrost (`-country-us-session-<id>-ttl-300`, preserving lowercase `-country-xx` and replacing `-session-<id>` in place), and custom `sticky_session.username_template` (`{base_user}`, `{country}`, `{COUNTRY}`, `{session_id}`, `{ttl_secs}`, `{ttl_mins}`) configurable right in the Dashboard UI.
 - **Automatic Tier Tagging (`static_ip` / `residential` / `datacenter`)**: Residential (`pr.*`, `customer-*`, `*resi*`, Bifrost) and Datacenter (`dc.*`, `user-dc*`) proxies are auto-tagged; filter with `"tag": "residential"` or `"pool": "static_ip"` as needed.
 - **Health Reporting (`POST /proxies/report`)**: Clients can report `{"id": "...", "success": false, "status_code": 429}` (60s cooldown), `status_code: 407` (300s quarantine), or `success: true` (immediate recovery).
-- **Per-Request Strategy Setting**: Override strategy per request via `X-Proxy-Strategy` header, `X-Proxy-Dynamic-Clean: true`, or `GET /proxies/next?strategy=dynamic_clean`.
+- **Per-Request Strategy Setting**: Override strategy per request via `X-Proxy-Strategy` header, `X-Proxy-Round-Robin: true` (or `rr` / `~rr` account), `X-Proxy-Dynamic-Clean: true`, or `GET /proxies/next?round_robin=true` / `?strategy=dynamic_clean`.
 
 Manage proxies via API, Gateway Settings UI (`/modules/proxy-guard/config`), or Interactive Dashboard (`/custom/proxy-guard/ui`):
 ```bash

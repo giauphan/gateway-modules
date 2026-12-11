@@ -72,6 +72,14 @@ impl ProxyPool {
         let now = Instant::now();
         let sticky_cfg = selected.sticky_session.as_ref().filter(|c| c.enabled);
 
+        if query.round_robin {
+            if sticky_cfg.is_some() {
+                let epoch = self.session_epoch.fetch_add(1, Ordering::Relaxed);
+                return Some(format!("auto-rr-{epoch}"));
+            }
+            return None;
+        }
+
         if let Some(ref sid) = query.session_id {
             let trimmed = sid.trim();
             if trimmed.is_empty() {

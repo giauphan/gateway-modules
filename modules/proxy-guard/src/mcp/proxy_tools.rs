@@ -9,7 +9,7 @@ use crate::domain::{
 };
 use crate::handlers::proxy_lease::{
     apply_server_protocol, build_module_proxy_credentials, build_module_proxy_json,
-    force_http_bridge_scheme, resolve_module_proxy_endpoint,
+    force_http_bridge_scheme, parse_bool_flag, resolve_module_proxy_endpoint,
 };
 use crate::ports::ProxyPoolManagementPort;
 use crate::service::ProxyGuardService;
@@ -170,11 +170,8 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
         strategy: strategy_override,
-        dynamic_clean: arguments
-            .get("dynamic_clean")
-            .or_else(|| arguments.get("clean_balance"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
+        dynamic_clean: parse_bool_flag(arguments, &["dynamic_clean", "clean_balance"]),
+        round_robin: parse_bool_flag(arguments, &["round_robin", "round_robin_proxy"]),
         client_ip: arguments
             .get("client_ip")
             .and_then(|v| v.as_str())
@@ -252,7 +249,9 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
                 playwright_cfg.username = Some(module_username.clone());
                 playwright_cfg.password = Some(resolved_password);
             }
-            let applied_strategy = if query.dynamic_clean {
+            let applied_strategy = if query.round_robin {
+                ProxyRotationStrategy::RoundRobin.as_str()
+            } else if query.dynamic_clean {
                 ProxyRotationStrategy::DynamicClean.as_str()
             } else {
                 strategy_override

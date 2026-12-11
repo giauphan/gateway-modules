@@ -4134,3 +4134,120 @@ fn test_socks5_probe_sets_auth_error_on_rejection_and_decodes_chunked_body() {
     stop_flag.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn test_data_plane_round_robin_flag_rotates_instead_of_keeping_proxy() {
+    let workspace = TestWorkspace::new("pg_dp_round_robin_flag");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::DynamicClean,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    let (p1_port, p1_hits, _p1_thread) = spawn_tagged_mock_upstream("rr-one", 20);
+    let (p2_port, p2_hits, _p2_thread) = spawn_tagged_mock_upstream("rr-two", 20);
+
+    service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://u1:p1@127.0.0.1:{p1_port}"),
+                Some("static-1"),
+                Some("US"),
+                Some(vec!["static_ip".to_string()]),
+            )
+            .expect("p1"),
+        )
+        .expect("add p1");
+    service
+        .add_proxy(
+            UpstreamProxy::parse(
+                &format!("http://u2:p2@127.0.0.1:{p2_port}"),
+                Some("static-2"),
+                Some("US"),
+                Some(vec!["static_ip".to_string()]),
+            )
+            .expect("p2"),
+        )
+        .expect("add p2");
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (handle, port) = server.start_background().expect("start proxy server");
+    thread::sleep(Duration::from_millis(40));
+
+    let send_req = |auth_user: &str, extra_hdr: &str, step: usize| -> String {
+        let auth = base64_encode(format!("{auth_user}:x").as_bytes());
+        let mut c = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        c.write_all(
+            format!(
+                "GET http://example.com/step-{step} HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic {auth}\r\n{extra_hdr}Connection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .expect("write");
+        let resp = read_full_response(&mut c);
+        assert!(resp.contains("200 OK"), "Got: {resp}");
+        resp
+    };
+
+    let mut kept_bodies = Vec::new();
+    for i in 0..3 {
+        kept_bodies.push(send_req("worker-sticky", "", i));
+    }
+    assert!(
+        kept_bodies.iter().all(|b| b == &kept_bodies[0]),
+        "Baseline lease_affinity must keep same proxy: {kept_bodies:?}"
+    );
+
+    let rr_acc = [
+        send_req("rr", "", 10),
+        send_req("rr", "", 11),
+        send_req("rr", "", 12),
+        send_req("rr", "", 13),
+    ];
+    assert!(
+        rr_acc.iter().any(|b| b.ends_with("rr-one"))
+            && rr_acc.iter().any(|b| b.ends_with("rr-two")),
+        "Account `rr` must round-robin both proxies: {rr_acc:?}"
+    );
+
+    let rr_tilde = [
+        send_req("~US~worker-sticky~rr", "", 20),
+        send_req("~US~worker-sticky~rr", "", 21),
+    ];
+    assert_ne!(
+        rr_tilde[0], rr_tilde[1],
+        "Tilde `~rr` must rotate across proxies: {rr_tilde:?}"
+    );
+
+    let rr_hdr = [
+        send_req("worker-sticky", "X-Proxy-Round-Robin: true\r\n", 30),
+        send_req("worker-sticky", "X-Proxy-Round-Robin: true\r\n", 31),
+    ];
+    assert_ne!(
+        rr_hdr[0], rr_hdr[1],
+        "X-Proxy-Round-Robin header must rotate across proxies: {rr_hdr:?}"
+    );
+
+    let rr_strat_hdr = [
+        send_req("worker-sticky", "X-Proxy-Strategy: round_robin\r\n", 40),
+        send_req("worker-sticky", "X-Proxy-Strategy: round_robin\r\n", 41),
+    ];
+    assert_ne!(
+        rr_strat_hdr[0], rr_strat_hdr[1],
+        "X-Proxy-Strategy: round_robin must disable lease_affinity: {rr_strat_hdr:?}"
+    );
+
+    assert!(p1_hits.load(Ordering::Relaxed) >= 4);
+    assert!(p2_hits.load(Ordering::Relaxed) >= 4);
+
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

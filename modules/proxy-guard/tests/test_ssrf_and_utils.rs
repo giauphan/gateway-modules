@@ -970,3 +970,58 @@ ok"
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_round_robin_header_and_username_routing() {
+    let q_hdr = extract_proxy_query_from_headers(
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nX-Proxy-Round-Robin: true\r\nX-Proxy-Country: US\r\nX-Proxy-Provider: Meta\r\n\r\n",
+    );
+    assert!(q_hdr.round_robin);
+    assert_eq!(q_hdr.country.as_deref(), Some("US"));
+    assert_eq!(q_hdr.provider.as_deref(), Some("meta"));
+
+    let q_hdr_rr = extract_proxy_query_from_headers(
+        "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Proxy-RR: 1\r\n\r\n",
+    );
+    assert!(q_hdr_rr.round_robin);
+
+    let b64_rr = proxy_guard::proxy_server::utils::base64_encode(b"rr:secret");
+    let q_auth_plain = extract_proxy_query_from_headers(&format!(
+        "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {b64_rr}\r\n\r\n"
+    ));
+    assert!(q_auth_plain.round_robin);
+    assert_eq!(q_auth_plain.session_id, None);
+
+    let b64_rr_tilde =
+        proxy_guard::proxy_server::utils::base64_encode(b"~JP~worker1~rr:secret");
+    let q_auth_tilde = extract_proxy_query_from_headers(&format!(
+        "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {b64_rr_tilde}\r\n\r\n"
+    ));
+    assert!(q_auth_tilde.round_robin);
+    assert_eq!(q_auth_tilde.pool, None);
+    assert_eq!(q_auth_tilde.country.as_deref(), Some("JP"));
+    assert_eq!(q_auth_tilde.session_id.as_deref(), Some("worker1"));
+
+    for plain_tok in ["rr", "round_robin", "roundrobin", "round-robin"] {
+        let q = extract_proxy_query_from_socks5_username(plain_tok);
+        assert!(q.round_robin, "{plain_tok} should activate round_robin");
+        assert_eq!(q.session_id, None, "{plain_tok} must not be treated as session_id");
+    }
+
+    let q_socks_cc = extract_proxy_query_from_socks5_username("rr-de");
+    assert!(q_socks_cc.round_robin);
+    assert_eq!(q_socks_cc.country.as_deref(), Some("DE"));
+
+    let q_socks_prov = extract_proxy_query_from_socks5_username("round_robin-gb-domain");
+    assert!(q_socks_prov.round_robin);
+    assert_eq!(q_socks_prov.country.as_deref(), Some("GB"));
+    assert_eq!(q_socks_prov.provider.as_deref(), Some("domain"));
+
+    let q_socks_5seg =
+        extract_proxy_query_from_socks5_username("residential~US~worker~east~domain~rr");
+    assert!(q_socks_5seg.round_robin);
+    assert_eq!(q_socks_5seg.pool.as_deref(), Some("residential"));
+    assert_eq!(q_socks_5seg.country.as_deref(), Some("US"));
+    assert_eq!(q_socks_5seg.session_id.as_deref(), Some("worker~east"));
+    assert_eq!(q_socks_5seg.provider.as_deref(), Some("domain"));
+}

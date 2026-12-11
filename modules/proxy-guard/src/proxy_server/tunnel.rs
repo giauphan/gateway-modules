@@ -9,8 +9,8 @@ use super::utils::{
 };
 use super::ProxySlotGuard;
 use crate::domain::{
-    infer_provider_from_host, is_shared_captcha_host, ProxyProtocol, ProxySelectionQuery,
-    RequestLogEntry, RuleAction, UpstreamProxy,
+    infer_provider_from_host, is_shared_captcha_host, ProxyProtocol, ProxyRotationStrategy,
+    ProxySelectionQuery, RequestLogEntry, RuleAction, UpstreamProxy,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::service::{current_utc_time_str, ProxyGuardService};
@@ -74,9 +74,11 @@ pub(super) fn open_connect_tunnel<'a>(
     if resolved_query.client_ip.is_none() {
         resolved_query.client_ip = client_ip.map(str::to_string);
     }
-    resolved_query.lease_affinity = true;
+    let force_round_robin = resolved_query.round_robin
+        || resolved_query.strategy == Some(ProxyRotationStrategy::RoundRobin);
+    resolved_query.lease_affinity = !force_round_robin;
     if resolved_query.provider.is_none() {
-        if is_shared_captcha_host(host_port) {
+        if !force_round_robin && is_shared_captcha_host(host_port) {
             resolved_query.provider = service.resolve_active_lease_provider(
                 resolved_query.client_ip.as_deref(),
                 resolved_query.session_id.as_deref(),

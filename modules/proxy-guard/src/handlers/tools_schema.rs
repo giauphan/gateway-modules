@@ -131,6 +131,7 @@ pub(super) fn get_mcp_tools_list() -> Value {
                 "type": "object",
                 "properties": {
                     "strategy": { "type": "string", "description": "Optional rotation strategy override: round_robin, sticky_session (10m auto-rotate), sticky_10m, lowest_failures, random, or dynamic_clean" },
+                    "round_robin": { "type": "boolean", "description": "When true, forces strict round-robin proxy rotation on every request instead of keeping a sticky/leased/dynamic_clean proxy" },
                     "dynamic_clean": { "type": "boolean", "description": "When true, activates dynamic_clean tiered load balancing: prefers high-success-rate clean static_ip/Surfshark proxies first, then overflows to high-success-rate residential proxies with strict round-robin" },
                     "client_ip": { "type": "string", "description": "Optional client IP address for session-aware load balancing and audit logging" },
                     "provider": { "type": "string", "description": "Optional target provider/service scope (e.g. 'muse', 'domain', 'meta') for per-(client_ip, provider) failure isolation" },

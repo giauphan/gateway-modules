@@ -223,7 +223,9 @@ impl ProxyPoolManagementPort for ProxyPool {
         }
 
         let now_secs = now_epoch_secs();
-        let strategy = if query.dynamic_clean {
+        let strategy = if query.round_robin {
+            ProxyRotationStrategy::RoundRobin
+        } else if query.dynamic_clean {
             ProxyRotationStrategy::DynamicClean
         } else {
             query.strategy.unwrap_or_else(|| {
@@ -271,9 +273,13 @@ impl ProxyPoolManagementPort for ProxyPool {
             .provider_dist
             .next_cursor(&caller_key, query.provider.as_deref());
 
-        let selected = if let Some(ref pref_id) = query.preferred_id {
+        let selected = if let Some(pref_id) = query
+            .preferred_id
+            .as_deref()
+            .filter(|_| !query.round_robin)
+        {
             if let Some(found) = guard.iter().find(|p| {
-                (p.id == *pref_id || same_proxy_identity(p, pref_id))
+                (p.id == pref_id || same_proxy_identity(p, pref_id))
                     && query.country.as_deref().is_none_or(|c| {
                         p.country
                             .as_deref()
@@ -362,7 +368,9 @@ impl ProxyPoolManagementPort for ProxyPool {
         query: &ProxySelectionQuery,
     ) -> Option<UpstreamProxy> {
         let guard = self.proxies.read().ok()?;
-        let strategy = if query.dynamic_clean {
+        let strategy = if query.round_robin {
+            ProxyRotationStrategy::RoundRobin
+        } else if query.dynamic_clean {
             ProxyRotationStrategy::DynamicClean
         } else {
             query.strategy.unwrap_or_else(|| {

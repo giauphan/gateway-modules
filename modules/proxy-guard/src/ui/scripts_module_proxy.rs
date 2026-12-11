@@ -75,10 +75,19 @@ function getModuleProxyState() {
   const sess = (document.getElementById('mpFilterSession')?.value || '').trim();
   const prov = (document.getElementById('mpFilterProvider')?.value || '').trim().toLowerCase();
   const dynamicClean = !!document.getElementById('mpDynamicClean')?.checked;
+  const roundRobin = !!document.getElementById('mpRoundRobin')?.checked;
   const pass = document.getElementById('mpPassword')?.value || 'x';
   let account = 'auto';
   if (window.__mpPinnedId) {
     account = 'id-' + window.__mpPinnedId;
+  } else if (roundRobin) {
+    if (prov) {
+      account = pool + '~' + cc + '~' + sess + '~' + prov + '~rr';
+    } else if (pool || cc || sess) {
+      account = pool + '~' + cc + '~' + sess + '~rr';
+    } else {
+      account = 'rr';
+    }
   } else if (dynamicClean) {
     if (prov) {
       account = pool + '~' + cc + '~' + sess + '~' + prov + '~clean';
@@ -150,8 +159,17 @@ function selectToolSetup(tool, copyNow) {
   if (copyNow) copyField('mpToolSnippet', 'Tool Setup (' + window.__mpTool + ')');
 }
 
-function onModuleFilterInput() {
+function onModuleFilterInput(source) {
   window.__mpPinnedId = null;
+  if (source === 'round_robin') {
+    const rrEl = document.getElementById('mpRoundRobin');
+    const dcEl = document.getElementById('mpDynamicClean');
+    if (rrEl?.checked && dcEl) dcEl.checked = false;
+  } else if (source === 'dynamic_clean') {
+    const rrEl = document.getElementById('mpRoundRobin');
+    const dcEl = document.getElementById('mpDynamicClean');
+    if (dcEl?.checked && rrEl) rrEl.checked = false;
+  }
   updateModuleProxyPreview();
 }
 
@@ -164,6 +182,8 @@ function resetModuleProxyAccount() {
   });
   const dcEl = document.getElementById('mpDynamicClean');
   if (dcEl) dcEl.checked = false;
+  const rrEl = document.getElementById('mpRoundRobin');
+  if (rrEl) rrEl.checked = false;
   updateModuleProxyPreview();
   showToast('Module Proxy reset to auto-rotation', false);
 }

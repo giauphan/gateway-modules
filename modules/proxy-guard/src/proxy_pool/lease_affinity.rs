@@ -27,6 +27,8 @@ impl ProxyPool {
         provider_snap: &ProviderDistributionSnapshot,
     ) -> Option<UpstreamProxy> {
         let should_reuse = query.lease_affinity
+            && !query.round_robin
+            && strategy != ProxyRotationStrategy::RoundRobin
             && (strategy == ProxyRotationStrategy::DynamicClean || query.session_id.is_some())
             && query.preferred_id.is_none()
             && query.exclude_ids.is_empty();
@@ -113,7 +115,8 @@ impl ProxyPool {
         query: &ProxySelectionQuery,
         proxy: &UpstreamProxy,
     ) {
-        if caller_key.is_empty()
+        if query.round_robin
+            || caller_key.is_empty()
             || !query
                 .provider
                 .as_deref()

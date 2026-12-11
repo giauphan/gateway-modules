@@ -143,13 +143,15 @@ impl ProxyPool {
                 Some(active[idx].clone())
             }
             ProxyRotationStrategy::RoundRobin => {
-                if let Some(cursor) = client_cursor {
-                    return pick_least_recently_used_with_cursor(
-                        active,
-                        active_slots,
-                        provider_snap,
-                        cursor,
-                    );
+                if !query.round_robin {
+                    if let Some(cursor) = client_cursor {
+                        return pick_least_recently_used_with_cursor(
+                            active,
+                            active_slots,
+                            provider_snap,
+                            cursor,
+                        );
+                    }
                 }
                 let current = self.rr_counter.fetch_add(1, Ordering::Relaxed);
                 let next = current.wrapping_add(1);

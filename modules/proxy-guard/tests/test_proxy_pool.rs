@@ -4484,3 +4484,149 @@ fn test_resi_fallback_for_countries_without_static_ips_strict() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_round_robin_flag_overrides_sticky_dynamic_clean_and_lease_affinity() {
+    use proxy_guard::handlers::handle_request;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pg_round_robin_flag_override_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::DynamicClean,
+    ));
+    let service = ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    let mut p1 = UpstreamProxy::parse(
+        "http://u1:p1@198.51.100.31:8080",
+        Some("Static-1"),
+        Some("US"),
+        Some(vec!["static_ip".to_string()]),
+    )
+    .expect("p1");
+    p1.sticky_session = Some(proxy_guard::StickySessionConfig {
+        enabled: true,
+        ttl_secs: 600,
+        username_template: Some("{base_user}-session-{session_id}".to_string()),
+    });
+    let mut p2 = UpstreamProxy::parse(
+        "http://u2:p2@198.51.100.32:8080",
+        Some("Static-2"),
+        Some("US"),
+        Some(vec!["static_ip".to_string()]),
+    )
+    .expect("p2");
+    p2.sticky_session = Some(proxy_guard::StickySessionConfig {
+        enabled: true,
+        ttl_secs: 600,
+        username_template: Some("{base_user}-session-{session_id}".to_string()),
+    });
+
+    let id1 = service.add_proxy(p1).expect("add p1");
+    let id2 = service.add_proxy(p2).expect("add p2");
+    service.record_proxy_failure_with_reason(&id2, Some("transient"));
+
+    let q_keep = ProxySelectionQuery {
+        country: Some("US".to_string()),
+        dynamic_clean: true,
+        client_ip: Some("127.0.0.1".to_string()),
+        session_id: Some("worker-keep".to_string()),
+        provider: Some("meta".to_string()),
+        lease_affinity: true,
+        ..Default::default()
+    };
+    let kept_first = service.select_proxy(&q_keep).expect("kept first");
+    let kept_second = service.select_proxy(&q_keep).expect("kept second");
+    assert_eq!(kept_first.host, kept_second.host);
+
+    let q_rr = ProxySelectionQuery {
+        country: Some("US".to_string()),
+        dynamic_clean: true,
+        round_robin: true,
+        preferred_id: Some(kept_first.id.clone()),
+        client_ip: Some("127.0.0.1".to_string()),
+        session_id: Some("worker-keep".to_string()),
+        provider: Some("meta".to_string()),
+        lease_affinity: true,
+        ..Default::default()
+    };
+    let rr_a = service.select_proxy(&q_rr).expect("rr_a");
+    let rr_b = service.select_proxy(&q_rr).expect("rr_b");
+    let rr_c = service.select_proxy(&q_rr).expect("rr_c");
+    assert_ne!(
+        rr_a.host, rr_b.host,
+        "round_robin=true must rotate across proxies instead of keeping leased proxy"
+    );
+    assert_eq!(rr_a.host, rr_c.host);
+    let tok_a = rr_a.auth.as_ref().expect("auth a").username.clone();
+    let tok_c = rr_c.auth.as_ref().expect("auth c").username.clone();
+    assert_ne!(
+        tok_a, tok_c,
+        "round_robin=true must rotate sticky auto-rr tokens per request"
+    );
+    assert!(tok_a.contains("-session-") && tok_c.contains("-session-"));
+    assert_ne!(id1, id2);
+
+    let next_resp = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/next",
+            "body": { "country": "US", "round_robin": true, "mode": "intercept" }
+        }),
+        &service,
+    );
+    assert_eq!(next_resp["status"], 200);
+    let next_body: serde_json::Value =
+        serde_json::from_str(next_resp["body"].as_str().expect("next body")).expect("next json");
+    assert_eq!(next_body["strategy_applied"], "round_robin");
+    assert_eq!(next_body["module_proxy"]["account"], "~US~~rr");
+
+    let mp_plain = handle_request(
+        serde_json::json!({
+            "method": "GET",
+            "path": "/module-proxy?round_robin=true"
+        }),
+        &service,
+    );
+    assert_eq!(mp_plain["status"], 200);
+    let mp_plain_json: serde_json::Value =
+        serde_json::from_str(mp_plain["body"].as_str().expect("mp body")).expect("mp json");
+    assert_eq!(mp_plain_json["module_proxy"]["account"], "rr");
+
+    let mcp_resp = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/tools/call",
+            "body": {
+                "name": "proxy-guard__get_next_proxy",
+                "arguments": { "country": "US", "round_robin": true }
+            }
+        }),
+        &service,
+    );
+    assert_eq!(mcp_resp["status"], 200);
+    let mcp_outer: serde_json::Value =
+        serde_json::from_str(mcp_resp["body"].as_str().expect("mcp outer")).expect("mcp outer json");
+    let mcp_inner: serde_json::Value =
+        serde_json::from_str(mcp_outer["content"][0]["text"].as_str().expect("mcp text"))
+            .expect("mcp inner json");
+    assert_eq!(mcp_inner["strategy_applied"], "round_robin");
+
+    let ui_resp = handle_request(
+        serde_json::json!({ "method": "GET", "path": "/ui" }),
+        &service,
+    );
+    assert_eq!(ui_resp["status"], 200);
+    assert!(ui_resp["body"].as_str().unwrap_or("").contains("mpRoundRobin"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

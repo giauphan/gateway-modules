@@ -115,6 +115,10 @@ pub struct ProxySelectionQuery {
     /// When true, activates `dynamic_clean` tiered balancing (clean `static_ip` first -> `residential` round-robin).
     #[serde(default)]
     pub dynamic_clean: bool,
+    /// When true, forces strict `round_robin` rotation across healthy proxies instead of keeping
+    /// a sticky, leased, or `dynamic_clean`-pinned proxy.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub round_robin: bool,
     /// Optional client IP address for session-aware load balancing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_ip: Option<String>,

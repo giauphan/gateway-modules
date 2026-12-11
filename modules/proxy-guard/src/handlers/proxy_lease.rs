@@ -435,33 +435,106 @@ pub(crate) fn force_http_bridge_scheme(server: &str) -> String {
     }
 }
 
+pub(crate) fn parse_bool_flag(val: &Value, keys: &[&str]) -> bool {
+    keys.iter()
+        .find_map(|k| val.get(*k))
+        .and_then(|v| {
+            v.as_bool().or_else(|| {
+                v.as_str().map(|s| {
+                    matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+            })
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn format_module_proxy_account(
+    pool: Option<&str>,
+    country: Option<&str>,
+    session: Option<&str>,
+    provider: Option<&str>,
+    round_robin: bool,
+    dynamic_clean: bool,
+    preferred_id: Option<&str>,
+) -> String {
+    let pool_str = pool.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+    let cc_str = country
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let sess_str = session
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let prov_opt = provider.map(str::trim).filter(|s| !s.is_empty());
+    let has_scope = !pool_str.is_empty() || !cc_str.is_empty() || !sess_str.is_empty();
+
+    if round_robin {
+        return match (prov_opt, has_scope) {
+            (Some(prov), _) => format!("{pool_str}~{cc_str}~{sess_str}~{prov}~rr"),
+            (None, true) => format!("{pool_str}~{cc_str}~{sess_str}~rr"),
+            (None, false) => "rr".to_string(),
+        };
+    }
+    if dynamic_clean {
+        return match (prov_opt, has_scope) {
+            (Some(prov), _) => format!("{pool_str}~{cc_str}~{sess_str}~{prov}~clean"),
+            (None, true) => format!("{pool_str}~{cc_str}~{sess_str}~clean"),
+            (None, false) => "clean".to_string(),
+        };
+    }
+    if let Some(prov) = prov_opt {
+        return format!("{pool_str}~{cc_str}~{sess_str}~{prov}");
+    }
+    if has_scope {
+        return format!("{pool_str}~{cc_str}~{sess_str}");
+    }
+    if let Some(pid) = preferred_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("id-{pid}");
+    }
+    "auto".to_string()
+}
+
 pub(crate) fn build_module_proxy_credentials(
     proxy: &UpstreamProxy,
     query: &ProxySelectionQuery,
 ) -> (String, &'static str) {
-    if let Some(ref session) = query.session_id {
-        let pool_part = proxy
-            .pool_name
-            .as_deref()
-            .or(query.pool.as_deref())
-            .unwrap_or("");
-        let cc_part = proxy
-            .country
-            .as_deref()
-            .or(query.country.as_deref())
-            .unwrap_or("");
-        let provider_part = query
-            .provider
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let user = match (provider_part, query.dynamic_clean) {
-            (Some(prov), true) => format!("{pool_part}~{cc_part}~{session}~{prov}~clean"),
-            (Some(prov), false) => format!("{pool_part}~{cc_part}~{session}~{prov}"),
-            (None, true) => format!("{pool_part}~{cc_part}~{session}~clean"),
-            (None, false) => format!("{pool_part}~{cc_part}~{session}"),
+    if query.round_robin {
+        let pool_opt = if query.session_id.is_some() {
+            proxy.pool_name.as_deref().or(query.pool.as_deref())
+        } else {
+            query.pool.as_deref()
         };
-        return (user, "x");
+        let cc_opt = if query.session_id.is_some() {
+            proxy.country.as_deref().or(query.country.as_deref())
+        } else {
+            query.country.as_deref()
+        };
+        let account = format_module_proxy_account(
+            pool_opt,
+            cc_opt,
+            query.session_id.as_deref(),
+            query.provider.as_deref(),
+            true,
+            false,
+            None,
+        );
+        return (account, "x");
+    }
+    if let Some(ref session) = query.session_id {
+        let account = format_module_proxy_account(
+            proxy.pool_name.as_deref().or(query.pool.as_deref()),
+            proxy.country.as_deref().or(query.country.as_deref()),
+            Some(session.as_str()),
+            query.provider.as_deref(),
+            false,
+            query.dynamic_clean,
+            None,
+        );
+        return (account, "x");
     }
     (format!("id-{}", proxy.id), "x")
 }
@@ -579,60 +652,18 @@ pub fn handle_get_module_proxy(query_val: &Value, service: &ProxyGuardService) -
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let dynamic_clean = query_val
-        .get("dynamic_clean")
-        .or_else(|| query_val.get("clean_balance"))
-        .and_then(|v| {
-            v.as_bool().or_else(|| {
-                v.as_str().map(|s| {
-                    matches!(
-                        s.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
-                    )
-                })
-            })
-        })
-        .unwrap_or(false);
+    let round_robin = parse_bool_flag(query_val, &["round_robin", "round_robin_proxy"]);
+    let dynamic_clean = parse_bool_flag(query_val, &["dynamic_clean", "clean_balance"]);
 
-    let account = if dynamic_clean {
-        if let Some(ref prov) = provider {
-            format!(
-                "{}~{}~{}~{}~clean",
-                pool.unwrap_or(""),
-                country.as_deref().unwrap_or(""),
-                session.unwrap_or(""),
-                prov
-            )
-        } else if pool.is_some() || country.is_some() || session.is_some() {
-            format!(
-                "{}~{}~{}~clean",
-                pool.unwrap_or(""),
-                country.as_deref().unwrap_or(""),
-                session.unwrap_or("")
-            )
-        } else {
-            "clean".to_string()
-        }
-    } else if let Some(ref prov) = provider {
-        format!(
-            "{}~{}~{}~{}",
-            pool.unwrap_or(""),
-            country.as_deref().unwrap_or(""),
-            session.unwrap_or(""),
-            prov
-        )
-    } else if pool.is_some() || country.is_some() || session.is_some() {
-        format!(
-            "{}~{}~{}",
-            pool.unwrap_or(""),
-            country.as_deref().unwrap_or(""),
-            session.unwrap_or("")
-        )
-    } else if let Some(pid) = preferred_id {
-        format!("id-{pid}")
-    } else {
-        "auto".to_string()
-    };
+    let account = format_module_proxy_account(
+        pool,
+        country.as_deref(),
+        session,
+        provider.as_deref(),
+        round_robin,
+        dynamic_clean,
+        preferred_id,
+    );
 
     let password_required = service.get_proxy_auth_password().is_some();
     let module_pw = if password_required {

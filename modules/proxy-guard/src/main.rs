@@ -27,6 +27,7 @@ struct CliConfig {
     proxy_port: Option<u16>,
     raw_upstream_inputs: Vec<String>,
     configured_strategy: Option<String>,
+    round_robin: bool,
 }
 
 fn parse_cli_and_env(args: &[String]) -> Result<Option<CliConfig>, ()> {
@@ -41,12 +42,18 @@ fn parse_cli_and_env(args: &[String]) -> Result<Option<CliConfig>, ()> {
         );
         println!("Usage: proxy-guard [options]");
         println!("Options:");
-        println!("  -V, --version           Print version information");
-        println!("  -h, --help              Print help information");
+        println!("  -V, --version               Print version information");
+        println!("  -h, --help                  Print help information");
         println!(
-            "  --proxy-port <PORT>     Run background HTTP/CONNECT intercepting proxy on port"
+            "  --proxy-port <PORT>         Run background HTTP/CONNECT intercepting proxy on port"
         );
-        println!("  --upstream <URL>        Forward allowed traffic to upstream paid proxy");
+        println!("  --upstream <URL>            Forward allowed traffic to upstream paid proxy");
+        println!(
+            "  --strategy <STRATEGY>       Set rotation strategy (round_robin, sticky_session, lowest_failures, random, dynamic_clean)"
+        );
+        println!(
+            "  --round-robin               Force round-robin proxy rotation instead of keeping a sticky/leased proxy (alias: --round-robin-proxy)"
+        );
         return Ok(None);
     }
 
@@ -63,6 +70,14 @@ fn parse_cli_and_env(args: &[String]) -> Result<Option<CliConfig>, ()> {
     }
 
     let mut configured_strategy = std::env::var("PROXY_GUARD_ROTATION_STRATEGY").ok();
+    let mut round_robin = std::env::var("PROXY_GUARD_ROUND_ROBIN")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
 
     let mut i = 1;
     while i < args.len() {
@@ -77,15 +92,23 @@ fn parse_cli_and_env(args: &[String]) -> Result<Option<CliConfig>, ()> {
         {
             configured_strategy = Some(args[i + 1].clone());
             i += 2;
+        } else if args[i] == "--round-robin" || args[i] == "--round-robin-proxy" {
+            round_robin = true;
+            i += 1;
         } else {
             i += 1;
         }
+    }
+
+    if round_robin {
+        configured_strategy = Some("round_robin".to_string());
     }
 
     Ok(Some(CliConfig {
         proxy_port,
         raw_upstream_inputs,
         configured_strategy,
+        round_robin,
     }))
 }
 
@@ -106,6 +129,7 @@ fn init_proxies(
     service: &ProxyGuardService,
     raw_inputs: Vec<String>,
     strategy: Option<String>,
+    round_robin: bool,
     proxy_port: Option<u16>,
     base_dir: &std::path::Path,
 ) -> Option<u16> {
@@ -335,6 +359,9 @@ fn init_proxies(
         }
     }
 
+    if round_robin {
+        effective_strategy = Some("round_robin".to_string());
+    }
     if let Some(strat_str) = effective_strategy {
         let strat =
             ProxyRotationStrategy::parse(&strat_str).unwrap_or(ProxyRotationStrategy::RoundRobin);
@@ -519,6 +546,7 @@ fn main() {
         &service,
         config.raw_upstream_inputs,
         config.configured_strategy,
+        config.round_robin,
         config.proxy_port,
         &base_dir,
     );
@@ -526,5 +554,74 @@ fn main() {
     run_stdio_loop(&service);
     if let Err(e) = service.flush_dirty_state() {
         eprintln!("[proxy-guard] Warning: Failed to flush metrics on exit: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proxy_guard::storage::FileStorageAdapter;
+
+    #[test]
+    fn test_cli_round_robin_flag_forces_round_robin_over_config() {
+        let args = vec![
+            "proxy-guard".to_string(),
+            "--strategy".to_string(),
+            "sticky_session".to_string(),
+            "--round-robin".to_string(),
+        ];
+        let cfg = parse_cli_and_env(&args)
+            .expect("parse args")
+            .expect("config");
+        assert!(cfg.round_robin);
+        assert_eq!(cfg.configured_strategy.as_deref(), Some("round_robin"));
+
+        let args_alias = vec![
+            "proxy-guard".to_string(),
+            "--round-robin-proxy".to_string(),
+        ];
+        let cfg_alias = parse_cli_and_env(&args_alias)
+            .expect("parse alias args")
+            .expect("config alias");
+        assert!(cfg_alias.round_robin);
+        assert_eq!(
+            cfg_alias.configured_strategy.as_deref(),
+            Some("round_robin")
+        );
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "pg_cli_round_robin_override_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("mkdir");
+        std::fs::write(
+            temp_dir.join("config.json"),
+            r#"{"rotation_strategy":"sticky_session"}"#,
+        )
+        .expect("write config.json");
+
+        let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+        let pool = Arc::new(ProxyPool::new(
+            Arc::clone(&storage) as Arc<_>,
+            ProxyRotationStrategy::StickySession,
+        ));
+        let svc = ProxyGuardService::new(
+            Arc::clone(&storage) as Arc<_>,
+            Arc::clone(&storage) as Arc<_>,
+            pool,
+            3.5,
+        );
+        let _ = init_proxies(
+            &svc,
+            Vec::new(),
+            cfg.configured_strategy,
+            cfg.round_robin,
+            None,
+            &temp_dir,
+        );
+        assert_eq!(svc.get_strategy(), ProxyRotationStrategy::RoundRobin);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

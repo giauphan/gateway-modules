@@ -126,7 +126,10 @@ pub(super) fn render_module_proxy_section(view: &ModuleProxyView<'_>) -> String 
       <input type="text" id="mpFilterSession" placeholder="Session ID (e.g. worker1)" oninput="onModuleFilterInput()" style="flex:1;min-width:140px;">
       <input type="text" id="mpFilterProvider" placeholder="Provider (e.g. muse, domain)" oninput="onModuleFilterInput()" style="flex:1;min-width:150px;">
       <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:5px;white-space:nowrap;cursor:pointer;" title="Prefer clean static_ip (Surfshark/ISP) first, then overflow to Residential Round-Robin">
-        <input type="checkbox" id="mpDynamicClean" onchange="onModuleFilterInput()"> ✨ Dynamic Clean
+        <input type="checkbox" id="mpDynamicClean" onchange="onModuleFilterInput('dynamic_clean')"> ✨ Dynamic Clean
+      </label>
+      <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:5px;white-space:nowrap;cursor:pointer;" title="Force strict Round-Robin rotation per request instead of keeping a sticky/leased proxy">
+        <input type="checkbox" id="mpRoundRobin" onchange="onModuleFilterInput('round_robin')"> 🔄 Round-Robin
       </label>
       <input type="password" id="mpNewPassword" placeholder="Set public proxy password" style="flex:1;min-width:170px;">
       <button class="btn btn-sm" type="button" onclick="saveModuleProxyPassword(false)">🔒 Set Password</button>

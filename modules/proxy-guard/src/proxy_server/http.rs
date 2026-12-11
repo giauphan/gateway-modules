@@ -13,8 +13,8 @@ use super::utils::{
 };
 use super::ProxySlotGuard;
 use crate::domain::{
-    infer_provider_from_host, is_shared_captcha_host, ProxyProtocol, ProxySelectionQuery,
-    RequestLogEntry, RuleAction, UpstreamProxy,
+    infer_provider_from_host, is_shared_captcha_host, ProxyProtocol, ProxyRotationStrategy,
+    ProxySelectionQuery, RequestLogEntry, RuleAction, UpstreamProxy,
 };
 use crate::http_cache::{is_not_modified_response, CacheLookup, HttpResponseCache};
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
@@ -173,9 +173,11 @@ pub fn handle_http_request(
     if attempt_query.client_ip.is_none() {
         attempt_query.client_ip = client_ip.clone();
     }
-    attempt_query.lease_affinity = true;
+    let force_round_robin = attempt_query.round_robin
+        || attempt_query.strategy == Some(ProxyRotationStrategy::RoundRobin);
+    attempt_query.lease_affinity = !force_round_robin;
     if attempt_query.provider.is_none() {
-        if is_shared_captcha_host(&target_host_port) {
+        if !force_round_robin && is_shared_captcha_host(&target_host_port) {
             attempt_query.provider = service.resolve_active_lease_provider(
                 attempt_query.client_ip.as_deref(),
                 attempt_query.session_id.as_deref(),

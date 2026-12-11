@@ -5,7 +5,7 @@
 
 use super::proxy_lease::{
     build_module_proxy_credentials, build_module_proxy_json, force_http_bridge_scheme,
-    resolve_interceptor_server,
+    parse_bool_flag, resolve_interceptor_server,
 };
 use crate::domain::{
     parse_proxy_input_with_mode, prefers_group_proxy, ProxyProtocol, ProxyRotationStrategy,
@@ -162,20 +162,8 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
 
     let exclude_ids = parse_exclude_ids(query_val);
 
-    let dynamic_clean = query_val
-        .get("dynamic_clean")
-        .or_else(|| query_val.get("clean_balance"))
-        .and_then(|v| {
-            v.as_bool().or_else(|| {
-                v.as_str().map(|s| {
-                    matches!(
-                        s.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
-                    )
-                })
-            })
-        })
-        .unwrap_or(false);
+    let round_robin = parse_bool_flag(query_val, &["round_robin", "round_robin_proxy"]);
+    let dynamic_clean = parse_bool_flag(query_val, &["dynamic_clean", "clean_balance"]);
 
     let query = ProxySelectionQuery {
         session_id: query_val
@@ -201,6 +189,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             .map(|s| s.to_string()),
         strategy: strategy_override,
         dynamic_clean,
+        round_robin,
         client_ip: query_val
             .get("client_ip")
             .and_then(|v| v.as_str())
@@ -253,7 +242,9 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 proxy.clone()
             };
             let mut playwright_cfg = output_proxy.to_playwright_config();
-            let applied_strategy = if query.dynamic_clean {
+            let applied_strategy = if query.round_robin {
+                ProxyRotationStrategy::RoundRobin.as_str()
+            } else if query.dynamic_clean {
                 ProxyRotationStrategy::DynamicClean.as_str()
             } else {
                 strategy_override

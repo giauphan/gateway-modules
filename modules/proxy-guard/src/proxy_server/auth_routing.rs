@@ -37,6 +37,9 @@ pub fn extract_proxy_query_from_headers(header_str: &str) -> ProxySelectionQuery
                         if routing.dynamic_clean {
                             query.dynamic_clean = true;
                         }
+                        if routing.round_robin {
+                            query.round_robin = true;
+                        }
                     }
                 }
                 "x-proxy-session" | "x-proxy-session-id" => {
@@ -65,6 +68,14 @@ pub fn extract_proxy_query_from_headers(header_str: &str) -> ProxySelectionQuery
                         query.dynamic_clean = true;
                     }
                 }
+                "x-proxy-round-robin" | "x-proxy-rr" | "x-proxy-round_robin" => {
+                    if matches!(
+                        val_trimmed.to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    ) {
+                        query.round_robin = true;
+                    }
+                }
                 "x-proxy-strategy" | "x-proxy-rotation-strategy" => {
                     query.strategy = ProxyRotationStrategy::parse(val_trimmed);
                 }
@@ -88,6 +99,41 @@ struct ProxyAuthRouting {
     provider: Option<String>,
     preferred_id: Option<String>,
     dynamic_clean: bool,
+    round_robin: bool,
+}
+
+fn is_dynamic_clean_token(s: &str) -> bool {
+    s.eq_ignore_ascii_case("clean")
+        || s.eq_ignore_ascii_case("dynamic_clean")
+        || s.eq_ignore_ascii_case("clean_balance")
+}
+
+fn is_round_robin_token(s: &str) -> bool {
+    s.eq_ignore_ascii_case("rr")
+        || s.eq_ignore_ascii_case("round_robin")
+        || s.eq_ignore_ascii_case("roundrobin")
+        || s.eq_ignore_ascii_case("round-robin")
+}
+
+fn parse_prefixed_cc_provider(rest: &str) -> Option<(String, Option<String>)> {
+    let rest_trimmed = rest.trim();
+    if rest_trimmed.len() == 2 && rest_trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Some((rest_trimmed.to_ascii_uppercase(), None));
+    }
+    if let Some((cc, prov)) = rest_trimmed.split_once('-') {
+        let cc_trimmed = cc.trim();
+        let prov_trimmed = prov.trim();
+        if cc_trimmed.len() == 2
+            && cc_trimmed.chars().all(|c| c.is_ascii_alphabetic())
+            && !prov_trimmed.is_empty()
+        {
+            return Some((
+                cc_trimmed.to_ascii_uppercase(),
+                Some(prov_trimmed.to_ascii_lowercase()),
+            ));
+        }
+    }
+    None
 }
 
 fn unescape_proxy_id(raw_id: &str) -> String {
@@ -101,15 +147,16 @@ fn unescape_proxy_id(raw_id: &str) -> String {
 fn parse_tilde_routing(username: &str) -> ProxyAuthRouting {
     let mut core = username;
     let mut dynamic_clean = false;
+    let mut round_robin = false;
     if username.matches('~').count() >= 3 {
         if let Some((prefix, last)) = username.rsplit_once('~') {
             let last_trimmed = last.trim();
-            if last_trimmed.eq_ignore_ascii_case("clean")
-                || last_trimmed.eq_ignore_ascii_case("dynamic_clean")
-                || last_trimmed.eq_ignore_ascii_case("clean_balance")
-            {
+            if is_dynamic_clean_token(last_trimmed) {
                 core = prefix;
                 dynamic_clean = true;
+            } else if is_round_robin_token(last_trimmed) {
+                core = prefix;
+                round_robin = true;
             }
         }
     }
@@ -138,6 +185,7 @@ fn parse_tilde_routing(username: &str) -> ProxyAuthRouting {
         provider,
         preferred_id: None,
         dynamic_clean,
+        round_robin,
     }
 }
 
@@ -162,12 +210,16 @@ fn parse_username_routing(username: &str) -> Option<ProxyAuthRouting> {
         return Some(parse_tilde_routing(username));
     }
 
-    if username.eq_ignore_ascii_case("clean")
-        || username.eq_ignore_ascii_case("dynamic_clean")
-        || username.eq_ignore_ascii_case("clean_balance")
-    {
+    if is_dynamic_clean_token(username) {
         return Some(ProxyAuthRouting {
             dynamic_clean: true,
+            ..Default::default()
+        });
+    }
+
+    if is_round_robin_token(username) {
+        return Some(ProxyAuthRouting {
+            round_robin: true,
             ..Default::default()
         });
     }
@@ -176,28 +228,29 @@ fn parse_username_routing(username: &str) -> Option<ProxyAuthRouting> {
         .strip_prefix("clean-")
         .or_else(|| username.strip_prefix("dynamic_clean-"))
     {
-        let rest_trimmed = rest.trim();
-        if rest_trimmed.len() == 2 && rest_trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+        if let Some((cc, prov)) = parse_prefixed_cc_provider(rest) {
             return Some(ProxyAuthRouting {
-                country: Some(rest_trimmed.to_ascii_uppercase()),
+                country: Some(cc),
+                provider: prov,
                 dynamic_clean: true,
                 ..Default::default()
             });
         }
-        if let Some((cc, prov)) = rest_trimmed.split_once('-') {
-            let cc_trimmed = cc.trim();
-            let prov_trimmed = prov.trim();
-            if cc_trimmed.len() == 2
-                && cc_trimmed.chars().all(|c| c.is_ascii_alphabetic())
-                && !prov_trimmed.is_empty()
-            {
-                return Some(ProxyAuthRouting {
-                    country: Some(cc_trimmed.to_ascii_uppercase()),
-                    provider: Some(prov_trimmed.to_ascii_lowercase()),
-                    dynamic_clean: true,
-                    ..Default::default()
-                });
-            }
+    }
+
+    if let Some(rest) = username
+        .strip_prefix("rr-")
+        .or_else(|| username.strip_prefix("round_robin-"))
+        .or_else(|| username.strip_prefix("roundrobin-"))
+        .or_else(|| username.strip_prefix("round-robin-"))
+    {
+        if let Some((cc, prov)) = parse_prefixed_cc_provider(rest) {
+            return Some(ProxyAuthRouting {
+                country: Some(cc),
+                provider: prov,
+                round_robin: true,
+                ..Default::default()
+            });
         }
     }
 
@@ -255,6 +308,7 @@ pub fn extract_proxy_query_from_socks5_username(username: &str) -> ProxySelectio
         provider: routing.provider,
         preferred_id: routing.preferred_id,
         dynamic_clean: routing.dynamic_clean,
+        round_robin: routing.round_robin,
         ..Default::default()
     }
 }

@@ -330,8 +330,8 @@ pub(super) fn select_fallback_candidate(
         fallback_candidates = healthy;
     }
 
-    let use_dynamic_clean =
-        ctx.strategy == ProxyRotationStrategy::DynamicClean || query.dynamic_clean;
+    let use_dynamic_clean = !query.round_robin
+        && (ctx.strategy == ProxyRotationStrategy::DynamicClean || query.dynamic_clean);
 
     if let Some(ref c) = query.country {
         let target_country = normalize_iso_country(c);
