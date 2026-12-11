@@ -212,6 +212,7 @@ class TestFacebookAdapter(unittest.TestCase):
         with mock.patch.dict("os.environ", {}, clear=False):
             os_env = dict(**__import__("os").environ)
             os_env.pop("FACEBOOK_SUITE_MEDIA_DIR", None)
+            os_env.pop("MEDIA_DIR", None)
             with mock.patch.dict("os.environ", os_env, clear=True):
                 self.assertEqual(adapter._allowed_media_roots(), [(adapter.MODULE_DIR / "media").resolve()])
                 tmp_secret = Path(self._tmp.name) / "gateway.db"
@@ -224,6 +225,12 @@ class TestFacebookAdapter(unittest.TestCase):
                 })
                 self.assertEqual(resp["status"], 400)
                 mock_upload.assert_not_called()
+
+    def test_legacy_media_dir_env_is_honored(self):
+        legacy = Path(self._tmp.name) / "legacy-media"
+        legacy.mkdir(parents=True, exist_ok=True)
+        with mock.patch.dict("os.environ", {"MEDIA_DIR": str(legacy)}, clear=True):
+            self.assertEqual(adapter._allowed_media_roots(), [legacy.resolve()])
 
     @mock.patch("adapter.upload_and_publish_video")
     def test_upload_video_with_video_path_and_false_boolean_string(self, mock_upload):

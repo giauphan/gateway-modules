@@ -159,9 +159,13 @@ def _handle_api_resp(res: Any, success_code: int = 200) -> dict:
 def _allowed_media_roots() -> List[Path]:
     """
     Restricts server-side video_path reads to FACEBOOK_SUITE_MEDIA_DIR when set,
-    defaulting strictly to MODULE_DIR / 'media' (never Path.cwd() or /tmp).
+    falling back to the legacy MEDIA_DIR setting, then strictly to MODULE_DIR /
+    'media' (never Path.cwd() or /tmp).
     """
-    raw_env = os.environ.get("FACEBOOK_SUITE_MEDIA_DIR", "").strip()
+    raw_env = (
+        os.environ.get("FACEBOOK_SUITE_MEDIA_DIR", "").strip()
+        or os.environ.get("MEDIA_DIR", "").strip()
+    )
     if raw_env:
         roots = [Path(p.strip()).resolve() for p in raw_env.split(os.pathsep) if p.strip()]
         if roots:
