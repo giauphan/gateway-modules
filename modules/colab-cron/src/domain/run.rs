@@ -232,6 +232,16 @@ pub struct ClusterMetrics {
     pub failed_runs: usize,
     pub queued_jobs: usize,
     pub running_jobs: usize,
+    #[serde(default)]
+    pub total_tasks: usize,
+    #[serde(default)]
+    pub pending_tasks: usize,
+    #[serde(default)]
+    pub running_tasks: usize,
+    #[serde(default)]
+    pub completed_tasks: usize,
+    #[serde(default)]
+    pub failed_tasks: usize,
     pub total_cron_triggers: u64,
     pub total_failovers: u64,
 }

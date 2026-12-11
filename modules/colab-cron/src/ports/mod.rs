@@ -1,7 +1,7 @@
 //! Application Layer: Inbound & Outbound Port Traits and DTOs.
 
 use crate::domain::{
-    ColabAccount, ColabWorker, CronJob, DomainError, GitHubRepoLink, GpuType, Pipeline,
+    ColabAccount, ColabTask, ColabWorker, CronJob, DomainError, GitHubRepoLink, GpuType, Pipeline,
     PipelineRun, PipelineStep, SecretEntry, WorkerHardwareStats, WorkerSelectionStrategy,
     DEFAULT_COLAB_MAX_SESSION_SECS, DEFAULT_HEARTBEAT_TIMEOUT_SECS,
 };
@@ -135,6 +135,8 @@ pub struct ClusterSnapshot {
     pub pipelines: Vec<Pipeline>,
     pub cron_jobs: Vec<CronJob>,
     pub runs: Vec<PipelineRun>,
+    #[serde(default)]
+    pub tasks: Vec<ColabTask>,
     pub secrets: Vec<SecretEntry>,
     #[serde(default)]
     pub colab_accounts: Vec<ColabAccount>,

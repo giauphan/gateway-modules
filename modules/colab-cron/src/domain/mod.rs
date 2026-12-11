@@ -8,6 +8,7 @@ pub mod error;
 pub mod ids;
 pub mod pipeline;
 pub mod run;
+pub mod task;
 pub mod url_guard;
 pub mod worker;
 
@@ -20,13 +21,17 @@ pub use cron::{
     civil_from_days, format_utc_iso8601, weekday_from_days, CronExpression, OverlapPolicy,
 };
 pub use error::DomainError;
-pub use ids::{CronJobId, EmailAddress, PipelineId, RunId, SecretName, WorkerId};
+pub use ids::{CronJobId, EmailAddress, PipelineId, RunId, SecretName, TaskId, WorkerId};
 pub use pipeline::{
     expand_matrix, validate_dag, Pipeline, PipelineJob, PipelineStep, StepCondition, StepKind,
 };
 pub use run::{
     redact_secrets, ArtifactRef, ClusterMetrics, CronJob, JobExecution, JobStatus, LogLine,
     PipelineRun, RunStatus, SecretEntry, SecretMetadata, TriggerSource,
+};
+pub use task::{
+    sync_tasks_with_runs, validate_task_metadata_json, ColabTask, CreateTaskInput, TaskStatus,
+    UpdateTaskInput, MODULE_ID, PHYSICAL_TABLE_TASK, TABLE_TASK,
 };
 pub use url_guard::{
     extract_url_host_port, is_private_ip, is_private_ipv4, is_private_ipv6, validate_commit_sha,

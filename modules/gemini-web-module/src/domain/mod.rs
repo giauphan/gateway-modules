@@ -16,6 +16,8 @@ use std::fmt;
 use uuid::Uuid;
 
 pub const MODULE_ID: &str = "gemini-web-module";
+pub const MOUNT_PREFIX: &str = "/custom/gemini-web";
+pub const GATEWAY_MOUNT_PREFIX: &str = "/modules/gemini-web-module";
 pub const TABLE_TASK: &str = "task";
 pub const PHYSICAL_TABLE_TASK: &str = "mod_gemini_web_module__task";
 pub const DEFAULT_BASE_URL: &str = "https://gemini.google.com";
@@ -198,6 +200,21 @@ impl GeminiTask {
         if let Some(title) = normalize_opt_str(patch.title.as_deref()) {
             self.title = title;
         }
+        if let Some(ref raw_prompt) = patch.prompt {
+            let trimmed = raw_prompt.trim();
+            if trimmed.is_empty() {
+                return Err(DomainError::Validation(
+                    "Prompt cannot be empty".to_string(),
+                ));
+            }
+            self.prompt = trimmed.to_string();
+        }
+        if let Some(model) = normalize_opt_str(patch.model.as_deref()) {
+            self.model = model;
+        }
+        if let Some(au) = patch.authuser {
+            self.authuser = au;
+        }
         if let Some(ref cid) = patch.conversation_id {
             self.conversation_id = normalize_opt_str(Some(cid.as_str()));
         }
@@ -232,12 +249,25 @@ pub struct CreateTaskInput {
 /// Input payload for updating an existing task.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateTaskInput {
+    #[serde(default)]
     pub status: Option<String>,
+    #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub authuser: Option<i64>,
+    #[serde(default)]
     pub conversation_id: Option<String>,
+    #[serde(default)]
     pub response_id: Option<String>,
+    #[serde(default)]
     pub result_text: Option<String>,
+    #[serde(default)]
     pub error_message: Option<String>,
+    #[serde(default)]
     pub metadata_json: Option<String>,
 }
 

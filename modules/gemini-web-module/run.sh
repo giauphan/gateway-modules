@@ -1,6 +1,12 @@
 #!/bin/sh
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REL="$SCRIPT_DIR/target/release/gemini-web-module"
+if [ -f "$SCRIPT_DIR/target/release/gemini-web-module" ]; then
+    REL="$SCRIPT_DIR/target/release/gemini-web-module"
+elif [ -n "${CARGO_TARGET_DIR:-}" ] && [ -f "$CARGO_TARGET_DIR/release/gemini-web-module" ]; then
+    REL="$CARGO_TARGET_DIR/release/gemini-web-module"
+else
+    REL="$SCRIPT_DIR/target/release/gemini-web-module"
+fi
 PRE="$SCRIPT_DIR/gemini-web-module"
 HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
 HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"

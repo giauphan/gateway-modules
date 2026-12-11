@@ -9,6 +9,7 @@ pub fn make_json_resp(status: u16, data: &Value) -> Value {
         "status": status,
         "headers": {
             "content-type": "application/json",
+            "x-content-type-options": "nosniff",
             "x-module-engine": "rust-native",
             "x-module-id": "colab-cron"
         },
@@ -22,11 +23,54 @@ pub fn make_text_resp(status: u16, content_type: &str, text: &str) -> Value {
         "status": status,
         "headers": {
             "content-type": content_type,
+            "x-content-type-options": "nosniff",
             "x-module-engine": "rust-native",
             "x-module-id": "colab-cron"
         },
         "body": text
     })
+}
+
+#[must_use]
+pub fn make_html_resp(status: u16, html: &str) -> Value {
+    json!({
+        "status": status,
+        "headers": {
+            "content-type": "text/html; charset=utf-8",
+            "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'",
+            "x-frame-options": "SAMEORIGIN",
+            "x-content-type-options": "nosniff",
+            "referrer-policy": "no-referrer",
+            "x-module-engine": "rust-native",
+            "x-module-id": "colab-cron"
+        },
+        "body": html
+    })
+}
+
+#[must_use]
+pub fn make_empty_resp(status: u16) -> Value {
+    json!({
+        "status": status,
+        "headers": {
+            "x-content-type-options": "nosniff",
+            "x-module-engine": "rust-native",
+            "x-module-id": "colab-cron"
+        },
+        "body": ""
+    })
+}
+
+#[must_use]
+pub fn wants_html(req: &Value, query_str: &str) -> bool {
+    if query_str
+        .split('&')
+        .any(|p| p.eq_ignore_ascii_case("format=json"))
+    {
+        return false;
+    }
+    extract_header_value(req, "accept")
+        .is_some_and(|accept| accept.to_ascii_lowercase().contains("text/html"))
 }
 
 #[must_use]

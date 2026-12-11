@@ -100,6 +100,7 @@ define_slug_id!(WorkerId, 64);
 define_slug_id!(PipelineId, 64);
 define_slug_id!(CronJobId, 64);
 define_slug_id!(RunId, 80);
+define_slug_id!(TaskId, 80);
 
 /// Validated email address rejecting HTML markup, quotes, control characters, and whitespace.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

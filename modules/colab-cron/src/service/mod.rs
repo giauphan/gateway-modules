@@ -10,12 +10,14 @@ pub mod push_dispatch;
 pub mod runner_completion;
 pub mod runner_ops;
 pub mod scheduler_ops;
+pub mod task_ops;
 pub mod worker_ops;
 pub mod worker_reaper;
 
 use crate::domain::{
-    ClusterMetrics, ColabAccount, ColabWorker, CronJob, DomainError, GitHubRepoLink, JobStatus,
-    Pipeline, PipelineRun, RunStatus, SecretEntry, SecretMetadata, SecretName, WorkerStatus,
+    sync_tasks_with_runs, ClusterMetrics, ColabAccount, ColabTask, ColabWorker, CronJob,
+    DomainError, GitHubRepoLink, JobStatus, Pipeline, PipelineRun, RunStatus, SecretEntry,
+    SecretMetadata, SecretName, TaskStatus, WorkerStatus,
 };
 use crate::ports::{
     ClockPort, ClusterConfig, ClusterSnapshot, ClusterStoragePort, ColabApiPort,
@@ -26,6 +28,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 pub(crate) const MAX_STORED_RUNS: usize = 200;
+pub(crate) const MAX_STORED_TASKS: usize = 500;
 pub(crate) const MAX_LOGS_PER_JOB: usize = 500;
 
 #[derive(Clone)]
@@ -44,6 +47,7 @@ pub(crate) struct ClusterState {
     pub pipelines: Vec<Pipeline>,
     pub cron_jobs: Vec<CronJob>,
     pub runs: Vec<PipelineRun>,
+    pub tasks: Vec<ColabTask>,
     pub secrets: Vec<SecretEntry>,
     pub colab_accounts: Vec<ColabAccount>,
     pub github_links: Vec<GitHubRepoLink>,
@@ -62,6 +66,7 @@ impl From<ClusterSnapshot> for ClusterState {
             pipelines: snap.pipelines,
             cron_jobs: snap.cron_jobs,
             runs: snap.runs,
+            tasks: snap.tasks,
             secrets: snap.secrets,
             colab_accounts: snap.colab_accounts,
             github_links: snap.github_links,
@@ -82,6 +87,7 @@ impl ClusterState {
             pipelines: self.pipelines.clone(),
             cron_jobs: self.cron_jobs.clone(),
             runs: self.runs.clone(),
+            tasks: self.tasks.clone(),
             secrets: self.secrets.clone(),
             colab_accounts: self.colab_accounts.clone(),
             github_links: self.github_links.clone(),
@@ -151,12 +157,13 @@ impl ColabCronService {
         self.clock.now_secs()
     }
 
-    /// Atomically mutates `ClusterState` and persists the resulting snapshot while holding the write lock,
-    /// rolling back in-memory state if either `f` or snapshot persistence fails.
+    /// Atomically mutates `ClusterState`, synchronizes any linked `ColabTask` rows with `PipelineRun`
+    /// transitions, and persists the resulting snapshot while holding the write lock.
     pub(crate) fn mutate_and_persist<T, F>(&self, f: F) -> Result<T, DomainError>
     where
         F: FnOnce(&mut ClusterState) -> Result<(T, bool), DomainError>,
     {
+        let now = self.now();
         let mut guard = self
             .state
             .write()
@@ -170,7 +177,9 @@ impl ColabCronService {
                 return Err(err);
             }
         };
-        if should_persist {
+        let state_ref: &mut ClusterState = &mut guard;
+        let tasks_synced = sync_tasks_with_runs(&mut state_ref.tasks, &state_ref.runs, now);
+        if should_persist || tasks_synced {
             let next_snapshot = guard.to_snapshot();
             if let Err(err) = self.storage.save_snapshot(&next_snapshot) {
                 Self::restore_state(&mut guard, backup);
@@ -279,6 +288,7 @@ impl ColabCronService {
             total_cron_jobs: guard.cron_jobs.len(),
             enabled_cron_jobs: guard.cron_jobs.iter().filter(|c| c.enabled).count(),
             total_runs: guard.runs.len(),
+            total_tasks: guard.tasks.len(),
             total_cron_triggers: guard.total_cron_triggers,
             total_failovers: guard.total_failovers,
             ..ClusterMetrics::default()
@@ -310,6 +320,16 @@ impl ColabCronService {
                     JobStatus::Dispatched | JobStatus::Running => metrics.running_jobs += 1,
                     _ => {}
                 }
+            }
+        }
+
+        for t in &guard.tasks {
+            match t.status {
+                TaskStatus::Pending => metrics.pending_tasks += 1,
+                TaskStatus::Running => metrics.running_tasks += 1,
+                TaskStatus::Completed => metrics.completed_tasks += 1,
+                TaskStatus::Failed => metrics.failed_tasks += 1,
+                TaskStatus::Cancelled => {}
             }
         }
 

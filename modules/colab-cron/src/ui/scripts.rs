@@ -2,9 +2,11 @@
 
 pub const DASHBOARD_ACTIONS_JS: &str = r#"
 const BASE = (() => {
-  const p = window.location.pathname;
-  if (p.endsWith('/ui')) return p.slice(0, -3);
-  if (p.endsWith('/')) return p.slice(0, -1);
+  const p = (window.location.pathname || '').replace(/\/+$/, '');
+  for (const sfx of ['/tasks/ui', '/v1/config-page', '/config-page', '/settings', '/config', '/ui']) {
+    if (p.endsWith(sfx)) return p.slice(0, -sfx.length);
+  }
+  if (p.startsWith('/custom/') || p.startsWith('/modules/')) return p;
   return '';
 })();
 
@@ -17,6 +19,18 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({
 }[c]));
 
 const escJs = s => esc(String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+
+function switchColabTab(tab) {
+  for (const t of ['tasks', 'workers', 'accounts', 'logs', 'all']) {
+    const btn = document.getElementById('tab-btn-' + t);
+    if (btn) btn.classList.toggle('active', t === tab);
+  }
+  document.querySelectorAll('.tab-section').forEach(sec => {
+    const secTab = sec.getAttribute('data-tab');
+    const visible = (tab === 'all') || (secTab === tab) || (tab === 'workers' && secTab === 'logs');
+    sec.classList.toggle('hidden', !visible);
+  });
+}
 
 function getSessionAdminToken() {
   const input = document.getElementById('admin-api-token');
@@ -57,14 +71,108 @@ async function postJson(path, payload) {
     body: JSON.stringify(payload || {})
   });
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || JSON.stringify(data));
+  if (!res.ok) {
+    const err = new Error(data.error || JSON.stringify(data));
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 async function getJson(path) {
   const res = await fetch(apiUrl(path), { headers: authHeaders() });
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || JSON.stringify(data));
+  if (!res.ok) {
+    const err = new Error(data.error || JSON.stringify(data));
+    err.status = res.status;
+    throw err;
+  }
   return data;
+}
+
+async function createColabTask(runImmediately) {
+  try {
+    const title = document.getElementById('task-title').value.trim();
+    const pipeline_id = document.getElementById('task-pipeline').value.trim();
+    const required_gpu = document.getElementById('task-gpu').value.trim();
+    const command = document.getElementById('task-cmd').value.trim();
+    if (!command && !pipeline_id) {
+      toast('Enter a command or select a pipeline');
+      return;
+    }
+    const payload = { run_immediately: !!runImmediately };
+    if (title) payload.title = title;
+    if (command) payload.command = command;
+    if (pipeline_id) payload.pipeline_id = pipeline_id;
+    if (required_gpu) payload.required_gpu = required_gpu;
+    const task = await postJson('/tasks/create', payload);
+    document.getElementById('task-title').value = '';
+    document.getElementById('task-cmd').value = '';
+    toast(`Task ${task.id} (${task.status})`);
+    await refreshAll();
+    if (runImmediately) await inspectColabTask(task.id);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function runColabTask(id) {
+  if (!id) return;
+  try {
+    const task = await postJson('/tasks/run', { id });
+    toast(`Dispatched ${task.id} -> ${task.run_id || task.status}`);
+    await refreshAll();
+    await inspectColabTask(id);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function cancelColabTask(id) {
+  try {
+    await postJson('/tasks/cancel', { id });
+    toast(`Cancelled ${id}`);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function deleteColabTask(id) {
+  try {
+    await postJson('/tasks/delete', { id });
+    if (document.getElementById('task-edit-id').value === id) closeTaskInspector();
+    toast(`Deleted ${id}`);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function inspectColabTask(id) {
+  try {
+    const t = await getJson('/tasks/get?id=' + encodeURIComponent(id));
+    document.getElementById('task-edit-id').value = t.id;
+    document.getElementById('task-edit-title').value = t.title || '';
+    document.getElementById('task-edit-status').value = t.status || 'pending';
+    document.getElementById('task-edit-cmd').value = t.command || '';
+    const lines = [];
+    if (t.run_id) lines.push(`Run ID: ${t.run_id} | Worker: ${t.worker_id || '(queued)'}`);
+    if (t.error_message) lines.push(`ERROR: ${t.error_message}`);
+    if (t.result_text) lines.push(t.result_text);
+    document.getElementById('task-inspector-out').textContent = lines.join('\n\n') || '(No execution output yet)';
+    document.getElementById('task-inspector').style.display = 'block';
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+function closeTaskInspector() {
+  document.getElementById('task-inspector').style.display = 'none';
+}
+
+async function saveColabTaskEdits() {
+  const id = document.getElementById('task-edit-id').value;
+  try {
+    await postJson('/tasks/update', {
+      id,
+      title: document.getElementById('task-edit-title').value.trim(),
+      status: document.getElementById('task-edit-status').value,
+      command: document.getElementById('task-edit-cmd').value.trim()
+    });
+    toast(`Saved ${id}`);
+    await refreshAll();
+    await inspectColabTask(id);
+  } catch (e) { toast('Error: ' + e.message); }
 }
 
 const PRESET_PIPELINES = {

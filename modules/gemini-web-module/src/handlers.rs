@@ -2,26 +2,25 @@
 
 use crate::domain::{
     extract_sapisid_from_cookie, validate_base_origin, DomainError, GeminiConfig, DEFAULT_MODEL,
-    MODULE_ID, PHYSICAL_TABLE_TASK,
+    GATEWAY_MOUNT_PREFIX, MODULE_ID, MOUNT_PREFIX, PHYSICAL_TABLE_TASK,
 };
 use crate::mcp::{get_mcp_tools_list, handle_mcp_tool_request};
 use crate::rpc::{
     execute_create_task_op, execute_delete_task_op, execute_get_conversation_op,
     execute_import_har_op, execute_list_conversations_op, execute_list_tasks_op,
     execute_update_task_op, extract_header, extract_i64_param, extract_u64_param, make_html_resp,
-    make_json_resp, make_method_not_allowed_resp, to_json_val, try_parse_request_body,
+    make_json_resp, make_method_not_allowed_resp, to_json_val, try_parse_request_body, wants_html,
 };
 use crate::service::GeminiWebService;
-use crate::ui::render_dashboard_html;
+use crate::ui::render_dashboard_html_with_tab;
 use serde::Serialize;
 use serde_json::{json, Value};
-
-const MOUNT_PREFIX: &str = "/custom/gemini-web";
 
 pub fn handle_request(req: &Value, service: &GeminiWebService) -> Value {
     let raw_path = req.get("path").and_then(Value::as_str).unwrap_or("/");
     let (path_only, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
-    let route = strip_mount_prefix(path_only);
+    let stripped = strip_mount_prefix(path_only);
+    let route = normalize_route(stripped);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("GET");
     let mount = extract_mount_prefix(path_only);
     let header_tool = extract_header(req, "x-mcp-tool");
@@ -31,11 +30,28 @@ pub fn handle_request(req: &Value, service: &GeminiWebService) -> Value {
         Err(e) => return make_json_resp(400, json!({ "error": e })),
     };
 
+    let is_get = method.eq_ignore_ascii_case("GET");
     let is_post = method.eq_ignore_ascii_case("POST");
+    let is_put = method.eq_ignore_ascii_case("PUT");
+    let is_patch = method.eq_ignore_ascii_case("PATCH");
     let is_delete = method.eq_ignore_ascii_case("DELETE");
 
+    if let Some(tool) = header_tool.as_deref().filter(|s| !s.trim().is_empty()) {
+        if !is_post {
+            return make_method_not_allowed_resp("POST");
+        }
+        return handle_mcp_tool_request(service, &body, Some(tool));
+    }
+
     match route {
-        "/health" | "/" => handle_health(service),
+        "/" => {
+            if is_get && wants_html(req, query) {
+                render_ui_response(service, &mount, select_ui_tab(route, &body))
+            } else {
+                handle_health(service)
+            }
+        }
+        "/health" | "/v1/health" | "/status" | "/v1/status" => handle_health(service),
         "/v1/models" | "/models" => handle_models(service),
         "/v1/chat/completions" | "/chat/completions" => {
             if !is_post {
@@ -43,7 +59,8 @@ pub fn handle_request(req: &Value, service: &GeminiWebService) -> Value {
             }
             handle_chat_completions(service, &body)
         }
-        "/tasks" | "/tasks/list" => respond_result(execute_list_tasks_op(service, &body)),
+        "/tasks/list" => respond_result(execute_list_tasks_op(service, &body)),
+        "/tasks" => handle_tasks_root(service, method, &body),
         "/tasks/create" => {
             if !is_post {
                 return make_method_not_allowed_resp("POST");
@@ -51,12 +68,12 @@ pub fn handle_request(req: &Value, service: &GeminiWebService) -> Value {
             respond_serializable(execute_create_task_op(service, &body))
         }
         "/tasks/get" => {
-            let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+            let id = extract_task_id(&body);
             respond_serializable(service.get_task(id))
         }
         "/tasks/update" => {
-            if !is_post {
-                return make_method_not_allowed_resp("POST");
+            if !is_post && !is_put && !is_patch {
+                return make_method_not_allowed_resp("POST, PUT, PATCH");
             }
             respond_serializable(execute_update_task_op(service, &body))
         }
@@ -70,43 +87,196 @@ pub fn handle_request(req: &Value, service: &GeminiWebService) -> Value {
             if !is_post {
                 return make_method_not_allowed_resp("POST");
             }
-            let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+            let id = extract_task_id(&body);
             respond_serializable(service.run_task(id))
         }
-        "/har/import" => {
+        "/tasks/cancel" => {
+            if !is_post {
+                return make_method_not_allowed_resp("POST");
+            }
+            let id = extract_task_id(&body);
+            respond_serializable(service.cancel_task(id))
+        }
+        "/tasks/ui" | "/ui" | "/settings" | "/config-page" | "/v1/config-page" => {
+            render_ui_response(service, &mount, select_ui_tab(route, &body))
+        }
+        "/har/import" | "/config/har" | "/v1/config/har" => {
             if !is_post {
                 return make_method_not_allowed_resp("POST");
             }
             respond_serializable(execute_import_har_op(service, &body))
         }
-        "/conversations" => respond_result(execute_list_conversations_op(service, &body)),
-        "/conversations/get" => respond_result(execute_get_conversation_op(service, &body)),
-        "/config" => handle_config(service, method, &body),
-        "/ui" => {
-            let cfg = service.load_config();
-            let tasks = service.list_tasks(None, 50).unwrap_or_default();
-            let html = render_dashboard_html(&mount, &cfg, &tasks);
-            make_html_resp(200, &html)
+        "/conversations" | "/conversations/list" => {
+            respond_result(execute_list_conversations_op(service, &body))
         }
-        "/tools/call" | "/api/v1/tools/call" => {
+        "/conversations/get" => respond_result(execute_get_conversation_op(service, &body)),
+        "/config" | "/v1/config" => handle_config(req, query, service, method, &mount, &body),
+        "/tools/list" | "/v1/tools/list" | "/api/v1/tools/list" => {
+            make_json_resp(200, json!({ "tools": get_mcp_tools_list() }))
+        }
+        "/tools/call" | "/v1/tools/call" | "/api/v1/tools/call" => {
             if !is_post {
                 return make_method_not_allowed_resp("POST");
             }
-            handle_mcp_tool_request(service, &body, header_tool.as_deref())
+            handle_mcp_tool_request(service, &body, None)
         }
-        "/mcp" | "/api/v1/mcp" => {
-            if method.eq_ignore_ascii_case("GET") {
+        "/mcp" | "/v1/mcp" | "/api/v1/mcp" => {
+            if is_get {
                 make_json_resp(200, json!({ "tools": get_mcp_tools_list() }))
             } else if is_post {
-                handle_mcp_tool_request(service, &body, header_tool.as_deref())
+                handle_mcp_tool_request(service, &body, None)
             } else {
                 make_method_not_allowed_resp("GET, POST")
             }
         }
-        "/mcp/sse" | "/sse" => {
-            handle_mcp_sse(service, method, &mount, &body, header_tool.as_deref())
+        "/mcp/sse" | "/sse" => handle_mcp_sse(service, method, &mount, &body),
+        _ => {
+            if let Some(rest_task_resp) =
+                handle_restful_task_subroute(service, route, method, &body)
+            {
+                return rest_task_resp;
+            }
+            make_json_resp(404, json!({ "error": format!("Route not found: {route}") }))
         }
-        _ => make_json_resp(404, json!({ "error": format!("Route not found: {route}") })),
+    }
+}
+
+fn select_ui_tab<'a>(route: &str, body: &'a Value) -> &'a str {
+    if let Some(tab) = body.get("tab").and_then(Value::as_str) {
+        match tab.trim().to_ascii_lowercase().as_str() {
+            "session" | "har" | "config" => return "session",
+            "conversations" | "conv" => return "conversations",
+            _ => return "tasks",
+        }
+    }
+    if route == "/settings" || route == "/config-page" || route == "/v1/config-page" {
+        "session"
+    } else {
+        "tasks"
+    }
+}
+
+fn render_ui_response(service: &GeminiWebService, mount: &str, active_tab: &str) -> Value {
+    let cfg = service.load_config();
+    let tasks = service.list_tasks(None, 50).unwrap_or_default();
+    let effective_mount = if mount.is_empty() {
+        MOUNT_PREFIX
+    } else {
+        mount
+    };
+    let html = render_dashboard_html_with_tab(effective_mount, &cfg, &tasks, active_tab);
+    make_html_resp(200, &html)
+}
+
+fn extract_task_id(body: &Value) -> &str {
+    body.get("id")
+        .or_else(|| body.get("task_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn handle_tasks_root(service: &GeminiWebService, method: &str, body: &Value) -> Value {
+    if method.eq_ignore_ascii_case("GET") {
+        return respond_result(execute_list_tasks_op(service, body));
+    }
+    if method.eq_ignore_ascii_case("POST") {
+        let action = body
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match action.as_str() {
+            "create" => return respond_serializable(execute_create_task_op(service, body)),
+            "run" => return respond_serializable(service.run_task(extract_task_id(body))),
+            "cancel" => return respond_serializable(service.cancel_task(extract_task_id(body))),
+            "update" => return respond_serializable(execute_update_task_op(service, body)),
+            "delete" => return respond_result(execute_delete_task_op(service, body)),
+            "list" => return respond_result(execute_list_tasks_op(service, body)),
+            _ => {}
+        }
+        let has_prompt = body
+            .get("prompt")
+            .or_else(|| body.get("command"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_prompt {
+            return respond_serializable(execute_create_task_op(service, body));
+        }
+        return respond_result(execute_list_tasks_op(service, body));
+    }
+    make_method_not_allowed_resp("GET, POST")
+}
+
+fn handle_restful_task_subroute(
+    service: &GeminiWebService,
+    route: &str,
+    method: &str,
+    body: &Value,
+) -> Option<Value> {
+    let tail = route.strip_prefix("/tasks/")?;
+    if tail.is_empty() {
+        return None;
+    }
+    let (task_id, sub_action) = match tail.split_once('/') {
+        Some((id_part, act)) => (id_part.trim(), Some(act.trim())),
+        None => (tail.trim(), None),
+    };
+    if task_id.is_empty() {
+        return None;
+    }
+    let mut enriched = body.clone();
+    if let Some(map) = enriched.as_object_mut() {
+        map.insert("id".to_string(), Value::String(task_id.to_string()));
+    }
+    match sub_action {
+        None => {
+            if method.eq_ignore_ascii_case("GET") {
+                Some(respond_serializable(service.get_task(task_id)))
+            } else if method.eq_ignore_ascii_case("PUT") || method.eq_ignore_ascii_case("PATCH") {
+                Some(respond_serializable(execute_update_task_op(
+                    service, &enriched,
+                )))
+            } else if method.eq_ignore_ascii_case("DELETE") {
+                Some(respond_result(execute_delete_task_op(service, &enriched)))
+            } else {
+                Some(make_method_not_allowed_resp("GET, PUT, PATCH, DELETE"))
+            }
+        }
+        Some("run") => {
+            if method.eq_ignore_ascii_case("POST") {
+                Some(respond_serializable(service.run_task(task_id)))
+            } else {
+                Some(make_method_not_allowed_resp("POST"))
+            }
+        }
+        Some("cancel") => {
+            if method.eq_ignore_ascii_case("POST") {
+                Some(respond_serializable(service.cancel_task(task_id)))
+            } else {
+                Some(make_method_not_allowed_resp("POST"))
+            }
+        }
+        Some("update") => {
+            if method.eq_ignore_ascii_case("POST")
+                || method.eq_ignore_ascii_case("PUT")
+                || method.eq_ignore_ascii_case("PATCH")
+            {
+                Some(respond_serializable(execute_update_task_op(
+                    service, &enriched,
+                )))
+            } else {
+                Some(make_method_not_allowed_resp("POST, PUT, PATCH"))
+            }
+        }
+        Some("delete") => {
+            if method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("DELETE") {
+                Some(respond_result(execute_delete_task_op(service, &enriched)))
+            } else {
+                Some(make_method_not_allowed_resp("POST, DELETE"))
+            }
+        }
+        _ => None,
     }
 }
 
@@ -117,8 +287,11 @@ fn handle_health(service: &GeminiWebService) -> Value {
         200,
         json!({
             "status": "healthy",
+            "ok": true,
+            "healthy": true,
             "module": MODULE_ID,
             "version": env!("CARGO_PKG_VERSION"),
+            "namespace": MOUNT_PREFIX,
             "table": PHYSICAL_TABLE_TASK,
             "task_count": task_count,
             "authuser": cfg.authuser,
@@ -142,14 +315,13 @@ fn handle_models(service: &GeminiWebService) -> Value {
     make_json_resp(200, json!({ "object": "list", "data": data }))
 }
 
-fn handle_mcp_sse(
-    service: &GeminiWebService,
-    method: &str,
-    mount: &str,
-    body: &Value,
-    header_tool: Option<&str>,
-) -> Value {
+fn handle_mcp_sse(service: &GeminiWebService, method: &str, mount: &str, body: &Value) -> Value {
     if method.eq_ignore_ascii_case("GET") {
+        let base = if mount.is_empty() {
+            MOUNT_PREFIX
+        } else {
+            mount
+        };
         json!({
             "status": 200,
             "headers": {
@@ -158,10 +330,10 @@ fn handle_mcp_sse(
                 "x-content-type-options": "nosniff",
                 "x-module-engine": "rust-native"
             },
-            "body": format!("event: endpoint\ndata: {mount}/mcp\n\n")
+            "body": format!("event: endpoint\ndata: {base}/mcp\n\n")
         })
     } else if method.eq_ignore_ascii_case("POST") {
-        handle_mcp_tool_request(service, body, header_tool)
+        handle_mcp_tool_request(service, body, None)
     } else {
         make_method_not_allowed_resp("GET, POST")
     }
@@ -225,14 +397,25 @@ fn extract_chat_prompt(body: &Value) -> String {
         .unwrap_or_default()
 }
 
-fn handle_config(service: &GeminiWebService, method: &str, body: &Value) -> Value {
+fn handle_config(
+    req: &Value,
+    query: &str,
+    service: &GeminiWebService,
+    method: &str,
+    mount: &str,
+    body: &Value,
+) -> Value {
     if method.eq_ignore_ascii_case("POST") || method.eq_ignore_ascii_case("PUT") {
         let mut cfg = service.load_config();
         apply_config_patch(&mut cfg, body);
         if let Err(e) = service.save_config(&cfg) {
             return domain_err_resp(e);
         }
-    } else if !method.eq_ignore_ascii_case("GET") {
+    } else if method.eq_ignore_ascii_case("GET") {
+        if wants_html(req, query) {
+            return render_ui_response(service, mount, select_ui_tab("/config", body));
+        }
+    } else {
         return make_method_not_allowed_resp("GET, POST, PUT");
     }
     let cfg = service.load_config();
@@ -280,6 +463,7 @@ fn set_non_empty_str(body: &Value, key: &str, target: &mut String) -> bool {
 
 fn redacted_config_json(cfg: &GeminiConfig) -> Value {
     json!({
+        "status": "ok",
         "authuser": cfg.authuser,
         "default_model": cfg.default_model,
         "base_url": cfg.base_url,
@@ -314,22 +498,38 @@ fn domain_err_resp(err: DomainError) -> Value {
     make_json_resp(status, json!({ "error": err.to_string() }))
 }
 
+fn normalize_route(route: &str) -> &str {
+    if route.is_empty() {
+        return "/";
+    }
+    let trimmed = route.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
 pub fn strip_mount_prefix(path: &str) -> &str {
-    if let Some(rest) = path.strip_prefix(MOUNT_PREFIX) {
-        if rest.is_empty() {
-            return "/";
-        }
-        if rest.starts_with('/') {
-            return rest;
+    for prefix in [MOUNT_PREFIX, GATEWAY_MOUNT_PREFIX] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            if rest.is_empty() {
+                return "/";
+            }
+            if rest.starts_with('/') {
+                return rest;
+            }
         }
     }
     path
 }
 
 pub fn extract_mount_prefix(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix(MOUNT_PREFIX) {
-        if rest.is_empty() || rest.starts_with('/') {
-            return MOUNT_PREFIX.to_string();
+    for prefix in [MOUNT_PREFIX, GATEWAY_MOUNT_PREFIX] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            if rest.is_empty() || rest.starts_with('/') {
+                return prefix.to_string();
+            }
         }
     }
     String::new()

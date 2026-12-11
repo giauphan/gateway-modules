@@ -1,9 +1,9 @@
 //! Infrastructure Persistence Layer: SQLite (`gateway.db` `mod_gemini_web_module__task`).
 
 use crate::domain::{
-    extract_candidate_id_from_metadata, normalize_opt_str, now_iso_or_epoch, ConversationContext,
-    CreateTaskInput, DomainError, GeminiConfig, GeminiTask, TaskId, TaskStatus, UpdateTaskInput,
-    MODULE_ID, PHYSICAL_TABLE_TASK, TABLE_TASK,
+    extract_candidate_id_from_metadata, extract_sapisid_from_cookie, normalize_opt_str,
+    now_iso_or_epoch, ConversationContext, CreateTaskInput, DomainError, GeminiConfig, GeminiTask,
+    TaskId, TaskStatus, UpdateTaskInput, MODULE_ID, PHYSICAL_TABLE_TASK, TABLE_TASK,
 };
 use crate::ports::TaskRepository;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -14,8 +14,9 @@ use std::time::Duration;
 
 const TBL_SETTINGS: &str = "mod_gemini_web_module__settings";
 const TASK_SELECT_COLS: &str = "id, title, prompt, model, status, conversation_id, response_id, result_text, error_message, authuser, metadata_json, created_at, updated_at";
-const DB_ENV_KEYS: [&str; 3] = [
+const DB_ENV_KEYS: [&str; 4] = [
     "GEMINI_WEB_DB_PATH",
+    "GW_MODULE_DB_PATH",
     "GATEWAY_DB_PATH",
     "TOOLCASE_GATEWAY_DB",
 ];
@@ -28,10 +29,14 @@ pub struct SqliteTaskRepository {
 }
 
 impl SqliteTaskRepository {
-    /// Opens (or creates) the SQLite database resolved from env/config/`base_dir`.
+    /// Opens (or creates) the SQLite database resolved from env/config/gateway/`base_dir`,
+    /// migrating legacy `.state/gemini-web.db` tasks and initial `config.json` when applicable.
     pub fn new(base_dir: &Path) -> Result<Self, DomainError> {
         let db_path = resolve_db_path(base_dir);
-        Self::open_path(&db_path)
+        let repo = Self::open_path(&db_path)?;
+        repo.migrate_legacy_sqlite_if_empty(base_dir);
+        repo.seed_config_from_file_if_unset(base_dir);
+        Ok(repo)
     }
 
     /// Opens a repository at an explicit SQLite path.
@@ -68,6 +73,133 @@ impl SqliteTaskRepository {
         self.conn
             .lock()
             .map_err(|_| DomainError::Storage("SQLite mutex poisoned".to_string()))
+    }
+
+    fn migrate_legacy_sqlite_if_empty(&self, base_dir: &Path) {
+        let legacy_path = base_dir.join(".state").join("gemini-web.db");
+        if self.db_path == legacy_path || !legacy_path.is_file() {
+            return;
+        }
+        let Ok(mut conn) = self.lock_conn() else {
+            return;
+        };
+        let task_count: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM \"{PHYSICAL_TABLE_TASK}\""),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        let settings_count: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM \"{TBL_SETTINGS}\""),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        if task_count > 0 && settings_count > 0 {
+            return;
+        }
+        let Ok(legacy_conn) = Connection::open(&legacy_path) else {
+            return;
+        };
+        let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
+            return;
+        };
+        if task_count == 0 {
+            let select_sql = format!(
+                "SELECT {TASK_SELECT_COLS} FROM \"{PHYSICAL_TABLE_TASK}\" ORDER BY rowid ASC"
+            );
+            if let Ok(mut stmt) = legacy_conn.prepare(&select_sql) {
+                if let Ok(tasks) = collect_mapped_tasks(&mut stmt, []) {
+                    let insert_sql = format!(
+                        "INSERT OR IGNORE INTO \"{PHYSICAL_TABLE_TASK}\" ({TASK_SELECT_COLS})
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+                    );
+                    for t in tasks {
+                        if let Err(e) = tx.execute(
+                            &insert_sql,
+                            params![
+                                t.id,
+                                t.title,
+                                t.prompt,
+                                t.model,
+                                t.status.as_str(),
+                                t.conversation_id,
+                                t.response_id,
+                                t.result_text,
+                                t.error_message,
+                                t.authuser,
+                                t.metadata_json,
+                                t.created_at,
+                                t.updated_at,
+                            ],
+                        ) {
+                            eprintln!("[gemini-web] WARN: legacy task migration row skipped: {e}");
+                        }
+                    }
+                }
+            }
+        }
+        if settings_count == 0 {
+            if let Ok(Some((val_json, updated_at))) = legacy_conn
+                .query_row(
+                    &format!(
+                        "SELECT value_json, updated_at FROM \"{TBL_SETTINGS}\" WHERE key = 'config'"
+                    ),
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+            {
+                if let Err(e) = tx.execute(
+                    &format!(
+                        "INSERT OR IGNORE INTO \"{TBL_SETTINGS}\" (key, value_json, updated_at)
+                         VALUES ('config', ?1, ?2)"
+                    ),
+                    params![val_json, updated_at],
+                ) {
+                    eprintln!("[gemini-web] WARN: legacy settings migration skipped: {e}");
+                }
+            }
+        }
+        if let Err(e) = tx.commit() {
+            eprintln!("[gemini-web] WARN: legacy migration commit failed: {e}");
+        }
+    }
+
+    fn seed_config_from_file_if_unset(&self, base_dir: &Path) {
+        let cfg_file = base_dir.join("config.json");
+        let Ok(raw) = std::fs::read_to_string(&cfg_file) else {
+            return;
+        };
+        let Ok(mut file_cfg) = serde_json::from_str::<GeminiConfig>(&raw) else {
+            return;
+        };
+        let has_stored = self
+            .lock_conn()
+            .ok()
+            .and_then(|conn| {
+                conn.query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM \"{TBL_SETTINGS}\" WHERE key = 'config')"
+                    ),
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()
+            })
+            .unwrap_or(0)
+            != 0;
+        if has_stored {
+            return;
+        }
+        if file_cfg.sapisid.trim().is_empty() && !file_cfg.cookie.trim().is_empty() {
+            file_cfg.sapisid = extract_sapisid_from_cookie(&file_cfg.cookie).unwrap_or_default();
+        }
+        if let Err(e) = self.save_config(&file_cfg) {
+            eprintln!("[gemini-web] WARN: seeding config from config.json failed: {e}");
+        }
     }
 }
 
@@ -108,7 +240,8 @@ fn enforce_private_db_permissions(_db_path: &Path) -> Result<(), DomainError> {
     Ok(())
 }
 
-/// Resolves the SQLite database path from environment variables, `config.json`, or `base_dir/.state/gemini-web.db`.
+/// Resolves the SQLite database path from environment variables, `config.json`, Toolcase Gateway's
+/// shared `gateway.db`, or `base_dir/.state/gemini-web.db`.
 pub fn resolve_db_path(base_dir: &Path) -> PathBuf {
     resolve_db_path_with_env(base_dir, |k| std::env::var(k).ok())
 }
@@ -124,6 +257,12 @@ pub fn resolve_db_path_with_env(
             if !trimmed.is_empty() {
                 return PathBuf::from(trimmed);
             }
+        }
+    }
+    if let Some(state_dir) = get_env("GW_STATE_DIR") {
+        let trimmed = state_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("gateway.db");
         }
     }
     let cfg_file = base_dir.join("config.json");
@@ -144,6 +283,42 @@ pub fn resolve_db_path_with_env(
             }
         }
     }
+
+    let in_temp = base_dir.starts_with(std::env::temp_dir());
+    let mut search_roots = vec![base_dir.to_path_buf()];
+    if !in_temp {
+        if let Ok(cwd) = std::env::current_dir() {
+            search_roots.push(cwd);
+        }
+        if let Some(exe_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+        {
+            search_roots.push(exe_dir);
+        }
+    }
+    for root in search_roots {
+        for ancestor in root.ancestors().take(5) {
+            let direct = ancestor.join("gateway.db");
+            if direct.is_file() {
+                return direct;
+            }
+            let gw_state = ancestor.join(".gw_state").join("gateway.db");
+            if gw_state.is_file() {
+                return gw_state;
+            }
+            if !in_temp {
+                let sibling_gw = ancestor
+                    .join("toolcase-gateway-rs")
+                    .join(".gw_state")
+                    .join("gateway.db");
+                if sibling_gw.is_file() {
+                    return sibling_gw;
+                }
+            }
+        }
+    }
+
     base_dir.join(".state").join("gemini-web.db")
 }
 
@@ -343,16 +518,19 @@ impl TaskRepository for SqliteTaskRepository {
         tx.execute(
             &format!(
                 "UPDATE \"{PHYSICAL_TABLE_TASK}\"
-                 SET title = ?1, status = ?2, conversation_id = ?3, response_id = ?4, result_text = ?5, error_message = ?6, metadata_json = ?7, updated_at = ?8
-                 WHERE id = ?9"
+                 SET title = ?1, prompt = ?2, model = ?3, status = ?4, conversation_id = ?5, response_id = ?6, result_text = ?7, error_message = ?8, authuser = ?9, metadata_json = ?10, updated_at = ?11
+                 WHERE id = ?12"
             ),
             params![
                 current.title,
+                current.prompt,
+                current.model,
                 current.status.as_str(),
                 current.conversation_id,
                 current.response_id,
                 current.result_text,
                 current.error_message,
+                current.authuser,
                 current.metadata_json,
                 current.updated_at,
                 current.id,
