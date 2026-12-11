@@ -234,6 +234,13 @@ fn is_printable_utf8_text(s: &str) -> bool {
             .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
 }
 
+fn is_natural_alpha_prose_prefix(data: &[u8]) -> bool {
+    data.len() >= 3
+        && data[0].is_ascii_alphabetic()
+        && data[1].is_ascii_lowercase()
+        && (data[2].is_ascii_lowercase() || matches!(data[2], b' ' | b',' | b'.' | b'\''))
+}
+
 fn collect_proto_strings(data: &[u8], out: &mut Vec<String>, depth: usize) -> bool {
     if depth > 12 {
         return false;
@@ -251,7 +258,7 @@ fn collect_proto_strings(data: &[u8], out: &mut Vec<String>, depth: usize) -> bo
                 if fields.iter().any(|(_, val)| val.is_none()) {
                     return false;
                 }
-                if s.chars().all(|c| !c.is_control()) && data[0].is_ascii_alphabetic() {
+                if s.chars().all(|c| !c.is_control()) && is_natural_alpha_prose_prefix(data) {
                     return false;
                 }
             }
@@ -263,17 +270,7 @@ fn collect_proto_strings(data: &[u8], out: &mut Vec<String>, depth: usize) -> bo
         let Some(bytes) = val else {
             continue;
         };
-        if bytes.is_empty() {
-            continue;
-        }
-        if let Ok(text) = std::str::from_utf8(bytes) {
-            if is_printable_utf8_text(text) {
-                out.push(text.to_string());
-                continue;
-            }
-        }
-        let before = out.len();
-        if collect_proto_strings(bytes, out, depth + 1) && out.len() > before {
+        if !bytes.is_empty() && collect_proto_strings(bytes, out, depth + 1) {
             continue;
         }
         if let Ok(s) = std::str::from_utf8(bytes) {
