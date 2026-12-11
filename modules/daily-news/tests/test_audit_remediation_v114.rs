@@ -32,8 +32,12 @@ fn make_temp_dir(tag: &str) -> std::path::PathBuf {
 // 1. P0: True Audit Resolver in Production Enrichment & Readiness Gate
 // =========================================================================
 
+static STATE_DIR_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn test_v114_production_audit_resolver_corroboration_gate() {
+    let _env_guard = STATE_DIR_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::remove_var("DAILY_NEWS_STATE_DIR");
     let listener =
         std::net::TcpListener::bind("127.0.0.1:0").expect("Failed to bind ephemeral server");
     let port = listener.local_addr().unwrap().port();
@@ -396,6 +400,8 @@ fn test_v114_html_snapshot_cannot_bypass_visual_asset_gate() {
 
 #[test]
 fn test_v114_resolve_state_dir_consistency() {
+    let _env_guard = STATE_DIR_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::remove_var("DAILY_NEWS_STATE_DIR");
     let tmp = make_temp_dir("state_dir");
     let base = &tmp;
 

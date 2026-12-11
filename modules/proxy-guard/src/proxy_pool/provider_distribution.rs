@@ -250,6 +250,7 @@ impl ProviderDistributionStore {
         }
         let key = effective_client_key(client_ip, session_id);
         let cip = norm_opt(client_ip);
+        let has_session = !norm_opt(session_id).is_empty();
         if let Ok(mut leases) = self.active_leases.write() {
             leases.retain(|(ck, p, _, _), _| {
                 if *p != prov {
@@ -258,9 +259,7 @@ impl ProviderDistributionStore {
                 if !key.is_empty() && *ck == key {
                     return false;
                 }
-                session_id.is_some()
-                    || cip.is_empty()
-                    || (*ck != cip && !ck.starts_with(&format!("{cip}#")))
+                has_session || cip.is_empty() || (*ck != cip && !ck.starts_with(&format!("{cip}#")))
             });
         }
     }

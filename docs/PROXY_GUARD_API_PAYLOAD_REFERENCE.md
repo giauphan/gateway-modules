@@ -1,6 +1,6 @@
 # Proxy Guard & Multi-Proxy API Payload Reference
 
-> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.49.3).**  
+> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.52.0).**
 > Covers REST endpoints, query parameters, JSON payloads, Toolcase Gateway `gateway.db` persistence (`mod_proxy_guard__*` tables), auto-detection rules, dashboard UI, and MCP tool arguments.
 
 ---
@@ -44,7 +44,7 @@ All REST endpoints are served via **Toolcase Gateway** under the `/custom/proxy-
 
 | Method | Endpoint Path | Purpose | Request Body / Query |
 | :--- | :--- | :--- | :--- |
-| **GET** | `/health` | Diagnostic module health check (`{"status": "healthy", "module": "proxy-guard", "version": "1.49.3"}`) | *(none)* |
+| **GET** | `/health` | Diagnostic module health check (`{"status": "healthy", "module": "proxy-guard", "version": "1.52.0"}`) | *(none)* |
 | **POST** / **GET** | `/module-proxy` | Get 4-field module proxy connection info (`protocol`, `server_address`, `port`, `account`, `password`, `socks5_proxy`), `password_required`, `local_url`, `ssh_tunnel`, & Cloudflare note (alias `/proxy/connection`) | Query `?protocol=http\|socks5&pool=&country=&session_id=&provider=&dynamic_clean=true&preferred_id=` |
 | **GET** / **POST** | `/config` | Read or update module config (`upstream_proxy_pool`, 4-field proxy, `proxy_listener_port`, `proxy_password`, `client_ip_allowlist`, `max_concurrent_per_proxy`, rules, cache) | JSON config fields (`proxy_password: null` clears auth) |
 | **POST** / **GET** | `/proxies/next` | Select next upstream proxy with strategy, country, pool, & provider filtering | JSON or Query Params |
