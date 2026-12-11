@@ -4,6 +4,7 @@
 
 mod candidate_merge;
 mod config;
+pub mod handoff_reservation;
 mod html_text;
 
 use serde::{Deserialize, Serialize};
