@@ -7,8 +7,8 @@
 use super::upstream_stream::UpstreamStream;
 use super::utils::{
     base64_encode, extract_host_port, find_header_end, is_chunked_transfer_encoding,
-    is_private_or_restricted, perform_socks5_connect_detailed, resolve_cached_addrs,
-    split_host_port,
+    is_private_or_restricted, parse_content_length, perform_socks5_connect_detailed,
+    resolve_cached_addrs, split_host_port,
 };
 use crate::domain::{ProxyProtocol, UpstreamProxy};
 use serde::Serialize;
@@ -180,11 +180,40 @@ fn read_bounded_bytes<R: Read>(stream: &mut R) -> Vec<u8> {
                 if out.len() >= MAX_PROBE_RESPONSE_BYTES {
                     break;
                 }
+                if let Some(hdr_end) = find_header_end(&out) {
+                    let headers = &out[..hdr_end];
+                    let body = &out[hdr_end..];
+                    if let Some(cl) = parse_content_length(headers) {
+                        if body.len() >= cl {
+                            break;
+                        }
+                    } else if is_chunked_transfer_encoding(headers) && body.ends_with(b"0\r\n\r\n")
+                    {
+                        break;
+                    }
+                }
             }
             Err(_) => break,
         }
     }
     out
+}
+
+fn read_http_response_head<R: Read>(stream: &mut R) -> Vec<u8> {
+    let mut buf = [0u8; 2048];
+    let mut collected = Vec::with_capacity(512);
+    while collected.len() < 4096 {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                collected.extend_from_slice(&buf[..n]);
+                if find_header_end(&collected).is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    collected
 }
 
 fn build_proxy_auth_header(proxy: &UpstreamProxy) -> String {
@@ -237,6 +266,70 @@ struct ProbeTarget<'a> {
     path_and_query: &'a str,
 }
 
+fn connect_upstream_proxy_stream(
+    proxy: &UpstreamProxy,
+    timeout: Duration,
+    use_tls: bool,
+) -> Result<UpstreamStream, String> {
+    let tcp = connect_proxy_with_timeout(proxy, timeout)?;
+    if use_tls {
+        UpstreamStream::connect_tls(tcp, &proxy.host)
+    } else {
+        Ok(UpstreamStream::Plain(tcp))
+    }
+}
+
+fn send_tunneled_http_get<S: Read + Write>(
+    stream: &mut S,
+    proxy: &UpstreamProxy,
+    target: &ProbeTarget<'_>,
+    started: Instant,
+    tunnel_label: &str,
+) -> ProxyProbeResult {
+    let mut res = make_result_base(proxy, target.url, started);
+    let host_hdr = format_host_header(
+        target.host,
+        target.port,
+        if target.is_https { 443 } else { 80 },
+    );
+    let inner_req = format!(
+        "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: proxy-guard/{}\r\nAccept: application/json, text/plain, */*\r\nConnection: close\r\n\r\n",
+        target.path_and_query,
+        env!("CARGO_PKG_VERSION")
+    );
+    if let Err(e) = stream
+        .write_all(inner_req.as_bytes())
+        .and_then(|()| stream.flush())
+    {
+        res.latency_ms = started.elapsed().as_millis() as u64;
+        res.error = Some(format!(
+            "Failed to write HTTP request over {tunnel_label}: {e}"
+        ));
+        return res;
+    }
+
+    let raw = read_bounded_bytes(stream);
+    res.latency_ms = started.elapsed().as_millis() as u64;
+    let status = parse_http_status_code(&raw);
+    res.http_status = status;
+    if let Some(body_str) = extract_probe_body(&raw) {
+        res.exit_ip = extract_exit_ip_from_body(&body_str);
+        res.body_preview = Some(body_str.chars().take(240).collect());
+    }
+    if let Some(code) = status {
+        if (200..400).contains(&code) {
+            res.ok = true;
+        } else {
+            res.error = Some(format!("Target returned HTTP {code} via {tunnel_label}"));
+        }
+    } else {
+        res.error = Some(format!(
+            "Empty or malformed HTTP response over {tunnel_label}"
+        ));
+    }
+    res
+}
+
 fn probe_via_http_or_https_proxy(
     proxy: &UpstreamProxy,
     target: &ProbeTarget<'_>,
@@ -245,25 +338,13 @@ fn probe_via_http_or_https_proxy(
     use_tls: bool,
 ) -> ProxyProbeResult {
     let mut res = make_result_base(proxy, target.url, started);
-    let tcp = match connect_proxy_with_timeout(proxy, timeout) {
+    let mut stream = match connect_upstream_proxy_stream(proxy, timeout, use_tls) {
         Ok(s) => s,
         Err(e) => {
             res.latency_ms = started.elapsed().as_millis() as u64;
             res.error = Some(e);
             return res;
         }
-    };
-    let mut stream = if use_tls {
-        match UpstreamStream::connect_tls(tcp, &proxy.host) {
-            Ok(tls) => tls,
-            Err(e) => {
-                res.latency_ms = started.elapsed().as_millis() as u64;
-                res.error = Some(e);
-                return res;
-            }
-        }
-    } else {
-        UpstreamStream::Plain(tcp)
     };
 
     let auth_hdr = build_proxy_auth_header(proxy);
@@ -273,17 +354,69 @@ fn probe_via_http_or_https_proxy(
         if target.is_https { 443 } else { 80 },
     );
 
-    let request = if target.is_https {
-        format!(
-            "CONNECT {host_hdr} HTTP/1.1\r\nHost: {host_hdr}\r\n{auth_hdr}Proxy-Connection: close\r\n\r\n"
-        )
-    } else {
-        format!(
-            "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: proxy-guard/{}\r\nAccept: application/json, text/plain, */*\r\n{auth_hdr}Connection: close\r\nProxy-Connection: close\r\n\r\n",
-            target.path_and_query,
-            env!("CARGO_PKG_VERSION")
-        )
-    };
+    if target.is_https {
+        let connect_target = format_host_header(target.host, target.port, 0);
+        let connect_req = format!(
+            "CONNECT {connect_target} HTTP/1.1\r\nHost: {connect_target}\r\n{auth_hdr}\r\n"
+        );
+        if let Err(e) = stream
+            .write_all(connect_req.as_bytes())
+            .and_then(|()| stream.flush())
+        {
+            res.latency_ms = started.elapsed().as_millis() as u64;
+            res.error = Some(format!("Failed to write CONNECT request to proxy: {e}"));
+            return res;
+        }
+
+        let raw = read_http_response_head(&mut stream);
+        res.latency_ms = started.elapsed().as_millis() as u64;
+        if raw.is_empty() {
+            res.error = Some(
+                "Empty response from upstream proxy (connection closed or timed out)".to_string(),
+            );
+            return res;
+        }
+
+        let status = parse_http_status_code(&raw);
+        res.http_status = status;
+        res.auth_error = status == Some(407);
+        match status {
+            Some(code) if (200..300).contains(&code) => {
+                match UpstreamStream::connect_tls_stream(stream, target.host) {
+                    Ok(mut tls_tunnel) => {
+                        return send_tunneled_http_get(
+                            &mut tls_tunnel,
+                            proxy,
+                            target,
+                            started,
+                            "CONNECT tunnel",
+                        );
+                    }
+                    Err(e) => {
+                        res.latency_ms = started.elapsed().as_millis() as u64;
+                        res.error = Some(format!("TLS handshake over CONNECT tunnel failed: {e}"));
+                    }
+                }
+            }
+            Some(407) => {
+                res.error = Some(format_407_error(proxy));
+            }
+            Some(code) => {
+                res.error = Some(format!("Upstream proxy returned HTTP {code}"));
+            }
+            None => {
+                res.error = Some("Malformed HTTP response from upstream proxy".to_string());
+            }
+        }
+        return res;
+    }
+
+    // Forward HTTP proxies require absolute-form request targets (`GET http://host/path HTTP/1.1`).
+    let abs_target = format!("http://{host_hdr}{}", target.path_and_query);
+    let request = format!(
+        "GET {abs_target} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: proxy-guard/{}\r\nAccept: application/json, text/plain, */*\r\n{auth_hdr}Connection: close\r\n\r\n",
+        env!("CARGO_PKG_VERSION")
+    );
 
     if let Err(e) = stream
         .write_all(request.as_bytes())
@@ -294,28 +427,14 @@ fn probe_via_http_or_https_proxy(
         return res;
     }
 
-    let raw = if target.is_https {
-        let mut buf = [0u8; 2048];
-        let mut collected = Vec::with_capacity(512);
-        while collected.len() < 4096 {
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    collected.extend_from_slice(&buf[..n]);
-                    if find_header_end(&collected).is_some() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        collected
-    } else {
-        read_bounded_bytes(&mut stream)
-    };
-
+    let raw = read_bounded_bytes(&mut stream);
     res.latency_ms = started.elapsed().as_millis() as u64;
     if raw.is_empty() {
+        if let Some(tunnel_res) =
+            probe_via_http_connect_tunnel(proxy, target, timeout, started, use_tls)
+        {
+            return tunnel_res;
+        }
         res.error =
             Some("Empty response from upstream proxy (connection closed or timed out)".to_string());
         return res;
@@ -335,18 +454,25 @@ fn probe_via_http_or_https_proxy(
             res.ok = true;
         }
         Some(407) => {
-            if !target.is_https && proxy.auth.is_some() {
-                if let Some(tunnel_res) =
-                    probe_via_http_connect_tunnel(proxy, target, timeout, started, use_tls)
-                {
-                    if tunnel_res.ok {
-                        return tunnel_res;
-                    }
+            if let Some(tunnel_res) =
+                probe_via_http_connect_tunnel(proxy, target, timeout, started, use_tls)
+            {
+                if tunnel_res.ok || tunnel_res.http_status.is_some() {
+                    return tunnel_res;
                 }
             }
             res.error = Some(format_407_error(proxy));
         }
         Some(code) => {
+            // Some HTTPS/forward proxies (e.g. Surfshark) reject un-tunneled plain HTTP GET
+            // with 503/403/405/502 while allowing HTTP CONNECT tunneling.
+            if let Some(tunnel_res) =
+                probe_via_http_connect_tunnel(proxy, target, timeout, started, use_tls)
+            {
+                if tunnel_res.ok || tunnel_res.auth_error {
+                    return tunnel_res;
+                }
+            }
             res.error = Some(format!("Upstream proxy returned HTTP {code}"));
         }
         None => {
@@ -357,7 +483,7 @@ fn probe_via_http_or_https_proxy(
 }
 
 /// Fallback probe that tunnels plain HTTP `GET` inside an HTTP `CONNECT` tunnel
-/// for upstream proxies that only accept `CONNECT` authentication (matching `curl`).
+/// for upstream proxies that only accept `CONNECT` (matching `curl` / browser tunnels).
 fn probe_via_http_connect_tunnel(
     proxy: &UpstreamProxy,
     target: &ProbeTarget<'_>,
@@ -365,62 +491,36 @@ fn probe_via_http_connect_tunnel(
     started: Instant,
     use_tls: bool,
 ) -> Option<ProxyProbeResult> {
-    let tcp = connect_proxy_with_timeout(proxy, timeout).ok()?;
-    let mut stream = if use_tls {
-        UpstreamStream::connect_tls(tcp, &proxy.host).ok()?
-    } else {
-        UpstreamStream::Plain(tcp)
-    };
+    let mut stream = connect_upstream_proxy_stream(proxy, timeout, use_tls).ok()?;
     let auth_hdr = build_proxy_auth_header(proxy);
     let connect_target = format_host_header(target.host, target.port, 0);
     let connect_req = format!(
-        "CONNECT {connect_target} HTTP/1.1\r\nHost: {connect_target}\r\n{auth_hdr}Proxy-Connection: keep-alive\r\n\r\n"
+        "CONNECT {connect_target} HTTP/1.1\r\nHost: {connect_target}\r\n{auth_hdr}\r\n"
     );
     stream
         .write_all(connect_req.as_bytes())
         .and_then(|()| stream.flush())
         .ok()?;
-    let mut buf = [0u8; 2048];
-    let mut connect_raw = Vec::with_capacity(512);
-    while connect_raw.len() < 4096 {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                connect_raw.extend_from_slice(&buf[..n]);
-                if find_header_end(&connect_raw).is_some() {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
+    let connect_raw = read_http_response_head(&mut stream);
     let connect_status = parse_http_status_code(&connect_raw)?;
+    if connect_status == 407 {
+        let mut res = make_result_base(proxy, target.url, started);
+        res.latency_ms = started.elapsed().as_millis() as u64;
+        res.http_status = Some(407);
+        res.auth_error = true;
+        res.error = Some(format_407_error(proxy));
+        return Some(res);
+    }
     if !(200..300).contains(&connect_status) {
         return None;
     }
-    let host_hdr = format_host_header(target.host, target.port, 80);
-    let inner_req = format!(
-        "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: proxy-guard/{}\r\nAccept: application/json, text/plain, */*\r\nConnection: close\r\n\r\n",
-        target.path_and_query,
-        env!("CARGO_PKG_VERSION")
-    );
-    stream
-        .write_all(inner_req.as_bytes())
-        .and_then(|()| stream.flush())
-        .ok()?;
-    let raw = read_bounded_bytes(&mut stream);
-    let status = parse_http_status_code(&raw)?;
-    let mut res = make_result_base(proxy, target.url, started);
-    res.latency_ms = started.elapsed().as_millis() as u64;
-    res.http_status = Some(status);
-    if let Some(body_str) = extract_probe_body(&raw) {
-        res.exit_ip = extract_exit_ip_from_body(&body_str);
-        res.body_preview = Some(body_str.chars().take(240).collect());
-    }
-    if (200..400).contains(&status) {
-        res.ok = true;
-    }
-    Some(res)
+    Some(send_tunneled_http_get(
+        &mut stream,
+        proxy,
+        target,
+        started,
+        "HTTP CONNECT tunnel",
+    ))
 }
 
 fn format_host_header(host: &str, port: u16, default_port: u16) -> String {
@@ -523,45 +623,7 @@ fn probe_via_socks5_proxy(
         UpstreamStream::Plain(tunneled)
     };
 
-    let host_hdr = format_host_header(
-        target.host,
-        target.port,
-        if target.is_https { 443 } else { 80 },
-    );
-    let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: proxy-guard/{}\r\nAccept: application/json, text/plain, */*\r\nConnection: close\r\n\r\n",
-        target.path_and_query,
-        env!("CARGO_PKG_VERSION")
-    );
-    if let Err(e) = tunnel_stream
-        .write_all(req.as_bytes())
-        .and_then(|()| tunnel_stream.flush())
-    {
-        res.latency_ms = started.elapsed().as_millis() as u64;
-        res.error = Some(format!(
-            "Failed to write HTTP request over SOCKS5 tunnel: {e}"
-        ));
-        return res;
-    }
-
-    let raw = read_bounded_bytes(&mut tunnel_stream);
-    res.latency_ms = started.elapsed().as_millis() as u64;
-    let status = parse_http_status_code(&raw);
-    res.http_status = status;
-    if let Some(body_str) = extract_probe_body(&raw) {
-        res.exit_ip = extract_exit_ip_from_body(&body_str);
-        res.body_preview = Some(body_str.chars().take(240).collect());
-    }
-    if let Some(code) = status {
-        if (200..400).contains(&code) {
-            res.ok = true;
-        } else {
-            res.error = Some(format!("Target returned HTTP {code} via SOCKS5 proxy"));
-        }
-    } else {
-        res.error = Some("Empty or malformed HTTP response over SOCKS5 tunnel".to_string());
-    }
-    res
+    send_tunneled_http_get(&mut tunnel_stream, proxy, target, started, "SOCKS5 proxy")
 }
 
 /// Probes an upstream proxy against `target_url` with SSRF validation and bounded timeout.

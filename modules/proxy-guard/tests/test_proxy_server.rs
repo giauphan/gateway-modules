@@ -4251,3 +4251,247 @@ fn test_data_plane_round_robin_flag_rotates_instead_of_keeping_proxy() {
     shutdown.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn test_http_proxy_probe_uses_absolute_form_and_falls_back_to_connect_on_503() {
+    use proxy_guard::proxy_server::probe::probe_upstream_proxy;
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    // 1. Strict forward proxy: rejects origin-form (`GET /ip`) with 503, accepts absolute-form (`GET http://93.184.216.34/ip`)
+    let abs_listener = TcpListener::bind("127.0.0.1:0").expect("bind abs mock");
+    let abs_port = abs_listener.local_addr().expect("abs addr").port();
+    let _ = abs_listener.set_nonblocking(true);
+    let stop_abs = Arc::clone(&stop_flag);
+    let abs_thread = thread::spawn(move || {
+        while !stop_abs.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = abs_listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET http://93.184.216.34/ip HTTP/1.1") {
+                    let body = r#"{"ip":"198.51.100.88"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                let _ = s.flush();
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let abs_proxy = UpstreamProxy::parse(
+        &format!("http://user1:pass1@127.0.0.1:{abs_port}"),
+        Some("strict-abs"),
+        Some("VN"),
+        None,
+    )
+    .expect("parse abs proxy");
+    let abs_res = probe_upstream_proxy(&abs_proxy, "http://93.184.216.34/ip", 3).expect("probe");
+    assert!(
+        abs_res.ok,
+        "Probe must send absolute-form GET to HTTP proxy, got: {:?}",
+        abs_res
+    );
+    assert_eq!(abs_res.http_status, Some(200));
+    assert_eq!(abs_res.exit_ip.as_deref(), Some("198.51.100.88"));
+
+    // 2. CONNECT-only proxy: returns 503 on direct GET, succeeds when probe falls back to CONNECT tunnel
+    let conn_listener = TcpListener::bind("127.0.0.1:0").expect("bind connect-only mock");
+    let conn_port = conn_listener.local_addr().expect("conn addr").port();
+    let _ = conn_listener.set_nonblocking(true);
+    let stop_conn = Arc::clone(&stop_flag);
+    let conn_thread = thread::spawn(move || {
+        while !stop_conn.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = conn_listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("CONNECT 93.184.216.34:80 HTTP/1.1") {
+                    let _ = s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                    let _ = s.flush();
+                    let mut inner_buf = [0u8; 2048];
+                    let _ = s.read(&mut inner_buf);
+                    let body = r#"{"ip":"198.51.100.99"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                let _ = s.flush();
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let conn_proxy = UpstreamProxy::parse(
+        &format!("http://user1:pass1@127.0.0.1:{conn_port}"),
+        Some("connect-only"),
+        Some("VN"),
+        None,
+    )
+    .expect("parse connect-only");
+    let conn_res = probe_upstream_proxy(&conn_proxy, "http://93.184.216.34/ip", 3).expect("probe");
+    assert!(
+        conn_res.ok,
+        "Probe must fall back to CONNECT tunnel when direct GET returns 503, got: {:?}",
+        conn_res
+    );
+    assert_eq!(conn_res.http_status, Some(200));
+    assert_eq!(conn_res.exit_ip.as_deref(), Some("198.51.100.99"));
+
+    // 3. Proxy returning 503 on GET and 407 on CONNECT must surface auth_error=true (HTTP 407)
+    let conn407_listener = TcpListener::bind("127.0.0.1:0").expect("bind 503/407 mock");
+    let conn407_port = conn407_listener.local_addr().expect("407 addr").port();
+    let _ = conn407_listener.set_nonblocking(true);
+    let stop_407 = Arc::clone(&stop_flag);
+    let conn407_thread = thread::spawn(move || {
+        while !stop_407.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = conn407_listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("CONNECT ") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                let _ = s.flush();
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let conn407_proxy = UpstreamProxy::parse(
+        &format!("http://user1:badpass@127.0.0.1:{conn407_port}"),
+        Some("connect-407"),
+        Some("VN"),
+        None,
+    )
+    .expect("parse 503/407");
+    let conn407_res =
+        probe_upstream_proxy(&conn407_proxy, "http://93.184.216.34/ip", 3).expect("probe");
+    assert!(!conn407_res.ok);
+    assert!(
+        conn407_res.auth_error,
+        "407 on fallback CONNECT must set auth_error=true, got: {:?}",
+        conn407_res
+    );
+    assert_eq!(conn407_res.http_status, Some(407));
+
+    // 4. Proxy returning 503 on both GET and CONNECT must report HTTP 503 cleanly
+    let dead503_listener = TcpListener::bind("127.0.0.1:0").expect("bind 503 mock");
+    let dead503_port = dead503_listener.local_addr().expect("503 addr").port();
+    let _ = dead503_listener.set_nonblocking(true);
+    let stop_503 = Arc::clone(&stop_flag);
+    let dead503_thread = thread::spawn(move || {
+        while !stop_503.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = dead503_listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = s.flush();
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let dead503_proxy = UpstreamProxy::parse(
+        &format!("http://user1:pass1@127.0.0.1:{dead503_port}"),
+        Some("dead-503"),
+        Some("VN"),
+        None,
+    )
+    .expect("parse 503");
+    let dead503_res =
+        probe_upstream_proxy(&dead503_proxy, "http://93.184.216.34/ip", 3).expect("probe");
+    assert!(!dead503_res.ok);
+    assert_eq!(dead503_res.http_status, Some(503));
+    assert!(
+        dead503_res
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("503")),
+        "Expected HTTP 503 error, got: {:?}",
+        dead503_res.error
+    );
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = abs_thread.join();
+    let _ = conn_thread.join();
+    let _ = conn407_thread.join();
+    let _ = dead503_thread.join();
+}
+
+#[test]
+fn test_https_target_probe_sends_connect_with_port_and_verifies_tls() {
+    use proxy_guard::proxy_server::probe::probe_upstream_proxy;
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (proxy_port, _hits, targets, proxy_thread) =
+        spawn_mock_http_connect_tunnel_upstream("https-probe", Arc::clone(&stop_flag));
+
+    let proxy = UpstreamProxy::parse(
+        &format!("http://u1:p1@127.0.0.1:{proxy_port}"),
+        Some("http-connect-https"),
+        Some("US"),
+        None,
+    )
+    .expect("parse proxy");
+
+    // Non-TLS echo after CONNECT 200 must fail the HTTPS TLS handshake check (not falsely succeed)
+    // AND the CONNECT request line MUST include `:443` (`CONNECT 1.1.1.1:443 HTTP/1.1`).
+    let res = probe_upstream_proxy(&proxy, "https://1.1.1.1/?format=json", 2)
+        .expect("probe should return structured result");
+    assert!(
+        !res.ok,
+        "Non-TLS echo over HTTP CONNECT must fail HTTPS TLS check: {:?}",
+        res
+    );
+    assert!(
+        res.error
+            .as_deref()
+            .is_some_and(|e| e.contains("TLS handshake")),
+        "Expected TLS handshake error, got: {:?}",
+        res.error
+    );
+    let recorded_targets = targets.lock().expect("lock targets");
+    assert_eq!(
+        recorded_targets.first().map(String::as_str),
+        Some("CONNECT 1.1.1.1:443 HTTP/1.1"),
+        "CONNECT request line must include explicit :443 port, got: {:?}",
+        *recorded_targets
+    );
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = proxy_thread.join();
+}

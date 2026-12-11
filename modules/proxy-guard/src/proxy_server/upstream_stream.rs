@@ -41,9 +41,12 @@ pub enum UpstreamStream {
 }
 
 impl UpstreamStream {
-    /// Wraps an already-connected `TcpStream` in a verified TLS 1.2/1.3 client session
-    /// using Mozilla's `webpki-roots` CA bundle and SNI for `host`.
-    pub fn connect_tls(mut stream: TcpStream, host: &str) -> Result<Self, String> {
+    /// Wraps any `Read + Write` stream (plain TCP or an existing TLS proxy tunnel)
+    /// in a verified TLS 1.2/1.3 client session using Mozilla's `webpki-roots` CA bundle.
+    pub fn connect_tls_stream<S: Read + Write>(
+        mut stream: S,
+        host: &str,
+    ) -> Result<StreamOwned<ClientConnection, S>, String> {
         let cfg = shared_tls_config()?;
         let clean_host = host.trim().trim_matches(['[', ']']);
         let server_name = ServerName::try_from(clean_host.to_string())
@@ -56,7 +59,13 @@ impl UpstreamStream {
                 .map_err(|e| format!("TLS handshake failed with '{clean_host}': {e}"))?;
         }
 
-        Ok(Self::Tls(Box::new(StreamOwned::new(conn, stream))))
+        Ok(StreamOwned::new(conn, stream))
+    }
+
+    /// Wraps an already-connected `TcpStream` in a verified TLS 1.2/1.3 client session
+    /// using Mozilla's `webpki-roots` CA bundle and SNI for `host`.
+    pub fn connect_tls(stream: TcpStream, host: &str) -> Result<Self, String> {
+        Self::connect_tls_stream(stream, host).map(|tls| Self::Tls(Box::new(tls)))
     }
 
     pub fn set_nodelay(&self, nodelay: bool) {
