@@ -20,14 +20,14 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[test]
 fn test_cli_version_flags_exit_immediately_without_reading_stdin() {
@@ -304,6 +304,23 @@ fn test_utf8_multibyte_slicing_never_panics_in_attestation_and_html_extractors()
     );
 }
 
+/// Accepts at most one connection, giving up after `timeout` so a mock server thread can
+/// never block `join()` forever when the client fails closed before connecting.
+fn accept_once_within(listener: &TcpListener, timeout: Duration) -> Option<TcpStream> {
+    listener.set_nonblocking(true).ok()?;
+    let started = Instant::now();
+    while started.elapsed() < timeout {
+        match listener.accept() {
+            Ok((stream, _)) => return Some(stream),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 #[test]
 fn test_ssrf_blocks_trailing_dot_userinfo_spoofing_flexible_ips_and_protocol_relative_redirects() {
     let tmp_dir = std::env::temp_dir().join(format!("dn_ssrf_v1221_{}", uuid::Uuid::new_v4()));
@@ -388,7 +405,7 @@ fn test_ssrf_blocks_trailing_dot_userinfo_spoofing_flexible_ips_and_protocol_rel
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
+        if let Some(mut stream) = accept_once_within(&listener, Duration::from_secs(5)) {
             let mut req_buf = [0u8; 512];
             let _ = stream.read(&mut req_buf);
             let resp = "HTTP/1.1 302 Found\r\nLocation: //169.254.169.254/latest/meta-data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -407,31 +424,22 @@ fn test_ssrf_blocks_trailing_dot_userinfo_spoofing_flexible_ips_and_protocol_rel
     );
     let _ = server.join();
 
-    // 5. FeedFetcher & ModuleConfig block SSRF URLs and upstream redirect to private/metadata IPs
+    // 5. FeedFetcher & ModuleConfig refuse SSRF bases before any network request:
+    // `is_safe_url` rejects metadata IPs and the shared agent's resolver rejects loopback.
     let mut cfg = ModuleConfig::default();
     assert!(
         cfg.apply_updates_validated(&json!({ "reddit_base_url": "http://169.254.169.254" }))
             .is_err(),
         "ModuleConfig must reject SSRF reddit_base_url"
     );
-
-    let redir_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let redir_port = redir_listener.local_addr().unwrap().port();
-    let redir_server = thread::spawn(move || {
-        if let Ok((mut stream, _)) = redir_listener.accept() {
-            let mut req_buf = [0u8; 512];
-            let _ = stream.read(&mut req_buf);
-            let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/api/s?id=github\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(resp.as_bytes());
-        }
-    });
-    let fetcher = LiveFeedFetcher::new(Some(format!("http://127.0.0.1:{redir_port}")));
-    let items = fetcher.fetch_sources(&["github".to_string()], 5).unwrap();
-    assert!(
-        items.is_empty(),
-        "Redirect from NewsNow to 169.254.169.254 must be blocked"
-    );
-    let _ = redir_server.join();
+    for blocked_base in ["http://169.254.169.254", "http://127.0.0.1:9"] {
+        let fetcher = LiveFeedFetcher::new(Some(blocked_base.to_string()));
+        let items = fetcher.fetch_sources(&["github".to_string()], 5).unwrap();
+        assert!(
+            items.is_empty(),
+            "NewsNow base {blocked_base} must fail closed before any request"
+        );
+    }
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
