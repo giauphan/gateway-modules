@@ -1,5 +1,6 @@
 """
-Unit tests for Meta Business Suite upload and publish pipeline, streaming file reads, and stalled-offset protection.
+Unit tests for Meta Business Suite upload and publish pipeline, streaming file reads,
+authenticated rupload headers, finish offsets, and Graph fastpath error propagation.
 """
 
 import json
@@ -15,8 +16,11 @@ from facebook_suite.ports import FacebookTransportPort, FacebookUploadUseCasePor
 from facebook_suite.upload import (
     DEFAULT_CHUNK_SIZE,
     FacebookUploadUseCase,
+    finish_video_upload,
     publish_reel_or_post,
     upload_and_publish_video,
+    upload_video_chunk,
+    upload_video_graph,
     validate_video_file_path,
 )
 
@@ -31,6 +35,7 @@ class MockFacebookTransport(FacebookTransportPort):
         binary_response_fn=None,
     ):
         self.calls = []
+        self.binary_headers = []
         self.uploaded_chunks = bytearray()
         self._start_payload = start_payload
         self._binary_response_fn = binary_response_fn
@@ -71,6 +76,7 @@ class MockFacebookTransport(FacebookTransportPort):
         timeout: int = 60,
     ) -> Dict[str, Any]:
         self.calls.append(("post_binary", url, len(data)))
+        self.binary_headers.append(dict(headers))
         self.uploaded_chunks.extend(data)
         if self._binary_response_fn is not None:
             return self._binary_response_fn(len(self.calls), data, headers)
@@ -109,7 +115,7 @@ class TestFacebookUpload(unittest.TestCase):
 
     def test_chunking_offsets(self):
         total_size = 2500000
-        chunk_size = DEFAULT_CHUNK_SIZE  # 1 MB = 1048576
+        chunk_size = DEFAULT_CHUNK_SIZE
         offsets = []
         offset = 0
         while offset < total_size:
@@ -121,6 +127,48 @@ class TestFacebookUpload(unittest.TestCase):
         self.assertEqual(offsets[0], (0, 1048576))
         self.assertEqual(offsets[1], (1048576, 2097152))
         self.assertEqual(offsets[2], (2097152, 2500000))
+
+    def test_rupload_chunk_merges_cookie_lsd_and_finish_sends_zero_start_offset(self):
+        mock_tp = MockFacebookTransport()
+        cfg = {
+            "base_url": "https://www.facebook.com",
+            "actor_id": "987654321",
+            "target_id": "987654321",
+            "user_id": "123456789",
+            "cookie": "c_user=123456789; xs=secret_xs_tok;",
+            "lsd": "lsd_token_abc",
+            "fb_dtsg": "dtsg_tok",
+        }
+        session = VideoUploadSession(
+            waterfall_id="wf_auth_test",
+            video_id="vid_auth_1",
+            upload_session_id="sess_auth_1",
+            start_offset=512,
+            file_size=1024,
+            file_name="clip.mp4",
+        )
+        chunk_res = upload_video_chunk(cfg, session, b"X" * 512, 512, transport=mock_tp)
+        self.assertEqual(chunk_res["status"], 200)
+        self.assertEqual(len(mock_tp.binary_headers), 1)
+        sent_hdrs = mock_tp.binary_headers[0]
+        self.assertEqual(sent_hdrs["Cookie"], "c_user=123456789; xs=secret_xs_tok;")
+        self.assertEqual(sent_hdrs["x-fb-lsd"], "lsd_token_abc")
+        self.assertEqual(sent_hdrs["Origin"], "https://www.facebook.com")
+        self.assertEqual(sent_hdrs["Content-Type"], "application/octet-stream")
+        self.assertEqual(sent_hdrs["Offset"], "512")
+
+        # finish_video_upload must send start_offset="0" (0..file_size) and validate video_id
+        fin_res = finish_video_upload(cfg, session, transport=mock_tp)
+        self.assertNotIn("error", fin_res)
+        receive_call = next(c for c in mock_tp.calls if c[0] == "post_form" and "requests/receive" in c[1])
+        self.assertEqual(receive_call[2]["start_offset"], "0")
+        self.assertEqual(receive_call[2]["end_offset"], "1024")
+        self.assertEqual(receive_call[2]["video_id"], "vid_auth_1")
+
+        # Invalid or empty video_id must be rejected with 400
+        bad_session = VideoUploadSession(waterfall_id="wf_bad", video_id="../evil", file_size=1024)
+        bad_fin = finish_video_upload(cfg, bad_session, transport=mock_tp)
+        self.assertEqual(bad_fin["error"]["code"], 400)
 
     def test_mock_transport_upload_and_publish_pipeline(self):
         mock_tp = MockFacebookTransport()
@@ -155,10 +203,9 @@ class TestFacebookUpload(unittest.TestCase):
     def test_streaming_file_upload_without_read_bytes_and_skip_upload_false_string(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             video_file = Path(tmpdir) / "large_sim.mp4"
-            expected_data = b"".join(bytes([i % 251]) * 600 for i in range(10))  # 6000 bytes
+            expected_data = b"".join(bytes([i % 251]) * 600 for i in range(10))
             video_file.write_bytes(expected_data)
 
-            # Also verify string "false" for skip_upload is NOT treated as True!
             mock_tp = MockFacebookTransport(
                 start_payload={
                     "video_id": "stream_vid_1",
@@ -200,7 +247,6 @@ class TestFacebookUpload(unittest.TestCase):
         }
         payload_bytes = b"A" * 2048
 
-        # 1. Stalled start_offset == 0 returned by rupload must abort immediately on chunk 1
         stalled_tp = MockFacebookTransport(
             binary_response_fn=lambda _idx, _data, _hdrs: {"status": 200, "start_offset": "0", "end_offset": "1024"}
         )
@@ -212,7 +258,6 @@ class TestFacebookUpload(unittest.TestCase):
         binary_calls = [c for c in stalled_tp.calls if c[0] == "post_binary"]
         self.assertEqual(len(binary_calls), 1)
 
-        # 2. Out-of-bounds start_offset > file_size
         oob_tp = MockFacebookTransport(
             binary_response_fn=lambda _idx, _data, _hdrs: {"status": 200, "start_offset": 999999}
         )
@@ -220,7 +265,6 @@ class TestFacebookUpload(unittest.TestCase):
         self.assertEqual(oob_res["status"], "error")
         self.assertEqual(oob_res["step"], "chunk")
 
-        # 3. Negative start_offset in requests/start
         neg_tp = MockFacebookTransport(
             start_payload={"video_id": "v1", "upload_session_id": "s1", "start_offset": -5}
         )
@@ -228,7 +272,6 @@ class TestFacebookUpload(unittest.TestCase):
         self.assertEqual(neg_res["status"], "error")
         self.assertEqual(neg_res["step"], "start")
 
-        # 4. Non-integer start_offset in requests/start
         nan_tp = MockFacebookTransport(
             start_payload={"video_id": "v1", "upload_session_id": "s1", "start_offset": "not_an_int"}
         )
@@ -236,7 +279,6 @@ class TestFacebookUpload(unittest.TestCase):
         self.assertEqual(nan_res["status"], "error")
         self.assertEqual(nan_res["step"], "start")
 
-        # 5. Non-dict payload in requests/start
         list_tp = MockFacebookTransport()
         list_tp.post_form = mock.MagicMock(side_effect=[
             {"payload": {}},
@@ -249,17 +291,14 @@ class TestFacebookUpload(unittest.TestCase):
     def test_special_files_symlinks_and_directories_rejected(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            # Directory rejected
             with self.assertRaises(ValueError):
                 validate_video_file_path(root, allowed_roots=[root])
 
-            # Empty 0-byte file rejected
             empty_file = root / "empty.mp4"
             empty_file.write_bytes(b"")
             with self.assertRaises(ValueError):
                 validate_video_file_path(empty_file, allowed_roots=[root])
 
-            # Symlink rejected
             real_file = root / "real.mp4"
             real_file.write_bytes(b"valid video bytes")
             sym_file = root / "link.mp4"
@@ -267,7 +306,6 @@ class TestFacebookUpload(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_video_file_path(sym_file, allowed_roots=[root])
 
-            # FIFO special file rejected immediately without blocking
             if hasattr(os, "mkfifo"):
                 fifo_path = root / "pipe.mp4"
                 os.mkfifo(fifo_path)
@@ -275,10 +313,12 @@ class TestFacebookUpload(unittest.TestCase):
                     validate_video_file_path(fifo_path, allowed_roots=[root])
 
     @mock.patch("urllib.request.urlopen")
-    def test_upload_video_graph_fastpath_and_streaming_file(self, mock_urlopen):
+    def test_upload_video_graph_fastpath_only_for_feed_and_propagates_errors(self, mock_urlopen):
         captured_bodies = []
+        captured_headers = []
 
         def fake_urlopen(req, timeout=60):
+            captured_headers.append({k.lower(): v for k, v in req.header_items()})
             if hasattr(req.data, "read"):
                 captured_bodies.append(req.data.read())
             else:
@@ -294,28 +334,66 @@ class TestFacebookUpload(unittest.TestCase):
         cfg = {
             "actor_id": "987654321",
             "target_id": "987654321",
-            "access_token": "EAAtest_token",
+            "access_token": "EAAtest_token_123",
         }
+
+        # 1. REEL/STORY must NOT trigger upload_video_graph even when access_token is present and fb_dtsg is absent
+        reel_tp = MockFacebookTransport()
+        reel_res = upload_and_publish_video(
+            cfg,
+            b"REEL_VIDEO_BYTES",
+            publish_type="REEL",
+            transport=reel_tp,
+        )
+        self.assertEqual(reel_res["status"], "success")
+        self.assertEqual(mock_urlopen.call_count, 0, "REEL must never use /{tid}/videos Graph fastpath")
+        self.assertTrue(any(c[0] == "post_binary" for c in reel_tp.calls))
+
+        # 2. FEED triggers upload_video_graph with Authorization: Bearer header (not in body/query)
         res = upload_and_publish_video(
             cfg,
             b"FAKE_VIDEO_BYTES",
             file_name="test.mp4",
             title="Graph Fastpath",
             description="Testing graph video upload",
+            publish_type="FEED",
         )
         self.assertEqual(res["status"], "success")
         self.assertEqual(res["video_id"], "999888777")
         self.assertIn(b"FAKE_VIDEO_BYTES", captured_bodies[0])
+        self.assertNotIn(b"EAAtest_token_123", captured_bodies[0])
+        self.assertEqual(captured_headers[0]["authorization"], "Bearer EAAtest_token_123")
 
-        # Also test streaming file_path through Graph Video API without read_bytes()
         with tempfile.TemporaryDirectory() as tmpdir:
             vf = Path(tmpdir) / "graph_stream.mp4"
             vf.write_bytes(b"STREAMED_GRAPH_MP4_DATA")
             with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("read_bytes() called")):
-                res2 = upload_and_publish_video(cfg, video_path=vf, file_name='evil"\r\nbad.mp4' if False else 'clean"quote.mp4')
+                res2 = upload_and_publish_video(
+                    cfg,
+                    video_path=vf,
+                    file_name='clean"quote.mp4',
+                    publish_type="POST",
+                )
             self.assertEqual(res2["status"], "success")
             self.assertIn(b"STREAMED_GRAPH_MP4_DATA", captured_bodies[1])
             self.assertIn(b'filename="cleanquote.mp4"', captured_bodies[1])
+
+        # 3. When Graph fastpath returns an error, propagate it directly without falling back to init_video_upload
+        fallback_spy_tp = MockFacebookTransport()
+        with mock.patch(
+            "facebook_suite.upload.upload_video_graph",
+            return_value={"error": {"code": 401, "message": "Invalid OAuth access token"}},
+        ):
+            err_res = upload_and_publish_video(
+                cfg,
+                b"FEED_BYTES",
+                publish_type="FEED",
+                transport=fallback_spy_tp,
+            )
+        self.assertEqual(err_res["status"], "error")
+        self.assertEqual(err_res["error"]["code"], 401)
+        self.assertEqual(len(fallback_spy_tp.calls), 0, "must not fall through to cookie init_video_upload")
+        self.assertTrue(callable(upload_video_graph))
 
     def test_publish_reel_or_post_includes_auto_translate_by_default(self):
         mock_tp = MockFacebookTransport()

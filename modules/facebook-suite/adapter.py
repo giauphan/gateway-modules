@@ -6,13 +6,13 @@ Clean Architecture Layer: Interface Adapters.
 
 import base64
 import binascii
+import io
 import json
 import os
 from pathlib import Path
 import sys
-import tempfile
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import urllib.parse
 import uuid
 
@@ -27,10 +27,12 @@ from facebook_suite import (
     fetch_profile_or_scopes,
     finish_video_upload,
     get_mcp_tools_list,
+    handle_mcp_jsonrpc_envelope,
     handle_mcp_tool_call,
     init_video_upload,
     load_module_config,
     mask_secret,
+    normalize_mcp_tool_name,
     parse_bool,
     parse_schedule_time,
     parse_strict_int,
@@ -46,11 +48,28 @@ from facebook_suite import (
 )
 
 
-def json_resp(status: int, payload: dict) -> dict:
+MODULE_DIR = Path(__file__).resolve().parent
+
+
+def json_resp(status: int, payload: dict, extra_headers: Optional[Dict[str, str]] = None) -> dict:
+    headers = {
+        "content-type": "application/json",
+        "x-content-type-options": "nosniff",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
     return {
         "status": status,
-        "headers": {"content-type": "application/json"},
+        "headers": headers,
         "body": json.dumps(payload, allow_nan=False),
+    }
+
+
+def empty_resp(status: int = 202) -> dict:
+    return {
+        "status": status,
+        "headers": {"x-content-type-options": "nosniff"},
+        "body": "",
     }
 
 
@@ -60,6 +79,18 @@ def html_resp(status: int, html: str) -> dict:
         "headers": {
             "content-type": "text/html; charset=utf-8",
             "x-content-type-options": "nosniff",
+            "x-frame-options": "DENY",
+            "referrer-policy": "no-referrer",
+            "content-security-policy": (
+                "default-src 'self'; "
+                "script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; "
+                "connect-src 'self'; "
+                "frame-ancestors 'none'; "
+                "base-uri 'self'; "
+                "form-action 'self'"
+            ),
         },
         "body": html,
     }
@@ -125,10 +156,17 @@ def _handle_api_resp(res: Any, success_code: int = 200) -> dict:
     return json_resp(success_code, res)
 
 
-def _allowed_media_roots() -> list:
-    allowed_base = Path(os.environ.get("MEDIA_DIR") or Path.cwd()).resolve()
-    temp_dir = Path(tempfile.gettempdir()).resolve()
-    return [allowed_base, temp_dir]
+def _allowed_media_roots() -> List[Path]:
+    """
+    Restricts server-side video_path reads to FACEBOOK_SUITE_MEDIA_DIR when set,
+    defaulting strictly to MODULE_DIR / 'media' (never Path.cwd() or /tmp).
+    """
+    raw_env = os.environ.get("FACEBOOK_SUITE_MEDIA_DIR", "").strip()
+    if raw_env:
+        roots = [Path(p.strip()).resolve() for p in raw_env.split(os.pathsep) if p.strip()]
+        if roots:
+            return roots
+    return [(MODULE_DIR / "media").resolve()]
 
 
 def _extract_video_source(body: Dict[str, Any]) -> Tuple[Optional[bytes], Optional[str], str]:
@@ -186,6 +224,39 @@ def _extract_auto_translate(body: Dict[str, Any], cfg: Dict[str, Any]) -> bool:
     return bool(parse_bool(raw, default=True))
 
 
+def _dispatch_mcp_route(
+    cfg: Dict[str, Any],
+    raw_body: Any,
+    header_tool: str,
+    module_enabled: bool,
+) -> dict:
+    try:
+        b = _parse_json_object(raw_body)
+    except Exception as exc:
+        return json_resp(400, {"error": {"code": 400, "message": f"Invalid JSON: {exc}"}})
+
+    if isinstance(b.get("method"), str):
+        status_code, rpc_payload = handle_mcp_jsonrpc_envelope(cfg, b, header_tool or None)
+        if rpc_payload is None:
+            return empty_resp(status_code)
+        return json_resp(status_code, rpc_payload)
+
+    t_name = header_tool or str(b.get("name") or "")
+    normalized_tool = normalize_mcp_tool_name(t_name)
+    if not module_enabled and normalized_tool != "get_status":
+        return json_resp(403, {"error": {"code": 403, "message": "Meta Business Suite module is currently disabled."}})
+
+    if "arguments" in b and b["arguments"] is not None:
+        if not isinstance(b["arguments"], dict):
+            return json_resp(400, {"error": {"code": 400, "message": "MCP 'arguments' must be a JSON object"}})
+        t_args = b["arguments"]
+    else:
+        t_args = {k: v for k, v in b.items() if k != "name"} if "name" in b else b
+
+    res = handle_mcp_tool_call(cfg, t_name, t_args)
+    return json_resp(400 if res.get("isError") else 200, res)
+
+
 def handle_request(req: Any) -> dict:
     if not isinstance(req, dict):
         return json_resp(400, {"error": {"code": 400, "message": "Request envelope must be a JSON object"}})
@@ -232,36 +303,39 @@ def _dispatch_request(req: Dict[str, Any]) -> dict:
     elif sub == "facebook" or sub.startswith("facebook/"):
         sub = sub[len("facebook"):].strip("/")
 
-    # 0. MCP Tool Discovery & Execution (keep tools/list & get_status accessible when disabled)
+    # 0. MCP Tool Discovery & Execution (enforce POST on x-mcp-tool and tools/call)
+    header_tool = headers.get("x-mcp-tool", "").strip()
+    if header_tool:
+        if method != "POST":
+            return json_resp(
+                405,
+                {"error": {"code": 405, "message": "Method Not Allowed: POST required for x-mcp-tool execution"}},
+                extra_headers={"allow": "POST"},
+            )
+        return _dispatch_mcp_route(cfg, raw_body, header_tool, module_enabled)
+
     if sub in ("tools/list", "v1/tools/list") and method in ("GET", "POST"):
         return json_resp(200, {"tools": get_mcp_tools_list()})
 
-    header_tool = headers.get("x-mcp-tool", "").strip()
-    if header_tool or (sub in ("tools/call", "mcp", "v1/mcp") and method == "POST"):
-        try:
-            b = _parse_json_object(raw_body)
-        except Exception as exc:
-            return json_resp(400, {"error": {"code": 400, "message": f"Invalid JSON: {exc}"}})
+    if sub in ("tools/call", "v1/tools/call"):
+        if method != "POST":
+            return json_resp(
+                405,
+                {"error": {"code": 405, "message": "Method Not Allowed: POST required for tools/call"}},
+                extra_headers={"allow": "POST"},
+            )
+        return _dispatch_mcp_route(cfg, raw_body, "", module_enabled)
 
-        t_name = header_tool or str(b.get("name") or "")
-        normalized_tool = t_name.strip()
-        if normalized_tool.startswith("facebook-suite__"):
-            normalized_tool = normalized_tool[len("facebook-suite__"):]
-        elif normalized_tool.startswith("facebook-suite_"):
-            normalized_tool = normalized_tool[len("facebook-suite_"):]
-
-        if not module_enabled and normalized_tool != "get_status":
-            return json_resp(403, {"error": {"code": 403, "message": "Meta Business Suite module is currently disabled."}})
-
-        if "arguments" in b and b["arguments"] is not None:
-            if not isinstance(b["arguments"], dict):
-                return json_resp(400, {"error": {"code": 400, "message": "MCP 'arguments' must be a JSON object"}})
-            t_args = b["arguments"]
-        else:
-            t_args = {k: v for k, v in b.items() if k != "name"} if "name" in b else b
-
-        res = handle_mcp_tool_call(cfg, t_name, t_args)
-        return json_resp(400 if res.get("isError") else 200, res)
+    if sub in ("mcp", "v1/mcp"):
+        if method == "GET":
+            return json_resp(200, {"tools": get_mcp_tools_list()})
+        if method == "POST":
+            return _dispatch_mcp_route(cfg, raw_body, "", module_enabled)
+        return json_resp(
+            405,
+            {"error": {"code": 405, "message": "Method Not Allowed"}},
+            extra_headers={"allow": "GET, POST"},
+        )
 
     # Enforce enabled flag on active upstream operational endpoints
     if not module_enabled and sub not in (
@@ -318,6 +392,8 @@ def _dispatch_request(req: Dict[str, Any]) -> dict:
                     "message": "Meta Business Suite configuration updated and saved.",
                     **build_masked_config_view(updated),
                 })
+            except OSError as exc:
+                return json_resp(500, {"error": {"code": 500, "message": f"Failed to persist configuration: {exc}"}})
             except Exception as exc:
                 return json_resp(400, {"error": {"code": 400, "message": str(exc)}})
 
@@ -335,6 +411,8 @@ def _dispatch_request(req: Dict[str, Any]) -> dict:
                     **build_masked_config_view(updated),
                 },
             )
+        except OSError as exc:
+            return json_resp(500, {"error": {"code": 500, "message": f"Failed to persist HAR configuration: {exc}"}})
         except Exception as exc:
             return json_resp(400, {"error": {"code": 400, "message": str(exc)}})
 
@@ -587,19 +665,43 @@ def _dispatch_request(req: Dict[str, Any]) -> dict:
     return json_resp(404, {"error": {"code": 404, "message": f"Endpoint not found: {sub}"}})
 
 
+def _write_stdio_resp(resp: dict) -> None:
+    try:
+        encoded_line = json.dumps(resp, allow_nan=False)
+    except Exception as exc:
+        fallback = json_resp(500, {"error": {"code": 500, "message": f"Response serialization error: {exc}"}})
+        encoded_line = json.dumps(fallback, allow_nan=False)
+    sys.stdout.write(encoded_line + "\n")
+    sys.stdout.flush()
+
+
 def main() -> None:
-    """Persistent stdio-stream loop: handles multiple JSON request lines resiliently until EOF."""
+    """Persistent stdio-stream loop: handles multiple JSON request lines and UTF-8 errors resiliently until EOF."""
+    raw_buf = getattr(sys.stdin, "buffer", None)
+    use_binary_buffer = isinstance(raw_buf, (io.BufferedIOBase, io.RawIOBase))
+
     while True:
         try:
-            line = sys.stdin.readline()
+            if use_binary_buffer and raw_buf is not None:
+                raw_bytes = raw_buf.readline()
+                if not raw_bytes:
+                    break
+                line = raw_bytes.decode("utf-8")
+            else:
+                line = sys.stdin.readline()
+                if not line:
+                    break
+        except UnicodeDecodeError as exc:
+            _write_stdio_resp(
+                json_resp(400, {"error": {"code": 400, "message": f"Invalid UTF-8 in request line: {exc}"}})
+            )
+            continue
         except Exception as exc:
-            err_resp = json_resp(500, {"error": {"code": 500, "message": f"stdin read error: {exc}"}})
-            sys.stdout.write(json.dumps(err_resp, allow_nan=False) + "\n")
-            sys.stdout.flush()
+            _write_stdio_resp(
+                json_resp(500, {"error": {"code": 500, "message": f"stdin read error: {exc}"}})
+            )
             break
 
-        if not line:
-            break
         if not line.strip():
             continue
 
@@ -610,14 +712,7 @@ def main() -> None:
         else:
             resp = handle_request(req)
 
-        try:
-            encoded_line = json.dumps(resp, allow_nan=False)
-        except Exception as exc:
-            fallback = json_resp(500, {"error": {"code": 500, "message": f"Response serialization error: {exc}"}})
-            encoded_line = json.dumps(fallback, allow_nan=False)
-
-        sys.stdout.write(encoded_line + "\n")
-        sys.stdout.flush()
+        _write_stdio_resp(resp)
 
 
 if __name__ == "__main__":

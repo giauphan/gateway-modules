@@ -15,6 +15,7 @@ from .client import (
     fetch_profile_or_scopes,
     load_module_config,
     publish_feed_status,
+    redact_tokens,
     save_module_config,
 )
 from .domain import (
@@ -38,7 +39,12 @@ from .domain import (
     validate_fb_identifier,
     validate_outbound_url,
 )
-from .mcp import get_mcp_tools_list, handle_mcp_tool_call
+from .mcp import (
+    get_mcp_tools_list,
+    handle_mcp_jsonrpc_envelope,
+    handle_mcp_tool_call,
+    normalize_mcp_tool_name,
+)
 from .ports import (
     ConfigStoragePort,
     FacebookTransportPort,
@@ -51,6 +57,7 @@ from .upload import (
     init_video_upload,
     publish_reel_or_post,
     start_video_upload,
+    upload_and_publish_reel,
     upload_and_publish_video,
     upload_video_chunk,
     upload_video_graph,
@@ -84,23 +91,27 @@ __all__ = [
     "fetch_profile_or_scopes",
     "finish_video_upload",
     "get_mcp_tools_list",
+    "handle_mcp_jsonrpc_envelope",
     "handle_mcp_tool_call",
     "init_video_upload",
     "is_blocked_ip",
     "is_trusted_facebook_host",
     "load_module_config",
     "mask_secret",
+    "normalize_mcp_tool_name",
     "parse_bool",
     "parse_schedule_time",
     "parse_strict_int",
     "publish_feed_status",
     "publish_reel_or_post",
+    "redact_tokens",
     "reject_crlf",
     "render_module_ui_html",
     "safe_json_for_script",
     "sanitize_filename",
     "save_module_config",
     "start_video_upload",
+    "upload_and_publish_reel",
     "upload_and_publish_video",
     "upload_video_chunk",
     "upload_video_graph",

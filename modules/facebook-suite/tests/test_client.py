@@ -1,5 +1,6 @@
 """
-Unit tests for Meta Business Suite application services, redirect handler, CRLF checks, and atomic config storage.
+Unit tests for Meta Business Suite application services, post_binary HTML rejection,
+dynamic Origin/Referer, Bearer Graph auth, token redaction, and atomic config storage.
 """
 
 import io
@@ -20,6 +21,7 @@ from facebook_suite.client import (
     build_masked_config_view,
     fetch_profile_or_scopes,
     load_module_config,
+    redact_tokens,
     save_module_config,
 )
 
@@ -58,7 +60,7 @@ class TestFacebookClient(unittest.TestCase):
         self.assertNotIn("test_secret_xs", masked["masked_cookie"])
         self.assertNotIn("abc123:1:", masked["masked_fb_dtsg"])
 
-    def test_save_module_config_validates_base_url_and_atomic_0600_permissions(self):
+    def test_save_module_config_validates_base_url_atomic_0600_and_propagates_oserror(self):
         for invalid_url in (
             "http://evil.com",
             "https://notfacebook.com",
@@ -72,7 +74,6 @@ class TestFacebookClient(unittest.TestCase):
                 save_module_config({"base_url": invalid_url})
 
         cfg_path = client.get_config_path()
-        # Pre-create a world-readable 0o644 file to verify atomic replacement enforces 0o600
         cfg_path.write_text("{}", encoding="utf-8")
         os.chmod(cfg_path, 0o644)
 
@@ -90,9 +91,14 @@ class TestFacebookClient(unittest.TestCase):
         self.assertEqual(saved["target_id"], "12345")
         mode = stat.S_IMODE(cfg_path.stat().st_mode)
         self.assertEqual(mode, 0o600)
-        # Ensure no leaked temporary files remain in config directory
         leftover_tmps = list(cfg_path.parent.glob("*.tmp"))
         self.assertEqual(leftover_tmps, [])
+
+        # OSError during disk persistence MUST propagate instead of returning fake saved state
+        with mock.patch("os.replace", side_effect=OSError("No space left on device")):
+            with self.assertRaises(OSError):
+                save_module_config({"target_id": "99999"})
+        self.assertEqual(load_module_config()["target_id"], "12345")
 
     def test_crlf_injection_rejected_in_config_and_headers(self):
         for field in ("cookie", "fb_dtsg", "access_token", "user_agent", "lsd", "user_id", "xs", "c_user"):
@@ -138,8 +144,6 @@ class TestFacebookClient(unittest.TestCase):
                 with self.assertRaises(urllib.error.URLError):
                     handler.redirect_request(orig_req, None, 302, "Found", {}, blocked_target)
 
-        # Cross-subdomain redirect within *.facebook.com is permitted over HTTPS,
-        # but MUST strip sensitive Cookie / Authorization / x-fb-lsd headers!
         cross_sub_req = handler.redirect_request(
             orig_req, None, 302, "Found", {}, "https://www.facebook.com/login/"
         )
@@ -148,15 +152,15 @@ class TestFacebookClient(unittest.TestCase):
         self.assertNotIn("authorization", lowered_hdrs)
         self.assertNotIn("x-fb-lsd", lowered_hdrs)
 
-        # Same-host HTTPS redirect preserves headers
         same_host_req = handler.redirect_request(
             orig_req, None, 302, "Found", {}, "https://business.facebook.com/latest/home"
         )
         same_hdrs = {k.lower(): v for k, v in same_host_req.header_items()}
         self.assertIn("cookie", same_hdrs)
 
-    def test_build_authenticated_headers(self):
+    def test_build_authenticated_headers_derives_dynamic_origin_and_referer(self):
         cfg = {
+            "base_url": "https://www.facebook.com/",
             "cookie": "c_user=1000; xs=token;",
             "lsd": "testlsd",
             "user_agent": "Mozilla/5.0 Custom",
@@ -166,7 +170,12 @@ class TestFacebookClient(unittest.TestCase):
         self.assertEqual(headers["Cookie"], "c_user=1000; xs=token;")
         self.assertEqual(headers["x-fb-lsd"], "testlsd")
         self.assertEqual(headers["X-Custom"], "val")
-        self.assertEqual(headers["Origin"], "https://business.facebook.com")
+        self.assertEqual(headers["Origin"], "https://www.facebook.com")
+        self.assertEqual(headers["Referer"], "https://www.facebook.com/")
+
+        default_hdrs = build_authenticated_headers({"cookie": "c_user=1; xs=2;"})
+        self.assertEqual(default_hdrs["Origin"], "https://business.facebook.com")
+        self.assertEqual(default_hdrs["Referer"], "https://business.facebook.com/")
 
     def test_build_authenticated_headers_formats_raw_xs_and_preserves_other_cookies(self):
         cfg = {
@@ -176,37 +185,50 @@ class TestFacebookClient(unittest.TestCase):
         headers = build_authenticated_headers(cfg)
         self.assertEqual(headers["Cookie"], "c_user=100049522402352; xs=42%3Awg8f7vd2wMarRA;")
 
-        # Multi-cookie string without xs must NOT be corrupted into xs=datr=...
         other_cfg = {"user_id": "10001", "cookie": "datr=abc; fr=def"}
         other_headers = build_authenticated_headers(other_cfg)
         self.assertEqual(other_headers["Cookie"], "c_user=10001; datr=abc; fr=def")
 
-        # Separate c_user and xs keys
         split_cfg = {"c_user": "10002", "xs": "split_xs"}
         split_headers = build_authenticated_headers(split_cfg)
         self.assertEqual(split_headers["Cookie"], "c_user=10002; xs=split_xs;")
 
     @mock.patch("urllib.request.urlopen")
-    def test_publish_feed_status_success_and_id_validation(self, mock_urlopen):
-        mock_resp = io.BytesIO(json.dumps({"id": "1435449429646177_12345"}).encode("utf-8"))
-        mock_urlopen.return_value.__enter__.return_value = mock_resp
+    def test_graph_helpers_send_bearer_header_instead_of_query_token(self, mock_urlopen):
+        captured_reqs = []
 
-        cfg = {"target_id": "1435449429646177", "access_token": "EAAtest_token"}
+        def fake_urlopen(req, timeout=15):
+            captured_reqs.append(req)
+            ctx = mock.MagicMock()
+            ctx.__enter__.return_value = io.BytesIO(json.dumps({"id": "1435449429646177_12345", "success": True}).encode("utf-8"))
+            return ctx
+
+        mock_urlopen.side_effect = fake_urlopen
+        cfg = {"target_id": "1435449429646177", "access_token": "EAAtest_token-with_underscore"}
+
         res = client.publish_feed_status(cfg, "Test message")
         self.assertEqual(res["id"], "1435449429646177_12345")
+        feed_req = captured_reqs[0]
+        self.assertNotIn("access_token", feed_req.full_url)
+        self.assertNotIn(b"access_token", feed_req.data)
+        feed_hdrs = {k.lower(): v for k, v in feed_req.header_items()}
+        self.assertEqual(feed_hdrs["authorization"], "Bearer EAAtest_token-with_underscore")
+
+        del_res = client.delete_object(cfg, "1435449429646177_12345")
+        self.assertTrue(del_res["success"])
+        del_req = captured_reqs[1]
+        self.assertNotIn("access_token", del_req.full_url)
+        del_hdrs = {k.lower(): v for k, v in del_req.header_items()}
+        self.assertEqual(del_hdrs["authorization"], "Bearer EAAtest_token-with_underscore")
 
         bad_res = client.publish_feed_status(cfg, "Test", target_id="../../me")
         self.assertIn("error", bad_res)
         self.assertEqual(bad_res["error"]["code"], 400)
 
-    @mock.patch("urllib.request.urlopen")
-    def test_delete_object_success(self, mock_urlopen):
-        mock_resp = io.BytesIO(json.dumps({"success": True}).encode("utf-8"))
-        mock_urlopen.return_value.__enter__.return_value = mock_resp
-
-        cfg = {"access_token": "EAAtest_token"}
-        res = client.delete_object(cfg, "1435449429646177_12345")
-        self.assertEqual(res["success"], True)
+        self.assertEqual(
+            redact_tokens("Failed with token EAABsbCS1iHgBA_test-12345!"),
+            "Failed with token EAA[REDACTED]!",
+        )
 
     def test_fetch_profile_or_scopes_fallback(self):
         cfg = {
@@ -238,21 +260,56 @@ class TestFacebookClient(unittest.TestCase):
             client.save_module_config({"auto_translate": "not_a_bool"})
 
     @mock.patch("urllib.request.urlopen")
-    def test_transport_html_redirect_returns_401_and_valid_json_with_login_word_succeeds(self, mock_urlopen):
-        mock_resp = io.BytesIO(b"<!DOCTYPE html><html><title>Log in to Facebook</title><body>Login form</body></html>")
-        mock_urlopen.return_value.__enter__.return_value = mock_resp
+    def test_transport_post_form_and_post_binary_reject_html_non_json_and_non_2xx(self, mock_urlopen):
         tp = client.StandardFacebookTransport()
-        res = tp.post_form("https://business.facebook.com/api", {"data": "test"}, {})
-        self.assertIn("error", res)
-        self.assertEqual(res["error"]["code"], 401)
-        self.assertIn("expired or redirected to login", res["error"]["message"])
 
-        # Valid JSON containing the word 'login' must NOT be misclassified as HTTP 401
-        valid_json = io.BytesIO(b'for (;;);{"data": {"page": {"name": "Customer Login Help"}}}')
-        mock_urlopen.return_value.__enter__.return_value = valid_json
+        # 1. post_form HTML login redirect -> 401
+        mock_urlopen.return_value.__enter__.return_value = io.BytesIO(
+            b"<!DOCTYPE html><html><title>Log in to Facebook</title><body>Login form</body></html>"
+        )
+        res = tp.post_form("https://business.facebook.com/api", {"data": "test"}, {})
+        self.assertEqual(res["error"]["code"], 401)
+
+        # Valid JSON containing 'login' succeeds
+        mock_urlopen.return_value.__enter__.return_value = io.BytesIO(
+            b'for (;;);{"data": {"page": {"name": "Customer Login Help"}}}'
+        )
         ok_res = tp.post_form("https://business.facebook.com/api", {"data": "test"}, {})
         self.assertNotIn("error", ok_res)
         self.assertEqual(ok_res["data"]["page"]["name"], "Customer Login Help")
+
+        # 2. post_binary HTML login redirect -> 401 (never fake status 200)
+        mock_urlopen.return_value.__enter__.return_value = io.BytesIO(
+            b"<html><body>Please log in to continue</body></html>"
+        )
+        bin_html = tp.post_binary("https://rupload.facebook.com/fb_video/123", b"chunk", {})
+        self.assertIn("error", bin_html)
+        self.assertEqual(bin_html["error"]["code"], 401)
+
+        # 3. post_binary plain-text / non-dict JSON -> 502
+        for invalid_body in (b"OK", b"", b"[1, 2, 3]"):
+            mock_urlopen.return_value.__enter__.return_value = io.BytesIO(invalid_body)
+            bin_bad = tp.post_binary("https://rupload.facebook.com/fb_video/123", b"chunk", {})
+            self.assertIn("error", bin_bad)
+            self.assertEqual(bin_bad["error"]["code"], 502)
+
+        # 4. post_binary non-2xx HTTP status -> error dict
+        non_2xx_resp = mock.MagicMock()
+        non_2xx_resp.status = 302
+        non_2xx_resp.read.return_value = b'{"redirect": true}'
+        mock_urlopen.return_value.__enter__.return_value = non_2xx_resp
+        bin_302 = tp.post_binary("https://rupload.facebook.com/fb_video/123", b"chunk", {})
+        self.assertIn("error", bin_302)
+        self.assertEqual(bin_302["error"]["code"], 502)
+
+        # 5. post_binary valid JSON dict -> 200 with merged offsets
+        mock_urlopen.return_value.__enter__.return_value = io.BytesIO(
+            b'for (;;);{"start_offset": "1024", "end_offset": "2048"}'
+        )
+        bin_ok = tp.post_binary("https://rupload.facebook.com/fb_video/123", b"chunk", {})
+        self.assertNotIn("error", bin_ok)
+        self.assertEqual(bin_ok["status"], 200)
+        self.assertEqual(bin_ok["start_offset"], "1024")
 
     @mock.patch.dict("os.environ", {"TOKEN_FACEBOOK": "EAABCTestEnvToken123"})
     def test_load_module_config_env_token(self):

@@ -161,12 +161,15 @@ def fetch_page_access_token(
         return None
 
     graph_base = validate_base_url(cfg.get("graph_base_url") or "https://graph.facebook.com")
+    me_url = f"{graph_base}/v21.0/me"
     candidates = sorted(set(re.findall(r"EAA[A-Za-z0-9]+", html)), key=len, reverse=True)
     for token in candidates[:5]:
         if len(token) > 50:
-            me_url = f"{graph_base}/v21.0/me?{urllib.parse.urlencode({'access_token': token})}"
             try:
-                me_req = urllib.request.Request(me_url, headers={"Accept": "application/json"})
+                me_req = urllib.request.Request(
+                    me_url,
+                    headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+                )
                 with safe_open(me_req, timeout=5) as r:
                     data = json.loads(r.read().decode("utf-8", errors="replace"))
                     if isinstance(data, dict) and str(data.get("id")) == clean_actor:
@@ -184,7 +187,9 @@ def publish_feed_status(
     scheduled_publish_time: Optional[int] = None,
     transport: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Publishes a status message directly to Facebook Page Feed via Graph API."""
+    """Publishes a status message directly to Facebook Page Feed via Graph API with Bearer auth."""
+    from .client import redact_tokens, read_bounded_http_error
+
     raw_tid = target_id or cfg.get("target_id") or cfg.get("actor_id")
     if not raw_tid:
         return {"error": {"code": 400, "message": "No target_id or actor_id configured."}}
@@ -205,25 +210,36 @@ def publish_feed_status(
     except ValueError as exc:
         return {"error": {"code": 400, "message": str(exc)}}
 
-    feed_url = f"{graph_base}/v21.0/{tid}/feed"
-    params = {"message": str(message), "access_token": clean_token}
+    params: Dict[str, str] = {"message": str(message)}
     if sched_ts is not None:
         params["published"] = "false"
         params["scheduled_publish_time"] = str(sched_ts)
-    payload = urllib.parse.urlencode(params).encode("utf-8")
-    req = urllib.request.Request(feed_url, data=payload, method="POST")
+    req = urllib.request.Request(
+        f"{graph_base}/v21.0/{tid}/feed",
+        data=urllib.parse.urlencode(params).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {clean_token}",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+        method="POST",
+    )
     safe_open = _urlopen()
     try:
         with safe_open(req, timeout=15) as r:
             parsed = json.loads(r.read().decode("utf-8", errors="replace"))
             return parsed if isinstance(parsed, dict) else {"data": parsed}
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        return {"error": {"code": exc.code, "message": str(exc), "details": body}}
+        return {
+            "error": {
+                "code": exc.code,
+                "message": redact_tokens(str(exc)),
+                "details": read_bounded_http_error(exc),
+            }
+        }
     except ValueError as exc:
-        return {"error": {"code": 400, "message": str(exc)}}
+        return {"error": {"code": 400, "message": redact_tokens(str(exc))}}
     except Exception as exc:
-        return {"error": {"code": 500, "message": str(exc)}}
+        return {"error": {"code": 500, "message": redact_tokens(str(exc))}}
 
 
 def delete_object(
@@ -232,7 +248,9 @@ def delete_object(
     page_token: Optional[str] = None,
     transport: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Deletes a post or video from Facebook via Graph API."""
+    """Deletes a post or video from Facebook via Graph API with Bearer auth."""
+    from .client import redact_tokens, read_bounded_http_error
+
     if not object_id:
         return {"error": {"code": 400, "message": "No object_id specified for deletion."}}
 
@@ -251,17 +269,26 @@ def delete_object(
     except ValueError as exc:
         return {"error": {"code": 400, "message": str(exc)}}
 
-    del_url = f"{graph_base}/v21.0/{clean_oid}?{urllib.parse.urlencode({'access_token': clean_token})}"
-    req = urllib.request.Request(del_url, method="DELETE")
+    del_url = f"{graph_base}/v21.0/{clean_oid}"
+    req = urllib.request.Request(
+        del_url,
+        headers={"Authorization": f"Bearer {clean_token}"},
+        method="DELETE",
+    )
     safe_open = _urlopen()
     try:
         with safe_open(req, timeout=15) as r:
             parsed = json.loads(r.read().decode("utf-8", errors="replace"))
             return parsed if isinstance(parsed, dict) else {"data": parsed}
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        return {"error": {"code": exc.code, "message": str(exc), "details": body}}
+        return {
+            "error": {
+                "code": exc.code,
+                "message": redact_tokens(str(exc)),
+                "details": read_bounded_http_error(exc),
+            }
+        }
     except ValueError as exc:
-        return {"error": {"code": 400, "message": str(exc)}}
+        return {"error": {"code": 400, "message": redact_tokens(str(exc))}}
     except Exception as exc:
-        return {"error": {"code": 500, "message": str(exc)}}
+        return {"error": {"code": 500, "message": redact_tokens(str(exc))}}
