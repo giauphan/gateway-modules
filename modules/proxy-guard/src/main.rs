@@ -5,7 +5,8 @@
 //! and writes JSON responses to stdout.
 
 use proxy_guard::domain::{
-    parse_country_input, DefaultRoute, ProxyRotationStrategy, StickySessionConfig, UpstreamProxy,
+    normalize_resi_allowed_providers, parse_country_input, parse_provider_entry, DefaultRoute,
+    ProxyRotationStrategy, StickySessionConfig, UpstreamProxy,
 };
 use proxy_guard::handlers::handle_request;
 use proxy_guard::ports::{
@@ -28,6 +29,17 @@ struct CliConfig {
     raw_upstream_inputs: Vec<String>,
     configured_strategy: Option<String>,
     round_robin: bool,
+    resi_allowed_providers: Option<Vec<String>>,
+}
+
+fn parse_provider_list_str(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in raw.split([',', '\n', ';']) {
+        if let Ok(Some(norm)) = parse_provider_entry(token) {
+            out.push(norm);
+        }
+    }
+    normalize_resi_allowed_providers(out)
 }
 
 fn parse_cli_and_env(args: &[String]) -> Result<Option<CliConfig>, ()> {
@@ -54,6 +66,9 @@ fn parse_cli_and_env(args: &[String]) -> Result<Option<CliConfig>, ()> {
         println!(
             "  --round-robin               Force round-robin proxy rotation instead of keeping a sticky/leased proxy (alias: --round-robin-proxy)"
         );
+        println!(
+            "  --resi-allowed-providers <LIST>  Comma-separated fixed providers allowed to use RESI proxies"
+        );
         return Ok(None);
     }
 
@@ -78,6 +93,11 @@ fn parse_cli_and_env(args: &[String]) -> Result<Option<CliConfig>, ()> {
                 "1" | "true" | "yes" | "on"
             )
         });
+    let mut resi_allowed_providers: Option<Vec<String>> =
+        std::env::var("PROXY_GUARD_RESI_ALLOWED_PROVIDERS")
+            .ok()
+            .map(|raw| parse_provider_list_str(&raw))
+            .filter(|v| !v.is_empty());
 
     let mut i = 1;
     while i < args.len() {
@@ -95,6 +115,12 @@ fn parse_cli_and_env(args: &[String]) -> Result<Option<CliConfig>, ()> {
         } else if args[i] == "--round-robin" || args[i] == "--round-robin-proxy" {
             round_robin = true;
             i += 1;
+        } else if args[i] == "--resi-allowed-providers" && i + 1 < args.len() {
+            let parsed = parse_provider_list_str(&args[i + 1]);
+            if !parsed.is_empty() {
+                resi_allowed_providers = Some(parsed);
+            }
+            i += 2;
         } else {
             i += 1;
         }
@@ -109,6 +135,7 @@ fn parse_cli_and_env(args: &[String]) -> Result<Option<CliConfig>, ()> {
         raw_upstream_inputs,
         configured_strategy,
         round_robin,
+        resi_allowed_providers,
     }))
 }
 
@@ -131,6 +158,7 @@ fn init_proxies(
     strategy: Option<String>,
     round_robin: bool,
     proxy_port: Option<u16>,
+    resi_allowed_providers: Option<Vec<String>>,
     base_dir: &std::path::Path,
 ) -> Option<u16> {
     let mut effective_strategy = strategy;
@@ -353,6 +381,24 @@ fn init_proxies(
                             service.set_runtime_max_concurrent_per_proxy(max_conc as usize);
                         }
                     }
+                    if let Some(resi_val) = val.get("resi_allowed_providers") {
+                        let mut providers = Vec::new();
+                        if let Some(arr) = resi_val.as_array() {
+                            for item in arr {
+                                if let Some(raw) = item.as_str() {
+                                    if let Ok(Some(norm)) = parse_provider_entry(raw) {
+                                        providers.push(norm);
+                                    }
+                                }
+                            }
+                        } else if let Some(raw_str) = resi_val.as_str() {
+                            providers = parse_provider_list_str(raw_str);
+                        }
+                        let normalized = normalize_resi_allowed_providers(providers);
+                        if !normalized.is_empty() {
+                            service.set_runtime_resi_allowed_providers(normalized);
+                        }
+                    }
                     break;
                 }
             }
@@ -419,6 +465,12 @@ fn init_proxies(
             if limit <= 1024 {
                 service.set_runtime_max_concurrent_per_proxy(limit);
             }
+        }
+    }
+
+    if let Some(cli_resi_providers) = resi_allowed_providers {
+        if !cli_resi_providers.is_empty() {
+            service.set_runtime_resi_allowed_providers(cli_resi_providers);
         }
     }
 
@@ -548,6 +600,7 @@ fn main() {
         config.configured_strategy,
         config.round_robin,
         config.proxy_port,
+        config.resi_allowed_providers,
         &base_dir,
     );
     start_optional_proxy_server(effective_port, Arc::clone(&service));
@@ -615,9 +668,69 @@ mod tests {
             cfg.configured_strategy,
             cfg.round_robin,
             None,
+            None,
             &temp_dir,
         );
         assert_eq!(svc.get_strategy(), ProxyRotationStrategy::RoundRobin);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_cli_and_config_resi_allowed_providers_override() {
+        let args = vec![
+            "proxy-guard".to_string(),
+            "--resi-allowed-providers".to_string(),
+            " Meta, domain ,META ".to_string(),
+        ];
+        let cfg = parse_cli_and_env(&args)
+            .expect("parse args")
+            .expect("config");
+        assert_eq!(
+            cfg.resi_allowed_providers,
+            Some(vec!["meta".to_string(), "domain".to_string()])
+        );
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("pg_cli_resi_providers_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("mkdir");
+        std::fs::write(
+            temp_dir.join("config.json"),
+            r#"{"resi_allowed_providers":["Muse","domain"]}"#,
+        )
+        .expect("write config.json");
+
+        let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+        let pool = Arc::new(ProxyPool::new(
+            Arc::clone(&storage) as Arc<_>,
+            ProxyRotationStrategy::RoundRobin,
+        ));
+        let svc = ProxyGuardService::new(
+            Arc::clone(&storage) as Arc<_>,
+            Arc::clone(&storage) as Arc<_>,
+            pool,
+            3.5,
+        );
+        let _ = init_proxies(&svc, Vec::new(), None, false, None, None, &temp_dir);
+        assert_eq!(
+            svc.get_resi_allowed_providers(),
+            vec!["muse".to_string(), "domain".to_string()]
+        );
+
+        let _ = init_proxies(
+            &svc,
+            Vec::new(),
+            None,
+            false,
+            None,
+            cfg.resi_allowed_providers,
+            &temp_dir,
+        );
+        assert_eq!(
+            svc.get_resi_allowed_providers(),
+            vec!["meta".to_string(), "domain".to_string()]
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

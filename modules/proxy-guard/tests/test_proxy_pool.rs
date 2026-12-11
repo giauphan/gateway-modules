@@ -4634,3 +4634,288 @@ fn test_round_robin_flag_overrides_sticky_dynamic_clean_and_lease_affinity() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_resi_allowed_providers_enforced_across_selection_fallback_lease_rest_mcp_and_ui() {
+    use proxy_guard::domain::{
+        is_proxy_allowed_for_resi_policy, is_resi_allowed_for_provider,
+        normalize_resi_allowed_providers, parse_provider_entry, ProxyProductTier,
+    };
+    use proxy_guard::handlers::handle_request;
+
+    // 1. Domain helper unit checks
+    assert_eq!(
+        parse_provider_entry("  Meta ").unwrap(),
+        Some("meta".to_string())
+    );
+    assert_eq!(parse_provider_entry("   ").unwrap(), None);
+    assert!(parse_provider_entry("bad\nprov").is_err());
+    assert_eq!(
+        normalize_resi_allowed_providers(vec![
+            " Meta ".to_string(),
+            "domain".to_string(),
+            "META".to_string(),
+            "".to_string(),
+        ]),
+        vec!["meta".to_string(), "domain".to_string()]
+    );
+    assert!(is_resi_allowed_for_provider(None, &[]));
+    assert!(!is_resi_allowed_for_provider(None, &["meta".to_string()]));
+    assert!(!is_resi_allowed_for_provider(
+        Some("  "),
+        &["meta".to_string()]
+    ));
+    assert!(is_resi_allowed_for_provider(
+        Some("META"),
+        &["meta".to_string()]
+    ));
+    assert!(!is_resi_allowed_for_provider(
+        Some("muse"),
+        &["meta".to_string()]
+    ));
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_resi_allowed_providers_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::DynamicClean,
+    ));
+    let service = ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    let mut static_us = UpstreamProxy::parse(
+        "https://u1:p1@us-nyc.prod.surfshark.com:443",
+        Some("Static US"),
+        Some("US"),
+        Some(vec!["static_ip".to_string()]),
+    )
+    .expect("parse static_us");
+    static_us.pool_name = Some("static_ip".to_string());
+    let static_us_id = service.add_proxy(static_us).expect("add static_us");
+
+    let mut resi_oxy = UpstreamProxy::parse(
+        "http://customer-resi_aaa-cc-us:pass1@pr.oxylabs.io:7777",
+        Some("Oxylabs Resi"),
+        Some("US"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse resi_oxy");
+    resi_oxy.pool_name = Some("residential".to_string());
+    assert!(!is_proxy_allowed_for_resi_policy(
+        &resi_oxy,
+        Some("muse"),
+        &["meta".to_string()]
+    ));
+    assert!(is_proxy_allowed_for_resi_policy(
+        &resi_oxy,
+        Some("meta"),
+        &["meta".to_string()]
+    ));
+    let resi_oxy_id = service.add_proxy(resi_oxy).expect("add resi_oxy");
+
+    // Initially unrestricted -> DE (no static DE) overflows to RESI even without provider
+    let q_de_no_prov = ProxySelectionQuery {
+        country: Some("DE".to_string()),
+        dynamic_clean: true,
+        ..Default::default()
+    };
+    let initial_de = service
+        .select_proxy(&q_de_no_prov)
+        .expect("unrestricted RESI DE");
+    assert_eq!(initial_de.product_tier(), ProxyProductTier::Residential);
+
+    // Invalid config entry rejected with 400
+    let bad_cfg = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/config",
+            "body": { "resi_allowed_providers": [123] }
+        }),
+        &service,
+    );
+    assert_eq!(bad_cfg["status"], 400);
+
+    // Configure fixed RESI allowed providers via POST /config
+    let set_cfg = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/config",
+            "body": { "resi_allowed_providers": "Meta, domain, meta" }
+        }),
+        &service,
+    );
+    assert_eq!(set_cfg["status"], 200);
+    let cfg_body: serde_json::Value =
+        serde_json::from_str(set_cfg["body"].as_str().expect("cfg body")).expect("cfg json");
+    assert_eq!(
+        cfg_body["config"]["resi_allowed_providers"],
+        serde_json::json!(["meta", "domain"])
+    );
+
+    // GET /proxies/list also exposes active resi_allowed_providers
+    let list_resp = handle_request(
+        serde_json::json!({ "method": "GET", "path": "/proxies/list" }),
+        &service,
+    );
+    assert_eq!(list_resp["status"], 200);
+    let list_json: serde_json::Value =
+        serde_json::from_str(list_resp["body"].as_str().expect("list body")).expect("list json");
+    assert_eq!(
+        list_json["resi_allowed_providers"],
+        serde_json::json!(["meta", "domain"])
+    );
+
+    // Disallowed provider ("muse") or no provider CANNOT use RESI:
+    // - Country DE (RESI-only) fails closed (None / 404)
+    assert!(service.select_proxy(&q_de_no_prov).is_none());
+    let q_de_muse = ProxySelectionQuery {
+        country: Some("DE".to_string()),
+        provider: Some("muse".to_string()),
+        dynamic_clean: true,
+        ..Default::default()
+    };
+    assert!(service.select_proxy(&q_de_muse).is_none());
+
+    // - Explicit pool=residential or preferred_id=<resi> is also blocked for disallowed provider
+    assert!(service
+        .select_proxy(&ProxySelectionQuery {
+            pool: Some("residential".to_string()),
+            provider: Some("muse".to_string()),
+            preferred_id: Some(resi_oxy_id.clone()),
+            ..Default::default()
+        })
+        .is_none());
+
+    // - select_fallback also blocks RESI for disallowed provider
+    assert!(service
+        .select_fallback(
+            &static_us_id,
+            &ProxySelectionQuery {
+                country: Some("US".to_string()),
+                provider: Some("muse".to_string()),
+                dynamic_clean: true,
+                ..Default::default()
+            }
+        )
+        .is_none());
+
+    // - US with disallowed provider still uses StaticIp cleanly without leaking to RESI
+    let us_muse = service
+        .select_proxy(&ProxySelectionQuery {
+            country: Some("US".to_string()),
+            provider: Some("muse".to_string()),
+            dynamic_clean: true,
+            ..Default::default()
+        })
+        .expect("StaticIp US remains allowed for muse");
+    assert_eq!(us_muse.id, static_us_id);
+    assert_eq!(us_muse.product_tier(), ProxyProductTier::StaticIp);
+
+    // - Allowed provider ("meta" / "DOMAIN") CAN use RESI!
+    let de_meta = service
+        .select_proxy(&ProxySelectionQuery {
+            country: Some("DE".to_string()),
+            provider: Some("Meta".to_string()),
+            client_ip: Some("10.1.2.3".to_string()),
+            session_id: Some("worker-resi-1".to_string()),
+            dynamic_clean: true,
+            lease_affinity: true,
+            ..Default::default()
+        })
+        .expect("RESI allowed for fixed provider meta");
+    assert_eq!(de_meta.product_tier(), ProxyProductTier::Residential);
+    assert_eq!(de_meta.country.as_deref(), Some("DE"));
+
+    let resi_next_domain = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/next",
+            "body": { "pool": "residential", "country": "VN", "provider": "domain" }
+        }),
+        &service,
+    );
+    assert_eq!(resi_next_domain["status"], 200);
+
+    let resi_next_denied = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/next",
+            "body": { "pool": "residential", "country": "VN", "provider": "other" }
+        }),
+        &service,
+    );
+    assert_eq!(resi_next_denied["status"], 404);
+    assert!(
+        resi_next_denied["body"]
+            .as_str()
+            .unwrap_or("")
+            .contains("RESI proxies restricted to fixed providers"),
+        "404 error should explain RESI restriction: {}",
+        resi_next_denied["body"]
+    );
+
+    // Tighten policy via MCP configure_rules: remove "meta", keep only ["domain"]
+    let mcp_cfg = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/tools/call",
+            "body": {
+                "name": "proxy-guard__configure_rules",
+                "arguments": { "resi_allowed_providers": ["domain"] }
+            }
+        }),
+        &service,
+    );
+    assert_eq!(mcp_cfg["status"], 200);
+    assert_eq!(
+        service.get_resi_allowed_providers(),
+        vec!["domain".to_string()]
+    );
+
+    // Existing active RESI lease for "meta" must NOT be reused after "meta" is removed!
+    assert!(
+        service
+            .select_proxy(&ProxySelectionQuery {
+                country: Some("DE".to_string()),
+                provider: Some("meta".to_string()),
+                client_ip: Some("10.1.2.3".to_string()),
+                session_id: Some("worker-resi-1".to_string()),
+                dynamic_clean: true,
+                lease_affinity: true,
+                ..Default::default()
+            })
+            .is_none(),
+        "Existing RESI lease must not bypass tightened resi_allowed_providers"
+    );
+
+    // Dashboard UI renders mpResiAllowedProviders with current list
+    let ui_resp = handle_request(
+        serde_json::json!({ "method": "GET", "path": "/ui" }),
+        &service,
+    );
+    assert_eq!(ui_resp["status"], 200);
+    let ui_html = ui_resp["body"].as_str().unwrap_or("");
+    assert!(ui_html.contains("mpResiAllowedProviders"));
+    assert!(ui_html.contains("saveResiAllowedProviders"));
+
+    // Clearing via null restores unrestricted RESI access
+    let clear_cfg = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/config",
+            "body": { "resi_allowed_providers": null }
+        }),
+        &service,
+    );
+    assert_eq!(clear_cfg["status"], 200);
+    assert!(service.get_resi_allowed_providers().is_empty());
+    assert!(service.select_proxy(&q_de_no_prov).is_some());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

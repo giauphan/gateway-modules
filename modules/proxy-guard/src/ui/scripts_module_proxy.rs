@@ -355,6 +355,28 @@ async function saveClientAllowlist() {
   }
 }
 
+async function saveResiAllowedProviders(clearAll) {
+  const inp = document.getElementById('mpResiAllowedProviders');
+  const raw = clearAll ? '' : (inp?.value || '').trim();
+  try {
+    const data = await postJson('/config', { resi_allowed_providers: raw });
+    if (data.status === 'success' || data.status === 'ok') {
+      const list = data.config?.resi_allowed_providers || [];
+      if (inp) inp.value = list.join(', ');
+      showToast(
+        list.length
+          ? ('RESI restricted to providers: ' + list.join(', '))
+          : 'RESI provider restriction cleared (all providers allowed)',
+        false
+      );
+    } else {
+      showToast('Save failed: ' + (data.error || JSON.stringify(data)), true);
+    }
+  } catch (err) {
+    showToast('Request failed: ' + err, true);
+  }
+}
+
 async function saveMaxConcurrentPerProxy() {
   const raw = (document.getElementById('mpMaxConcurrent')?.value || '').trim();
   const limit = Number(raw);

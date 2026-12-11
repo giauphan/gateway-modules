@@ -356,6 +356,19 @@ pub trait ProxyPoolManagementPort: Send + Sync {
     /// Sets an in-memory runtime client IP allowlist override (e.g. from env var).
     fn set_runtime_client_ip_allowlist(&self, _entries: Vec<String>) {}
 
+    /// Returns the fixed list of providers allowed to use RESI (residential) proxies (`[]` = allow all).
+    fn get_resi_allowed_providers(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Persists the fixed list of providers allowed to use RESI (residential) proxies (`[]` = allow all).
+    fn set_resi_allowed_providers(&self, _entries: Vec<String>) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Sets an in-memory runtime override for RESI-allowed providers (e.g. from env var or `config.json`).
+    fn set_runtime_resi_allowed_providers(&self, _entries: Vec<String>) {}
+
     /// Returns the configured maximum concurrent connections per upstream proxy (`0` = unlimited).
     fn get_max_concurrent_per_proxy(&self) -> usize {
         0
@@ -521,6 +534,16 @@ pub trait ProxyPoolStoragePort: Send + Sync {
 
     /// Persists client IP/CIDR allowlist entries.
     fn save_client_ip_allowlist(&self, _entries: &[String]) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Loads persisted fixed providers allowed to use RESI (residential) proxies.
+    fn load_resi_allowed_providers(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Persists fixed providers allowed to use RESI (residential) proxies.
+    fn save_resi_allowed_providers(&self, _entries: &[String]) -> Result<(), String> {
         Ok(())
     }
 

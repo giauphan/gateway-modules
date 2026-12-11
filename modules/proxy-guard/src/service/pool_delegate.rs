@@ -169,6 +169,18 @@ impl ProxyPoolManagementPort for ProxyGuardService {
         self.proxy_pool.set_runtime_client_ip_allowlist(entries);
     }
 
+    fn get_resi_allowed_providers(&self) -> Vec<String> {
+        self.proxy_pool.get_resi_allowed_providers()
+    }
+
+    fn set_resi_allowed_providers(&self, entries: Vec<String>) -> Result<(), String> {
+        self.proxy_pool.set_resi_allowed_providers(entries)
+    }
+
+    fn set_runtime_resi_allowed_providers(&self, entries: Vec<String>) {
+        self.proxy_pool.set_runtime_resi_allowed_providers(entries);
+    }
+
     fn get_max_concurrent_per_proxy(&self) -> usize {
         self.proxy_pool.get_max_concurrent_per_proxy()
     }

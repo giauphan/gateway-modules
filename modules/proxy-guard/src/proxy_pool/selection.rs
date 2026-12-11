@@ -6,8 +6,9 @@ use super::client_blocks::is_proxy_blocked_for_client_ids;
 use super::identity::{now_epoch_secs, same_proxy_identity, UNHEALTHY_FAILURE_THRESHOLD};
 use super::provider_distribution::ProviderDistributionSnapshot;
 use crate::domain::{
-    countries_match, extract_country_from_username, normalize_iso_country, ProxyProductTier,
-    ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
+    countries_match, extract_country_from_username, is_proxy_allowed_for_resi_policy,
+    normalize_iso_country, ProxyProductTier, ProxyRotationStrategy, ProxySelectionQuery,
+    UpstreamProxy,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -21,14 +22,19 @@ pub(super) fn is_proxy_saturated(
     max_concurrent > 0 && active_slots.get(proxy_id).copied().unwrap_or(0) >= max_concurrent
 }
 
+pub(super) struct CandidateFilterContext<'a> {
+    pub strategy: ProxyRotationStrategy,
+    pub active_slots: &'a HashMap<String, usize>,
+    pub max_concurrent: usize,
+    pub blocked_for_client: &'a [String],
+    pub provider_snap: &'a ProviderDistributionSnapshot,
+    pub resi_allowed_providers: &'a [String],
+}
+
 pub(super) fn filter_candidates<'a>(
     all_proxies: &'a [UpstreamProxy],
     query: &ProxySelectionQuery,
-    strategy: ProxyRotationStrategy,
-    active_slots: &HashMap<String, usize>,
-    max_concurrent: usize,
-    blocked_for_client: &[String],
-    provider_snap: &ProviderDistributionSnapshot,
+    ctx: &CandidateFilterContext<'_>,
 ) -> Vec<Cow<'a, UpstreamProxy>> {
     let now_secs = now_epoch_secs();
     let strict_base: Vec<Cow<'a, UpstreamProxy>> = all_proxies
@@ -38,9 +44,14 @@ pub(super) fn filter_candidates<'a>(
                 && !p.has_malformed_auth_username()
                 && !p.is_auth_quarantined(now_secs)
                 && !p.is_in_cooldown(now_secs)
-                && !provider_snap.is_in_provider_cooldown(p)
-                && !is_proxy_saturated(&p.id, active_slots, max_concurrent)
-                && !is_proxy_blocked_for_client_ids(p, blocked_for_client)
+                && !ctx.provider_snap.is_in_provider_cooldown(p)
+                && !is_proxy_saturated(&p.id, ctx.active_slots, ctx.max_concurrent)
+                && !is_proxy_blocked_for_client_ids(p, ctx.blocked_for_client)
+                && is_proxy_allowed_for_resi_policy(
+                    p,
+                    query.provider.as_deref(),
+                    ctx.resi_allowed_providers,
+                )
                 && !query
                     .exclude_ids
                     .iter()
@@ -53,7 +64,7 @@ pub(super) fn filter_candidates<'a>(
     if !strict_matches.is_empty()
         || query.exclude_ids.is_empty()
         || !matches!(
-            strategy,
+            ctx.strategy,
             ProxyRotationStrategy::RoundRobin | ProxyRotationStrategy::DynamicClean
         )
     {
@@ -68,8 +79,13 @@ pub(super) fn filter_candidates<'a>(
         .filter(|p| {
             p.enabled
                 && !p.has_malformed_auth_username()
-                && !is_proxy_blocked_for_client_ids(p, blocked_for_client)
-                && !provider_snap.is_in_provider_cooldown(p)
+                && !is_proxy_blocked_for_client_ids(p, ctx.blocked_for_client)
+                && !ctx.provider_snap.is_in_provider_cooldown(p)
+                && is_proxy_allowed_for_resi_policy(
+                    p,
+                    query.provider.as_deref(),
+                    ctx.resi_allowed_providers,
+                )
         })
         .map(Cow::Borrowed)
         .collect();
@@ -77,7 +93,7 @@ pub(super) fn filter_candidates<'a>(
     if eligible.len() == 1
         && !eligible[0].is_auth_quarantined(now_secs)
         && !eligible[0].is_in_cooldown(now_secs)
-        && !is_proxy_saturated(&eligible[0].id, active_slots, max_concurrent)
+        && !is_proxy_saturated(&eligible[0].id, ctx.active_slots, ctx.max_concurrent)
         && eligible[0].failure_count < UNHEALTHY_FAILURE_THRESHOLD
     {
         return eligible;
@@ -217,6 +233,7 @@ pub(super) struct FallbackContext<'a> {
     pub blocked_for_client: &'a [String],
     pub provider_snap: &'a ProviderDistributionSnapshot,
     pub client_cursor: Option<usize>,
+    pub resi_allowed_providers: &'a [String],
 }
 
 /// Cleanliness-first tiered load balancer:
@@ -302,6 +319,11 @@ pub(super) fn select_fallback_candidate(
                 && !ctx.provider_snap.is_in_provider_cooldown(p)
                 && !is_proxy_saturated(&p.id, ctx.active_slots, ctx.max_concurrent)
                 && !is_proxy_blocked_for_client_ids(p, ctx.blocked_for_client)
+                && is_proxy_allowed_for_resi_policy(
+                    p,
+                    query.provider.as_deref(),
+                    ctx.resi_allowed_providers,
+                )
                 && !same_proxy_identity(p, failed_id)
                 && !query
                     .exclude_ids

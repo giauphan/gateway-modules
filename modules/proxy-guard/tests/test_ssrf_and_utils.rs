@@ -1026,4 +1026,21 @@ fn test_round_robin_header_and_username_routing() {
     assert_eq!(q_socks_5seg.country.as_deref(), Some("US"));
     assert_eq!(q_socks_5seg.session_id.as_deref(), Some("worker~east"));
     assert_eq!(q_socks_5seg.provider.as_deref(), Some("domain"));
+
+    // Prefixed cc-<CC>-<provider>, country-<CC>-<provider>, provider-<provider>, prov-<provider>
+    let q_cc_prov = extract_proxy_query_from_socks5_username("cc-us-Meta");
+    assert_eq!(q_cc_prov.country.as_deref(), Some("US"));
+    assert_eq!(q_cc_prov.provider.as_deref(), Some("meta"));
+
+    let q_country_prov = extract_proxy_query_from_socks5_username("country-jp-Domain");
+    assert_eq!(q_country_prov.country.as_deref(), Some("JP"));
+    assert_eq!(q_country_prov.provider.as_deref(), Some("domain"));
+
+    let q_prov_only = extract_proxy_query_from_socks5_username("provider-Muse");
+    assert_eq!(q_prov_only.provider.as_deref(), Some("muse"));
+    assert!(q_prov_only.session_id.is_none());
+
+    let q_prov_short = extract_proxy_query_from_socks5_username("prov-Domain");
+    assert_eq!(q_prov_short.provider.as_deref(), Some("domain"));
+    assert!(q_prov_short.session_id.is_none());
 }

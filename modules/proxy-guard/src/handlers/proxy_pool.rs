@@ -8,8 +8,8 @@ use super::proxy_lease::{
     parse_bool_flag, resolve_interceptor_server,
 };
 use crate::domain::{
-    parse_proxy_input_with_mode, prefers_group_proxy, ProxyProtocol, ProxyRotationStrategy,
-    ProxySelectionQuery, RequestLogEntry,
+    is_resi_allowed_for_provider, parse_proxy_input_with_mode, prefers_group_proxy, ProxyProtocol,
+    ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::rpc::{make_error_resp, make_json_resp};
@@ -25,11 +25,13 @@ pub fn handle_list_proxies(service: &ProxyGuardService) -> Value {
         .map(|p| p.to_masked())
         .collect();
     let strategy = service.get_strategy();
+    let resi_allowed_providers = service.get_resi_allowed_providers();
     make_json_resp(
         200,
         json!({
             "status": "ok",
             "strategy": strategy,
+            "resi_allowed_providers": resi_allowed_providers,
             "total_proxies": list.len(),
             "proxies": list
         }),
@@ -372,7 +374,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             )
         }
         None => {
-            let msg = match (&query.pool, &query.country) {
+            let mut msg = match (&query.pool, &query.country) {
                 (Some(p), Some(c)) => {
                     format!("No healthy upstream proxy available for pool '{p}' country '{c}'")
                 }
@@ -382,6 +384,15 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 (Some(p), None) => format!("No healthy upstream proxy available in pool '{p}'"),
                 (None, None) => "No healthy upstream proxy available in pool".to_string(),
             };
+            let resi_allowed = service.get_resi_allowed_providers();
+            if !resi_allowed.is_empty()
+                && !is_resi_allowed_for_provider(query.provider.as_deref(), &resi_allowed)
+            {
+                msg.push_str(&format!(
+                    " (RESI proxies restricted to fixed providers: [{}])",
+                    resi_allowed.join(", ")
+                ));
+            }
             let client_ip = query_val
                 .get("client_ip")
                 .and_then(|v| v.as_str())
