@@ -27,15 +27,26 @@ pub enum GpuType {
 impl GpuType {
     #[must_use]
     pub fn parse_lossy(raw: &str) -> Self {
-        match raw.trim().to_ascii_uppercase().as_str() {
-            "" | "CPU" | "NONE" => Self::Cpu,
-            "T4" | "TESLA T4" => Self::T4,
-            "L4" | "NVIDIA L4" => Self::L4,
-            "V100" | "TESLA V100" => Self::V100,
-            "A100" | "NVIDIA A100" => Self::A100,
-            "TPU" | "TPU_V2" | "TPU-V2" => Self::TpuV2,
-            other => Self::Custom(other.to_string()),
+        let up = raw.trim().to_ascii_uppercase();
+        if up.is_empty() || up == "CPU" || up == "NONE" {
+            return Self::Cpu;
         }
+        if up.contains("A100") {
+            return Self::A100;
+        }
+        if up.contains("V100") {
+            return Self::V100;
+        }
+        if up.contains("TPU") {
+            return Self::TpuV2;
+        }
+        if up.contains("L4") {
+            return Self::L4;
+        }
+        if up.contains("T4") {
+            return Self::T4;
+        }
+        Self::Custom(up)
     }
 
     #[must_use]

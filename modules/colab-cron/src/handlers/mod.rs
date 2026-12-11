@@ -90,12 +90,15 @@ fn handle_core_route(
                 Err(e) => return Some(make_error_resp(400, &e)),
             };
             return Some(match service.update_config(&body) {
-                Ok(cfg) => make_json_resp(200, &json!({ "status": "ok", "config": cfg })),
+                Ok(cfg) => make_json_resp(
+                    200,
+                    &json!({ "status": "ok", "config": redact_config(&cfg) }),
+                ),
                 Err(e) => domain_error_resp(&e),
             });
         }
         return Some(match service.get_config() {
-            Ok(cfg) => make_json_resp(200, &json!({ "config": cfg })),
+            Ok(cfg) => make_json_resp(200, &json!({ "config": redact_config(&cfg) })),
             Err(e) => domain_error_resp(&e),
         });
     }
@@ -305,4 +308,29 @@ fn handle_worker_routes(
         ));
     }
     None
+}
+
+fn redact_config(cfg: &crate::ports::ClusterConfig) -> Value {
+    let mut v = serde_json::to_value(cfg).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = v.as_object_mut() {
+        let has_worker_tok = cfg
+            .worker_registration_token
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        let has_oauth_sec = cfg
+            .oauth_client_secret
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        obj.remove("worker_registration_token");
+        obj.remove("oauth_client_secret");
+        obj.insert(
+            "has_worker_registration_token".to_string(),
+            Value::Bool(has_worker_tok),
+        );
+        obj.insert(
+            "has_oauth_client_secret".to_string(),
+            Value::Bool(has_oauth_sec),
+        );
+    }
+    v
 }

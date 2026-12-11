@@ -212,10 +212,13 @@ async function deleteAccount(id) {
 
 async function saveOAuthConfig() {
   try {
-    await postJson('/config', {
-      oauth_client_id: document.getElementById('oauth-cid').value.trim(),
-      oauth_client_secret: document.getElementById('oauth-csec').value.trim()
-    });
+    const payload = {};
+    const cid = document.getElementById('oauth-cid').value.trim();
+    const csec = document.getElementById('oauth-csec').value.trim();
+    if (cid) payload.oauth_client_id = cid;
+    if (csec) payload.oauth_client_secret = csec;
+    await postJson('/config', payload);
+    document.getElementById('oauth-csec').value = '';
     toast('OAuth2 client config saved');
   } catch (e) { toast('Error: ' + e.message); }
 }
@@ -400,27 +403,28 @@ async function refreshAll() {
 
     document.getElementById('secrets-list').textContent = sRes.secrets.map(s => `${s.name} (len=${s.value_length})`).join(', ') || '(none)';
 
+    const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     document.getElementById('accounts-tbody').innerHTML = aRes.accounts.map(a => `
       <tr>
-        <td><b>${a.id}</b><br><small>${a.email || a.colab_profile}</small></td>
-        <td>${a.auth_mode} · <span class="badge b-info">${a.preferred_gpu}</span></td>
-        <td>${a.subscription_tier} (${a.session_policy ? `${a.session_policy.active_sessions}/${a.session_policy.max_sessions} sess` : `${a.active_runtime_names.length} rt`})${a.session_policy?.high_ram ? ' · <span class="badge b-warn">High-RAM</span>' : ''}${a.session_policy?.background_execution_enabled ? ' · <span class="badge b-ok">BgExec</span>' : ''}${a.compute_units != null ? ` · <small>${a.compute_units}u</small>` : ''}</td>
+        <td><b>${esc(a.id)}</b><br><small>${esc(a.email || a.colab_profile)}</small></td>
+        <td>${esc(a.auth_mode)} · <span class="badge b-info">${esc(a.preferred_gpu)}</span></td>
+        <td>${esc(a.subscription_tier)} (${a.session_policy ? `${a.session_policy.active_sessions}/${a.session_policy.max_sessions} sess` : `${a.active_runtime_names.length} rt`})${a.session_policy?.high_ram ? ' · <span class="badge b-warn">High-RAM</span>' : ''}${a.session_policy?.background_execution_enabled ? ' · <span class="badge b-ok">BgExec</span>' : ''}${a.compute_units != null ? ` · <small>${esc(a.compute_units)}u</small>` : ''}</td>
         <td>
-          <button class="sec" onclick="verifyAccount('${a.id}')">Verify</button>
-          <button class="ok" onclick="provisionRuntime('${a.id}')">Provision</button>
-          <button class="sec" onclick="copyAccountToken('${a.id}')">Copy Token</button>
-          <button class="sec" onclick="copyCliLoginCmd('${a.id}')">CLI Login</button>
-          ${a.has_refresh_token ? `<button class="sec" onclick="refreshAccountToken('${a.id}')">Refresh</button>` : ''}
-          <button class="danger" onclick="deleteAccount('${a.id}')">Del</button>
+          <button class="sec" onclick="verifyAccount('${esc(a.id)}')">Verify</button>
+          <button class="ok" onclick="provisionRuntime('${esc(a.id)}')">Provision</button>
+          <button class="sec" onclick="copyAccountToken('${esc(a.id)}')">Copy Token</button>
+          <button class="sec" onclick="copyCliLoginCmd('${esc(a.id)}')">CLI Login</button>
+          ${a.has_refresh_token ? `<button class="sec" onclick="refreshAccountToken('${esc(a.id)}')">Refresh</button>` : ''}
+          <button class="danger" onclick="deleteAccount('${esc(a.id)}')">Del</button>
         </td>
       </tr>`).join('') || '<tr><td colspan="4">No Google Colab accounts configured.</td></tr>';
 
     document.getElementById('gh-links-tbody').innerHTML = gRes.github_links.map(g => `
       <tr>
-        <td><b>${g.id}</b><br><small>${g.repo_full_name}</small></td>
-        <td>${g.pipeline_id} (${g.branch_filter})</td>
-        <td>${g.colab_account_ids.join(', ')}${g.auto_provision_runtime ? ' · <span class="badge b-ok">auto</span>' : ''}</td>
-        <td><button class="danger" onclick="deleteGithubLink('${g.id}')">Del</button></td>
+        <td><b>${esc(g.id)}</b><br><small>${esc(g.repo_full_name)}</small></td>
+        <td>${esc(g.pipeline_id)} (${esc(g.branch_filter)})</td>
+        <td>${g.colab_account_ids.map(esc).join(', ')}${g.auto_provision_runtime ? ' · <span class="badge b-ok">auto</span>' : ''}</td>
+        <td><button class="danger" onclick="deleteGithubLink('${esc(g.id)}')">Del</button></td>
       </tr>`).join('') || '<tr><td colspan="4">No GitHub repo links configured.</td></tr>';
   } catch (e) { console.error(e); }
 }

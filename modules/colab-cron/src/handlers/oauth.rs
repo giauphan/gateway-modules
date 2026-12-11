@@ -36,13 +36,29 @@ pub fn handle_oauth_start(req: &Value, service: &ColabCronService) -> Value {
     }
 }
 
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub fn handle_oauth_callback(query_str: &str, service: &ColabCronService) -> Value {
     let q = parse_query_params(query_str);
     if let Some(err) = q.get("error").and_then(Value::as_str) {
+        let safe_err = escape_html(err);
         return make_text_resp(
             400,
             "text/html; charset=utf-8",
-            &format!("<html><body><h3>Google OAuth Error</h3><p>{err}</p></body></html>"),
+            &format!("<html><body><h3>Google OAuth Error</h3><p>{safe_err}</p></body></html>"),
         );
     }
     let state = q.get("state").and_then(Value::as_str).unwrap_or("");
@@ -53,18 +69,17 @@ pub fn handle_oauth_callback(query_str: &str, service: &ColabCronService) -> Val
 
     match service.complete_oauth_callback(state, code) {
         Ok(acc) => {
+            let safe_id = escape_html(acc.id.as_str());
+            let safe_label = escape_html(acc.email.as_deref().unwrap_or(&acc.colab_profile));
             let html = format!(
                 r#"<!DOCTYPE html><html><body style="font-family:sans-serif;background:#0b0f17;color:#e6edf7;padding:24px;">
 <h2>✅ Google Colab Account Connected</h2>
-<p>Account <b>{}</b> ({}) saved.</p>
+<p>Account <b>{safe_id}</b> ({safe_label}) saved.</p>
 <script>
-if (window.opener) {{ window.opener.postMessage({{ type: 'colab_oauth_done', account_id: '{}' }}, '*'); }}
+if (window.opener) {{ window.opener.postMessage({{ type: 'colab_oauth_done', account_id: '{safe_id}' }}, '*'); }}
 setTimeout(() => window.close(), 1200);
 </script>
 </body></html>"#,
-                acc.id,
-                acc.email.as_deref().unwrap_or(&acc.colab_profile),
-                acc.id
             );
             make_text_resp(200, "text/html; charset=utf-8", &html)
         }

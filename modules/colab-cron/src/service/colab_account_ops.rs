@@ -40,10 +40,19 @@ impl ColabCronService {
                     account.refresh_token.clone_from(&existing.refresh_token);
                 }
                 account.created_at = existing.created_at;
+                if account.cooldown_until.is_none() {
+                    account.cooldown_until = existing.cooldown_until;
+                }
+                if account.last_verified_at.is_none() {
+                    account.last_verified_at = existing.last_verified_at;
+                }
                 if account.active_runtime_names.is_empty() {
                     account
                         .active_runtime_names
                         .clone_from(&existing.active_runtime_names);
+                    if account.active_gpu_sessions == 0 {
+                        account.active_gpu_sessions = existing.active_gpu_sessions;
+                    }
                 }
                 *existing = account.clone();
             } else {
@@ -231,6 +240,15 @@ impl ColabCronService {
                 .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
             if let Some(acc) = guard.colab_accounts.iter_mut().find(|a| a.id == account.id) {
                 acc.active_runtime_names = runtimes.iter().map(|r| r.name.clone()).collect();
+                let gpu_count = runtimes
+                    .iter()
+                    .filter(|r| {
+                        r.accelerator
+                            .as_deref()
+                            .is_some_and(|a| !a.trim().is_empty() && !a.eq_ignore_ascii_case("CPU"))
+                    })
+                    .count();
+                acc.active_gpu_sessions = u32::try_from(gpu_count).unwrap_or(u32::MAX);
                 acc.updated_at = now;
             }
             guard.to_snapshot()
@@ -257,7 +275,13 @@ impl ColabCronService {
                 .write()
                 .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
             if let Some(acc) = guard.colab_accounts.iter_mut().find(|a| a.id == account.id) {
+                let before = acc.active_runtime_names.len();
                 acc.active_runtime_names.retain(|n| n != runtime_name);
+                if acc.active_runtime_names.is_empty() {
+                    acc.active_gpu_sessions = 0;
+                } else if acc.active_runtime_names.len() < before {
+                    acc.active_gpu_sessions = acc.active_gpu_sessions.saturating_sub(1);
+                }
                 acc.updated_at = now;
             }
             guard.to_snapshot()

@@ -203,7 +203,13 @@ impl ColabSessionPolicy {
                     )));
                 }
             }
-            ColabSubscriptionTier::ProPlus => {}
+            ColabSubscriptionTier::ProPlus => {
+                if active_sessions >= 8 {
+                    return Err(DomainError::Conflict(format!(
+                        "Colab Pro+ account '{account_id}' reached max sessions ({active_sessions}/8)"
+                    )));
+                }
+            }
         }
         Ok(())
     }
