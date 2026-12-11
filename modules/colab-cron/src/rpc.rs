@@ -153,46 +153,68 @@ pub fn html_escape(raw: &str) -> String {
     out
 }
 
-#[must_use]
-pub fn parse_query_params(query_str: &str) -> serde_json::Map<String, Value> {
-    let mut map = serde_json::Map::new();
-    if query_str.is_empty() {
-        return map;
-    }
-    for pair in query_str.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            let key = percent_decode(k.trim());
-            if !key.is_empty() {
-                map.insert(key, Value::String(percent_decode(v.trim())));
-            }
-        }
-    }
-    map
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0_usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-const fn hex_val(b: u8) -> Option<u8> {
+const fn query_hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// Decodes `application/x-www-form-urlencoded` query components (`%XX` hex bytes and `+` -> space).
+#[must_use]
+pub fn percent_decode_query_component(raw: &str) -> String {
+    if !raw.bytes().any(|b| b == b'%' || b == b'+') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'+' => {
+                out.push(b' ');
+                idx += 1;
+            }
+            b'%' if idx + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (
+                    query_hex_nibble(bytes[idx + 1]),
+                    query_hex_nibble(bytes[idx + 2]),
+                ) {
+                    out.push((hi << 4) | lo);
+                    idx += 3;
+                } else {
+                    out.push(b'%');
+                    idx += 1;
+                }
+            }
+            other => {
+                out.push(other);
+                idx += 1;
+            }
+        }
+    }
+    String::from_utf8(out)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
+#[must_use]
+pub fn parse_query_params(query_str: &str) -> serde_json::Map<String, Value> {
+    let mut map = serde_json::Map::new();
+    let query = query_str.strip_prefix('?').unwrap_or(query_str);
+    if query.is_empty() {
+        return map;
+    }
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let decoded_key = percent_decode_query_component(k.trim());
+            let key = decoded_key.trim();
+            if !key.is_empty() {
+                let decoded_val = percent_decode_query_component(v.trim());
+                map.insert(key.to_string(), Value::String(decoded_val));
+            }
+        }
+    }
+    map
 }

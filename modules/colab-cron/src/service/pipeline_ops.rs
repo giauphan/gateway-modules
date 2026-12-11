@@ -2,8 +2,9 @@
 
 use crate::domain::{
     expand_matrix, validate_commit_sha, validate_git_branch, DomainError, JobExecution, JobStatus,
-    Pipeline, PipelineId, PipelineRun, RunId, RunStatus, TriggerSource, WorkerStatus,
+    Pipeline, PipelineId, PipelineRun, RunId, RunStatus, TriggerSource,
 };
+use crate::service::runner_completion::cancel_run_and_release_workers;
 use crate::service::{ColabCronService, MAX_STORED_RUNS};
 use std::collections::{BTreeMap, HashMap};
 
@@ -14,21 +15,21 @@ impl ColabCronService {
     /// Returns `DomainError` if DAG validation fails, URL is unsafe, or storage fails.
     pub fn upsert_pipeline(&self, mut pipeline: Pipeline) -> Result<Pipeline, DomainError> {
         let now = self.now();
-        self.mutate_and_persist(|guard| {
-            pipeline.validate(guard.config.allow_private_endpoints)?;
+        self.mutate_and_persist(|state| {
+            pipeline.validate(state.config.allow_private_endpoints)?;
             pipeline.updated_at = now;
 
-            if let Some(existing) = guard.pipelines.iter_mut().find(|p| p.id == pipeline.id) {
+            if let Some(existing) = state.pipelines.iter_mut().find(|p| p.id == pipeline.id) {
                 pipeline.created_at = existing.created_at;
                 *existing = pipeline.clone();
             } else {
                 if pipeline.created_at == 0 {
                     pipeline.created_at = now;
                 }
-                guard.pipelines.push(pipeline.clone());
+                state.pipelines.push(pipeline.clone());
             }
 
-            Ok(pipeline)
+            Ok((pipeline, true))
         })
     }
 
@@ -71,17 +72,17 @@ impl ColabCronService {
     /// Returns `DomainError::NotFound` if the pipeline does not exist.
     pub fn delete_pipeline(&self, raw_id: &str) -> Result<(), DomainError> {
         let id = PipelineId::parse(raw_id)?;
-        self.mutate_and_persist(|guard| {
-            let before = guard.pipelines.len();
-            guard.pipelines.retain(|p| p.id != id);
-            if guard.pipelines.len() == before {
+        self.mutate_and_persist(|state| {
+            let before = state.pipelines.len();
+            state.pipelines.retain(|p| p.id != id);
+            if state.pipelines.len() == before {
                 return Err(DomainError::NotFound {
                     kind: "pipeline",
                     id: id.to_string(),
                 });
             }
-            guard.cron_jobs.retain(|c| c.pipeline_id != id);
-            Ok(())
+            state.cron_jobs.retain(|c| c.pipeline_id != id);
+            Ok(((), true))
         })
     }
 
@@ -117,8 +118,8 @@ impl ColabCronService {
         let uuid_short = uuid::Uuid::new_v4().simple().to_string();
         let run_id = RunId::parse(format!("run_{now}_{}", &uuid_short[..10]))?;
 
-        self.mutate_and_persist(|guard| {
-            let pipeline = guard
+        self.mutate_and_persist(|state| {
+            let pipeline = state
                 .pipelines
                 .iter()
                 .find(|p| p.id == pipeline_id)
@@ -149,29 +150,16 @@ impl ColabCronService {
                 finished_at: None,
             };
 
-            guard.runs.insert(0, run.clone());
-            if guard.runs.len() > MAX_STORED_RUNS {
-                if let Some(drop_idx) = guard.runs.iter().rposition(|r| r.status.is_terminal()) {
-                    guard.runs.remove(drop_idx);
-                } else if let Some(evicted) = guard.runs.pop() {
-                    for job in &evicted.job_executions {
-                        if matches!(job.status, JobStatus::Dispatched | JobStatus::Running) {
-                            if let Some(ref wid) = job.assigned_worker_id {
-                                if let Some(w) = guard.workers.iter_mut().find(|w| &w.id == wid) {
-                                    w.active_jobs = w.active_jobs.saturating_sub(1);
-                                    if w.status == WorkerStatus::Busy
-                                        && w.active_jobs < w.max_concurrent_jobs
-                                    {
-                                        w.status = WorkerStatus::Online;
-                                    }
-                                }
-                            }
-                        }
-                    }
+            state.runs.insert(0, run.clone());
+            if state.runs.len() > MAX_STORED_RUNS {
+                if let Some(drop_idx) = state.runs.iter().rposition(|r| r.status.is_terminal()) {
+                    state.runs.remove(drop_idx);
+                } else if let Some(mut evicted) = state.runs.pop() {
+                    cancel_run_and_release_workers(&mut evicted, &mut state.workers, now);
                 }
             }
 
-            Ok(run)
+            Ok((run, true))
         })
     }
 }

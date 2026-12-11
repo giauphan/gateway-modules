@@ -310,9 +310,16 @@ impl ColabWorker {
         if reset_session {
             self.session_started_at = now_secs;
         }
-        if let Some(hw) = hardware {
+        if let Some(mut hw) = hardware {
             if let Some(ref model) = hw.gpu_model {
-                self.gpu_type = GpuType::parse_lossy(model);
+                let clean_model = model.trim();
+                if clean_model.is_empty() {
+                    hw.gpu_model.clone_from(&self.hardware.gpu_model);
+                } else {
+                    self.gpu_type = GpuType::parse_lossy(clean_model);
+                }
+            } else {
+                hw.gpu_model.clone_from(&self.hardware.gpu_model);
             }
             self.hardware = hw;
         }
@@ -353,9 +360,15 @@ impl ColabWorker {
                 let shift = (self.consecutive_failures - 2).min(4);
                 let backoff = 30_u64.saturating_mul(1_u64 << shift).min(600);
                 self.cooldown_until = Some(now_secs.saturating_add(backoff));
-                self.status = WorkerStatus::Cooldown;
+                if self.status != WorkerStatus::Offline {
+                    self.status = WorkerStatus::Cooldown;
+                }
             } else if !matches!(self.status, WorkerStatus::Offline | WorkerStatus::Draining) {
-                self.status = WorkerStatus::Online;
+                self.status = if self.active_jobs >= self.max_concurrent_jobs {
+                    WorkerStatus::Busy
+                } else {
+                    WorkerStatus::Online
+                };
             }
         }
     }

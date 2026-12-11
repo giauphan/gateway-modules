@@ -3,7 +3,7 @@
 use crate::domain::error::DomainError;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-/// Checks if an IPv4 address belongs to loopback, private RFC1918, link-local, or reserved ranges.
+/// Checks if an IPv4 address belongs to loopback, private RFC1918, link-local, multicast, or reserved ranges.
 #[must_use]
 pub fn is_private_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
@@ -16,26 +16,72 @@ pub fn is_private_ipv4(ip: Ipv4Addr) -> bool {
         || octets[0] == 0
         // 100.64.0.0/10 (CGNAT)
         || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-        // 192.0.0.0/24, 198.18.0.0/15 benchmarking
-        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        // 192.0.0.0/24 (IETF), 192.0.2.0/24 (TEST-NET-1)
+        || (octets[0] == 192 && octets[1] == 0 && (octets[2] == 0 || octets[2] == 2))
+        // 198.18.0.0/15 (benchmarking), 198.51.100.0/24 (TEST-NET-2)
         || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        // 203.0.113.0/24 (TEST-NET-3)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+        // 240.0.0.0/4 (Reserved / Class E, includes 255.255.255.255)
+        || octets[0] >= 240
 }
 
-/// Checks if an IPv6 address is loopback, unique-local (`fc00::/7`), link-local (`fe80::/10`), or mapped private IPv4.
+/// Checks if an IPv6 address is non-public-unicast (loopback, ULA `fc00::/7`, link-local `fe80::/10`,
+/// NAT64 `64:ff9b::/96` & `64:ff9b:1::/48`, IPv4-compatible `::/96`, SIIT `::ffff:0:0/96`,
+/// documentation `2001:db8::/32`, or mapped/6to4 private IPv4).
 #[must_use]
 pub fn is_private_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_private_ipv4(v4);
     }
     let segs = ip.segments();
+    // IPv4-compatible IPv6 (::/96, deprecated RFC 4291, includes :: and ::1)
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] {
+        return true;
+    }
+    // SIIT IPv4-translated (::ffff:0:0/96, RFC 2765)
+    if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
+        return true;
+    }
+    // NAT64 Well-Known Prefix (64:ff9b::/96, RFC 6052) and Local-Use NAT64 (64:ff9b:1::/48, RFC 8215)
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && (segs[2..6] == [0, 0, 0, 0] || segs[2] == 0x0001) {
+        return true;
+    }
+    // 6to4 (2002::/16) embedding a private/reserved IPv4 address
+    if segs[0] == 0x2002 {
+        let b0 = u8::try_from(segs[1] >> 8).unwrap_or(0);
+        let b1 = u8::try_from(segs[1] & 0xff).unwrap_or(0);
+        let b2 = u8::try_from(segs[2] >> 8).unwrap_or(0);
+        let b3 = u8::try_from(segs[2] & 0xff).unwrap_or(0);
+        if is_private_ipv4(Ipv4Addr::new(b0, b1, b2, b3)) {
+            return true;
+        }
+    }
+
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
         || (segs[0] & 0xfe00) == 0xfc00
         || (segs[0] & 0xffc0) == 0xfe80
+        || (segs[0] & 0xffc0) == 0xfec0
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
 }
 
-fn extract_host_from_url(url: &str) -> Result<&str, DomainError> {
+/// Checks if any `IpAddr` (IPv4 or IPv6) is private, loopback, link-local, NAT64, or non-public-unicast.
+#[must_use]
+pub fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_ipv4(v4),
+        IpAddr::V6(v6) => is_private_ipv6(v6),
+    }
+}
+
+/// Extracts `(host, port)` from an `http://` or `https://` URL while rejecting userinfo, zone IDs, and malformed ports.
+///
+/// # Errors
+/// Returns `DomainError::InvalidUrl` on syntax issues or `DomainError::SsrfBlocked` on zone-ID/obfuscated IP bypasses when `!allow_private`.
+pub fn extract_url_host_port(url: &str, allow_private: bool) -> Result<(String, u16), DomainError> {
     let trimmed = url.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('-')
@@ -48,33 +94,126 @@ fn extract_host_from_url(url: &str) -> Result<&str, DomainError> {
             reason: "contains unsafe, whitespace, or control characters",
         });
     }
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .ok_or_else(|| DomainError::InvalidUrl {
-            url: url.to_string(),
-            reason: "must use http:// or https:// scheme",
-        })?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
+    let (rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (r, 443_u16)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (r, 80_u16)
+    } else {
         return Err(DomainError::InvalidUrl {
             url: url.to_string(),
-            reason: "missing authority/host",
+            reason: "must use http:// or https:// scheme",
+        });
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(DomainError::InvalidUrl {
+            url: url.to_string(),
+            reason: "missing or userinfo-bearing authority",
         });
     }
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("").trim()
+
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((inside, after)) = bracketed.split_once(']') else {
+            return Err(DomainError::InvalidUrl {
+                url: url.to_string(),
+                reason: "unclosed IPv6 bracket in host",
+            });
+        };
+        if inside.contains('%') {
+            return if allow_private {
+                Err(DomainError::InvalidUrl {
+                    url: url.to_string(),
+                    reason: "IPv6 zone identifiers are not permitted in URLs",
+                })
+            } else {
+                Err(DomainError::SsrfBlocked {
+                    url: trimmed.to_string(),
+                })
+            };
+        }
+        let v6 = inside
+            .parse::<Ipv6Addr>()
+            .map_err(|_| DomainError::InvalidUrl {
+                url: url.to_string(),
+                reason: "invalid IPv6 literal in brackets",
+            })?;
+        let port = parse_optional_port(after, default_port, url)?;
+        if !allow_private && is_private_ipv6(v6) {
+            return Err(DomainError::SsrfBlocked {
+                url: trimmed.to_string(),
+            });
+        }
+        return Ok((v6.to_string(), port));
+    }
+
+    if authority.contains('[') || authority.contains(']') || authority.contains('%') {
+        return if authority.contains('%') && !allow_private {
+            Err(DomainError::SsrfBlocked {
+                url: trimmed.to_string(),
+            })
+        } else {
+            Err(DomainError::InvalidUrl {
+                url: url.to_string(),
+                reason: "malformed host authority",
+            })
+        };
+    }
+
+    let (host_raw, port) = if let Some((h, p_raw)) = authority.split_once(':') {
+        if p_raw.contains(':') {
+            return Err(DomainError::InvalidUrl {
+                url: url.to_string(),
+                reason: "IPv6 literal must be enclosed in brackets",
+            });
+        }
+        let p = parse_port_digits(p_raw, url)?;
+        (h.trim(), p)
     } else {
-        host_port.split(':').next().unwrap_or("").trim()
+        (authority.trim(), default_port)
     };
-    if host.is_empty() {
+
+    if host_raw.is_empty() {
         return Err(DomainError::InvalidUrl {
             url: url.to_string(),
             reason: "empty hostname",
         });
     }
-    Ok(host)
+
+    Ok((host_raw.to_string(), port))
+}
+
+fn parse_optional_port(after: &str, default_port: u16, url: &str) -> Result<u16, DomainError> {
+    if after.is_empty() {
+        return Ok(default_port);
+    }
+    let Some(p_raw) = after.strip_prefix(':') else {
+        return Err(DomainError::InvalidUrl {
+            url: url.to_string(),
+            reason: "unexpected characters after IPv6 bracket",
+        });
+    };
+    parse_port_digits(p_raw, url)
+}
+
+fn parse_port_digits(p_raw: &str, url: &str) -> Result<u16, DomainError> {
+    if p_raw.is_empty() || !p_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(DomainError::InvalidUrl {
+            url: url.to_string(),
+            reason: "invalid URL port",
+        });
+    }
+    let port = p_raw.parse::<u16>().map_err(|_| DomainError::InvalidUrl {
+        url: url.to_string(),
+        reason: "URL port out of range",
+    })?;
+    if port == 0 {
+        return Err(DomainError::InvalidUrl {
+            url: url.to_string(),
+            reason: "URL port cannot be 0",
+        });
+    }
+    Ok(port)
 }
 
 /// Validates an outbound HTTP/HTTPS URL and enforces SSRF protection unless `allow_private` is true.
@@ -83,11 +222,12 @@ fn extract_host_from_url(url: &str) -> Result<&str, DomainError> {
 /// Returns `DomainError::InvalidUrl` for malformed URLs or `DomainError::SsrfBlocked` for private/loopback targets.
 pub fn validate_external_url(raw_url: &str, allow_private: bool) -> Result<String, DomainError> {
     let trimmed = raw_url.trim();
-    let host = extract_host_from_url(trimmed)?;
+    let (host, _port) = extract_url_host_port(trimmed, allow_private)?;
 
     if !allow_private {
         let lower = host.trim_end_matches('.').to_ascii_lowercase();
-        if lower == "localhost"
+        if lower.is_empty()
+            || lower == "localhost"
             || lower.ends_with(".localhost")
             || std::path::Path::new(&lower)
                 .extension()
@@ -100,15 +240,21 @@ pub fn validate_external_url(raw_url: &str, allow_private: bool) -> Result<Strin
             });
         }
         if let Ok(ip) = lower.parse::<IpAddr>() {
-            let blocked = match ip {
-                IpAddr::V4(v4) => is_private_ipv4(v4),
-                IpAddr::V6(v6) => is_private_ipv6(v6),
-            };
-            if blocked {
+            if is_private_ip(ip) {
                 return Err(DomainError::SsrfBlocked {
                     url: trimmed.to_string(),
                 });
             }
+        } else if lower
+            .rsplit('.')
+            .next()
+            .and_then(|tld| tld.bytes().next())
+            .is_some_and(|b| b.is_ascii_digit())
+        {
+            // Reject octal/hex/shorthand/dword IPv4 obfuscations (e.g. 0177.0.0.1, 127.1, 2130706433, 0x7f000001)
+            return Err(DomainError::SsrfBlocked {
+                url: trimmed.to_string(),
+            });
         }
     }
 

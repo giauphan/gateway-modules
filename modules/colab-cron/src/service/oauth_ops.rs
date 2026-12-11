@@ -232,8 +232,8 @@ impl ColabCronService {
                 .refresh_access_token(&client_id, client_secret.as_deref(), &refresh_tok)?;
 
         let now = self.now();
-        self.mutate_and_persist(|guard| {
-            let acc = guard
+        self.mutate_and_persist(|state| {
+            let acc = state
                 .colab_accounts
                 .iter_mut()
                 .find(|a| a.id == id)
@@ -247,7 +247,7 @@ impl ColabCronService {
             }
             acc.last_verified_at = Some(now);
             acc.updated_at = now;
-            Ok(ColabAccountSummary::from(&*acc))
+            Ok((ColabAccountSummary::from(&*acc), true))
         })
     }
 

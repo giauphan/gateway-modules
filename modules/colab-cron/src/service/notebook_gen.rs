@@ -1,7 +1,8 @@
 //! Google Colab `.ipynb` Notebook & Python Bootstrapper Generator.
 //!
 //! Generates ready-to-import multi-Colab CI/CD runner notebooks and 1-line bootstrap scripts
-//! with shell-free git/cache execution, path-traversal guards, exception-safe completion reporting,
+//! with shell-free git/cache execution, background heartbeat thread, shallow SHA fetch fallback,
+//! path-traversal guards, exception-safe completion reporting, ephemeral workdir cleanup,
 //! hardware auto-detection, Drive cache support, secret masking, and anti-cutoff handling.
 
 use serde_json::{json, Value};
@@ -160,13 +161,15 @@ def run_git_checkout(job, workdir, env, step_timeout, log_line):
         if rc != 0:
             rc = run_argv(["git", "fetch", "--depth=1", "origin", sha], workdir, env, step_timeout, log_line)
             if rc == 0:
-                rc = run_argv(["git", "checkout", sha], workdir, env, step_timeout, log_line)
+                rc = run_argv(["git", "checkout", "FETCH_HEAD"], workdir, env, step_timeout, log_line)
     return rc
 
 def execute_job(job):
     run_id = job["run_id"]
     exec_id = job["exec_id"]
-    workdir = job.get("working_dir") or f"/tmp/colab-ci/{run_id}/{exec_id}"
+    custom_workdir = job.get("working_dir")
+    ephemeral_workdir = not custom_workdir
+    workdir = custom_workdir or f"/tmp/colab-ci/{run_id}/{exec_id}"
     os.makedirs(workdir, exist_ok=True)
     env = os.environ.copy()
     env.pop("BASH_ENV", None)
@@ -204,7 +207,7 @@ def execute_job(job):
             try:
                 api_call("/workers/heartbeat", {"worker_id": WORKER_ID, "hardware": probe_hardware()})
             except Exception as hb_exc:
-                print(f"[colab-cron] Background heartbeat error: {hb_exc}", flush=True)
+                print(f"[colab-cron] Background heartbeat warning: {hb_exc}", flush=True)
 
     hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
     hb_thread.start()
@@ -250,7 +253,7 @@ def execute_job(job):
                     if os.path.isfile(art_path):
                         with open(art_path, "rb") as f:
                             b64 = base64.b64encode(f.read()).decode("ascii")
-                        api_call("/artifacts/upload", {"run_id": run_id, "exec_id": exec_id, "name": art_name, "content_base64": b64})
+                        api_call("/artifacts/upload", {"run_id": run_id, "exec_id": exec_id, "worker_id": WORKER_ID, "name": art_name, "content_base64": b64})
                         log_line(f"Uploaded artifact {art_name}")
                     else:
                         log_line(f"Artifact path not found: {art_path}")
@@ -294,7 +297,7 @@ def execute_job(job):
             log_line(tb_line)
     finally:
         hb_stop.set()
-        hb_thread.join(timeout=2)
+        hb_thread.join(timeout=2.0)
         try:
             api_call("/jobs/complete", {
                 "run_id": run_id,
@@ -307,7 +310,7 @@ def execute_job(job):
             })
         except Exception as comp_exc:
             print(f"[colab-cron] Failed to report job completion for {exec_id}: {comp_exc}", flush=True)
-        if workdir.startswith("/tmp/colab-ci/"):
+        if ephemeral_workdir and os.path.abspath(workdir).startswith("/tmp/colab-ci/"):
             shutil.rmtree(workdir, ignore_errors=True)
 
 def main():

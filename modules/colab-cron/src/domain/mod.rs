@@ -29,8 +29,8 @@ pub use run::{
     PipelineRun, RunStatus, SecretEntry, SecretMetadata, TriggerSource,
 };
 pub use url_guard::{
-    is_private_ipv4, is_private_ipv6, validate_commit_sha, validate_external_url,
-    validate_git_branch, validate_relative_subpath, validate_repo_url,
+    extract_url_host_port, is_private_ip, is_private_ipv4, is_private_ipv6, validate_commit_sha,
+    validate_external_url, validate_git_branch, validate_relative_subpath, validate_repo_url,
 };
 pub use worker::{
     select_worker, ColabWorker, GpuType, RegisterWorkerInput, TransportMode, WorkerHardwareStats,

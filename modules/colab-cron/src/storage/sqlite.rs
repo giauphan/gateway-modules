@@ -3,7 +3,7 @@
 use crate::domain::DomainError;
 use crate::ports::{ClusterSnapshot, ClusterStoragePort};
 use crate::storage::{read_artifact_from_dir, save_artifact_to_dir};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -122,7 +122,7 @@ impl ClusterStoragePort for SqliteClusterStorage {
             .lock()
             .map_err(|_| DomainError::Storage("sqlite lock poisoned".to_string()))?;
         let tx = guard
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| DomainError::Storage(format!("sqlite tx start failed: {e}")))?;
 
         tx.execute(

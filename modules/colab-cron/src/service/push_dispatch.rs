@@ -1,7 +1,10 @@
 //! Push-Tunnel Multi-Colab Dispatch & Failover Submodule.
 
-use crate::domain::{select_worker, ColabWorker, DomainError, JobStatus, TransportMode};
+use crate::domain::{
+    select_worker, ColabWorker, DomainError, JobStatus, TransportMode, WorkerStatus,
+};
 use crate::ports::DispatchPayload;
+use crate::service::scheduler_ops::advance_run_dag;
 use crate::service::ColabCronService;
 use std::collections::HashMap;
 
@@ -10,10 +13,9 @@ impl ColabCronService {
         &self,
         now: u64,
     ) -> Result<Vec<(ColabWorker, DispatchPayload)>, DomainError> {
-        self.mutate_and_persist_if(|guard| {
-            let flushed_failures = flush_pending_push_failures(guard);
-
-            let has_push_workers = guard
+        self.mutate_and_persist(|state| {
+            let flushed_failures = flush_pending_push_failures(state);
+            let has_push_workers = state
                 .workers
                 .iter()
                 .any(|w| w.transport_mode == TransportMode::PushTunnel);
@@ -21,12 +23,12 @@ impl ColabCronService {
                 return Ok((Vec::new(), flushed_failures));
             }
 
-            let strategy = guard.config.worker_selection_strategy;
-            let secrets_map = guard.secrets_map();
-            let mut rr_cursor = guard.rr_cursor;
+            let strategy = state.config.worker_selection_strategy;
+            let secrets_map = state.secrets_map();
+            let mut rr_cursor = state.rr_cursor;
             let mut candidates: Vec<(usize, usize)> = Vec::new();
 
-            for (r_idx, run) in guard.runs.iter().enumerate() {
+            for (r_idx, run) in state.runs.iter().enumerate() {
                 if run.status.is_terminal() {
                     continue;
                 }
@@ -38,7 +40,7 @@ impl ColabCronService {
             }
 
             let mut dispatches: Vec<(ColabWorker, DispatchPayload)> = Vec::new();
-            let pipeline_repos: HashMap<String, Option<String>> = guard
+            let pipeline_repos: HashMap<String, Option<String>> = state
                 .pipelines
                 .iter()
                 .map(|p| (p.id.as_str().to_string(), p.repo_url.clone()))
@@ -46,11 +48,11 @@ impl ColabCronService {
 
             for (r_idx, j_idx) in candidates {
                 let (req_labels, req_gpu) = {
-                    let job = &guard.runs[r_idx].job_executions[j_idx];
+                    let job = &state.runs[r_idx].job_executions[j_idx];
                     (job.runs_on.clone(), job.required_gpu.clone())
                 };
                 let selected_id = select_worker(
-                    &guard.workers,
+                    &state.workers,
                     &req_labels,
                     req_gpu.as_ref(),
                     strategy,
@@ -64,16 +66,16 @@ impl ColabCronService {
                     continue;
                 };
 
-                let Some(w) = guard.workers.iter_mut().find(|w| w.id == worker_id) else {
+                let Some(w) = state.workers.iter_mut().find(|w| w.id == worker_id) else {
                     continue;
                 };
                 w.active_jobs = w.active_jobs.saturating_add(1);
                 if w.active_jobs >= w.max_concurrent_jobs {
-                    w.status = crate::domain::WorkerStatus::Busy;
+                    w.status = WorkerStatus::Busy;
                 }
                 let worker_snapshot = w.clone();
 
-                let run = &mut guard.runs[r_idx];
+                let run = &mut state.runs[r_idx];
                 let repo_url = pipeline_repos
                     .get(run.pipeline_id.as_str())
                     .cloned()
@@ -103,8 +105,8 @@ impl ColabCronService {
                 dispatches.push((worker_snapshot, payload));
             }
 
-            guard.rr_cursor = rr_cursor;
-            let changed = !dispatches.is_empty();
+            state.rr_cursor = rr_cursor;
+            let changed = !dispatches.is_empty() || flushed_failures;
             Ok((dispatches, changed))
         })
     }
@@ -139,19 +141,19 @@ impl ColabCronService {
         err_msg: &str,
         now: u64,
     ) -> Result<(), DomainError> {
-        if let Err(err) = self.mutate_and_persist(|guard| {
+        if let Err(err) = self.mutate_and_persist(|state| {
             apply_push_failure_to_state(
-                guard,
+                state,
                 &worker.id,
                 &payload.run_id,
                 &payload.exec_id,
                 err_msg,
                 now,
             );
-            Ok(())
+            Ok(((), true))
         }) {
-            if let Ok(mut guard) = self.state.write() {
-                guard
+            if let Ok(mut state) = self.state.write() {
+                state
                     .pending_push_failures
                     .push(crate::service::PendingPushFailure {
                         worker_id: worker.id.clone(),
@@ -167,14 +169,14 @@ impl ColabCronService {
     }
 }
 
-fn flush_pending_push_failures(guard: &mut crate::service::ClusterState) -> bool {
-    if guard.pending_push_failures.is_empty() {
+fn flush_pending_push_failures(state: &mut crate::service::ClusterState) -> bool {
+    if state.pending_push_failures.is_empty() {
         return false;
     }
-    let pending = std::mem::take(&mut guard.pending_push_failures);
+    let pending = std::mem::take(&mut state.pending_push_failures);
     for f in pending {
         apply_push_failure_to_state(
-            guard,
+            state,
             &f.worker_id,
             &f.run_id,
             &f.exec_id,
@@ -186,17 +188,17 @@ fn flush_pending_push_failures(guard: &mut crate::service::ClusterState) -> bool
 }
 
 fn apply_push_failure_to_state(
-    guard: &mut crate::service::ClusterState,
+    state: &mut crate::service::ClusterState,
     worker_id: &crate::domain::WorkerId,
     run_id: &str,
     exec_id: &str,
     err_msg: &str,
     now: u64,
 ) {
-    if let Some(w) = guard.workers.iter_mut().find(|w| &w.id == worker_id) {
+    if let Some(w) = state.workers.iter_mut().find(|w| &w.id == worker_id) {
         w.record_completion(false, now);
     }
-    for run in &mut guard.runs {
+    for run in &mut state.runs {
         if run.id.as_str() == run_id {
             if let Some(job) = run.job_executions.iter_mut().find(|j| j.exec_id == exec_id) {
                 if job.attempt <= job.max_retries {
@@ -204,16 +206,18 @@ fn apply_push_failure_to_state(
                     job.assigned_worker_id = None;
                     job.dispatched_at = None;
                     job.failure_reason = Some(format!(
-                        "Push to '{worker_id}' failed ({err_msg}); re-queued for failover",
+                        "Push to '{worker_id}' failed ({err_msg}); re-queued for failover"
                     ));
                 } else {
                     job.status = JobStatus::Failed;
+                    job.assigned_worker_id = None;
                     job.finished_at = Some(now);
                     job.failure_reason = Some(err_msg.to_string());
                 }
             }
+            advance_run_dag(run, now);
             run.recompute_status(now);
         }
     }
-    guard.total_failovers = guard.total_failovers.saturating_add(1);
+    state.total_failovers = state.total_failovers.saturating_add(1);
 }

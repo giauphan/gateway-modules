@@ -20,8 +20,8 @@ impl ColabCronService {
         let worker_id = WorkerId::parse(raw_worker_id)?;
         let now = self.now();
 
-        self.mutate_and_persist(|guard| {
-            let w_idx = guard
+        self.mutate_and_persist(|state| {
+            let w_idx = state
                 .workers
                 .iter()
                 .position(|w| w.id == worker_id)
@@ -30,26 +30,26 @@ impl ColabCronService {
                     id: worker_id.to_string(),
                 })?;
 
-            guard.workers[w_idx].apply_heartbeat(now, hardware, false);
+            state.workers[w_idx].apply_heartbeat(now, hardware, false);
             let eligible_base = matches!(
-                guard.workers[w_idx].status,
+                state.workers[w_idx].status,
                 WorkerStatus::Online | WorkerStatus::Busy
-            ) && guard.workers[w_idx].has_capacity()
-                && !guard.workers[w_idx].should_drain_for_ttl(now)
-                && guard.workers[w_idx]
+            ) && state.workers[w_idx].has_capacity()
+                && !state.workers[w_idx].should_drain_for_ttl(now)
+                && state.workers[w_idx]
                     .cooldown_until
                     .is_none_or(|until| now >= until);
 
             if !eligible_base {
-                return Ok(None);
+                return Ok((None, true));
             }
 
-            let worker_clone = guard.workers[w_idx].clone();
-            let secrets_map = guard.secrets_map();
+            let worker_clone = state.workers[w_idx].clone();
+            let secrets_map = state.secrets_map();
 
             // Search oldest-first (runs are stored newest-first, so iterate in reverse)
             let mut matched_indices: Option<(usize, usize)> = None;
-            for (r_idx, run) in guard.runs.iter().enumerate().rev() {
+            for (r_idx, run) in state.runs.iter().enumerate().rev() {
                 if run.status.is_terminal() {
                     continue;
                 }
@@ -68,22 +68,22 @@ impl ColabCronService {
             }
 
             let Some((r_idx, j_idx)) = matched_indices else {
-                return Ok(None);
+                return Ok((None, true));
             };
 
-            guard.workers[w_idx].active_jobs = guard.workers[w_idx].active_jobs.saturating_add(1);
-            if guard.workers[w_idx].active_jobs >= guard.workers[w_idx].max_concurrent_jobs {
-                guard.workers[w_idx].status = WorkerStatus::Busy;
+            state.workers[w_idx].active_jobs = state.workers[w_idx].active_jobs.saturating_add(1);
+            if state.workers[w_idx].active_jobs >= state.workers[w_idx].max_concurrent_jobs {
+                state.workers[w_idx].status = WorkerStatus::Busy;
             }
 
-            let pid = guard.runs[r_idx].pipeline_id.clone();
-            let repo_url = guard
+            let pid = state.runs[r_idx].pipeline_id.clone();
+            let repo_url = state
                 .pipelines
                 .iter()
                 .find(|p| p.id == pid)
                 .and_then(|p| p.repo_url.clone());
 
-            let run = &mut guard.runs[r_idx];
+            let run = &mut state.runs[r_idx];
             let branch = run.branch.clone();
             let commit_sha = run.commit_sha.clone();
             let run_id_str = run.id.as_str().to_string();
@@ -112,32 +112,44 @@ impl ColabCronService {
             };
 
             run.recompute_status(now);
-            Ok(Some(payload))
+            Ok((Some(payload), true))
         })
     }
 
-    /// Appends log lines to a running job after redacting all stored CI/CD secrets.
+    /// Appends log lines to an active job after verifying worker ownership and redacting all stored CI/CD secrets.
     ///
     /// # Errors
-    /// Returns `DomainError::NotFound` if run or job execution doesn't exist.
+    /// Returns `DomainError::NotFound` if run or job execution doesn't exist, or `DomainError::Conflict`
+    /// if the job is not `Dispatched | Running` or is not assigned to `raw_worker_id`.
     pub fn ingest_job_logs(
         &self,
         raw_run_id: &str,
         exec_id: &str,
+        raw_worker_id: Option<&str>,
         stream: &str,
         lines: &[String],
     ) -> Result<usize, DomainError> {
         let run_id = RunId::parse(raw_run_id)?;
+        let caller_worker_id = raw_worker_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                DomainError::Conflict(format!(
+                    "missing worker_id on log ingestion for job '{exec_id}'"
+                ))
+            })?;
+        let _ = WorkerId::parse(caller_worker_id)?;
         let now = self.now();
-        self.mutate_and_persist(|guard| {
-            let secret_values: Vec<String> = guard
+
+        self.mutate_and_persist(|state| {
+            let secret_values: Vec<String> = state
                 .secrets
                 .iter()
                 .map(|s| s.encrypted_or_stored_value.clone())
                 .collect();
             let secret_refs: Vec<&str> = secret_values.iter().map(String::as_str).collect();
 
-            let run = guard
+            let run = state
                 .runs
                 .iter_mut()
                 .find(|r| r.id == run_id)
@@ -155,6 +167,18 @@ impl ColabCronService {
                     id: exec_id.to_string(),
                 })?;
 
+            if !matches!(job.status, JobStatus::Dispatched | JobStatus::Running) {
+                return Err(DomainError::Conflict(format!(
+                    "cannot ingest logs for inactive job '{exec_id}' in status '{:?}'",
+                    job.status
+                )));
+            }
+            if job.assigned_worker_id.as_ref().map(WorkerId::as_str) != Some(caller_worker_id) {
+                return Err(DomainError::Conflict(format!(
+                    "worker '{caller_worker_id}' is not assigned to active job '{exec_id}'"
+                )));
+            }
+
             let mut count = 0_usize;
             for line in lines {
                 if job.logs.len() >= MAX_LOGS_PER_JOB {
@@ -168,7 +192,7 @@ impl ColabCronService {
                 });
                 count += 1;
             }
-            Ok(count)
+            Ok((count, count > 0))
         })
     }
 
