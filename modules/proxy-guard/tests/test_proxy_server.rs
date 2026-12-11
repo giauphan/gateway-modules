@@ -4661,3 +4661,125 @@ fn test_live_proxy_server_enforces_resi_allowed_providers_over_http_connect_and_
     let _ = resi_thread.join();
     let _ = static_thread.join();
 }
+
+#[test]
+fn test_socks5_udp_relay_partitioned_by_inferred_resi_provider() {
+    let workspace = TestWorkspace::new("pg_socks5_udp_resi_provider_key");
+    let storage = Arc::new(FileStorageAdapter::new(&workspace.path));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = Arc::new(ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    ));
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (s5_port, udp_hits, udp_targets, s5_thread) =
+        spawn_mock_socks5_udp_upstream("upuser", "uppass", "resi-udp", Arc::clone(&stop_flag));
+
+    let mut resi_proxy = UpstreamProxy::parse(
+        &format!("socks5://upuser:uppass@127.0.0.1:{s5_port}"),
+        Some("RESI UDP"),
+        Some("DE"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse resi socks5 udp");
+    resi_proxy.pool_name = Some("residential".to_string());
+    service.add_proxy(resi_proxy).expect("add resi proxy");
+
+    service
+        .set_resi_allowed_providers(vec!["meta".to_string(), "domain".to_string()])
+        .expect("set resi allowed providers");
+    // One resident slot: a second upstream association for another permitted provider would
+    // be refused, so permitted providers must share the first relay.
+    service
+        .set_max_concurrent_per_proxy(1)
+        .expect("limit proxies to one slot");
+
+    let cfg_set = proxy_guard::handlers::handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/config",
+            "body": { "proxy_password": "TopSecretUdpResi!" }
+        }),
+        &service,
+    );
+    assert_eq!(cfg_set["status"], 200);
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (_handle, port) = server.start_background().expect("start proxy server");
+    thread::sleep(Duration::from_millis(40));
+
+    let mut tcp_ctrl = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
+    tcp_ctrl.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    tcp_ctrl.write_all(&[0x05, 0x01, 0x02]).unwrap();
+    let mut mrep = [0u8; 2];
+    tcp_ctrl.read_exact(&mut mrep).unwrap();
+    assert_eq!(mrep, [0x05, 0x02]);
+    assert_eq!(
+        socks5_send_rfc1929_auth(&mut tcp_ctrl, "residential~DE", "TopSecretUdpResi!"),
+        [0x01, 0x00]
+    );
+    tcp_ctrl
+        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .unwrap();
+    tcp_ctrl.flush().unwrap();
+    let mut rep = [0u8; 10];
+    tcp_ctrl.read_exact(&mut rep).unwrap();
+    assert_eq!(rep[1], 0x00);
+    let relay_ip = std::net::Ipv4Addr::new(rep[4], rep[5], rep[6], rep[7]);
+    let relay_port = u16::from_be_bytes([rep[8], rep[9]]);
+    let relay_addr = std::net::SocketAddr::from((relay_ip, relay_port));
+
+    let client_udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind client udp");
+    client_udp
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .ok();
+    let mut recv_buf = [0u8; 1024];
+
+    // 1. Allowed provider (`meta` inferred from the target host) dials the RESI relay.
+    let allowed = build_client_socks5_udp_domain_pkt(0x00, "auth.meta.com", 443, b"meta-ok");
+    client_udp.send_to(&allowed, relay_addr).unwrap();
+    let (rn, from_addr) = client_udp
+        .recv_from(&mut recv_buf)
+        .expect("recv allowed echo");
+    assert_eq!(from_addr, relay_addr);
+    assert!(recv_buf[..rn].ends_with(b"resi-udp:meta-ok"));
+
+    // 2. A second permitted provider shares that relay despite the single proxy slot.
+    let shared = build_client_socks5_udp_domain_pkt(0x00, "domain.example", 443, b"domain-ok");
+    client_udp.send_to(&shared, relay_addr).unwrap();
+    let (rn, from_addr) = client_udp
+        .recv_from(&mut recv_buf)
+        .expect("recv shared relay echo");
+    assert_eq!(from_addr, relay_addr);
+    assert!(recv_buf[..rn].ends_with(b"resi-udp:domain-ok"));
+
+    // 3. A disallowed provider (`example`) must not reuse the cached RESI relay.
+    let denied = build_client_socks5_udp_domain_pkt(0x00, "example.com", 443, b"denied");
+    client_udp.send_to(&denied, relay_addr).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        client_udp.recv_from(&mut recv_buf).is_err(),
+        "disallowed provider datagram must be dropped instead of reusing the cached meta relay"
+    );
+
+    assert_eq!(
+        udp_targets.lock().unwrap().as_slice(),
+        &[
+            "auth.meta.com:443".to_string(),
+            "domain.example:443".to_string()
+        ]
+    );
+    assert_eq!(udp_hits.load(Ordering::Relaxed), 2);
+
+    drop(tcp_ctrl);
+    shutdown.store(true, Ordering::Relaxed);
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = s5_thread.join();
+}
