@@ -16,7 +16,10 @@ use super::socks5_udp_upstream::{
     select_and_dial_upstream_udp, spawn_upstream_udp_reader, UpstreamUdpAssociation,
 };
 use super::utils::{is_private_or_restricted, resolve_cached_addrs};
-use crate::domain::{DefaultRoute, ProxySelectionQuery, RequestLogEntry, RuleAction};
+use crate::domain::{
+    infer_provider_from_host, is_resi_allowed_for_provider, DefaultRoute, ProxySelectionQuery,
+    RequestLogEntry, RuleAction,
+};
 use crate::ports::{MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use crate::service::{current_utc_time_str, ProxyGuardService};
 use std::collections::{HashMap, HashSet};
@@ -29,6 +32,9 @@ use std::time::Duration;
 
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const FAILED_DIAL_RETRY_BACKOFF_MS: u64 = 2_000;
+/// Caps upstream relays (TCP control, UDP socket, reader thread and pool slot) per
+/// association once relays are partitioned by provider.
+const MAX_RELAYS_PER_ASSOCIATION: usize = 8;
 
 fn is_tcp_control_closed(stream: &mut TcpStream) -> bool {
     let mut probe = [0u8; 1];
@@ -40,17 +46,55 @@ fn is_tcp_control_closed(stream: &mut TcpStream) -> bool {
     }
 }
 
+/// Provider-policy bucket for an upstream relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RelayScope {
+    /// Dialed for a provider permitted under the RESI allowlist (or with no allowlist).
+    /// Safe to reuse for any other permitted provider.
+    Default,
+    /// Dialed for a disallowed provider, so upstream selection excluded RESI proxies.
+    /// Never reused by RESI-eligible datagrams.
+    Unrestricted,
+}
+
+/// Upstream relay identity: pool plus the policy bucket it was dialed for.
+///
+/// The scope keeps the RESI allowlist enforced per datagram target: a relay carrying a
+/// residential (RESI) upstream must never serve a datagram whose provider is disallowed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum RelayKey {
-    Unscoped,
-    NamedPool(String),
+    Unscoped(RelayScope),
+    NamedPool(String, RelayScope),
 }
 
 impl RelayKey {
+    fn new(pool: Option<&str>, scope: RelayScope) -> Self {
+        match pool.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => Self::NamedPool(p.to_string(), scope),
+            None => Self::Unscoped(scope),
+        }
+    }
+
     fn label(&self) -> &str {
         match self {
-            Self::Unscoped => "default",
-            Self::NamedPool(name) => name.as_str(),
+            Self::Unscoped(_) => "default",
+            Self::NamedPool(name, _) => name.as_str(),
+        }
+    }
+
+    fn is_default_scope(&self) -> bool {
+        matches!(
+            self,
+            Self::Unscoped(RelayScope::Default) | Self::NamedPool(_, RelayScope::Default)
+        )
+    }
+
+    /// True when both keys select the same pool, ignoring their policy scope.
+    fn same_pool(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unscoped(_), Self::Unscoped(_)) => true,
+            (Self::NamedPool(a, _), Self::NamedPool(b, _)) => a == b,
+            _ => false,
         }
     }
 }
@@ -73,10 +117,7 @@ struct UpstreamPoolRouter<'a> {
 
 impl<'a> UpstreamPoolRouter<'a> {
     fn new(default_query: ProxySelectionQuery) -> Self {
-        let default_key = match default_query.pool.as_deref().map(str::trim) {
-            Some(p) if !p.is_empty() => RelayKey::NamedPool(p.to_string()),
-            _ => RelayKey::Unscoped,
-        };
+        let default_key = RelayKey::new(default_query.pool.as_deref(), RelayScope::Default);
         Self {
             default_key,
             default_query,
@@ -86,19 +127,43 @@ impl<'a> UpstreamPoolRouter<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_or_dial(
         &mut self,
         pool_key: Option<&str>,
+        target_host_port: &str,
         service: &'a ProxyGuardService,
         fallback_upstream: Option<&str>,
         client_udp: &UdpSocket,
         relay_state: &UdpRelayState,
         client_ip: Option<&str>,
     ) -> Option<&mut ActivePoolRelay<'a>> {
-        let key = match pool_key.map(str::trim).filter(|p| !p.is_empty()) {
-            Some(p) => RelayKey::NamedPool(p.to_string()),
-            None => self.default_key.clone(),
+        // Pick the relay policy bucket from the provider used for the RESI allowlist check.
+        // Relays of permitted providers stay shared; only traffic that may not reuse a RESI
+        // upstream gets a separate bucket. Without an allowlist everything shares one relay.
+        let allowed_providers = service.get_resi_allowed_providers();
+        let explicit_provider = self
+            .default_query
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+        let provider = explicit_provider
+            .or_else(|| infer_provider_from_host(target_host_port).map(|c| c.into_owned()));
+        let scope = if !allowed_providers.is_empty()
+            && !is_resi_allowed_for_provider(provider.as_deref(), &allowed_providers)
+        {
+            RelayScope::Unrestricted
+        } else {
+            RelayScope::Default
         };
+        let pool = pool_key
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .or(self.default_query.pool.as_deref());
+        let key = RelayKey::new(pool, scope);
+
         if !self.relays.contains_key(&key) {
             let now_ms = current_epoch_millis();
             if let Some(&failed_at) = self.failed_dial_at_ms.get(&key) {
@@ -106,13 +171,31 @@ impl<'a> UpstreamPoolRouter<'a> {
                     return None;
                 }
             }
+            if self.failed_dial_at_ms.len() >= MAX_RELAYS_PER_ASSOCIATION {
+                self.failed_dial_at_ms.retain(|_, failed_at| {
+                    now_ms.saturating_sub(*failed_at) < FAILED_DIAL_RETRY_BACKOFF_MS
+                });
+            }
+            if self.relays.len() >= MAX_RELAYS_PER_ASSOCIATION
+                || self.failed_dial_at_ms.len() >= MAX_RELAYS_PER_ASSOCIATION
+            {
+                return None;
+            }
             let mut pool_query = self.default_query.clone();
-            if let Some(explicit_pool) = pool_key {
+            if let Some(explicit_pool) = pool_key.map(str::trim).filter(|p| !p.is_empty()) {
                 pool_query.pool = Some(explicit_pool.to_string());
             }
+            pool_query.provider = provider;
             if let Some(mut assoc) =
                 select_and_dial_upstream_udp(service, &pool_query, fallback_upstream)
             {
+                if scope == RelayScope::Unrestricted && assoc.is_residential {
+                    // The allowlist changed between bucket selection and dial: never cache a
+                    // RESI relay that disallowed-provider datagrams could reuse. Dropping the
+                    // association also releases its proxy slot.
+                    self.failed_dial_at_ms.insert(key, now_ms);
+                    return None;
+                }
                 let rx_bytes = Arc::new(AtomicU64::new(0));
                 let relay_stop = Arc::new(AtomicBool::new(false));
                 let reader_thread = spawn_upstream_udp_reader(
@@ -159,7 +242,11 @@ impl<'a> UpstreamPoolRouter<'a> {
                 closed_keys.push(k.clone());
             }
         }
-        let default_closed = closed_keys.iter().any(|k| k == &self.default_key);
+        // Only a closed default-scope relay ends the association; an Unrestricted relay is
+        // re-dialed on the next datagram without dropping the healthy residential relay.
+        let default_closed = closed_keys
+            .iter()
+            .any(|k| k.same_pool(&self.default_key) && k.is_default_scope());
         for k in closed_keys {
             if let Some(mut relay) = self.relays.remove(&k) {
                 relay.relay_stop.store(true, Ordering::Release);
@@ -480,6 +567,7 @@ pub(super) fn handle_socks5_udp_associate(
                     RuleAction::RoutePool(ref pool_name) => {
                         if let Some(relay) = upstream_router.get_or_dial(
                             Some(pool_name),
+                            &host_port,
                             service,
                             fallback_upstream,
                             &client_udp,
@@ -500,6 +588,7 @@ pub(super) fn handle_socks5_udp_associate(
                         if !direct_allowed_by_default {
                             if let Some(relay) = upstream_router.get_or_dial(
                                 None,
+                                &host_port,
                                 service,
                                 fallback_upstream,
                                 &client_udp,
@@ -543,4 +632,33 @@ pub(super) fn handle_socks5_udp_associate(
     relay_state.stop_flag.store(true, Ordering::Release);
     upstream_router.finish_and_record(service);
     direct_relay.finish_and_record(service);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RelayKey, RelayScope};
+
+    #[test]
+    fn relay_key_separates_policy_scopes_within_one_pool() {
+        let allowed = RelayKey::new(Some("residential"), RelayScope::Default);
+        let disallowed = RelayKey::new(Some("residential"), RelayScope::Unrestricted);
+
+        assert_ne!(allowed, disallowed);
+        assert!(allowed.same_pool(&disallowed));
+        assert!(allowed.is_default_scope());
+        assert!(!disallowed.is_default_scope());
+        assert_eq!(allowed.label(), "residential");
+    }
+
+    #[test]
+    fn relay_key_keeps_pool_scopes_separate() {
+        let unscoped = RelayKey::new(None, RelayScope::Default);
+        let blank_pool = RelayKey::new(Some("  "), RelayScope::Default);
+        let named = RelayKey::new(Some("residential"), RelayScope::Default);
+
+        assert_eq!(unscoped, blank_pool);
+        assert_ne!(unscoped, named);
+        assert!(!unscoped.same_pool(&named));
+        assert_eq!(unscoped.label(), "default");
+    }
 }

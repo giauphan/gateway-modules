@@ -141,6 +141,7 @@ pub fn render_dashboard_html_with_context(
     let quick_selects = render_dashboard_quick_selects(&pool_tag_opts);
     let charts_html = charts::render_charts_section(&metrics, &proxies, now_secs);
     let client_allowlist_csv = html_escape(&service.get_client_ip_allowlist().join(", "));
+    let resi_allowed_providers_csv = html_escape(&service.get_resi_allowed_providers().join(", "));
     let max_concurrent_per_proxy = service.get_max_concurrent_per_proxy();
     let module_proxy_html = module_proxy::render_module_proxy_section(&ModuleProxyView {
         mp_host: &mp_host,
@@ -151,6 +152,7 @@ pub fn render_dashboard_html_with_context(
         behind_cloudflare,
         password_required,
         client_allowlist_csv: &client_allowlist_csv,
+        resi_allowed_providers_csv: &resi_allowed_providers_csv,
         max_concurrent_per_proxy,
         filter_items: &pool_tag_opts.filter_items,
     });

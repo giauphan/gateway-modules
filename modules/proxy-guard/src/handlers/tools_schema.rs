@@ -95,6 +95,11 @@ pub(super) fn get_mcp_tools_list() -> Value {
                     "add_blocked_domains": {
                         "type": "array",
                         "items": { "type": "string" }
+                    },
+                    "resi_allowed_providers": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Fixed list of client providers allowed to use RESI (residential) proxies (empty array allows all)"
                     }
                 }
             }

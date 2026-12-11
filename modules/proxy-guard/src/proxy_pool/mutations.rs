@@ -104,6 +104,15 @@ impl ProxyPool {
             }
         }
 
+        if !self.resi_providers_env_override.load(Ordering::Relaxed) {
+            let loaded_resi_providers = crate::domain::normalize_resi_allowed_providers(
+                self.storage.load_resi_allowed_providers(),
+            );
+            if let Ok(mut lock) = self.resi_allowed_providers.write() {
+                *lock = loaded_resi_providers;
+            }
+        }
+
         if !self.max_concurrent_env_override.load(Ordering::Relaxed) {
             if let Some(loaded_limit) = self.storage.load_max_concurrent_per_proxy() {
                 self.max_concurrent_per_proxy

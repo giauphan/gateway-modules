@@ -108,3 +108,57 @@ pub fn infer_provider_from_host(raw_host: &str) -> Option<Cow<'_, str>> {
         Cow::Owned(_) => Some(Cow::Owned(target.to_string())),
     }
 }
+
+/// Validates and normalizes a single provider identifier (trimmed, ASCII lowercase).
+/// Returns `Ok(None)` for empty/whitespace-only inputs, and `Err` for control characters.
+pub fn parse_provider_entry(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Provider name must not contain control characters".to_string());
+    }
+    Ok(Some(trimmed.to_ascii_lowercase()))
+}
+
+/// Normalizes and deduplicates a list of fixed providers permitted to use RESI proxies.
+pub fn normalize_resi_allowed_providers(entries: Vec<String>) -> Vec<String> {
+    let mut normalized = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if let Ok(Some(key)) = parse_provider_entry(&entry) {
+            if !normalized.iter().any(|existing: &String| existing == &key) {
+                normalized.push(key);
+            }
+        }
+    }
+    normalized
+}
+
+/// Returns `true` when RESI (residential) proxies are permitted for `provider`.
+///
+/// - When `allowed_providers` is empty, RESI proxies are unrestricted (`true`).
+/// - When `allowed_providers` is non-empty, `provider` must be present and match one of the
+///   configured fixed providers (case-insensitive); otherwise fails closed (`false`).
+pub fn is_resi_allowed_for_provider(provider: Option<&str>, allowed_providers: &[String]) -> bool {
+    if allowed_providers.is_empty() {
+        return true;
+    }
+    let Some(trimmed) = provider.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    allowed_providers.iter().any(|allowed| {
+        let a = allowed.trim();
+        !a.is_empty() && a.eq_ignore_ascii_case(trimmed)
+    })
+}
+
+/// Returns `true` when `proxy` is eligible under the fixed RESI provider policy.
+/// Non-residential proxies are unaffected by RESI provider restrictions.
+pub fn is_proxy_allowed_for_resi_policy(
+    proxy: &super::UpstreamProxy,
+    provider: Option<&str>,
+    allowed_providers: &[String],
+) -> bool {
+    !proxy.is_residential_product() || is_resi_allowed_for_provider(provider, allowed_providers)
+}

@@ -29,6 +29,7 @@ pub(super) struct UpstreamUdpAssociation<'a> {
     pub udp_socket: UdpSocket,
     pub relay_addr: SocketAddr,
     pub pool_label: String,
+    pub is_residential: bool,
     pub _slot_guard: Option<ProxySlotGuard<'a>>,
 }
 
@@ -177,6 +178,7 @@ fn perform_socks5_udp_associate<'a>(
         udp_socket,
         relay_addr,
         pool_label,
+        is_residential: proxy.is_residential_product(),
         _slot_guard: slot_guard,
     })
 }

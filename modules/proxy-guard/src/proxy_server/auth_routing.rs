@@ -254,14 +254,27 @@ fn parse_username_routing(username: &str) -> Option<ProxyAuthRouting> {
         }
     }
 
-    if let Some(cc) = username
+    if let Some(rest) = username
         .strip_prefix("cc-")
         .or_else(|| username.strip_prefix("country-"))
     {
-        let cc_trimmed = cc.trim();
-        if cc_trimmed.len() == 2 && cc_trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+        if let Some((cc, prov)) = parse_prefixed_cc_provider(rest) {
             return Some(ProxyAuthRouting {
-                country: Some(cc_trimmed.to_ascii_uppercase()),
+                country: Some(cc),
+                provider: prov,
+                ..Default::default()
+            });
+        }
+    }
+
+    if let Some(prov) = username
+        .strip_prefix("provider-")
+        .or_else(|| username.strip_prefix("prov-"))
+    {
+        let prov_trimmed = prov.trim();
+        if !prov_trimmed.is_empty() {
+            return Some(ProxyAuthRouting {
+                provider: Some(prov_trimmed.to_ascii_lowercase()),
                 ..Default::default()
             });
         }

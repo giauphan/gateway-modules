@@ -204,6 +204,11 @@ impl GatewaySqliteStorage {
             {
                 save_setting_conn(&conn, "client_ip_allowlist", &allowlist)?;
             }
+            if let Some(resi_providers) =
+                self.read_legacy_json::<Vec<String>>("resi_allowed_providers.json")
+            {
+                save_setting_conn(&conn, "resi_allowed_providers", &resi_providers)?;
+            }
             if let Some(max_conc) = self.read_legacy_json::<usize>("max_concurrent_per_proxy.json")
             {
                 save_setting_conn(&conn, "max_concurrent_per_proxy", &max_conc)?;
@@ -477,6 +482,18 @@ impl ProxyPoolStoragePort for GatewaySqliteStorage {
     fn save_client_ip_allowlist(&self, entries: &[String]) -> Result<(), String> {
         let conn = self.lock_conn()?;
         save_setting_conn(&conn, "client_ip_allowlist", &entries)
+    }
+
+    fn load_resi_allowed_providers(&self) -> Vec<String> {
+        match self.lock_conn() {
+            Ok(conn) => load_setting_conn(&conn, "resi_allowed_providers").unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn save_resi_allowed_providers(&self, entries: &[String]) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        save_setting_conn(&conn, "resi_allowed_providers", &entries)
     }
 
     fn load_max_concurrent_per_proxy(&self) -> Option<usize> {

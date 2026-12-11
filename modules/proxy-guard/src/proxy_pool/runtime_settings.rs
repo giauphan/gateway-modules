@@ -4,7 +4,7 @@
 
 use super::identity::{now_epoch_secs, RATE_LIMIT_COOLDOWN_TTL_SECS};
 use super::{ProxyPool, DAEMON_HEALTH_PERSIST_BATCH};
-use crate::domain::ProxyRotationStrategy;
+use crate::domain::{normalize_resi_allowed_providers, ProxyRotationStrategy};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
@@ -115,6 +115,29 @@ impl ProxyPool {
         self.allowlist_env_override
             .store(!normalized.is_empty(), Ordering::Relaxed);
         if let Ok(mut guard) = self.client_ip_allowlist.write() {
+            *guard = normalized;
+        }
+    }
+
+    pub(super) fn set_resi_allowed_providers_impl(
+        &self,
+        entries: Vec<String>,
+    ) -> Result<(), String> {
+        let normalized = normalize_resi_allowed_providers(entries);
+        self.storage.save_resi_allowed_providers(&normalized)?;
+        self.resi_providers_env_override
+            .store(false, Ordering::Relaxed);
+        if let Ok(mut guard) = self.resi_allowed_providers.write() {
+            *guard = normalized;
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_runtime_resi_allowed_providers_impl(&self, entries: Vec<String>) {
+        let normalized = normalize_resi_allowed_providers(entries);
+        self.resi_providers_env_override
+            .store(!normalized.is_empty(), Ordering::Relaxed);
+        if let Ok(mut guard) = self.resi_allowed_providers.write() {
             *guard = normalized;
         }
     }

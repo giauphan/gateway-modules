@@ -79,11 +79,14 @@ jobs:
       - name: Run full test suite (locked)
         run: cargo test --locked --all-targets --all-features
 
-      - name: Run proxy probe and group regression suite
+      - name: Run proxy probe, group, and RESI provider policy regression suite
         run: |
           cargo test --locked --test test_proxy_probe
           cargo test --locked --test test_proxy_server probe
           cargo test --locked --test test_proxy_pool group
+          cargo test --locked --test test_proxy_pool resi_allowed_providers
+          cargo test --locked --test test_proxy_server resi_allowed_providers
+          cargo test --locked --test test_storage resi_allowed_providers
 
       - name: Build release binary (locked)
         run: cargo build --release --locked
@@ -180,6 +183,75 @@ jobs:
                   assert probe_body["result"]["exit_ip"] == "198.51.100.77", probe_body
                   print("Stdio-stream E2E probe smoke check OK")
                   srv.shutdown()
+          finally:
+              shutil.rmtree(tmp, ignore_errors=True)
+          PY
+
+      - name: Run out-of-process stdio-stream RESI allowed providers E2E check
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil, subprocess, tempfile
+
+          tmp = tempfile.mkdtemp(prefix="pg_ci_resi_e2e_")
+          try:
+              reqs = [
+                  {
+                      "method": "POST",
+                      "path": "/custom/proxy-guard/proxies/add",
+                      "body": {
+                          "url": "http://customer-resi_ci-cc-us:pass1@pr.oxylabs.io:7777",
+                          "pool_name": "residential",
+                          "country": "US",
+                          "tags": ["residential"],
+                      },
+                  },
+                  {
+                      "method": "POST",
+                      "path": "/custom/proxy-guard/config",
+                      "body": {"resi_allowed_providers": ["meta", "domain"]},
+                  },
+                  {
+                      "method": "POST",
+                      "path": "/custom/proxy-guard/proxies/next",
+                      "body": {"pool": "residential", "country": "US", "provider": "muse"},
+                  },
+                  {
+                      "method": "POST",
+                      "path": "/custom/proxy-guard/proxies/next",
+                      "body": {"pool": "residential", "country": "US", "provider": "meta"},
+                  },
+                  {
+                      "method": "POST",
+                      "path": "/custom/proxy-guard/config",
+                      "body": {"resi_allowed_providers": None},
+                  },
+                  {
+                      "method": "POST",
+                      "path": "/custom/proxy-guard/proxies/next",
+                      "body": {"pool": "residential", "country": "US"},
+                  },
+              ]
+              payload = "\n".join(json.dumps(r) for r in reqs) + "\n"
+              env = dict(os.environ, PROXY_GUARD_BASE_DIR=tmp)
+              proc = subprocess.run(
+                  ["./target/release/proxy-guard"],
+                  input=payload,
+                  text=True,
+                  capture_output=True,
+                  env=env,
+                  check=True,
+              )
+              lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
+              assert len(lines) == 6, f"Expected 6 responses, got {len(lines)}: {proc.stdout}"
+              assert lines[0]["status"] == 200, lines[0]
+              assert lines[1]["status"] == 200, lines[1]
+              cfg_body = json.loads(lines[1]["body"])
+              assert cfg_body["config"]["resi_allowed_providers"] == ["meta", "domain"], cfg_body
+              assert lines[2]["status"] == 404, f"Disallowed provider must fail closed: {lines[2]}"
+              assert lines[3]["status"] == 200, f"Allowed provider 'meta' must succeed: {lines[3]}"
+              assert lines[4]["status"] == 200, lines[4]
+              assert lines[5]["status"] == 200, f"Cleared restriction must allow RESI: {lines[5]}"
+              print("Stdio-stream E2E RESI allowed providers check OK")
           finally:
               shutil.rmtree(tmp, ignore_errors=True)
           PY
