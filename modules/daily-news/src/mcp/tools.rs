@@ -258,11 +258,25 @@ fn handle_commit_production_handoff(service: &DailyNewsService, args: &Value) ->
         Err(resp) => return resp,
     };
 
-    let idempotency_key = args["idempotency_key"]
-        .as_str()
-        .or_else(|| args["idempotencyKey"].as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let idempotency_key = match args
+        .get("idempotency_key")
+        .filter(|v| !v.is_null())
+        .or_else(|| args.get("idempotencyKey").filter(|v| !v.is_null()))
+    {
+        None => None,
+        Some(v) => {
+            let Some(raw) = v.as_str() else {
+                return McpToolResponse::error(
+                    "Invalid 'idempotency_key': expected non-empty string",
+                );
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return McpToolResponse::error("Invalid 'idempotency_key': cannot be empty");
+            }
+            Some(trimmed)
+        }
+    };
 
     match service.commit_handoff_with_idempotency(candidate_id, token, idempotency_key) {
         Ok(true) => McpToolResponse::success(

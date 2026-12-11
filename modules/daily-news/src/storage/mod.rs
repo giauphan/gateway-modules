@@ -6,6 +6,7 @@ pub mod file;
 pub mod in_memory;
 pub mod lock;
 pub mod merge;
+// Facade for the pure rules in `crate::domain::handoff_reservation`.
 pub mod reservation;
 pub mod sqlite;
 

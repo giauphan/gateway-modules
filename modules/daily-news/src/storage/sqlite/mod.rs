@@ -338,14 +338,12 @@ impl SqliteStorageAdapter {
     }
 
     pub fn try_is_consumed(&self, candidate_id: &str) -> Result<bool, String> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
         let conn = self
             .conn
             .lock()
             .map_err(|e| format!("SQLite lock poisoned in is_consumed: {e}"))?;
+        let now =
+            (crate::storage::reservation::current_epoch_seconds().min(i64::MAX as u64)) as i64;
         let count: i64 = conn
             .query_row(
                 "SELECT count(*) FROM (

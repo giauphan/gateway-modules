@@ -54,7 +54,7 @@ gateway-modules/
 
 | Module ID | Name | Version | Namespace | Capabilities | Path |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`daily-news`** | **Daily News & Content Discovery Service** | `1.22.3` | `/custom/daily-news` | `news`, `content_discovery`, `chat_completions`, `models`, `redis`, `mcp` | [`modules/daily-news`](modules/daily-news) |
+| **`daily-news`** | **Daily News & Content Discovery Service** | `1.22.5` | `/custom/daily-news` | `news`, `content_discovery`, `chat_completions`, `models`, `redis`, `mcp` | [`modules/daily-news`](modules/daily-news) |
 | **`facebook-suite`** | **Meta Business Suite / Facebook Creator Studio Adapter** | `1.2.0` | `/custom/facebook` | `studio`, `composer`, `upload`, `publish`, `reels`, `stories`, `auto_translate`, `mcp` | [`modules/facebook-suite`](modules/facebook-suite) |
 | **`proxy-guard`** | **Proxy Guard & Traffic Optimizer** | `1.55.0` | `/custom/proxy-guard` | `traffic_optimization`, `adblock`, `proxy_interception`, `analytics_filtering`, `bandwidth_saving`, `mcp` | [`modules/proxy-guard`](modules/proxy-guard) |
 | **`colab-cron`** | **Colab CI/CD & Cron Orchestrator** | `1.2.3` | `/custom/colab-cron` | `cron`, `cicd`, `colab_cluster`, `mcp`, `persistent_stdio`, `models`, `chat_completions` | [`modules/colab-cron`](modules/colab-cron) |

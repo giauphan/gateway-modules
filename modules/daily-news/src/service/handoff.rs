@@ -2,8 +2,8 @@
 
 use super::DailyNewsService;
 use crate::date::parse_iso_to_epoch;
+use crate::domain::handoff_reservation::compute_lease_expiry;
 use crate::domain::{ContentOrigin, IdempotencyRecord, ProductionHandoff, ReadinessStatus};
-use crate::storage::reservation::compute_lease_expiry;
 
 impl DailyNewsService {
     pub fn verify_production_handoff(

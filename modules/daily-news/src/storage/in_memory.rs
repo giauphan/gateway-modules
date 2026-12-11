@@ -191,6 +191,10 @@ impl StoragePort for InMemoryStorageAdapter {
         token: &str,
         idempotency_key: Option<&str>,
     ) -> Result<bool, String> {
+        let idempotency_key = match idempotency_key {
+            Some(k) => Some(super::reservation::normalize_idempotency_key(k)?),
+            None => None,
+        };
         let mut idemp_guard = self
             .idempotency_keys
             .write()
@@ -263,6 +267,7 @@ impl StoragePort for InMemoryStorageAdapter {
         candidate_id: &str,
         action: &str,
     ) -> Result<bool, String> {
+        let key = super::reservation::normalize_idempotency_key(key)?;
         let mut keys = self
             .idempotency_keys
             .write()
@@ -282,6 +287,7 @@ impl StoragePort for InMemoryStorageAdapter {
     }
 
     fn check_idempotency_key(&self, key: &str) -> Result<Option<IdempotencyRecord>, String> {
+        let key = super::reservation::normalize_idempotency_key(key)?;
         let keys = self
             .idempotency_keys
             .read()

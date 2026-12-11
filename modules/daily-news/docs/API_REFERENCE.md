@@ -1,6 +1,6 @@
 # Daily News Module — Complete API & Protocol Reference
 
-This document provides exhaustive documentation for all HTTP endpoints, JSON-RPC stdio-stream envelopes, request parameters, response schemas, and error codes supported by `daily-news` (v1.22.3).
+This document provides exhaustive documentation for all HTTP endpoints, JSON-RPC stdio-stream envelopes, request parameters, response schemas, and error codes supported by `daily-news` (v1.22.5).
 
 ---
 
@@ -69,7 +69,7 @@ curl -s http://127.0.0.1:28130/custom/daily-news/health
 {
   "status": "healthy",
   "module": "daily-news",
-  "version": "1.22.3",
+  "version": "1.22.5",
   "engine": "rust-native",
   "consumed_count": 0,
   "cached_candidates": 5,
@@ -206,7 +206,7 @@ curl -s "http://127.0.0.1:28130/custom/daily-news/api/v1/discover?from_date=2026
       "title_hash": "9f85d9cb0403270bd3c7882b886468ed2e860fe172d6ced2ee436155107617db",
       "topic_family": "agent_tool_use",
       "discussion_url": "https://news.ycombinator.com/item?id=50334704",
-      "adapter_version": "1.22.3",
+      "adapter_version": "1.22.5",
       "author": "Engineering Team",
       "description": "Dynamic tool scoping specifications for multi-server MCP environments.",
       "body": null,
