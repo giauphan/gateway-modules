@@ -6,6 +6,7 @@ use crate::domain::{
 };
 use crate::service::scheduler_ops::advance_run_dag;
 use crate::service::{ColabCronService, MAX_LOGS_PER_JOB};
+use crate::storage::validate_artifact_segment;
 
 impl ColabCronService {
     /// Reports job completion or failure from a Colab worker, handling automatic failover retries and DAG advancement.
@@ -39,8 +40,8 @@ impl ColabCronService {
         let parsed_worker_id = WorkerId::parse(caller_worker_id)?;
         let now = self.now();
 
-        let (updated_run, notify_url) = self.mutate_and_persist(|guard| {
-            let secret_values: Vec<String> = guard
+        let (updated_run, notify_url) = self.mutate_and_persist(|state| {
+            let secret_values: Vec<String> = state
                 .secrets
                 .iter()
                 .map(|s| s.encrypted_or_stored_value.clone())
@@ -50,7 +51,7 @@ impl ColabCronService {
             let mut failed_cron_id: Option<crate::domain::CronJobId> = None;
 
             let (updated_run, did_failover) = {
-                let run = guard
+                let run = state
                     .runs
                     .iter_mut()
                     .find(|r| r.id == run_id)
@@ -80,22 +81,22 @@ impl ColabCronService {
                 (run.clone(), did_failover)
             };
 
-            if let Some(w) = guard.workers.iter_mut().find(|w| w.id == parsed_worker_id) {
+            if let Some(w) = state.workers.iter_mut().find(|w| w.id == parsed_worker_id) {
                 w.record_completion(succeeded, now);
                 w.last_heartbeat_at = now;
             }
 
             if did_failover {
-                guard.total_failovers = guard.total_failovers.saturating_add(1);
+                state.total_failovers = state.total_failovers.saturating_add(1);
             }
             if let Some(cid) = failed_cron_id {
-                if let Some(cron) = guard.cron_jobs.iter_mut().find(|c| c.id == cid) {
+                if let Some(cron) = state.cron_jobs.iter_mut().find(|c| c.id == cid) {
                     cron.failure_count = cron.failure_count.saturating_add(1);
                 }
             }
 
             let notify_url = if updated_run.status.is_terminal() {
-                guard
+                state
                     .pipelines
                     .iter()
                     .find(|p| p.id == updated_run.pipeline_id)
@@ -104,8 +105,9 @@ impl ColabCronService {
                 None
             };
 
-            Ok((updated_run, notify_url))
+            Ok(((updated_run, notify_url), true))
         })?;
+
         if let Some(url) = notify_url {
             let payload = serde_json::json!({
                 "event": "pipeline_run_completed",
@@ -140,34 +142,41 @@ impl ColabCronService {
                 })?;
 
             cancel_run_and_release_workers(&mut state.runs[run_idx], &mut state.workers, now);
-            Ok(state.runs[run_idx].clone())
+            Ok((state.runs[run_idx].clone(), true))
         })
     }
 
-    /// Registers and stores a build artifact produced by a Colab job.
+    /// Registers and stores a build artifact produced by an active, assigned Colab job.
+    ///
+    /// Verifies run existence, job execution existence, active job status (`Dispatched | Running`),
+    /// and worker assignment **before** writing artifact bytes to disk.
     ///
     /// # Errors
-    /// Returns `DomainError` if validation or artifact storage fails.
+    /// Returns `DomainError::Validation` on unsafe path, `DomainError::NotFound` if run/job is missing,
+    /// `DomainError::Conflict` if job is inactive or worker mismatches, or `DomainError::Storage` on I/O failure.
     pub fn register_artifact(
         &self,
         raw_run_id: &str,
         exec_id: &str,
+        raw_worker_id: Option<&str>,
         name: &str,
         bytes: &[u8],
     ) -> Result<ArtifactRef, DomainError> {
         let run_id = RunId::parse(raw_run_id)?;
+        let safe_name = validate_artifact_segment(name)?.to_string();
+        let caller_worker_id = raw_worker_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                DomainError::Conflict(format!(
+                    "missing worker_id on artifact upload for job '{exec_id}'"
+                ))
+            })?;
+        let _ = WorkerId::parse(caller_worker_id)?;
         let now = self.now();
-        let (sha256, rel_path) = self.storage.save_artifact(run_id.as_str(), name, bytes)?;
-        let artifact = ArtifactRef {
-            name: name.to_string(),
-            sha256,
-            size_bytes: u64::try_from(bytes.len()).unwrap_or(0),
-            path: rel_path,
-            created_at: now,
-        };
 
-        self.mutate_and_persist(|guard| {
-            let run = guard
+        self.mutate_and_persist(|state| {
+            let run = state
                 .runs
                 .iter_mut()
                 .find(|r| r.id == run_id)
@@ -183,8 +192,31 @@ impl ColabCronService {
                     kind: "job_execution",
                     id: exec_id.to_string(),
                 })?;
+
+            if !matches!(job.status, JobStatus::Dispatched | JobStatus::Running) {
+                return Err(DomainError::Conflict(format!(
+                    "cannot upload artifact for inactive job '{exec_id}' in status '{:?}'",
+                    job.status
+                )));
+            }
+            if job.assigned_worker_id.as_ref().map(WorkerId::as_str) != Some(caller_worker_id) {
+                return Err(DomainError::Conflict(format!(
+                    "worker '{caller_worker_id}' is not assigned to active job '{exec_id}'"
+                )));
+            }
+
+            let (sha256, rel_path) =
+                self.storage
+                    .save_artifact(run_id.as_str(), &safe_name, bytes)?;
+            let artifact = ArtifactRef {
+                name: safe_name,
+                sha256,
+                size_bytes: u64::try_from(bytes.len()).unwrap_or(0),
+                path: rel_path,
+                created_at: now,
+            };
             job.artifacts.push(artifact.clone());
-            Ok(artifact)
+            Ok((artifact, true))
         })
     }
 

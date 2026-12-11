@@ -51,6 +51,7 @@ impl ProxyPool {
                 && !p.is_auth_quarantined(now_secs)
                 && !p.is_in_cooldown(now_secs)
                 && !provider_snap.is_in_provider_cooldown(p)
+                && provider_snap.satisfies_clean_tier(p, query.clean_tier())
                 && !is_proxy_saturated(&p.id, slots, max_concurrent)
                 && !is_proxy_blocked_for_client_ids(p, blocked_for_client)
                 && is_proxy_allowed_for_resi_policy(

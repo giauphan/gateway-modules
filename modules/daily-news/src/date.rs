@@ -1,12 +1,35 @@
 //! Pure date/time parsing, formatting, and boundary calculation.
+//!
+//! Guards all civil/timestamp conversions against `i64`/`i32` arithmetic overflow
+//! and eliminates unbounded year-stepping loops via O(1) civil calendar conversion.
 
-fn days_from_civil(y: i64, m: u64, d: u64) -> i64 {
-    let y = y - if m <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+/// Maximum supported UTC epoch timestamp: `9999-12-31T23:59:59+00:00`.
+pub const MAX_REASONABLE_EPOCH_SECS: u64 = 253_402_300_799;
+
+fn days_from_civil(y: i64, m: u64, d: u64) -> Option<i64> {
+    let y128 = i128::from(y) - if m <= 2 { 1 } else { 0 };
+    let era = if y128 >= 0 { y128 } else { y128 - 399 } / 400;
+    let yoe = u128::try_from(y128 - era * 400).ok()?;
+    let m128 = u128::from(m);
+    let d128 = u128::from(d);
+    let doy = (153 * (if m128 > 2 { m128 - 3 } else { m128 + 9 }) + 2) / 5 + d128 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe as i64 - 719468
+    let days = era * 146_097 + i128::try_from(doe).ok()? - 719_468;
+    i64::try_from(days).ok()
+}
+
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = u128::from(days) + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year as u64, m as u64, d as u64)
 }
 
 fn parse_date_part(date_part: &str) -> Result<i64, String> {
@@ -16,15 +39,18 @@ fn parse_date_part(date_part: &str) -> Result<i64, String> {
     }
     if d_parts
         .iter()
-        .any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()))
+        .any(|p| p.is_empty() || p.len() > 8 || !p.chars().all(|c| c.is_ascii_digit()))
     {
         return Err(format!("Invalid date digits: {date_part}"));
     }
     let year: i64 = d_parts[0]
         .parse()
         .map_err(|e| format!("Invalid year: {e}"))?;
-    if !(1970..=9999).contains(&year) {
-        return Err(format!("Year out of supported range (1970-9999): {year}"));
+    if !(1969..=9999).contains(&year) {
+        if year < 1970 {
+            return Err("Pre-1970 dates unsupported".to_string());
+        }
+        return Err(format!("Year {year} exceeds supported range (1970-9999)"));
     }
     let month: u64 = d_parts[1]
         .parse()
@@ -53,11 +79,7 @@ fn parse_date_part(date_part: &str) -> Result<i64, String> {
         ));
     }
 
-    let days = days_from_civil(year, month, day);
-    if days < 0 {
-        return Err("Pre-1970 dates unsupported".to_string());
-    }
-    Ok(days)
+    days_from_civil(year, month, day).ok_or_else(|| "Date civil calculation overflow".to_string())
 }
 
 fn parse_timezone_offset(tz_info: Option<&str>) -> Result<i64, String> {
@@ -77,6 +99,7 @@ fn parse_timezone_offset(tz_info: Option<&str>) -> Result<i64, String> {
 
     let (off_h, off_m) = if let Some((h_str, m_str)) = raw_tz.split_once(':') {
         if h_str.is_empty()
+            || h_str.len() > 2
             || m_str.len() != 2
             || !h_str.chars().all(|c| c.is_ascii_digit())
             || !m_str.chars().all(|c| c.is_ascii_digit())
@@ -135,7 +158,9 @@ fn parse_time_of_day(time_sub: &str) -> Result<i64, String> {
         return Err(format!("Invalid time part: {time_sub}"));
     }
     if t_parts[0].is_empty()
+        || t_parts[0].len() > 2
         || t_parts[1].is_empty()
+        || t_parts[1].len() > 2
         || !t_parts[0].chars().all(|c| c.is_ascii_digit())
         || !t_parts[1].chars().all(|c| c.is_ascii_digit())
     {
@@ -163,7 +188,7 @@ fn parse_time_of_day(time_sub: &str) -> Result<i64, String> {
         } else {
             sec_raw
         };
-        if s_str.is_empty() || !s_str.chars().all(|c| c.is_ascii_digit()) {
+        if s_str.is_empty() || s_str.len() > 2 || !s_str.chars().all(|c| c.is_ascii_digit()) {
             return Err(format!("Invalid second digits: {sec_raw}"));
         }
         let s: i64 = s_str.parse().map_err(|e| format!("Invalid second: {e}"))?;
@@ -184,14 +209,20 @@ pub fn parse_iso_to_epoch(ts: &str) -> Result<u64, String> {
     }
 
     if s.chars().all(|c| c.is_ascii_digit()) {
-        if let Ok(num) = s.parse::<u64>() {
-            let secs = if num > 100_000_000_000 {
-                num / 1000
-            } else {
-                num
-            };
-            return Ok(secs);
+        let num = s
+            .parse::<u64>()
+            .map_err(|e| format!("Numeric timestamp overflow: {e}"))?;
+        let secs = if num > 100_000_000_000 {
+            num / 1000
+        } else {
+            num
+        };
+        if secs > MAX_REASONABLE_EPOCH_SECS {
+            return Err(format!(
+                "Timestamp {secs} exceeds supported epoch range (max {MAX_REASONABLE_EPOCH_SECS})"
+            ));
         }
+        return Ok(secs);
     }
 
     let (date_part, time_part) = if let Some((d, t)) = s.split_once(['T', 't']) {
@@ -203,6 +234,9 @@ pub fn parse_iso_to_epoch(ts: &str) -> Result<u64, String> {
     };
 
     let days = parse_date_part(date_part)?;
+    if time_part.is_none() && days < 0 {
+        return Err("Pre-1970 dates unsupported".to_string());
+    }
     let mut local_seconds: i64 = days
         .checked_mul(86400)
         .ok_or_else(|| "Date timestamp overflow".to_string())?;
@@ -236,7 +270,13 @@ pub fn parse_iso_to_epoch(ts: &str) -> Result<u64, String> {
     if utc_seconds < 0 {
         return Err("Pre-1970 timestamp".to_string());
     }
-    Ok(utc_seconds as u64)
+    let utc_u64 = utc_seconds as u64;
+    if utc_u64 > MAX_REASONABLE_EPOCH_SECS {
+        return Err(format!(
+            "Timestamp {utc_u64} exceeds supported epoch range (max {MAX_REASONABLE_EPOCH_SECS})"
+        ));
+    }
+    Ok(utc_u64)
 }
 
 pub fn parse_boundary_datetime(val: &str, is_end_of_day: bool) -> Result<u64, String> {
@@ -248,7 +288,9 @@ pub fn parse_boundary_datetime(val: &str, is_end_of_day: bool) -> Result<u64, St
     if is_date_only && s.chars().filter(|&c| c == '-').count() == 2 {
         let base_epoch = parse_iso_to_epoch(s)?;
         return if is_end_of_day {
-            Ok(base_epoch.saturating_add(86399))
+            Ok(base_epoch
+                .saturating_add(86399)
+                .min(MAX_REASONABLE_EPOCH_SECS))
         } else {
             Ok(base_epoch)
         };
@@ -265,49 +307,15 @@ pub fn current_utc_timestamp() -> String {
 }
 
 pub fn format_utc_timestamp(epoch_secs: u64) -> String {
-    // Clamp to 9999-12-31T23:59:59Z (253402300799) to prevent billion-iteration DoS loops
-    let clamped = epoch_secs.min(253_402_300_799);
+    // Clamp to 9999-12-31T23:59:59Z to prevent billion-iteration DoS loops
+    let clamped = epoch_secs.min(MAX_REASONABLE_EPOCH_SECS);
     let days = clamped / 86400;
     let rem_secs = clamped % 86400;
     let hours = rem_secs / 3600;
     let minutes = (rem_secs % 3600) / 60;
     let seconds = rem_secs % 60;
 
-    let mut year = 1970;
-    let mut d = days;
-    loop {
-        let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-        let days_in_year = if leap { 366 } else { 365 };
-        if d < days_in_year {
-            break;
-        }
-        d -= days_in_year;
-        year += 1;
-    }
-    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-    let days_in_months = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    let mut month = 1;
-    for &dim in &days_in_months {
-        if d < dim {
-            break;
-        }
-        d -= dim;
-        month += 1;
-    }
-    let day = d + 1;
+    let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}+00:00")
 }
 
@@ -325,8 +333,7 @@ mod tests {
         assert!(iso > start);
 
         let formatted = format_utc_timestamp(iso);
-        assert!(formatted.starts_with("2026-11-01"));
-        assert!(formatted.ends_with("+00:00"));
+        assert_eq!(formatted, "2026-11-01T15:30:00+00:00");
 
         assert!(parse_boundary_datetime("not-a-valid-date", false).is_err());
         assert!(parse_iso_to_epoch("2026-02-31").is_err());
@@ -335,5 +342,15 @@ mod tests {
         assert!(parse_iso_to_epoch("2026-04-31").is_err());
         assert!(parse_iso_to_epoch("2024-02-29").is_ok());
         assert!(parse_iso_to_epoch("2023-02-29").is_err());
+
+        // Extreme overflow / multi-billion-year protection
+        assert!(parse_iso_to_epoch("9223372036854775807-01-01").is_err());
+        assert!(parse_iso_to_epoch("-9223372036854775808-01-01").is_err());
+        assert!(parse_iso_to_epoch("18446744073709551615").is_err());
+        assert_eq!(
+            format_utc_timestamp(u64::MAX),
+            "9999-12-31T23:59:59+00:00",
+            "format_utc_timestamp must clamp extreme u64 epochs in O(1) without overflow"
+        );
     }
 }

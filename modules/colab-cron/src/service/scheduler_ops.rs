@@ -56,15 +56,15 @@ impl ColabCronService {
         let now = self.now();
         let next_run_at = input.schedule.next_fire_after(now)?;
 
-        self.mutate_and_persist(|guard| {
-            if !guard.pipelines.iter().any(|p| p.id == input.pipeline_id) {
+        self.mutate_and_persist(|state| {
+            if !state.pipelines.iter().any(|p| p.id == input.pipeline_id) {
                 return Err(DomainError::NotFound {
                     kind: "pipeline",
                     id: input.pipeline_id.to_string(),
                 });
             }
 
-            let job = if let Some(existing) = guard.cron_jobs.iter_mut().find(|c| c.id == input.id)
+            let job = if let Some(existing) = state.cron_jobs.iter_mut().find(|c| c.id == input.id)
             {
                 existing.name = input.name.trim().to_string();
                 existing.pipeline_id = input.pipeline_id;
@@ -93,11 +93,11 @@ impl ColabCronService {
                     created_at: now,
                     updated_at: now,
                 };
-                guard.cron_jobs.push(created.clone());
+                state.cron_jobs.push(created.clone());
                 created
             };
 
-            Ok(job)
+            Ok((job, true))
         })
     }
 
@@ -120,8 +120,8 @@ impl ColabCronService {
     pub fn toggle_cron_job(&self, raw_id: &str, enabled: bool) -> Result<CronJob, DomainError> {
         let id = CronJobId::parse(raw_id)?;
         let now = self.now();
-        self.mutate_and_persist(|guard| {
-            let job = guard
+        self.mutate_and_persist(|state| {
+            let job = state
                 .cron_jobs
                 .iter_mut()
                 .find(|c| c.id == id)
@@ -134,7 +134,7 @@ impl ColabCronService {
             if enabled && job.next_run_at <= now {
                 job.next_run_at = job.schedule.next_fire_after(now)?;
             }
-            Ok(job.clone())
+            Ok((job.clone(), true))
         })
     }
 
@@ -144,16 +144,16 @@ impl ColabCronService {
     /// Returns `DomainError::NotFound` if the cronjob does not exist.
     pub fn delete_cron_job(&self, raw_id: &str) -> Result<(), DomainError> {
         let id = CronJobId::parse(raw_id)?;
-        self.mutate_and_persist(|guard| {
-            let before = guard.cron_jobs.len();
-            guard.cron_jobs.retain(|c| c.id != id);
-            if guard.cron_jobs.len() == before {
+        self.mutate_and_persist(|state| {
+            let before = state.cron_jobs.len();
+            state.cron_jobs.retain(|c| c.id != id);
+            if state.cron_jobs.len() == before {
                 return Err(DomainError::NotFound {
                     kind: "cron_job",
                     id: id.to_string(),
                 });
             }
-            Ok(())
+            Ok(((), true))
         })
     }
 
@@ -205,8 +205,8 @@ impl ColabCronService {
         &self,
         now: u64,
     ) -> Result<(Vec<PendingCronTrigger>, usize), DomainError> {
-        self.mutate_and_persist_if(|guard| {
-            let (triggers, promoted, changed) = evaluate_crons_and_dags_in_state(guard, now)?;
+        self.mutate_and_persist(|state| {
+            let (triggers, promoted, changed) = evaluate_crons_and_dags_in_state(state, now)?;
             Ok(((triggers, promoted), changed))
         })
     }
@@ -291,16 +291,20 @@ fn evaluate_single_due_cron(
     )))
 }
 
+/// Iterates DAG transitions until convergence so multi-stage dependency chains (`A -> B -> C`)
+/// propagate `Skipped` (or `OnFailure`/`Always` promotions) cleanly in a single pass.
 pub(crate) fn advance_run_dag(run: &mut PipelineRun, now: u64) -> usize {
-    let mut status_map: HashMap<String, (JobStatus, bool)> = run
-        .job_executions
-        .iter()
-        .map(|j| (j.exec_id.clone(), (j.status, j.allow_failure)))
-        .collect();
-
     let mut total_promoted = 0_usize;
-    loop {
-        let mut round_promoted = 0_usize;
+    let mut changed = true;
+
+    while changed {
+        changed = false;
+        let status_map: HashMap<String, (JobStatus, bool)> = run
+            .job_executions
+            .iter()
+            .map(|j| (j.exec_id.clone(), (j.status, j.allow_failure)))
+            .collect();
+
         for job in &mut run.job_executions {
             if job.status != JobStatus::WaitingDeps {
                 continue;
@@ -322,13 +326,9 @@ pub(crate) fn advance_run_dag(run: &mut PipelineRun, now: u64) -> usize {
                 job.finished_at = Some(now);
                 JobStatus::Skipped
             };
-            status_map.insert(job.exec_id.clone(), (job.status, job.allow_failure));
-            round_promoted += 1;
+            total_promoted += 1;
+            changed = true;
         }
-        if round_promoted == 0 {
-            break;
-        }
-        total_promoted += round_promoted;
     }
 
     if total_promoted > 0 {

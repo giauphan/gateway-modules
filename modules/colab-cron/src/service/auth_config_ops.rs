@@ -19,7 +19,7 @@ impl ColabCronService {
         Ok(guard.config.clone())
     }
 
-    /// Updates cluster configuration fields and persists the snapshot.
+    /// Updates cluster configuration fields and persists the snapshot atomically.
     ///
     /// Preserves existing write-only secrets/tokens (`worker_registration_token`, `admin_api_token`,
     /// `oauth_client_id`, `oauth_client_secret`) when omitted or blank unless an explicit
@@ -28,10 +28,10 @@ impl ColabCronService {
     /// # Errors
     /// Returns `DomainError` if configuration values are invalid or persistence fails.
     pub fn update_config(&self, patch: &Value) -> Result<ClusterConfig, DomainError> {
-        self.mutate_and_persist(|guard| {
-            apply_scalar_config_patch(&mut guard.config, patch)?;
-            apply_secret_config_patch(&mut guard.config, patch);
-            Ok(guard.config.clone())
+        self.mutate_and_persist(|state| {
+            apply_scalar_config_patch(&mut state.config, patch)?;
+            apply_secret_config_patch(&mut state.config, patch);
+            Ok((state.config.clone(), true))
         })
     }
 

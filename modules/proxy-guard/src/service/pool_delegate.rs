@@ -256,4 +256,20 @@ impl ProxyPoolManagementPort for ProxyGuardService {
     fn set_runtime_proxy_auth_password(&self, password: Option<String>) {
         self.proxy_pool.set_runtime_proxy_auth_password(password);
     }
+
+    fn record_proxy_feedback_signal(
+        &self,
+        id: &str,
+        provider: Option<&str>,
+        signal: crate::domain::ProxyFeedbackSignal,
+        client_ip: Option<&str>,
+        session_id: Option<&str>,
+    ) -> u8 {
+        self.proxy_pool
+            .record_proxy_feedback_signal(id, provider, signal, client_ip, session_id)
+    }
+
+    fn compute_proxy_clean_score(&self, proxy: &UpstreamProxy, provider: Option<&str>) -> u8 {
+        self.proxy_pool.compute_proxy_clean_score(proxy, provider)
+    }
 }

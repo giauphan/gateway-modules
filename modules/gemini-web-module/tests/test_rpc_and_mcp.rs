@@ -96,7 +96,7 @@ fn parse_body(resp: &Value) -> Value {
 }
 
 #[test]
-fn health_models_and_ui_routes() {
+fn health_models_ui_security_headers_and_mount_prefix_boundary() {
     let svc = make_service();
 
     let health = handle_request(
@@ -108,6 +108,19 @@ fn health_models_and_ui_routes() {
     assert_eq!(hbody["status"], "healthy");
     assert_eq!(hbody["table"], "mod_gemini_web_module__task");
 
+    // Prefix boundary: /custom/gemini-web-other MUST NOT match /custom/gemini-web
+    for wrong_prefix in [
+        "/custom/gemini-web-other",
+        "/custom/gemini-web-other/health",
+        "/custom/gemini-web2/ui",
+    ] {
+        let resp = handle_request(&json!({"method": "GET", "path": wrong_prefix}), &svc);
+        assert_eq!(
+            resp["status"], 404,
+            "path '{wrong_prefix}' must not match mount prefix"
+        );
+    }
+
     let models = handle_request(&json!({"method": "GET", "path": "/v1/models"}), &svc);
     assert_eq!(models["status"], 200);
     let mbody = parse_body(&models);
@@ -118,9 +131,55 @@ fn health_models_and_ui_routes() {
         &svc,
     );
     assert_eq!(ui["status"], 200);
+    assert_eq!(ui["headers"]["x-frame-options"], "DENY");
+    assert_eq!(ui["headers"]["x-content-type-options"], "nosniff");
+    assert!(ui["headers"]["content-security-policy"]
+        .as_str()
+        .is_some_and(|csp| csp.contains("frame-ancestors 'none'")));
     assert!(ui["body"]
         .as_str()
         .is_some_and(|s| s.contains("mod_gemini_web_module__task")));
+}
+
+#[test]
+fn get_requests_on_mutating_routes_rejected_with_405() {
+    let svc = make_service();
+    for route in [
+        "/v1/chat/completions",
+        "/chat/completions",
+        "/tasks/create",
+        "/tasks/update",
+        "/tasks/delete",
+        "/tasks/run",
+        "/har/import",
+        "/tools/call",
+    ] {
+        let resp = handle_request(&json!({"method": "GET", "path": route}), &svc);
+        assert_eq!(
+            resp["status"], 405,
+            "GET on mutating route '{route}' must return 405"
+        );
+    }
+
+    // Verify DELETE is accepted on /tasks/delete
+    let created = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/tasks/create",
+            "body": json!({ "prompt": "Delete me via DELETE" }).to_string()
+        }),
+        &svc,
+    );
+    let tid = parse_body(&created)["id"].as_str().unwrap().to_string();
+    let del_resp = handle_request(
+        &json!({
+            "method": "DELETE",
+            "path": format!("/tasks/delete?id={tid}")
+        }),
+        &svc,
+    );
+    assert_eq!(del_resp["status"], 200);
+    assert_eq!(parse_body(&del_resp)["deleted"], true);
 }
 
 #[test]
@@ -143,7 +202,6 @@ fn task_lifecycle_chat_completions_and_multi_turn_continuation() {
     assert_eq!(chat1_body["conversation_id"], "c_mock_conv_12345");
     assert!(client.last_continuation.lock().expect("lock").is_none());
 
-    // Turn 2 continues c_mock_conv_12345 and must automatically attach response_id + candidate_id
     let chat2 = handle_request(
         &json!({
             "method": "POST",
@@ -192,7 +250,6 @@ fn failed_rerun_clears_stale_result_text_and_shows_error_in_ui() {
         .as_str()
         .is_some_and(|s| s.contains("Initial run")));
 
-    // Now force the re-run to fail
     client.fail_next.store(true, Ordering::SeqCst);
     let rerun = handle_request(
         &json!({
@@ -220,7 +277,7 @@ fn failed_rerun_clears_stale_result_text_and_shows_error_in_ui() {
 }
 
 #[test]
-fn config_update_rederives_and_clears_sapisid_and_validates_inputs() {
+fn config_update_rederives_and_clears_sapisid_and_blocks_exfiltration_urls() {
     let svc = make_service();
 
     let res1 = handle_request(
@@ -236,7 +293,6 @@ fn config_update_rederives_and_clears_sapisid_and_validates_inputs() {
     assert_eq!(res1["status"], 200);
     assert_eq!(svc.load_config().sapisid, "derived_3p_sapi");
 
-    // Updating cookie to one without any SAPISID/PAPISID clears stale sapisid
     let res2 = handle_request(
         &json!({
             "method": "POST",
@@ -250,7 +306,6 @@ fn config_update_rederives_and_clears_sapisid_and_validates_inputs() {
     assert_eq!(res2["status"], 200);
     assert!(svc.load_config().sapisid.is_empty());
 
-    // Explicit sapisid in same request takes precedence
     let res3 = handle_request(
         &json!({
             "method": "POST",
@@ -265,16 +320,25 @@ fn config_update_rederives_and_clears_sapisid_and_validates_inputs() {
     assert_eq!(res3["status"], 200);
     assert_eq!(svc.load_config().sapisid, "explicit_override");
 
-    // SSRF base_url is rejected with 400
-    let bad_ssrf = handle_request(
-        &json!({
-            "method": "POST",
-            "path": "/config",
-            "body": json!({ "base_url": "https://127.0.0.1/evil" }).to_string()
-        }),
-        &svc,
-    );
-    assert_eq!(bad_ssrf["status"], 400);
+    // SSRF and untrusted credential-exfiltration domains are rejected with 400
+    for bad_url in [
+        "https://127.0.0.1/evil",
+        "https://attacker.example.com",
+        "https://gemini.google.com/non_origin_path",
+    ] {
+        let bad_resp = handle_request(
+            &json!({
+                "method": "POST",
+                "path": "/config",
+                "body": json!({ "base_url": bad_url }).to_string()
+            }),
+            &svc,
+        );
+        assert_eq!(
+            bad_resp["status"], 400,
+            "bad base_url '{bad_url}' should fail"
+        );
+    }
 }
 
 #[test]
@@ -323,8 +387,23 @@ fn ui_escapes_xss_in_mount_model_and_task_fields() {
 }
 
 #[test]
-fn mcp_initialize_list_and_task_tools() {
+fn mcp_notifications_without_id_return_202_empty_and_tools_work() {
     let svc = make_service();
+
+    // JSON-RPC 2.0 notification without id MUST return HTTP 202 with empty body
+    let notif = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/mcp",
+            "body": json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(notif["status"], 202);
+    assert_eq!(notif["body"], "");
 
     let list = handle_request(
         &json!({

@@ -1,16 +1,18 @@
 //! Infrastructure Adapter: Live Gemini Web HTTP Client (`batchexecute` + `processSession`).
 
 use crate::domain::{
-    compute_sapisidhash, extract_sapisid_from_cookie, validate_upstream_url, ChatReply,
-    ConversationContext, ConversationSummary, ConversationTurn, DomainError, GeminiConfig,
+    compute_sapisidhash, extract_https_origin, extract_sapisid_from_cookie, validate_header_safe,
+    validate_upstream_url, ChatReply, ConversationContext, ConversationSummary, ConversationTurn,
+    DomainError, GeminiConfig,
 };
 use crate::har::parse_hnvqhb_turns;
 use crate::ports::GeminiClientPort;
 pub use crate::wire::{decode_process_session_response, decode_prompt_frame, encode_prompt_frame};
-use crate::wire::{extract_wrb_json, parse_webchannel_sid, url_encode};
+use crate::wire::{extract_wrb_json, parse_webchannel_sid, percent_decode, url_encode};
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -39,15 +41,18 @@ pub trait HttpTransport: Send + Sync {
     ) -> Result<RawHttpResponse, DomainError>;
 }
 
-struct UreqTransport;
+struct UreqTransport {
+    agent: ureq::Agent,
+}
 
 impl UreqTransport {
-    fn build_agent(timeout_secs: u64) -> ureq::Agent {
-        let secs = timeout_secs.clamp(5, 120);
-        ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(secs)))
+    fn new() -> Self {
+        let agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(30)))
             .build()
-            .into()
+            .into();
+        Self { agent }
     }
 }
 
@@ -59,14 +64,20 @@ impl HttpTransport for UreqTransport {
         body: &[u8],
         timeout_secs: u64,
     ) -> Result<RawHttpResponse, DomainError> {
-        let agent = Self::build_agent(timeout_secs);
-        let mut req = agent.post(url);
+        let secs = timeout_secs.clamp(5, 120);
+        let mut req = self
+            .agent
+            .post(url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(secs)))
+            .build();
         for (k, v) in headers {
             req = req.header(k, v);
         }
-        let mut resp = req
-            .send(body)
-            .map_err(|e| DomainError::Upstream(format!("HTTP POST failed: {e}")))?;
+        let mut resp = req.send(body).map_err(|e| {
+            let safe = redact_upstream_error(&e.to_string());
+            DomainError::Upstream(format!("HTTP POST failed: {safe}"))
+        })?;
         read_ureq_response(&mut resp)
     }
 
@@ -76,14 +87,20 @@ impl HttpTransport for UreqTransport {
         headers: &[(String, String)],
         timeout_secs: u64,
     ) -> Result<RawHttpResponse, DomainError> {
-        let agent = Self::build_agent(timeout_secs);
-        let mut req = agent.get(url);
+        let secs = timeout_secs.clamp(5, 120);
+        let mut req = self
+            .agent
+            .get(url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(secs)))
+            .build();
         for (k, v) in headers {
             req = req.header(k, v);
         }
-        let mut resp = req
-            .call()
-            .map_err(|e| DomainError::Upstream(format!("HTTP GET failed: {e}")))?;
+        let mut resp = req.call().map_err(|e| {
+            let safe = redact_upstream_error(&e.to_string());
+            DomainError::Upstream(format!("HTTP GET failed: {safe}"))
+        })?;
         read_ureq_response(&mut resp)
     }
 }
@@ -97,16 +114,91 @@ fn read_ureq_response(
             headers.insert(name.as_str().to_ascii_lowercase(), v.to_string());
         }
     }
-    let body = resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| DomainError::Upstream(format!("Failed reading HTTP response body: {e}")))?;
+    let body = resp.body_mut().read_to_string().map_err(|e| {
+        let safe = redact_upstream_error(&e.to_string());
+        DomainError::Upstream(format!("Failed reading HTTP response body: {safe}"))
+    })?;
     Ok(RawHttpResponse { headers, body })
+}
+
+/// Joins additional query parameters onto a URL safely using `?` or `&`.
+pub fn append_query_params(base_url: &str, query_params: &str) -> String {
+    let base = base_url.split('#').next().unwrap_or(base_url);
+    let clean_params = query_params.trim_start_matches(['?', '&']);
+    if clean_params.is_empty() {
+        return base.to_string();
+    }
+    if base.ends_with('?') || base.ends_with('&') {
+        format!("{base}{clean_params}")
+    } else if base.contains('?') {
+        format!("{base}&{clean_params}")
+    } else {
+        format!("{base}?{clean_params}")
+    }
+}
+
+/// Strips sensitive session query tokens (`gsessionid`, `SID`, `key`, `api_key`, `at`, `$httpHeaders`)
+/// from upstream error strings before logging or persisting.
+pub fn redact_upstream_error(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'?' || b == b'&' {
+            out.push(b as char);
+            i += 1;
+            let key_start = i;
+            while i < bytes.len()
+                && !matches!(
+                    bytes[i],
+                    b'=' | b'&' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b')' | b']'
+                )
+            {
+                i += 1;
+            }
+            let key_raw = &raw[key_start..i];
+            out.push_str(key_raw);
+            if i < bytes.len() && bytes[i] == b'=' {
+                out.push('=');
+                i += 1;
+                let val_start = i;
+                while i < bytes.len()
+                    && !matches!(
+                        bytes[i],
+                        b'&' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b')' | b']' | b'#'
+                    )
+                {
+                    i += 1;
+                }
+                let decoded_key = percent_decode(key_raw);
+                if is_sensitive_query_key(&decoded_key) {
+                    out.push_str("[REDACTED]");
+                } else {
+                    out.push_str(&raw[val_start..i]);
+                }
+            }
+        } else {
+            let ch = raw[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8().max(1);
+        }
+    }
+    out
+}
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "gsessionid" | "sid" | "key" | "api_key" | "at" | "$httpheaders" | "token" | "access_token"
+    )
 }
 
 /// Live `ureq`-based Gemini Web client (`batchexecute` + `processSession`).
 pub struct LiveGeminiClient {
     transport: Arc<dyn HttpTransport>,
+    req_id_counter: AtomicU64,
+    rid_counter: AtomicU64,
 }
 
 impl Default for LiveGeminiClient {
@@ -117,13 +209,23 @@ impl Default for LiveGeminiClient {
 
 impl LiveGeminiClient {
     pub fn new() -> Self {
-        Self {
-            transport: Arc::new(UreqTransport),
-        }
+        Self::with_transport(Arc::new(UreqTransport::new()))
     }
 
     pub fn with_transport(transport: Arc<dyn HttpTransport>) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            req_id_counter: AtomicU64::new(100_001),
+            rid_counter: AtomicU64::new(81_835),
+        }
+    }
+
+    fn next_req_id(&self) -> u64 {
+        self.req_id_counter.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn next_webchannel_rid(&self) -> u64 {
+        self.rid_counter.fetch_add(2, Ordering::Relaxed)
     }
 
     fn auth_header(cfg: &GeminiConfig, origin: &str) -> Option<String> {
@@ -146,10 +248,14 @@ impl LiveGeminiClient {
                     .to_string(),
             ));
         }
-        cfg.validate()?;
-        let base_url = validate_upstream_url(&cfg.base_url)?;
+        validate_header_safe("cookie", &cfg.cookie)?;
+        validate_header_safe("api_key", &cfg.api_key)?;
+        validate_header_safe("at_token", &cfg.at_token)?;
+        validate_header_safe("build_label", &cfg.build_label)?;
+        validate_header_safe("sapisid", &cfg.sapisid)?;
+        let origin = extract_https_origin(&cfg.base_url)?;
         let ps_url = validate_upstream_url(&cfg.process_session_url)?;
-        Ok((base_url.trim_end_matches('/').to_string(), ps_url))
+        Ok((origin, ps_url))
     }
 
     fn build_headers(
@@ -182,8 +288,9 @@ impl LiveGeminiClient {
         payload_json: &str,
     ) -> Result<Value, DomainError> {
         let (origin, _) = Self::validate_ready_config(cfg)?;
+        let reqid = self.next_req_id();
         let url = format!(
-            "{origin}/u/{}/_/BardChatUi/data/batchexecute?rpcids={rpcid}&bl={}&hl=en&_reqid=100001&rt=c",
+            "{origin}/u/{}/_/BardChatUi/data/batchexecute?rpcids={rpcid}&bl={}&hl=en&_reqid={reqid}&rt=c",
             cfg.authuser,
             url_encode(&cfg.build_label)
         );
@@ -204,7 +311,10 @@ impl LiveGeminiClient {
         let resp = self
             .transport
             .post(&url, &headers, form.as_bytes(), cfg.timeout_secs)
-            .map_err(|e| DomainError::Upstream(format!("batchexecute '{rpcid}' failed: {e}")))?;
+            .map_err(|e| {
+                let safe = redact_upstream_error(&e.to_string());
+                DomainError::Upstream(format!("batchexecute '{rpcid}' failed: {safe}"))
+            })?;
 
         extract_wrb_json(&resp.body, rpcid).ok_or_else(|| {
             DomainError::Upstream(format!(
@@ -229,12 +339,15 @@ impl GeminiClientPort for LiveGeminiClient {
             ));
         }
         let (origin, ps_url) = Self::validate_ready_config(cfg)?;
-        let rid = 81835u64;
+        let rid = self.next_webchannel_rid();
 
         // Step 1: WebChannel handshake (count=0)
-        let handshake_url = format!(
-            "{ps_url}?VER=8&authuser={}&RID={rid}&CVER=22&X-HTTP-Session-Id=gsessionid&t=1",
-            cfg.authuser
+        let handshake_url = append_query_params(
+            &ps_url,
+            &format!(
+                "VER=8&authuser={}&RID={rid}&CVER=22&X-HTTP-Session-Id=gsessionid&t=1",
+                cfg.authuser
+            ),
         );
         let hs_headers = Self::build_headers(
             cfg,
@@ -245,7 +358,10 @@ impl GeminiClientPort for LiveGeminiClient {
         let hs_resp = self
             .transport
             .post(&handshake_url, &hs_headers, b"count=0", cfg.timeout_secs)
-            .map_err(|e| DomainError::Upstream(format!("processSession handshake failed: {e}")))?;
+            .map_err(|e| {
+                let safe = redact_upstream_error(&e.to_string());
+                DomainError::Upstream(format!("processSession handshake failed: {safe}"))
+            })?;
         let gsessionid = hs_resp
             .headers
             .get("x-http-session-id")
@@ -260,12 +376,15 @@ impl GeminiClientPort for LiveGeminiClient {
         // Step 2: Send prompt + optional conversation continuation protobuf frame (ofs=0)
         let frame_bytes = encode_prompt_frame(trimmed, continuation);
         let frame_b64 = base64::engine::general_purpose::STANDARD.encode(frame_bytes);
-        let send_url = format!(
-            "{ps_url}?VER=8&authuser={}&gsessionid={}&SID={}&RID={}&AID=0&t=1",
-            cfg.authuser,
-            url_encode(&gsessionid),
-            url_encode(&sid),
-            rid + 1
+        let send_url = append_query_params(
+            &ps_url,
+            &format!(
+                "VER=8&authuser={}&gsessionid={}&SID={}&RID={}&AID=0&t=1",
+                cfg.authuser,
+                url_encode(&gsessionid),
+                url_encode(&sid),
+                rid + 1
+            ),
         );
         let send_body = format!("count=1&ofs=0&req0___data__={}", url_encode(&frame_b64));
         let send_headers = Self::build_headers(
@@ -282,22 +401,27 @@ impl GeminiClientPort for LiveGeminiClient {
                 cfg.timeout_secs,
             )
             .map_err(|e| {
-                DomainError::Upstream(format!("processSession prompt send failed: {e}"))
+                let safe = redact_upstream_error(&e.to_string());
+                DomainError::Upstream(format!("processSession prompt send failed: {safe}"))
             })?;
 
         // Step 3: Poll WebChannel stream (GET)
-        let poll_url = format!(
-            "{ps_url}?gsessionid={}&VER=8&authuser={}&RID=rpc&SID={}&AID=0&CI=0&TYPE=xmlhttp&t=1",
-            url_encode(&gsessionid),
-            cfg.authuser,
-            url_encode(&sid)
+        let poll_url = append_query_params(
+            &ps_url,
+            &format!(
+                "gsessionid={}&VER=8&authuser={}&RID=rpc&SID={}&AID=0&CI=0&TYPE=xmlhttp&t=1",
+                url_encode(&gsessionid),
+                cfg.authuser,
+                url_encode(&sid)
+            ),
         );
         let poll_headers = Self::build_headers(cfg, &origin, None, true);
         let poll_resp = self
             .transport
             .get(&poll_url, &poll_headers, cfg.timeout_secs)
             .map_err(|e| {
-                DomainError::Upstream(format!("processSession stream read failed: {e}"))
+                let safe = redact_upstream_error(&e.to_string());
+                DomainError::Upstream(format!("processSession stream read failed: {safe}"))
             })?;
 
         let mut decoded = decode_process_session_response(&poll_resp.body, model);

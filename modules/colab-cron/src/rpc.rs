@@ -34,6 +34,21 @@ pub fn make_error_resp(status: u16, message: &str) -> Value {
     make_json_resp(status, &json!({ "error": message }))
 }
 
+/// RFC 9110 requires a `405 Method Not Allowed` response to advertise the permitted methods
+/// in an `Allow` header, not only in the error text.
+#[must_use]
+pub fn make_method_not_allowed_resp(clean_path: &str, method: &str, allowed: &[&str]) -> Value {
+    let allow = allowed.join(", ");
+    let mut resp = make_error_resp(
+        405,
+        &format!("Method Not Allowed: {method} {clean_path} (allowed: {allow})"),
+    );
+    if let Some(headers) = resp.get_mut("headers").and_then(Value::as_object_mut) {
+        headers.insert("allow".to_string(), json!(allow));
+    }
+    resp
+}
+
 #[must_use]
 pub fn domain_error_resp(err: &DomainError) -> Value {
     let status = match err {
@@ -153,46 +168,84 @@ pub fn html_escape(raw: &str) -> String {
     out
 }
 
+const fn query_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes `application/x-www-form-urlencoded` query components (`%XX` hex bytes and `+` -> space).
+#[must_use]
+pub fn percent_decode_query_component(raw: &str) -> String {
+    if !raw.bytes().any(|b| b == b'%' || b == b'+') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'+' => {
+                out.push(b' ');
+                idx += 1;
+            }
+            b'%' if idx + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (
+                    query_hex_nibble(bytes[idx + 1]),
+                    query_hex_nibble(bytes[idx + 2]),
+                ) {
+                    out.push((hi << 4) | lo);
+                    idx += 3;
+                } else {
+                    out.push(b'%');
+                    idx += 1;
+                }
+            }
+            other => {
+                out.push(other);
+                idx += 1;
+            }
+        }
+    }
+    String::from_utf8(out)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
 #[must_use]
 pub fn parse_query_params(query_str: &str) -> serde_json::Map<String, Value> {
     let mut map = serde_json::Map::new();
-    if query_str.is_empty() {
+    let query = query_str.strip_prefix('?').unwrap_or(query_str);
+    if query.is_empty() {
         return map;
     }
-    for pair in query_str.split('&') {
+    for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
-            let key = percent_decode(k.trim());
+            let decoded_key = percent_decode_query_component(k.trim());
+            let key = decoded_key.trim();
             if !key.is_empty() {
-                map.insert(key, Value::String(percent_decode(v.trim())));
+                let decoded_val = percent_decode_query_component(v.trim());
+                map.insert(key.to_string(), Value::String(decoded_val));
             }
         }
     }
     map
 }
 
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0_usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
+#[cfg(test)]
+mod tests {
+    use super::make_method_not_allowed_resp;
 
-const fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+    #[test]
+    fn method_not_allowed_response_advertises_allow_header() {
+        let resp = make_method_not_allowed_resp("/pipelines/trigger", "GET", &["POST"]);
+        assert_eq!(resp["status"], 405);
+        assert_eq!(resp["headers"]["allow"], "POST");
+        assert!(resp["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Method Not Allowed"));
     }
 }

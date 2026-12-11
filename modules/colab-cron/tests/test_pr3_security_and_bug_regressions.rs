@@ -138,6 +138,49 @@ fn new_file_service(
     Ok((svc, clock))
 }
 
+fn reg_pull_worker(
+    svc: &ColabCronService,
+    id: &str,
+    max_concurrent_jobs: u32,
+) -> Result<(), DomainError> {
+    svc.register_worker(RegisterWorkerInput {
+        id: WorkerId::parse(id)?,
+        name: id.to_string(),
+        account_label: "acct".to_string(),
+        gpu_type: GpuType::Cpu,
+        transport_mode: TransportMode::PullAgent,
+        endpoint_url: None,
+        labels: vec!["colab".to_string()],
+        priority: 1,
+        max_concurrent_jobs,
+        max_session_secs: 3600,
+        allow_private_endpoints: false,
+    })?;
+    Ok(())
+}
+
+fn trigger_manual(
+    svc: &ColabCronService,
+    pid: &str,
+) -> Result<colab_cron::domain::PipelineRun, DomainError> {
+    svc.trigger_pipeline(
+        pid,
+        TriggerSource::Manual {
+            actor: "t".to_string(),
+        },
+        None,
+        None,
+        BTreeMap::new(),
+    )
+}
+
+fn post_req(svc: &ColabCronService, path: &str, body: &Value) -> Value {
+    handle_request(
+        &json!({"method": "POST", "path": path, "body": body.to_string()}),
+        svc,
+    )
+}
+
 fn simple_pipeline(id: &str, timeout_secs: u64, max_retries: u32) -> Result<Pipeline, DomainError> {
     Ok(Pipeline {
         id: PipelineId::parse(id)?,
@@ -173,6 +216,31 @@ fn simple_pipeline(id: &str, timeout_secs: u64, max_retries: u32) -> Result<Pipe
         created_at: 0,
         updated_at: 0,
     })
+}
+
+fn complete_simple(
+    svc: &ColabCronService,
+    run_id: &str,
+    exec_id: &str,
+    wid: &str,
+    ok: bool,
+) -> Result<colab_cron::domain::PipelineRun, DomainError> {
+    svc.complete_job(
+        run_id,
+        exec_id,
+        Some(wid),
+        ok,
+        Some(i32::from(!ok)),
+        &[],
+        None,
+    )
+}
+
+fn post_wh(svc: &ColabCronService, path: &str, sig: &str, body: &str) -> Value {
+    handle_request(
+        &json!({"method": "POST", "path": path, "headers": {"x-hub-signature-256": sig, "x-github-event": "push"}, "body": body}),
+        svc,
+    )
 }
 
 fn sign_github(secret: &str, body: &str) -> String {
@@ -218,14 +286,9 @@ fn bug1_and_11_direct_http_auth_fails_closed_on_admin_worker_and_token_routes(
         assert_eq!(r["status"], 401, "expected 401 for {admin_route:?}");
     }
 
-    // Even over GatewayStdio, /accounts/token must fail closed without admin token (Bug #11)
-    let stdio_tok = handle_request(
-        &json!({"method": "POST", "path": "/accounts/token", "body": "{\"account_id\":\"x\"}"}),
-        &svc,
-    );
+    let stdio_tok = post_req(&svc, "/accounts/token", &json!({"account_id": "x"}));
     assert_eq!(stdio_tok["status"], 401);
 
-    // X-MCP-Tool header bypass attempt over DirectHttp must also fail closed (401)
     let mcp_bypass = handle_request_with_origin(
         &json!({"method": "GET", "path": "/health", "headers": {"x-mcp-tool": "list_secrets"}}),
         &svc,
@@ -406,15 +469,7 @@ fn bug3a_python_worker_timeout_always_completes_without_wedging() -> Result<(), 
     timeout_pipe.jobs[0].steps[0].timeout_secs = Some(1);
     timeout_pipe.jobs[0].working_dir = Some(dir.join("wdir").to_string_lossy().into_owned());
     svc.upsert_pipeline(timeout_pipe)?;
-    let py_run = svc.trigger_pipeline(
-        "py-step-timeout",
-        TriggerSource::Manual {
-            actor: "test".to_string(),
-        },
-        None,
-        None,
-        BTreeMap::new(),
-    )?;
+    let py_run = trigger_manual(&svc, "py-step-timeout")?;
 
     let boot_resp = handle_request(
         &json!({
@@ -470,29 +525,9 @@ wk.execute_job(job)
 fn bug3b_server_reaps_timed_out_jobs_on_heartbeating_worker() -> Result<(), Box<dyn Error>> {
     let dir = temp_dir("srv_timeout_reap")?;
     let (svc, clock) = new_file_service(&dir)?;
-    svc.register_worker(RegisterWorkerInput {
-        id: WorkerId::parse("wk-hung")?,
-        name: "Hung Worker".to_string(),
-        account_label: "acct".to_string(),
-        gpu_type: GpuType::Cpu,
-        transport_mode: TransportMode::PullAgent,
-        endpoint_url: None,
-        labels: vec!["colab".to_string()],
-        priority: 1,
-        max_concurrent_jobs: 1,
-        max_session_secs: 3600,
-        allow_private_endpoints: false,
-    })?;
+    reg_pull_worker(&svc, "wk-hung", 1)?;
     svc.upsert_pipeline(simple_pipeline("srv-timeout", 30, 1)?)?;
-    let hung_run = svc.trigger_pipeline(
-        "srv-timeout",
-        TriggerSource::Manual {
-            actor: "test".to_string(),
-        },
-        None,
-        None,
-        BTreeMap::new(),
-    )?;
+    let hung_run = trigger_manual(&svc, "srv-timeout")?;
     let claimed = svc
         .poll_next_job("wk-hung", None)?
         .ok_or("expected claimed job")?;
@@ -573,30 +608,10 @@ fn bug5_stale_duplicate_and_cancelled_complete_job_return_conflict() -> Result<(
     let dir = temp_dir("stale_complete")?;
     let (svc, clock) = new_file_service(&dir)?;
     for wid in ["pull-a", "pull-b"] {
-        svc.register_worker(RegisterWorkerInput {
-            id: WorkerId::parse(wid)?,
-            name: wid.to_string(),
-            account_label: "acct".to_string(),
-            gpu_type: GpuType::Cpu,
-            transport_mode: TransportMode::PullAgent,
-            endpoint_url: None,
-            labels: vec!["colab".to_string()],
-            priority: 1,
-            max_concurrent_jobs: 2,
-            max_session_secs: 3600,
-            allow_private_endpoints: false,
-        })?;
+        reg_pull_worker(&svc, wid, 2)?;
     }
     svc.upsert_pipeline(simple_pipeline("stale-test", 300, 1)?)?;
-    let r1 = svc.trigger_pipeline(
-        "stale-test",
-        TriggerSource::Manual {
-            actor: "t".to_string(),
-        },
-        None,
-        None,
-        BTreeMap::new(),
-    )?;
+    let r1 = trigger_manual(&svc, "stale-test")?;
     let job_a = svc.poll_next_job("pull-a", None)?.ok_or("poll a")?;
 
     clock.advance(100);
@@ -605,30 +620,14 @@ fn bug5_stale_duplicate_and_cancelled_complete_job_return_conflict() -> Result<(
     let job_b = svc.poll_next_job("pull-b", None)?.ok_or("poll b")?;
     assert_eq!(job_a.exec_id, job_b.exec_id);
 
-    let stale_res = svc.complete_job(
-        r1.id.as_str(),
-        &job_a.exec_id,
-        Some("pull-a"),
-        true,
-        Some(0),
-        &[],
-        None,
-    );
+    let stale_res = complete_simple(&svc, r1.id.as_str(), &job_a.exec_id, "pull-a", true);
     assert!(matches!(stale_res, Err(DomainError::Conflict(_))));
     assert_eq!(
         svc.get_run(r1.id.as_str())?.job_executions[0].status,
         JobStatus::Running
     );
 
-    svc.complete_job(
-        r1.id.as_str(),
-        &job_b.exec_id,
-        Some("pull-b"),
-        true,
-        Some(0),
-        &[],
-        None,
-    )?;
+    complete_simple(&svc, r1.id.as_str(), &job_b.exec_id, "pull-b", true)?;
     let dup_res = svc.complete_job(
         r1.id.as_str(),
         &job_b.exec_id,
@@ -641,26 +640,10 @@ fn bug5_stale_duplicate_and_cancelled_complete_job_return_conflict() -> Result<(
     assert!(matches!(dup_res, Err(DomainError::Conflict(_))));
     assert_eq!(svc.get_run(r1.id.as_str())?.status, RunStatus::Succeeded);
 
-    let r2 = svc.trigger_pipeline(
-        "stale-test",
-        TriggerSource::Manual {
-            actor: "t".to_string(),
-        },
-        None,
-        None,
-        BTreeMap::new(),
-    )?;
+    let r2 = trigger_manual(&svc, "stale-test")?;
     let job2 = svc.poll_next_job("pull-b", None)?.ok_or("poll b2")?;
     svc.cancel_run(r2.id.as_str())?;
-    let cancel_comp = svc.complete_job(
-        r2.id.as_str(),
-        &job2.exec_id,
-        Some("pull-b"),
-        true,
-        Some(0),
-        &[],
-        None,
-    );
+    let cancel_comp = complete_simple(&svc, r2.id.as_str(), &job2.exec_id, "pull-b", true);
     assert!(matches!(cancel_comp, Err(DomainError::Conflict(_))));
     assert_eq!(svc.get_run(r2.id.as_str())?.status, RunStatus::Cancelled);
 
@@ -692,13 +675,10 @@ fn bug9_10_12_14_xss_account_resave_gpu_decrement_and_pro_plus_cap() -> Result<(
     assert!(!cb_html.contains("<script>alert(1)</script>"));
     assert!(cb_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
 
-    let _ = handle_request(
-        &json!({
-            "method": "POST",
-            "path": "/accounts/upsert",
-            "body": json!({"id": "free-acct", "email": "free@example.com", "access_token": "ya29.tok", "subscription_tier": "free"}).to_string()
-        }),
+    let _ = post_req(
         &svc,
+        "/accounts/upsert",
+        &json!({"id": "free-acct", "email": "free@example.com", "access_token": "ya29.tok", "subscription_tier": "free"}),
     );
     let gpu_rt = svc.provision_runtime_for_account("free-acct", Some(GpuType::T4))?;
     assert!(svc
@@ -718,9 +698,10 @@ fn bug9_10_12_14_xss_account_resave_gpu_decrement_and_pro_plus_cap() -> Result<(
         .is_err());
     mock_api.fail_create.store(false, Ordering::SeqCst);
 
-    let resave = handle_request(
-        &json!({"method": "POST", "path": "/accounts/upsert", "body": json!({"id": "free-acct", "preferred_gpu": "A100"}).to_string()}),
+    let resave = post_req(
         &svc,
+        "/accounts/upsert",
+        &json!({"id": "free-acct", "preferred_gpu": "A100"}),
     );
     assert_eq!(resave["status"], 200);
     let after = &svc.list_colab_accounts()?[0];
@@ -728,13 +709,10 @@ fn bug9_10_12_14_xss_account_resave_gpu_decrement_and_pro_plus_cap() -> Result<(
     assert!(after.last_verified_at.is_some());
     assert!(after.cooldown_until.is_some());
 
-    let _ = handle_request(
-        &json!({
-            "method": "POST",
-            "path": "/accounts/upsert",
-            "body": json!({"id": "pro-plus-cap", "email": "pp@example.com", "access_token": "ya29.pp", "subscription_tier": "pro_plus"}).to_string()
-        }),
+    let _ = post_req(
         &svc,
+        "/accounts/upsert",
+        &json!({"id": "pro-plus-cap", "email": "pp@example.com", "access_token": "ya29.pp", "subscription_tier": "pro_plus"}),
     );
     for _ in 0..8 {
         svc.provision_runtime_for_account("pro-plus-cap", Some(GpuType::Cpu))?;
@@ -759,13 +737,10 @@ fn bug7_and_8_github_webhook_pipeline_binding_fail_closed_and_non_branch_skip(
     });
     let svc = svc_base.with_colab_api(mock_api);
 
-    let _ = handle_request(
-        &json!({
-            "method": "POST",
-            "path": "/accounts/upsert",
-            "body": json!({"id": "acct-wh", "email": "wh@example.com", "access_token": "ya29.wh", "subscription_tier": "pro"}).to_string()
-        }),
+    let _ = post_req(
         &svc,
+        "/accounts/upsert",
+        &json!({"id": "acct-wh", "email": "wh@example.com", "access_token": "ya29.wh", "subscription_tier": "pro"}),
     );
     svc.upsert_pipeline(simple_pipeline("pipe-linked", 60, 1)?)?;
     let mut pipe_other = simple_pipeline("pipe-other", 60, 1)?;
@@ -774,78 +749,48 @@ fn bug7_and_8_github_webhook_pipeline_binding_fail_closed_and_non_branch_skip(
     svc.set_secret("LINK_SECRET", "repo_x_secret")?;
     svc.set_secret("OTHER_PIPE_SECRET", "other_pipe_only_secret")?;
 
-    let link_resp = handle_request(
-        &json!({
-            "method": "POST",
-            "path": "/github-links/upsert",
-            "body": json!({
-                "id": "link-x",
-                "repo_full_name": "owner/repo-x",
-                "pipeline_id": "pipe-linked",
-                "colab_account_ids": ["acct-wh"],
-                "branch_filter": "main",
-                "auto_provision_runtime": true,
-                "webhook_secret_name": "LINK_SECRET"
-            }).to_string()
-        }),
+    let link_resp = post_req(
         &svc,
+        "/github-links/upsert",
+        &json!({
+            "id": "link-x",
+            "repo_full_name": "owner/repo-x",
+            "pipeline_id": "pipe-linked",
+            "colab_account_ids": ["acct-wh"],
+            "branch_filter": "main",
+            "auto_provision_runtime": true,
+            "webhook_secret_name": "LINK_SECRET"
+        }),
     );
     assert_eq!(link_resp["status"], 200);
 
     let cross_body =
         r#"{"ref":"refs/heads/main","after":"12345678","repository":{"full_name":"owner/repo-x"}}"#;
     let cross_sig = sign_github("repo_x_secret", cross_body);
-    let cross_resp = handle_request(
-        &json!({
-            "method": "POST",
-            "path": "/webhooks/github?pipeline_id=pipe-other",
-            "headers": {"x-hub-signature-256": cross_sig, "x-github-event": "push"},
-            "body": cross_body
-        }),
+    let cross_resp = post_wh(
         &svc,
+        "/webhooks/github?pipeline_id=pipe-other",
+        &cross_sig,
+        cross_body,
     );
     assert_eq!(cross_resp["status"], 401);
 
     let tag_body = r#"{"ref":"refs/tags/v1.2.1","after":"12345678","repository":{"full_name":"owner/repo-x"}}"#;
     let tag_sig = sign_github("repo_x_secret", tag_body);
-    let tag_resp = handle_request(
-        &json!({
-            "method": "POST",
-            "path": "/webhooks/github",
-            "headers": {"x-hub-signature-256": tag_sig, "x-github-event": "push"},
-            "body": tag_body
-        }),
-        &svc,
-    );
+    let tag_resp = post_wh(&svc, "/webhooks/github", &tag_sig, tag_body);
     assert_eq!(tag_resp["status"], 200);
     let tag_json: Value = serde_json::from_str(tag_resp["body"].as_str().ok_or("body")?)?;
     assert_eq!(tag_json["skipped"], true);
     assert_eq!(svc.list_runs(Some("pipe-linked"), None, 10)?.len(), 0);
 
-    let push_resp = handle_request(
-        &json!({
-            "method": "POST",
-            "path": "/webhooks/github",
-            "headers": {"x-hub-signature-256": cross_sig, "x-github-event": "push"},
-            "body": cross_body
-        }),
-        &svc,
-    );
+    let push_resp = post_wh(&svc, "/webhooks/github", &cross_sig, cross_body);
     assert_eq!(push_resp["status"], 200);
     let push_json: Value = serde_json::from_str(push_resp["body"].as_str().ok_or("body")?)?;
     assert_eq!(push_json["status"], "triggered");
     assert!(push_json["auto_provision_error"].is_string());
 
     svc.delete_secret("LINK_SECRET")?;
-    let missing_sec = handle_request(
-        &json!({
-            "method": "POST",
-            "path": "/webhooks/github",
-            "headers": {"x-hub-signature-256": cross_sig, "x-github-event": "push"},
-            "body": cross_body
-        }),
-        &svc,
-    );
+    let missing_sec = post_wh(&svc, "/webhooks/github", &cross_sig, cross_body);
     assert_eq!(missing_sec["status"], 401);
 
     let _ = std::fs::remove_dir_all(&dir);

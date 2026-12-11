@@ -1,4 +1,6 @@
-use colab_cron::domain::{redact_secrets, DomainError};
+use colab_cron::domain::{
+    redact_secrets, DomainError, GpuType, RegisterWorkerInput, TransportMode, WorkerId,
+};
 use colab_cron::handlers::handle_request;
 use colab_cron::ports::{NoopDispatcher, SystemClock};
 use colab_cron::service::ColabCronService;
@@ -201,14 +203,41 @@ fn artifact_traversal_notebook_gen_and_ui_render() -> Result<(), Box<dyn Error>>
         .as_str()
         .ok_or("missing exec id")?;
 
-    let art = svc.register_artifact(run_id, exec_id, "metrics.json", br#"{"acc":0.99}"#)?;
+    // Queued (inactive) job must reject artifact upload before writing to disk
+    let inactive_art =
+        svc.register_artifact(run_id, exec_id, Some("wk-art"), "early.json", b"nope");
+    assert!(matches!(inactive_art, Err(DomainError::Conflict(_))));
+    assert!(svc.read_artifact(run_id, "early.json").is_err());
+
+    svc.register_worker(RegisterWorkerInput {
+        id: WorkerId::parse("wk-art")?,
+        name: "Art Worker".to_string(),
+        account_label: "acct".to_string(),
+        gpu_type: GpuType::Cpu,
+        transport_mode: TransportMode::PullAgent,
+        endpoint_url: None,
+        labels: vec!["colab".to_string()],
+        priority: 1,
+        max_concurrent_jobs: 1,
+        max_session_secs: 3600,
+        allow_private_endpoints: false,
+    })?;
+    let _claimed = svc.poll_next_job("wk-art", None)?.ok_or("claim art job")?;
+
+    let art = svc.register_artifact(
+        run_id,
+        exec_id,
+        Some("wk-art"),
+        "metrics.json",
+        br#"{"acc":0.99}"#,
+    )?;
     assert_eq!(art.size_bytes, 12);
     assert_eq!(
         svc.read_artifact(run_id, "metrics.json")?,
         br#"{"acc":0.99}"#
     );
 
-    let bad_art = svc.register_artifact(run_id, exec_id, "../escape.txt", b"bad");
+    let bad_art = svc.register_artifact(run_id, exec_id, Some("wk-art"), "../escape.txt", b"bad");
     assert!(matches!(bad_art, Err(DomainError::Validation(_))));
 
     let nb_req = json!({

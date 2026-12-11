@@ -7,8 +7,8 @@ use super::identity::{now_epoch_secs, same_proxy_identity, UNHEALTHY_FAILURE_THR
 use super::provider_distribution::ProviderDistributionSnapshot;
 use crate::domain::{
     countries_match, extract_country_from_username, is_proxy_allowed_for_resi_policy,
-    normalize_iso_country, ProxyProductTier, ProxyRotationStrategy, ProxySelectionQuery,
-    UpstreamProxy,
+    normalize_iso_country, CleanProxyTier, ProxyProductTier, ProxyRotationStrategy,
+    ProxySelectionQuery, UpstreamProxy,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -60,7 +60,32 @@ pub(super) fn filter_candidates<'a>(
         .map(Cow::Borrowed)
         .collect();
 
-    let strict_matches = apply_pool_country_tag_filters(strict_base, query);
+    let mut strict_matches = apply_pool_country_tag_filters(strict_base, query);
+    if query.clean_tier() == CleanProxyTier::CleanStrict {
+        strict_matches.retain(|p| {
+            ctx.provider_snap
+                .satisfies_clean_tier(p, CleanProxyTier::CleanStrict)
+        });
+        return strict_matches;
+    } else if query.clean_tier() == CleanProxyTier::CleanPrefer {
+        let preferred_80: Vec<Cow<'a, UpstreamProxy>> = strict_matches
+            .iter()
+            .filter(|p| ctx.provider_snap.clean_score(p) >= 80)
+            .cloned()
+            .collect();
+        if !preferred_80.is_empty() {
+            strict_matches = preferred_80;
+        } else {
+            let overflow_55: Vec<Cow<'a, UpstreamProxy>> = strict_matches
+                .iter()
+                .filter(|p| ctx.provider_snap.clean_score(p) >= 55)
+                .cloned()
+                .collect();
+            if !overflow_55.is_empty() {
+                strict_matches = overflow_55;
+            }
+        }
+    }
     if !strict_matches.is_empty()
         || query.exclude_ids.is_empty()
         || !matches!(
@@ -274,6 +299,7 @@ pub(super) fn select_dynamic_clean_candidate(
             let load = active_slots.get(&p.id).copied().unwrap_or(0);
             (
                 provider_snap.in_use_by_same_provider_other_client(p),
+                std::cmp::Reverse(provider_snap.clean_score(p)),
                 std::cmp::Reverse(provider_snap.effective_success_rate_bps(p)),
                 provider_snap.effective_failure_count(p),
                 load,
@@ -325,6 +351,7 @@ pub(super) fn select_fallback_candidate(
                     ctx.resi_allowed_providers,
                 )
                 && !same_proxy_identity(p, failed_id)
+                && provider_snap_satisfies(ctx.provider_snap, p, query.clean_tier())
                 && !query
                     .exclude_ids
                     .iter()
@@ -416,4 +443,12 @@ pub(super) fn select_fallback_candidate(
         .into_iter()
         .min_by_key(|p| p.failure_count)
         .cloned()
+}
+
+fn provider_snap_satisfies(
+    snap: &ProviderDistributionSnapshot,
+    proxy: &UpstreamProxy,
+    tier: CleanProxyTier,
+) -> bool {
+    snap.satisfies_clean_tier(proxy, tier)
 }

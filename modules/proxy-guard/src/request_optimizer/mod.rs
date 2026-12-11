@@ -204,13 +204,15 @@ fn parse_accept_encoding(val: &str) -> Vec<AcceptCoding> {
             continue;
         }
         let mut subparts = part.split(';');
-        let name = subparts.next().unwrap_or("").trim().to_string();
+        let name = subparts.next().unwrap_or("").trim().to_ascii_lowercase();
         let mut q = 1.0f32;
         for param in subparts {
             let param = param.trim();
-            if let Some(q_str) = param.strip_prefix("q=") {
+            if let Some(q_str) = strip_prefix_ignore_ascii_case(param, "q=") {
                 if let Ok(parsed_q) = q_str.trim().parse::<f32>() {
-                    q = parsed_q;
+                    if parsed_q.is_finite() {
+                        q = parsed_q;
+                    }
                 }
             }
         }

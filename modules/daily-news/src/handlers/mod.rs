@@ -38,14 +38,20 @@ fn extract_header_tool(req: &Value) -> Option<&str> {
     if let Some(arr) = h.as_array() {
         for entry in arr {
             if let Some(pair) = entry.as_array() {
-                if pair.len() == 2 && pair[0].as_str() == Some("x-mcp-tool") {
+                if pair.len() == 2
+                    && pair[0]
+                        .as_str()
+                        .is_some_and(|k| k.eq_ignore_ascii_case("x-mcp-tool"))
+                {
                     return pair[1].as_str();
                 }
             }
         }
     } else if let Some(map) = h.as_object() {
-        if let Some(v) = map.get("x-mcp-tool").and_then(|v| v.as_str()) {
-            return Some(v);
+        for (k, v) in map {
+            if k.eq_ignore_ascii_case("x-mcp-tool") {
+                return v.as_str();
+            }
         }
     }
     None
@@ -258,14 +264,19 @@ fn dispatch_pipeline(
     }
 }
 
-fn handle_handoff_with_action(service: &DailyNewsService, body: &Value, action: &str) -> Value {
+fn handle_handoff_with_action(
+    service: &DailyNewsService,
+    body: &Value,
+    req: &Value,
+    action: &str,
+) -> Value {
     let mut b = if body.is_object() {
         body.clone()
     } else {
         json!({})
     };
     b["action"] = json!(action);
-    handle_handoff(service, &b)
+    handle_handoff_with_req(service, &b, Some(req))
 }
 
 fn dispatch_handoff_and_admin(
@@ -292,19 +303,19 @@ fn dispatch_handoff_and_admin(
             if let Err(err) = enforce_method(method, &["POST"]) {
                 return Some(err);
             }
-            Some(handle_handoff(service, body))
+            Some(handle_handoff_with_req(service, body, Some(req)))
         }
         "/api/v1/handoff/release" | "/handoff/release" => {
             if let Err(err) = enforce_method(method, &["POST"]) {
                 return Some(err);
             }
-            Some(handle_handoff_with_action(service, body, "release"))
+            Some(handle_handoff_with_action(service, body, req, "release"))
         }
         "/api/v1/handoff/commit" | "/handoff/commit" => {
             if let Err(err) = enforce_method(method, &["POST"]) {
                 return Some(err);
             }
-            Some(handle_handoff_with_action(service, body, "commit"))
+            Some(handle_handoff_with_action(service, body, req, "commit"))
         }
         "/api/v1/config" | "/config" => {
             if let Err(err) = enforce_method(method, &["GET", "POST"]) {

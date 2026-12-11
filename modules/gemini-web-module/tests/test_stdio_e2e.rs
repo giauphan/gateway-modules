@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 #[test]
-fn stdio_binary_e2e_har_import_task_crud_and_mcp() {
+fn stdio_binary_e2e_har_import_task_crud_mcp_and_bounded_stdin() {
     let bin = env!("CARGO_BIN_EXE_gemini-web-module");
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fixture_har = manifest_dir.join("tests/fixtures/gemini_sample.har");
@@ -47,7 +47,6 @@ fn stdio_binary_e2e_har_import_task_crud_and_mcp() {
             "path": "/custom/gemini-web/mcp",
             "body": json!({
                 "jsonrpc": "2.0",
-                "id": 1,
                 "method": "notifications/initialized"
             }).to_string()
         }),
@@ -75,6 +74,16 @@ fn stdio_binary_e2e_har_import_task_crud_and_mcp() {
         for req in &requests {
             writeln!(stdin, "{req}").expect("write request");
         }
+        // Oversized (> 4 MiB) line must return 413 without OOM or crashing subsequent lines
+        let oversized = vec![b'x'; 4 * 1024 * 1024 + 128];
+        stdin.write_all(&oversized).expect("write oversized");
+        stdin.write_all(b"\n").expect("write newline");
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "method": "GET", "path": "/custom/gemini-web/health" })
+        )
+        .expect("write post-oversize health");
     }
 
     let output = child.wait_with_output().expect("wait child");
@@ -90,7 +99,7 @@ fn stdio_binary_e2e_har_import_task_crud_and_mcp() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("valid JSON line"))
         .collect();
-    assert_eq!(lines.len(), requests.len());
+    assert_eq!(lines.len(), requests.len() + 2);
 
     // 1. /health
     assert_eq!(lines[0]["status"], 200);
@@ -126,13 +135,18 @@ fn stdio_binary_e2e_har_import_task_crud_and_mcp() {
     assert_eq!(create_body["status"], "pending");
     assert_eq!(create_body["authuser"], 2);
 
-    // 6. MCP notifications/initialized
-    assert_eq!(lines[5]["status"], 200);
+    // 6. MCP notifications/initialized without id -> 202 empty body
+    assert_eq!(lines[5]["status"], 202);
+    assert_eq!(lines[5]["body"], "");
 
     // 7. MCP tools/list
     assert_eq!(lines[6]["status"], 200);
     let mcp_body: Value = serde_json::from_str(lines[6]["body"].as_str().unwrap()).unwrap();
     assert!(mcp_body["result"]["tools"].as_array().unwrap().len() >= 10);
+
+    // 8. Oversized line -> 413, followed by healthy 200
+    assert_eq!(lines[7]["status"], 413);
+    assert_eq!(lines[8]["status"], 200);
 
     let _ = std::fs::remove_file(&tmp_db);
 }

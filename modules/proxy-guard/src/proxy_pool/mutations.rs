@@ -8,6 +8,33 @@ use crate::domain::{UpstreamProxy, UpstreamProxyUpdate};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
+fn merge_live_health_into_disk(
+    disk: &mut [UpstreamProxy],
+    in_mem: &[UpstreamProxy],
+    now_secs: u64,
+) {
+    for p in disk.iter_mut() {
+        if let Some(live) = in_mem.iter().find(|m| m.id == p.id) {
+            if live.success_count > p.success_count {
+                p.success_count = live.success_count;
+            }
+            if live.failure_count > p.failure_count {
+                p.failure_count = live.failure_count;
+            }
+            if live.is_auth_quarantined(now_secs) && !p.is_auth_quarantined(now_secs) {
+                p.quarantined_until_epoch_secs = live.quarantined_until_epoch_secs;
+            }
+            if live.is_in_cooldown(now_secs) && !p.is_in_cooldown(now_secs) {
+                p.cooldown_until_epoch_secs = live.cooldown_until_epoch_secs;
+            }
+            if p.last_error.is_none() && live.last_error.is_some() {
+                p.last_error.clone_from(&live.last_error);
+                p.last_error_at.clone_from(&live.last_error_at);
+            }
+        }
+    }
+}
+
 pub(super) fn proxies_config_changed(current: &[UpstreamProxy], disk: &[UpstreamProxy]) -> bool {
     if current.len() != disk.len() {
         return true;
@@ -26,10 +53,13 @@ pub(super) fn proxies_config_changed(current: &[UpstreamProxy], disk: &[Upstream
 
 impl ProxyPool {
     pub(super) fn sync_pool_state_from_storage(&self) {
+        let Ok(_mutation_guard) = self.mutation_lock.try_lock() else {
+            return;
+        };
         let now = now_epoch_secs();
         self.last_pool_sync_secs.store(now, Ordering::Relaxed);
 
-        let loaded = self.storage.load_proxies();
+        let mut loaded = self.storage.load_proxies();
         let disk_reset_seq = self.storage.load_health_reset_seq();
         let seen_reset_seq = self.last_health_reset_seq.load(Ordering::Relaxed);
         let remote_health_reset = disk_reset_seq > seen_reset_seq;
@@ -37,6 +67,9 @@ impl ProxyPool {
         if dirty_health == 0 || remote_health_reset {
             self.reconcile_group_rr_counters(&loaded);
             if let Ok(mut lock) = self.proxies.write() {
+                if !remote_health_reset {
+                    merge_live_health_into_disk(&mut loaded, &lock, now);
+                }
                 *lock = loaded;
             }
             if remote_health_reset {
@@ -46,11 +79,21 @@ impl ProxyPool {
                 self.dirty_provider_health.store(0, Ordering::Relaxed);
                 self.provider_dist.clear_cooldowns();
             }
-        } else if let Ok(mut lock) = self.proxies.write() {
-            if proxies_config_changed(&lock, &loaded) {
+        } else {
+            let needs_reconcile = if let Ok(mut lock) = self.proxies.write() {
+                if proxies_config_changed(&lock, &loaded) {
+                    merge_live_health_into_disk(&mut loaded, &lock, now);
+                    *lock = loaded.clone();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if needs_reconcile {
+                // Reconcile group_rr_counters AFTER releasing self.proxies.write() to preserve lock order
                 self.reconcile_group_rr_counters(&loaded);
-                *lock = loaded;
-                self.dirty_health_count.store(0, Ordering::Relaxed);
             }
         }
 
@@ -127,6 +170,9 @@ impl ProxyPool {
         let proxy_id = proxy.id.clone();
 
         let mut list = self.storage.load_proxies();
+        if let Ok(in_mem) = self.proxies.read() {
+            merge_live_health_into_disk(&mut list, &in_mem, now_epoch_secs());
+        }
         let idx = if let Some(pos) = list.iter().position(|p| p.id == proxy_id) {
             list[pos] = proxy;
             pos
@@ -154,6 +200,9 @@ impl ProxyPool {
         }
         let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
         let mut list = self.storage.load_proxies();
+        if let Ok(in_mem) = self.proxies.read() {
+            merge_live_health_into_disk(&mut list, &in_mem, now_epoch_secs());
+        }
         let mut added_ids = Vec::with_capacity(proxies.len());
 
         for proxy in proxies {

@@ -1,14 +1,23 @@
-//! Streaming I/O and Mock Response Helpers for Plain HTTP Interception.
+//! Streaming I/O, Chunked Framing State Machine, Layer-2 Media Guard, and Mock Responses.
 //!
 //! Clean Architecture: Interface Adapters / Infrastructure Layer.
 
-use super::utils::{is_chunked_transfer_encoding, parse_content_length};
+use super::utils::{find_header_end, is_chunked_transfer_encoding, parse_content_length};
 use crate::domain::FilterDecision;
 use crate::mock_factory::MockFactory;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
 const HTTP_STREAM_BUF_SIZE: usize = 32 * 1024;
+
+/// Default maximum HTTP/CONNECT response payload allowed on pay-per-GB Residential pools (`4 MiB`).
+pub(super) const DEFAULT_RESI_MAX_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(super) enum BoundedResponseRead {
+    Complete(Vec<u8>),
+    Overflow(Vec<u8>),
+    IoError,
+}
 
 pub(super) fn send_blocked_response(client: &mut TcpStream, decision: &FilterDecision) {
     if let Some(ref mock) = decision.mock {
@@ -35,45 +44,142 @@ pub(super) fn send_blocked_response(client: &mut TcpStream, decision: &FilterDec
     }
 }
 
-fn ends_with_chunk_terminator(tail: &[u8], len: usize) -> bool {
-    len >= 5 && &tail[len - 5..len] == b"0\r\n\r\n"
+pub(super) fn send_heavy_media_aborted_response(client: &mut TcpStream, reason: &str) {
+    let resp = format!(
+        "HTTP/1.1 204 No Content\r\nX-Proxy-Guard-Blocked: {reason}\r\nConnection: close\r\n\r\n"
+    );
+    let _ = client.write_all(resp.as_bytes());
+    let _ = client.flush();
+}
+
+/// RFC 9112 §7.1 compliant incremental chunked-transfer framing tracker.
+/// Prevents false early termination when a chunk length ending in `0` (`1000\r\n`) has a payload
+/// starting with `\r\n`, and properly consumes optional trailing headers (`0\r\nTrailer: v\r\n\r\n`).
+enum ChunkFrameState {
+    ReadingSizeLine,
+    ReadingData { remaining: usize },
+    ReadingDataCr,
+    ReadingDataLf,
+    ReadingTrailers,
+    Done,
+}
+
+struct ChunkedBodyTracker {
+    state: ChunkFrameState,
+    line_buf: Vec<u8>,
+}
+
+impl ChunkedBodyTracker {
+    fn new() -> Self {
+        Self {
+            state: ChunkFrameState::ReadingSizeLine,
+            line_buf: Vec::with_capacity(64),
+        }
+    }
+
+    fn feed(&mut self, mut slice: &[u8]) -> Result<bool, ()> {
+        while !slice.is_empty() {
+            match self.state {
+                ChunkFrameState::Done => return Ok(true),
+                ChunkFrameState::ReadingData { remaining } => {
+                    let take = remaining.min(slice.len());
+                    slice = &slice[take..];
+                    let left = remaining - take;
+                    if left == 0 {
+                        self.state = ChunkFrameState::ReadingDataCr;
+                    } else {
+                        self.state = ChunkFrameState::ReadingData { remaining: left };
+                    }
+                }
+                ChunkFrameState::ReadingDataCr => {
+                    if slice[0] == b'\r' {
+                        slice = &slice[1..];
+                        self.state = ChunkFrameState::ReadingDataLf;
+                    } else if slice[0] == b'\n' {
+                        slice = &slice[1..];
+                        self.state = ChunkFrameState::ReadingSizeLine;
+                    } else {
+                        return Err(());
+                    }
+                }
+                ChunkFrameState::ReadingDataLf => {
+                    if slice[0] != b'\n' {
+                        return Err(());
+                    }
+                    slice = &slice[1..];
+                    self.state = ChunkFrameState::ReadingSizeLine;
+                }
+                ChunkFrameState::ReadingSizeLine => {
+                    if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                        if self.line_buf.len().saturating_add(nl_pos) > 4096 {
+                            return Err(());
+                        }
+                        self.line_buf.extend_from_slice(&slice[..nl_pos]);
+                        slice = &slice[nl_pos + 1..];
+                        let line_str = std::str::from_utf8(&self.line_buf).map_err(|_| ())?;
+                        let size_hex = line_str
+                            .trim_end_matches('\r')
+                            .split(';')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| ())?;
+                        self.line_buf.clear();
+                        if chunk_size == 0 {
+                            self.state = ChunkFrameState::ReadingTrailers;
+                        } else {
+                            self.state = ChunkFrameState::ReadingData {
+                                remaining: chunk_size,
+                            };
+                        }
+                    } else {
+                        if self.line_buf.len().saturating_add(slice.len()) > 4096 {
+                            return Err(());
+                        }
+                        self.line_buf.extend_from_slice(slice);
+                        break;
+                    }
+                }
+                ChunkFrameState::ReadingTrailers => {
+                    if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                        if self.line_buf.len().saturating_add(nl_pos) > 16384 {
+                            return Err(());
+                        }
+                        self.line_buf.extend_from_slice(&slice[..nl_pos]);
+                        slice = &slice[nl_pos + 1..];
+                        let is_empty_line = self.line_buf.is_empty()
+                            || (self.line_buf.len() == 1 && self.line_buf[0] == b'\r');
+                        self.line_buf.clear();
+                        if is_empty_line {
+                            self.state = ChunkFrameState::Done;
+                            return Ok(true);
+                        }
+                    } else {
+                        if self.line_buf.len().saturating_add(slice.len()) > 16384 {
+                            return Err(());
+                        }
+                        self.line_buf.extend_from_slice(slice);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(matches!(self.state, ChunkFrameState::Done))
+    }
 }
 
 fn forward_chunked_body<W: Write>(
     client: &mut TcpStream,
     upstream: &mut W,
     body_prefix: &[u8],
-) -> Result<(), ()> {
-    let mut tail = [0u8; 4];
-    let mut tail_len = 0usize;
-
-    let check_and_advance = |slice: &[u8], tail: &mut [u8; 4], tail_len: &mut usize| -> bool {
-        let mut combined = [0u8; 4 + 4096];
-        let mut idx = 0;
-        if *tail_len > 0 {
-            combined[..*tail_len].copy_from_slice(&tail[..*tail_len]);
-            idx = *tail_len;
-        }
-        for chunk in slice.chunks(4096) {
-            let total = idx + chunk.len();
-            combined[idx..total].copy_from_slice(chunk);
-            if combined[..total].windows(5).any(|w| w == b"0\r\n\r\n") {
-                return true;
-            }
-            let keep = total.min(4);
-            tail[..keep].copy_from_slice(&combined[total - keep..total]);
-            *tail_len = keep;
-            combined[..keep].copy_from_slice(&tail[..keep]);
-            idx = keep;
-        }
-        ends_with_chunk_terminator(&combined, idx)
-    };
-
-    if check_and_advance(body_prefix, &mut tail, &mut tail_len) {
-        return Ok(());
+) -> Result<u64, ()> {
+    let mut tracker = ChunkedBodyTracker::new();
+    let mut streamed = body_prefix.len() as u64;
+    if tracker.feed(body_prefix)? {
+        return Ok(streamed);
     }
 
-    let mut chunk_buf = [0u8; 4096];
+    let mut chunk_buf = [0u8; 8192];
     loop {
         match client.read(&mut chunk_buf) {
             Ok(0) => break,
@@ -82,21 +188,24 @@ fn forward_chunked_body<W: Write>(
                 if upstream.write_all(&chunk_buf[..n]).is_err() {
                     return Err(());
                 }
-                if check_and_advance(&chunk_buf[..n], &mut tail, &mut tail_len) {
+                streamed = streamed.saturating_add(n as u64);
+                if tracker.feed(&chunk_buf[..n])? {
                     break;
                 }
             }
         }
     }
-    Ok(())
+    Ok(streamed)
 }
 
 fn forward_content_length_body<W: Write>(
     client: &mut TcpStream,
     upstream: &mut W,
+    prefix_len: usize,
     remaining_bytes: usize,
-) -> Result<(), ()> {
+) -> Result<u64, ()> {
     let mut remaining = remaining_bytes;
+    let mut total = prefix_len as u64;
     let mut buf = [0u8; HTTP_STREAM_BUF_SIZE];
     while remaining > 0 {
         let to_read = remaining.min(buf.len());
@@ -106,19 +215,22 @@ fn forward_content_length_body<W: Write>(
                 if upstream.write_all(&buf[..n]).is_err() {
                     return Err(());
                 }
+                total = total.saturating_add(n as u64);
                 remaining -= n;
             }
         }
     }
-    Ok(())
+    Ok(total)
 }
 
+/// Forwards the HTTP request body (buffered prefix + remaining socket stream) and returns
+/// the exact total body bytes transmitted to upstream.
 pub(super) fn forward_request_body<W: Write>(
     client: &mut TcpStream,
     upstream: &mut W,
     header_bytes: &[u8],
     body_prefix: &[u8],
-) -> Result<(), ()> {
+) -> Result<u64, ()> {
     if !body_prefix.is_empty() && upstream.write_all(body_prefix).is_err() {
         return Err(());
     }
@@ -127,9 +239,14 @@ pub(super) fn forward_request_body<W: Write>(
     if is_chunked_transfer_encoding(header_bytes) {
         forward_chunked_body(client, upstream, body_prefix)
     } else if body_prefix.len() < content_len {
-        forward_content_length_body(client, upstream, content_len - body_prefix.len())
+        forward_content_length_body(
+            client,
+            upstream,
+            body_prefix.len(),
+            content_len - body_prefix.len(),
+        )
     } else {
-        Ok(())
+        Ok(body_prefix.len() as u64)
     }
 }
 
@@ -161,15 +278,120 @@ pub(super) fn detect_http_rate_limit_status(chunk: &[u8]) -> Option<u16> {
     }
 }
 
+/// Layer-2 Response Media & Heavy-Payload Guard:
+/// Inspects upstream HTTP response headers (`Content-Type`, `Content-Length`, `Content-Range`)
+/// and initial body magic bytes (`ftyp`/`moof` ISO-BMFF MP4, WebM/MKV EBML, FLV, `#EXTM3U` HLS)
+/// before piping expensive pay-per-GB Residential bytes to the client.
+pub(super) fn detect_heavy_media_http_response(
+    initial_chunk: &[u8],
+    max_body_bytes: Option<u64>,
+) -> Option<&'static str> {
+    let hdr_end = find_header_end(initial_chunk).unwrap_or(initial_chunk.len());
+    if let Ok(hdr_str) = std::str::from_utf8(&initial_chunk[..hdr_end]) {
+        for line in hdr_str.lines().skip(1) {
+            let Some((name, val)) = line.split_once(':') else {
+                continue;
+            };
+            let n_low = name.trim().to_ascii_lowercase();
+            let v_low = val.trim().to_ascii_lowercase();
+            if n_low == "content-type" {
+                let mime = v_low.split(';').next().unwrap_or("").trim();
+                if mime.starts_with("video/")
+                    || mime.starts_with("audio/")
+                    || matches!(
+                        mime,
+                        "application/vnd.apple.mpegurl"
+                            | "application/x-mpegurl"
+                            | "audio/mpegurl"
+                            | "application/dash+xml"
+                    )
+                {
+                    return Some("blocked-video-audio-mime");
+                }
+            } else if let Some(cap) = max_body_bytes {
+                if n_low == "content-length" {
+                    if let Ok(len) = v_low.parse::<u64>() {
+                        if len > cap {
+                            return Some("resi-content-length-exceeded");
+                        }
+                    }
+                } else if n_low == "content-range" {
+                    // Format: `bytes 0-1048575/52428800`
+                    if let Some((_, total_str)) = v_low.rsplit_once('/') {
+                        if let Ok(total_len) = total_str.trim().parse::<u64>() {
+                            if total_len > cap {
+                                return Some("resi-content-range-exceeded");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Inspect initial body magic bytes if headers already finished in the first chunk
+    if hdr_end < initial_chunk.len() {
+        let body = &initial_chunk[hdr_end..];
+        if body.len() >= 8 && matches!(&body[4..8], b"ftyp" | b"moof" | b"styp") {
+            return Some("blocked-mp4-magic-bytes");
+        }
+        if body.starts_with(b"\x1A\x45\xDF\xA3") {
+            return Some("blocked-webm-mkv-magic-bytes");
+        }
+        if body.starts_with(b"FLV\x01") || body.starts_with(b"#EXTM3U") {
+            return Some("blocked-stream-magic-bytes");
+        }
+    }
+
+    None
+}
+
+/// True when `chunk` ends exactly at the header terminator while the response can still carry
+/// a body, so media sniffing needs one more upstream read. TCP may split headers and body into
+/// separate reads; the magic-byte guard must not depend on both landing in the first chunk.
+pub(super) fn needs_first_body_probe(chunk: &[u8], method: &str) -> bool {
+    if method.eq_ignore_ascii_case("HEAD") {
+        return false;
+    }
+    let Some(hdr_end) = find_header_end(chunk) else {
+        return false;
+    };
+    if hdr_end != chunk.len() {
+        return false;
+    }
+    let Ok(hdr_str) = std::str::from_utf8(&chunk[..hdr_end]) else {
+        return false;
+    };
+    let mut lines = hdr_str.lines();
+    let Some(status_line) = lines.next() else {
+        return false;
+    };
+    if !(status_line.contains(" 200 ") || status_line.contains(" 206 ")) {
+        return false;
+    }
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") && val.trim() == "0" {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Pipes upstream HTTP response bytes to the client with optional cache capture and
+/// optional `max_rx_bytes` circuit breaker (returns `(total_rx, captured_opt, saw_407, budget_aborted)`).
 pub(super) fn pipe_response_with_prefix<R: Read>(
     initial_chunk: &[u8],
     upstream: &mut R,
     client: &mut TcpStream,
     max_capture_bytes: usize,
-) -> (u64, Option<Vec<u8>>, bool) {
+    max_rx_bytes: Option<u64>,
+) -> (u64, Option<Vec<u8>>, bool, bool) {
     let mut resp_buf = [0u8; HTTP_STREAM_BUF_SIZE];
     let mut total_rx = 0u64;
     let mut saw_407 = false;
+    let mut budget_aborted = false;
     let mut captured = if max_capture_bytes > 0 {
         Some(Vec::with_capacity(max_capture_bytes.min(65536)))
     } else {
@@ -181,6 +403,9 @@ pub(super) fn pipe_response_with_prefix<R: Read>(
             saw_407 = true;
         }
         total_rx = initial_chunk.len() as u64;
+        if max_rx_bytes.is_some_and(|cap| total_rx > cap) {
+            return (total_rx, None, saw_407, true);
+        }
         if let Some(ref mut buf) = captured {
             if initial_chunk.len() <= max_capture_bytes {
                 buf.extend_from_slice(initial_chunk);
@@ -190,7 +415,7 @@ pub(super) fn pipe_response_with_prefix<R: Read>(
         }
         if client.write_all(initial_chunk).is_err() {
             let _ = client.flush();
-            return (total_rx, None, saw_407);
+            return (total_rx, None, saw_407, false);
         }
     }
 
@@ -202,6 +427,11 @@ pub(super) fn pipe_response_with_prefix<R: Read>(
                     saw_407 = true;
                 }
                 total_rx = total_rx.saturating_add(n as u64);
+                if max_rx_bytes.is_some_and(|cap| total_rx > cap) {
+                    captured = None;
+                    budget_aborted = true;
+                    break;
+                }
                 if let Some(ref mut buf) = captured {
                     if buf.len().saturating_add(n) <= max_capture_bytes {
                         buf.extend_from_slice(&resp_buf[..n]);
@@ -221,26 +451,31 @@ pub(super) fn pipe_response_with_prefix<R: Read>(
         }
     }
     let _ = client.flush();
-    (total_rx, captured, saw_407)
+    (total_rx, captured, saw_407, budget_aborted)
 }
 
 pub(super) fn read_bounded_response<R: Read>(
     upstream: &mut R,
     max_bytes: usize,
-) -> Option<Vec<u8>> {
+) -> BoundedResponseRead {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; HTTP_STREAM_BUF_SIZE];
     loop {
         match upstream.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => return BoundedResponseRead::Complete(buf),
             Ok(n) => {
-                if buf.len().saturating_add(n) > max_bytes {
-                    return None;
-                }
                 buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > max_bytes {
+                    return BoundedResponseRead::Overflow(buf);
+                }
             }
-            Err(_) => return None,
+            Err(_) => {
+                return if buf.is_empty() {
+                    BoundedResponseRead::IoError
+                } else {
+                    BoundedResponseRead::Complete(buf)
+                };
+            }
         }
     }
-    Some(buf)
 }

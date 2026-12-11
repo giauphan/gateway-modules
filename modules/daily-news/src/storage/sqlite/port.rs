@@ -4,6 +4,7 @@ use super::SqliteStorageAdapter;
 use crate::domain::{IdempotencyRecord, ModuleConfig, NormalizedCandidate};
 use crate::ports::StoragePort;
 use crate::storage::merge::merge_candidate_entry;
+use crate::storage::reservation::{compute_lease_expiry, current_epoch_seconds};
 use rusqlite::{params, TransactionBehavior};
 use std::collections::HashMap;
 
@@ -40,10 +41,7 @@ impl StoragePort for SqliteStorageAdapter {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("Failed to start transaction: {e}"))?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let now = (current_epoch_seconds().min(i64::MAX as u64)) as i64;
 
         let mut inserted = 0;
         for cid in candidate_ids {
@@ -80,7 +78,7 @@ impl StoragePort for SqliteStorageAdapter {
             |r| r.get(0),
         );
         match count {
-            Ok(c) => c as usize,
+            Ok(c) => usize::try_from(c).unwrap_or(0),
             Err(e) => {
                 eprintln!("[daily-news] Storage error: query failed in consumed_count: {e}");
                 0
@@ -162,10 +160,7 @@ impl StoragePort for SqliteStorageAdapter {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("Failed to start save transaction: {e}"))?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let now = (current_epoch_seconds().min(i64::MAX as u64)) as i64;
 
         let mut existing_map: HashMap<String, NormalizedCandidate> =
             HashMap::with_capacity(candidates.len());
@@ -270,16 +265,16 @@ impl StoragePort for SqliteStorageAdapter {
             return Err(format!("Candidate '{candidate_id}' is already consumed"));
         }
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now = current_epoch_seconds();
 
         // 3. Check existing reservation
         let existing: Result<(String, String, u64), _> = tx.query_row(
             "SELECT status, worker_id, expires_at FROM reservations WHERE candidate_id = ?",
             params![candidate_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64)),
+            |r| {
+                let raw_exp = r.get::<_, i64>(2)?;
+                Ok((r.get(0)?, r.get(1)?, u64::try_from(raw_exp).unwrap_or(0)))
+            },
         );
 
         if let Ok((status, owner, expires_at)) = existing {
@@ -297,7 +292,7 @@ impl StoragePort for SqliteStorageAdapter {
         let token_hash = crate::url::compute_sha256(&token);
         let res_id = format!("res_{}", uuid::Uuid::new_v4());
         let created_at = crate::date::current_utc_timestamp();
-        let expires_at = now.saturating_add(lease_seconds);
+        let expires_at = compute_lease_expiry(now, lease_seconds);
 
         tx.execute(
             "INSERT OR REPLACE INTO reservations (candidate_id, reservation_id, token_hash, worker_id, status, created_at, expires_at)
@@ -323,12 +318,23 @@ impl StoragePort for SqliteStorageAdapter {
         token: &str,
         idempotency_key: Option<&str>,
     ) -> Result<bool, String> {
+        let normalized_key = match idempotency_key {
+            Some(k) => {
+                let tr = k.trim();
+                if tr.is_empty() {
+                    return Err("Idempotency key cannot be empty".to_string());
+                }
+                Some(tr)
+            }
+            None => None,
+        };
+
         let mut conn = self.conn.lock().map_err(|_| "Poisoned SQLite lock")?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("Failed to start commit transaction: {e}"))?;
 
-        if let Some(key) = idempotency_key {
+        if let Some(key) = normalized_key {
             let existing: Result<(String, String), _> = tx.query_row(
                 "SELECT candidate_id, action FROM idempotency_keys WHERE key = ?",
                 params![key],
@@ -352,7 +358,10 @@ impl StoragePort for SqliteStorageAdapter {
         let res_info: Result<(String, String, u64), _> = tx.query_row(
             "SELECT token_hash, status, expires_at FROM reservations WHERE candidate_id = ?",
             params![candidate_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64)),
+            |r| {
+                let raw_exp = r.get::<_, i64>(2)?;
+                Ok((r.get(0)?, r.get(1)?, u64::try_from(raw_exp).unwrap_or(0)))
+            },
         );
 
         let (stored_token_hash, status, expires_at) = match res_info {
@@ -371,17 +380,15 @@ impl StoragePort for SqliteStorageAdapter {
             ));
         }
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now = current_epoch_seconds();
+        let now_i64 = (now.min(i64::MAX as u64)) as i64;
 
         if status == "PUBLISHED" {
-            if let Some(key) = idempotency_key {
-                let _ = tx.execute(
+            if let Some(key) = normalized_key {
+                tx.execute(
                     "INSERT OR IGNORE INTO idempotency_keys (key, candidate_id, action, created_at) VALUES (?, ?, 'commit_handoff', ?)",
-                    params![key, candidate_id, now as i64],
-                );
+                    params![key, candidate_id, now_i64],
+                ).map_err(|e| format!("Failed to record idempotency key in SQLite: {e}"))?;
             }
             tx.commit()
                 .map_err(|e| format!("Failed to commit idempotent transaction: {e}"))?;
@@ -402,14 +409,14 @@ impl StoragePort for SqliteStorageAdapter {
 
         tx.execute(
             "INSERT OR IGNORE INTO consumed (candidate_id, consumed_at) VALUES (?, ?)",
-            params![candidate_id, now as i64],
+            params![candidate_id, now_i64],
         )
         .map_err(|e| format!("Failed to mark candidate consumed in SQLite: {e}"))?;
 
-        if let Some(key) = idempotency_key {
+        if let Some(key) = normalized_key {
             tx.execute(
                 "INSERT OR REPLACE INTO idempotency_keys (key, candidate_id, action, created_at) VALUES (?, ?, 'commit_handoff', ?)",
-                params![key, candidate_id, now as i64],
+                params![key, candidate_id, now_i64],
             ).map_err(|e| format!("Failed to record idempotency key in SQLite: {e}"))?;
         }
 

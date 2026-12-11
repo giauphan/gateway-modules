@@ -69,34 +69,69 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 
 /// Decodes standard Base64 (with or without padding) into raw bytes.
 ///
+/// Rejects invalid Base64 characters, 1-character trailing quanta (`len % 4 == 1`),
+/// mid-stream `=` padding, or any non-`=` character appearing after `=`.
+///
 /// # Errors
-/// Returns `DomainError::Validation` on invalid Base64 characters or length.
+/// Returns `DomainError::Validation` on invalid Base64 characters, padding, or length.
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, DomainError> {
     let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.is_empty() {
         return Ok(Vec::new());
     }
-    if !cleaned.len().is_multiple_of(4) {
+
+    let data = if let Some(first_pad) = cleaned.iter().position(|&b| b == b'=') {
+        if !cleaned[first_pad..].iter().all(|&b| b == b'=') {
+            return Err(DomainError::Validation(
+                "invalid base64 character after '=' padding".to_string(),
+            ));
+        }
+        let pad_count = cleaned.len() - first_pad;
+        if !cleaned.len().is_multiple_of(4) || (pad_count != 1 && pad_count != 2) {
+            return Err(DomainError::Validation(
+                "invalid base64 padding length".to_string(),
+            ));
+        }
+        &cleaned[..first_pad]
+    } else {
+        &cleaned[..]
+    };
+
+    if data.len() % 4 == 1 {
         return Err(DomainError::Validation("invalid base64 length".to_string()));
     }
 
-    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for chunk in cleaned.as_chunks::<4>().0 {
+    let mut out = Vec::with_capacity((data.len() * 3) / 4);
+    let (chunks, rem) = data.as_chunks::<4>();
+    for chunk in chunks {
         let a = b64_val(chunk[0])?;
         let b = b64_val(chunk[1])?;
-        let pad_c = chunk[2] == b'=';
-        let pad_d = chunk[3] == b'=';
-        let c = if pad_c { 0 } else { b64_val(chunk[2])? };
-        let d = if pad_d { 0 } else { b64_val(chunk[3])? };
-
+        let c = b64_val(chunk[2])?;
+        let d = b64_val(chunk[3])?;
         out.push((a << 2) | (b >> 4));
-        if !pad_c {
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+    }
+
+    match rem {
+        [] => {}
+        [c0, c1] => {
+            let a = b64_val(*c0)?;
+            let b = b64_val(*c1)?;
+            out.push((a << 2) | (b >> 4));
+        }
+        [c0, c1, c2] => {
+            let a = b64_val(*c0)?;
+            let b = b64_val(*c1)?;
+            let c = b64_val(*c2)?;
+            out.push((a << 2) | (b >> 4));
             out.push((b << 4) | (c >> 2));
         }
-        if !pad_d {
-            out.push((c << 6) | d);
+        _ => {
+            return Err(DomainError::Validation("invalid base64 length".to_string()));
         }
     }
+
     Ok(out)
 }
 

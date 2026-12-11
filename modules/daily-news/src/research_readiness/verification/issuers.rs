@@ -24,6 +24,34 @@ pub const ACCREDITED_ORGANIZATIONS: &[&str] = &[
 
 pub const MOCK_ORGANIZATIONS: &[&str] = &["benchmarking laboratory", "benchmarking lab"];
 
+const ALLOWED_ORG_UNIT_SUFFIXES: &[&str] = &[
+    "qa",
+    "lab",
+    "laboratory",
+    "team",
+    "division",
+    "security",
+    "review",
+    "audit",
+    "notary",
+    "research",
+];
+
+const DISQUALIFYING_ISSUER_TOKENS: &[&str] = &[
+    "mock",
+    "synthetic",
+    "sample",
+    "not",
+    "no",
+    "never",
+    "spoof",
+    "spoofed",
+    "clone",
+    "unofficial",
+    "unaccredited",
+    "uncertified",
+];
+
 pub fn is_mock_organization(org: &str) -> bool {
     let lower = org.trim().to_lowercase();
     let tokens: Vec<&str> = lower
@@ -43,6 +71,29 @@ pub fn is_mock_organization(org: &str) -> bool {
                 .windows(m_tokens.len())
                 .any(|w| w == m_tokens.as_slice())
     })
+}
+
+pub(crate) fn find_mock_issuer(org: &str) -> Option<&'static str> {
+    let lower = org.trim().to_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    for &mock_org in MOCK_ORGANIZATIONS {
+        let m_tokens: Vec<&str> = mock_org.split_whitespace().collect();
+        if tokens == m_tokens
+            || (tokens.starts_with(&m_tokens)
+                && tokens[m_tokens.len()..]
+                    .iter()
+                    .all(|t| ALLOWED_ORG_UNIT_SUFFIXES.contains(t)))
+        {
+            return Some(mock_org);
+        }
+    }
+    None
 }
 
 pub fn is_mock_reviewer_or_org(text: &str) -> bool {
@@ -96,51 +147,67 @@ pub const GENERIC_UNTRUSTED_REVIEWERS: &[&str] = &[
     "engineering team",
 ];
 
-pub fn is_accredited_organization(org: &str) -> bool {
+/// Strictly resolves an accredited organization name by token boundaries,
+/// rejecting substring/affix spoofing (e.g. `EvilCertiK`, `Not CertiK`, `CertiK Clone`).
+pub fn find_accredited_issuer(org: &str) -> Option<&'static str> {
     let lower = org.trim().to_lowercase();
     if lower.is_empty() {
-        return false;
+        return None;
     }
     let tokens: Vec<&str> = lower
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
         .collect();
-    for &denied in DENIED_REVIEWER_TOKENS {
-        if tokens.contains(&denied) {
-            return false;
-        }
+    if tokens.is_empty() {
+        return None;
     }
+    if tokens
+        .iter()
+        .any(|t| DENIED_REVIEWER_TOKENS.contains(t) || DISQUALIFYING_ISSUER_TOKENS.contains(t))
+    {
+        return None;
+    }
+
     for &accred in ACCREDITED_ORGANIZATIONS {
         let accred_tokens: Vec<&str> = accred.split_whitespace().collect();
-        if !accred_tokens.is_empty() {
-            if tokens == accred_tokens {
-                return true;
-            }
-            if let Some(pos) = tokens
-                .windows(accred_tokens.len())
-                .position(|w| w == accred_tokens.as_slice())
+        if accred_tokens.is_empty() {
+            continue;
+        }
+        if tokens == accred_tokens {
+            return Some(accred);
+        }
+        if tokens.starts_with(&accred_tokens) {
+            let suffix_tokens = &tokens[accred_tokens.len()..];
+            if suffix_tokens
+                .iter()
+                .all(|t| ALLOWED_ORG_UNIT_SUFFIXES.contains(t))
             {
-                if pos == 0 {
-                    let suffix_tokens = &tokens[accred_tokens.len()..];
-                    if suffix_tokens.iter().all(|&t| {
-                        matches!(
-                            t,
-                            "qa" | "lab"
-                                | "laboratory"
-                                | "team"
-                                | "division"
-                                | "security"
-                                | "review"
-                                | "audit"
-                        )
-                    }) {
-                        return true;
-                    }
-                }
+                return Some(accred);
             }
         }
     }
-    false
+    None
+}
+
+pub(crate) fn contains_accredited_phrase(haystack_lower: &str, phrase_lower: &str) -> bool {
+    let phrase_tokens: Vec<&str> = phrase_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if phrase_tokens.is_empty() {
+        return false;
+    }
+    let hay_tokens: Vec<&str> = haystack_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    hay_tokens
+        .windows(phrase_tokens.len())
+        .any(|w| w == phrase_tokens.as_slice())
+}
+
+pub fn is_accredited_organization(org: &str) -> bool {
+    find_accredited_issuer(org).is_some()
 }
 
 pub fn is_accredited_reviewer(reviewer: &str) -> bool {
@@ -205,14 +272,6 @@ pub fn is_verification_record_valid(rec: &VerificationRecord) -> bool {
     };
 
     has_id && has_rev && has_org && valid_method && has_date && valid_audit_ref && valid_sec_ref
-}
-
-pub fn find_accredited_issuer(text: &str) -> Option<&'static str> {
-    let lower = text.to_lowercase();
-    ACCREDITED_ORGANIZATIONS
-        .iter()
-        .copied()
-        .find(|&accred| lower.contains(accred))
 }
 
 pub fn get_accredited_domains(accred: &str) -> &'static [&'static str] {

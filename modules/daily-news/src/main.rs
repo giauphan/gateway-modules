@@ -1,8 +1,8 @@
 //! Standalone Native Rust stdio-stream entrypoint for Daily News.
 //!
 //! Frameworks & Drivers layer: Composition root and stdio-stream event loop.
-//! Reads JSON requests from stdin, dispatches to interface adapter handlers,
-//! and writes JSON responses to stdout.
+//! Reads bounded JSON requests from stdin (capped at 4 MiB per line), dispatches
+//! to interface adapter handlers, and writes JSON responses to stdout.
 
 use daily_news::discussion::LiveDiscussionFetcher;
 use daily_news::fetcher::LiveFeedFetcher;
@@ -16,9 +16,27 @@ use daily_news::source_capture::HttpSourceCaptureAdapter;
 use daily_news::storage::{FileStorageAdapter, SqliteStorageAdapter};
 use daily_news::StoragePort;
 use serde_json::{json, Value};
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+const MAX_STDIN_LINE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB per stdio-stream frame
+
+fn drain_until_newline<R: BufRead>(reader: &mut R) {
+    loop {
+        match reader.fill_buf() {
+            Ok([]) | Err(_) => break,
+            Ok(avail) => {
+                if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                    reader.consume(pos + 1);
+                    break;
+                }
+                let len = avail.len();
+                reader.consume(len);
+            }
+        }
+    }
+}
 
 fn main() {
     let mut cli_args = std::env::args().skip(1);
@@ -110,12 +128,39 @@ fn main() {
         .with_source_capture(capturer);
 
     let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
+    let mut locked = stdin.lock();
+    let mut line_buf = Vec::with_capacity(4096);
+
+    loop {
+        line_buf.clear();
+        let bytes_read = match (&mut locked)
+            .take((MAX_STDIN_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line_buf)
+        {
+            Ok(0) => break,
+            Ok(n) => n,
             Err(_) => break,
         };
-        let trimmed = line.trim();
+
+        if bytes_read > MAX_STDIN_LINE_BYTES {
+            if !line_buf.ends_with(b"\n") {
+                drain_until_newline(&mut locked);
+            }
+            let err_resp = make_json_resp(
+                413,
+                json!({ "error": "Payload Too Large: stdin line exceeds 4MiB limit" }),
+            );
+            println!("{}", serde_json::to_string(&err_resp).unwrap_or_default());
+            continue;
+        }
+
+        let Ok(line_str) = std::str::from_utf8(&line_buf) else {
+            let err_resp = make_json_resp(400, json!({ "error": "Invalid UTF-8 in request" }));
+            println!("{}", serde_json::to_string(&err_resp).unwrap_or_default());
+            continue;
+        };
+
+        let trimmed = line_str.trim();
         if trimmed.is_empty() {
             continue;
         }

@@ -9,6 +9,7 @@ pub mod proxy;
 mod proxy_parser;
 mod proxy_range;
 mod proxy_sticky;
+mod proxy_structured;
 mod proxy_types;
 mod proxy_update;
 pub mod rules;
@@ -22,8 +23,8 @@ pub use provider::{
     ProviderHealthRecord,
 };
 pub use proxy::{
-    parse_country_input, PlaywrightProxyConfig, ProxyAuth, ProxyProtocol, ProxyRotationStrategy,
-    ProxySelectionQuery, StickySessionConfig, UpstreamProxy,
+    parse_country_input, CleanProxyTier, PlaywrightProxyConfig, ProxyAuth, ProxyFeedbackSignal,
+    ProxyProtocol, ProxyRotationStrategy, ProxySelectionQuery, StickySessionConfig, UpstreamProxy,
 };
 pub(crate) use proxy_parser::extract_country_from_username;
 pub use proxy_parser::{countries_match, normalize_iso_country};

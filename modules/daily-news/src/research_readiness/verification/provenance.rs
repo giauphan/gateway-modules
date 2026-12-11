@@ -2,10 +2,16 @@
 
 use super::attribution::has_auditor_attribution;
 use super::corroboration::is_audit_artifact_corroborated;
+use super::crypto::{
+    locate_attestation_bounds, BEGIN_GW_ATTESTATION, BEGIN_TRUSTED_ATTESTATION, END_GW_ATTESTATION,
+    END_TRUSTED_ATTESTATION,
+};
 use super::issuers::{
-    find_accredited_issuer, get_accredited_domains, is_mock_organization, is_mock_reviewer_or_org,
+    contains_accredited_phrase, find_accredited_issuer, get_accredited_domains,
+    is_mock_organization, is_mock_reviewer_or_org,
 };
 use crate::research_readiness::types::{ClaimEvidence, SecondaryResolver, VerificationRecord};
+use crate::source_capture::find_ascii_ci;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditProvenanceStatus {
@@ -91,6 +97,23 @@ pub(crate) fn has_untrusted_audit_markers(lower: &str) -> bool {
     UNTRUSTED_AUDIT_MARKERS.iter().any(|m| lower.contains(m))
 }
 
+/// Extracts only the signed/attested body preceding an attestation envelope.
+/// Returns `None` if an attestation marker is present with malformed framing or
+/// non-whitespace trailing text after `-----END ... ATTESTATION-----`.
+pub(crate) fn extract_audit_body(audit_text: &str) -> Option<&str> {
+    let has_any_attestation_marker = find_ascii_ci(audit_text, BEGIN_GW_ATTESTATION).is_some()
+        || find_ascii_ci(audit_text, END_GW_ATTESTATION).is_some()
+        || find_ascii_ci(audit_text, BEGIN_TRUSTED_ATTESTATION).is_some()
+        || find_ascii_ci(audit_text, END_TRUSTED_ATTESTATION).is_some();
+
+    if has_any_attestation_marker {
+        let (start_idx, _, _) = locate_attestation_bounds(audit_text)?;
+        Some(audit_text.get(..start_idx)?.trim())
+    } else {
+        Some(audit_text.trim())
+    }
+}
+
 pub(crate) fn check_authoritative_domain_match(
     sec_ref: &str,
     accred: &str,
@@ -118,8 +141,12 @@ pub(crate) fn check_authoritative_domain_match(
         return false;
     };
 
-    let res_lower = doc.to_lowercase();
-    if has_untrusted_audit_markers(&res_lower) || res_lower.len() < 30 {
+    let Some(doc_body) = extract_audit_body(&doc) else {
+        return false;
+    };
+    let full_doc_lower = doc.to_lowercase();
+    let res_lower = doc_body.to_lowercase();
+    if has_untrusted_audit_markers(&full_doc_lower) || res_lower.len() < 30 {
         return false;
     }
 
@@ -158,7 +185,7 @@ pub(crate) fn check_authoritative_domain_match(
             !report_slug.is_empty() && res_lower.contains(&report_slug)
         }));
 
-    res_lower.contains(accred) && matches_record
+    contains_accredited_phrase(&res_lower, accred) && matches_record
 }
 
 pub(crate) fn verify_cryptographic_provenance(
@@ -194,12 +221,15 @@ pub(crate) fn verify_cryptographic_provenance(
 
     // Attempt cryptographic attestation verification
     if let Some(parsed) = super::crypto::parse_attestation_envelope(audit_text) {
-        let Some(actual_body) = extract_verified_audit_body(audit_text) else {
+        let Some(actual_body) = extract_audit_body(audit_text) else {
+            return false;
+        };
+        if actual_body.is_empty() {
             return false;
         };
         let audit_text_sha = crate::url::compute_sha256(audit_text);
         let actual_body_sha = crate::url::compute_sha256(actual_body);
-        if parsed.issuer.trim().eq_ignore_ascii_case(accred)
+        if find_accredited_issuer(&parsed.issuer) == Some(accred)
             && super::crypto::verify_parsed_attestation_with_body(
                 &parsed,
                 sec_ref,
@@ -217,27 +247,6 @@ pub(crate) fn verify_cryptographic_provenance(
     false
 }
 
-pub(crate) fn extract_verified_audit_body(audit_text: &str) -> Option<&str> {
-    let lower = audit_text.to_ascii_lowercase();
-    let (begin_pos, end_marker) =
-        if let Some(pos) = lower.find("-----begin gateway fetch attestation-----") {
-            (pos, "-----end gateway fetch attestation-----")
-        } else if let Some(pos) = lower.find("-----begin trusted attestation-----") {
-            (pos, "-----end trusted attestation-----")
-        } else {
-            let trimmed = audit_text.trim();
-            return (!trimmed.is_empty()).then_some(trimmed);
-        };
-
-    let end_rel = lower[begin_pos..].find(end_marker)?;
-    let after_end = begin_pos + end_rel + end_marker.len();
-    if !audit_text[after_end..].trim().is_empty() {
-        return None;
-    }
-    let body = audit_text[..begin_pos].trim();
-    (!body.is_empty()).then_some(body)
-}
-
 pub(crate) fn verify_trusted_fetch_attestation(
     audit_text: &str,
     lower: &str,
@@ -253,8 +262,8 @@ pub(crate) fn verify_trusted_fetch_attestation(
         return false;
     }
 
-    let has_attestation_markers = (lower.contains("-----begin gateway fetch attestation-----")
-        || lower.contains("-----begin trusted attestation-----")
+    let has_attestation_markers = (lower.contains(BEGIN_GW_ATTESTATION)
+        || lower.contains(BEGIN_TRUSTED_ATTESTATION)
         || lower.contains("gateway-attestation:")
         || lower.contains("trusted-fetch-attestation:"))
         && (lower.contains("tls_verified: true")
@@ -269,11 +278,14 @@ pub(crate) fn verify_trusted_fetch_attestation(
         return false;
     };
 
-    if !parsed.issuer.trim().eq_ignore_ascii_case(accred) {
+    if find_accredited_issuer(&parsed.issuer) != Some(accred) {
         return false;
     }
 
-    let Some(actual_body) = extract_verified_audit_body(audit_text) else {
+    let Some(actual_body) = extract_audit_body(audit_text) else {
+        return false;
+    };
+    if actual_body.is_empty() {
         return false;
     };
     let audit_text_sha = crate::url::compute_sha256(audit_text);
@@ -293,6 +305,13 @@ pub fn is_audit_source_verified_with_resolver(
     rec: &VerificationRecord,
     secondary_resolver: SecondaryResolver,
 ) -> bool {
+    let Some(body) = extract_audit_body(audit_text) else {
+        return false;
+    };
+    if body.is_empty() {
+        return false;
+    }
+
     let lower = audit_text.trim().to_lowercase();
     if has_untrusted_audit_markers(&lower) {
         return false;
@@ -306,7 +325,10 @@ pub fn is_audit_source_verified_with_resolver(
     let Some(accred) = find_accredited_issuer(&org_lower) else {
         return false;
     };
-    if !lower.contains(accred) || !has_auditor_attribution(&lower, accred) {
+    let body_lower = body.to_lowercase();
+    if !contains_accredited_phrase(&body_lower, accred)
+        || !has_auditor_attribution(&body_lower, accred)
+    {
         return false;
     }
 

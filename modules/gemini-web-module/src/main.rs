@@ -10,6 +10,64 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+const MAX_STDIN_LINE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB max per JSON-RPC frame line
+
+enum BoundedLine {
+    Eof,
+    Line,
+    TooLong,
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<BoundedLine> {
+    buf.clear();
+    let mut over_limit = false;
+
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if over_limit {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(BoundedLine::Line);
+        }
+
+        if let Some(nl_idx) = available.iter().position(|&b| b == b'\n') {
+            if !over_limit {
+                if buf.len().saturating_add(nl_idx) <= max_bytes {
+                    buf.extend_from_slice(&available[..nl_idx]);
+                } else {
+                    over_limit = true;
+                    buf.clear();
+                }
+            }
+            reader.consume(nl_idx + 1);
+            return Ok(if over_limit {
+                BoundedLine::TooLong
+            } else {
+                BoundedLine::Line
+            });
+        }
+
+        let chunk_len = available.len();
+        if !over_limit {
+            if buf.len().saturating_add(chunk_len) <= max_bytes {
+                buf.extend_from_slice(available);
+            } else {
+                over_limit = true;
+                buf.clear();
+            }
+        }
+        reader.consume(chunk_len);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -47,27 +105,42 @@ fn main() {
 
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let mut reader = stdin.lock();
     let mut out = io::BufWriter::new(stdout.lock());
+    let mut line_buf = Vec::with_capacity(8192);
 
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
+    loop {
+        let resp = match read_bounded_line(&mut reader, &mut line_buf, MAX_STDIN_LINE_BYTES) {
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::TooLong) => make_json_resp(
+                413,
+                json!({ "error": "JSON-RPC frame exceeds 4 MiB maximum line size" }),
+            ),
+            Ok(BoundedLine::Line) => match std::str::from_utf8(&line_buf) {
+                Ok(raw_str) => {
+                    let trimmed = raw_str.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(req) => handle_request(&req, &service),
+                        Err(e) => make_json_resp(
+                            400,
+                            json!({ "error": format!("Invalid JSON-RPC frame: {e}") }),
+                        ),
+                    }
+                }
+                Err(e) => make_json_resp(
+                    400,
+                    json!({ "error": format!("Invalid UTF-8 in JSON-RPC frame: {e}") }),
+                ),
+            },
             Err(e) => {
                 eprintln!("[gemini-web-module] stdin read error: {e}");
                 break;
             }
         };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let resp = match serde_json::from_str::<Value>(trimmed) {
-            Ok(req) => handle_request(&req, &service),
-            Err(e) => make_json_resp(
-                400,
-                json!({ "error": format!("Invalid JSON-RPC frame: {e}") }),
-            ),
-        };
+
         if let Err(e) = serde_json::to_writer(&mut out, &resp) {
             eprintln!("[gemini-web-module] stdout write error: {e}");
             break;

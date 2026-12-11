@@ -4,44 +4,50 @@ use crate::domain::{
     ColabWorker, DomainError, RegisterWorkerInput, TransportMode, WorkerHardwareStats, WorkerId,
     WorkerStatus,
 };
-use crate::service::worker_reaper::reap_jobs_for_dead_workers;
+use crate::service::worker_reaper::failover_jobs_for_workers;
 use crate::service::ColabCronService;
 
 impl ColabCronService {
     /// Registers a new Google Colab worker or updates an existing worker's metadata.
     ///
+    /// On re-registration of an existing `WorkerId`, fails over any orphaned in-flight jobs
+    /// previously assigned to that worker and resets `active_jobs = 0` so restarted Colab
+    /// runtimes do not stay permanently `Busy`.
+    ///
     /// # Errors
     /// Returns `DomainError` if validation/SSRF fails or snapshot persistence fails.
     pub fn register_worker(&self, input: RegisterWorkerInput) -> Result<ColabWorker, DomainError> {
         let now = self.now();
-        self.mutate_and_persist(|guard| {
+        self.mutate_and_persist(|state| {
             let mut effective = input;
-            effective.allow_private_endpoints = guard.config.allow_private_endpoints;
+            effective.allow_private_endpoints = state.config.allow_private_endpoints;
             if effective.max_session_secs == 0 {
-                effective.max_session_secs = guard.config.default_max_session_secs;
+                effective.max_session_secs = state.config.default_max_session_secs;
             }
 
             let new_worker = ColabWorker::register(effective, now)?;
-            let mut re_registered_id: Option<WorkerId> = None;
-            let result_worker =
-                if let Some(existing) = guard.workers.iter_mut().find(|w| w.id == new_worker.id) {
+            let worker_id = new_worker.id.clone();
+            let (result_worker, was_existing) =
+                if let Some(existing) = state.workers.iter_mut().find(|w| w.id == worker_id) {
                     let new_session = existing.status == WorkerStatus::Offline
                         || existing.transport_mode == TransportMode::PullAgent;
                     apply_re_registration(existing, new_worker, now, new_session);
-                    if new_session {
-                        re_registered_id = Some(existing.id.clone());
-                    }
-                    existing.clone()
+                    (existing.clone(), true)
                 } else {
-                    guard.workers.push(new_worker.clone());
-                    new_worker
+                    state.workers.push(new_worker.clone());
+                    (new_worker, false)
                 };
 
-            if let Some(wid) = re_registered_id {
-                let _ = reap_jobs_for_dead_workers(guard, &[wid], now);
+            if was_existing {
+                let _ = failover_jobs_for_workers(
+                    state,
+                    std::slice::from_ref(&worker_id),
+                    "restarted and re-registered",
+                    now,
+                );
             }
 
-            Ok(result_worker)
+            Ok((result_worker, true))
         })
     }
 
@@ -57,22 +63,29 @@ impl ColabCronService {
         Ok(guard.workers.clone())
     }
 
-    /// Removes a worker from the fleet.
+    /// Removes a worker from the fleet and fails over any orphaned active jobs assigned to it.
     ///
     /// # Errors
     /// Returns `DomainError::NotFound` if worker doesn't exist.
     pub fn remove_worker(&self, raw_id: &str) -> Result<(), DomainError> {
         let id = WorkerId::parse(raw_id)?;
-        self.mutate_and_persist(|guard| {
-            let before = guard.workers.len();
-            guard.workers.retain(|w| w.id != id);
-            if guard.workers.len() == before {
+        let now = self.now();
+        self.mutate_and_persist(|state| {
+            let before = state.workers.len();
+            state.workers.retain(|w| w.id != id);
+            if state.workers.len() == before {
                 return Err(DomainError::NotFound {
                     kind: "worker",
                     id: id.to_string(),
                 });
             }
-            Ok(())
+            let _ = failover_jobs_for_workers(
+                state,
+                std::slice::from_ref(&id),
+                "was removed from fleet",
+                now,
+            );
+            Ok(((), true))
         })
     }
 
@@ -88,8 +101,8 @@ impl ColabCronService {
     ) -> Result<ColabWorker, DomainError> {
         let id = WorkerId::parse(raw_id)?;
         let now = self.now();
-        self.mutate_and_persist(|guard| {
-            let worker = guard
+        self.mutate_and_persist(|state| {
+            let worker = state
                 .workers
                 .iter_mut()
                 .find(|w| w.id == id)
@@ -98,7 +111,7 @@ impl ColabCronService {
                     id: id.to_string(),
                 })?;
             worker.apply_heartbeat(now, hardware, reset_session);
-            Ok(worker.clone())
+            Ok((worker.clone(), true))
         })
     }
 
@@ -134,10 +147,10 @@ impl ColabCronService {
             return Ok(0);
         }
 
-        self.mutate_and_persist_if(|guard| {
+        self.mutate_and_persist(|state| {
             let mut refreshed = 0_usize;
             for (wid, hw) in healthy {
-                if let Some(w) = guard.workers.iter_mut().find(|w| w.id == wid) {
+                if let Some(w) = state.workers.iter_mut().find(|w| w.id == wid) {
                     w.apply_heartbeat(now, Some(hw), false);
                     refreshed += 1;
                 }
@@ -162,16 +175,12 @@ fn apply_re_registration(
     existing.priority = new_worker.priority;
     existing.max_concurrent_jobs = new_worker.max_concurrent_jobs;
     existing.max_session_secs = new_worker.max_session_secs;
+    if new_session {
+        existing.session_started_at = now;
+    }
+    existing.active_jobs = 0;
     existing.last_heartbeat_at = now;
     existing.cooldown_until = None;
     existing.consecutive_failures = 0;
-    if new_session {
-        existing.session_started_at = now;
-        existing.active_jobs = 0;
-        existing.status = WorkerStatus::Online;
-    } else if existing.active_jobs >= existing.max_concurrent_jobs {
-        existing.status = WorkerStatus::Busy;
-    } else {
-        existing.status = WorkerStatus::Online;
-    }
+    existing.status = WorkerStatus::Online;
 }

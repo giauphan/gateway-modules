@@ -94,7 +94,13 @@ fi
 
 if [[ -n "$NEW_VERSION" ]]; then
     echo "==> Setting version to $NEW_VERSION in $CARGO_TOML"
-    sed -i -E "0,/^(version = \")[^\"]+(\")/s//\1$NEW_VERSION\2/" "$CARGO_TOML"
+    awk -v ver="$NEW_VERSION" '
+        !updated && /^version = "[^"]+"/ {
+            sub(/^version = "[^"]+"/, "version = \"" ver "\"")
+            updated = 1
+        }
+        { print }
+    ' "$CARGO_TOML" > "$CARGO_TOML.tmp" && mv "$CARGO_TOML.tmp" "$CARGO_TOML"
 fi
 
 VERSION="$(grep -m 1 '^version = ' "$CARGO_TOML" | sed -E 's/version = "([^"]+)"/\1/')"
@@ -125,30 +131,40 @@ fi
 MODULE_JSON="$MODULE_DIR/module.json"
 if [[ -f "$MODULE_JSON" ]]; then
     echo " -> Updating $MODULE_JSON"
-    sed -i -E "0,/(\"version\": \")[^\"]+(\")/s//\1$VERSION\2/" "$MODULE_JSON"
+    awk -v ver="$VERSION" '
+        !updated && /"version": "[^"]+"/ {
+            sub(/"version": "[^"]+"/, "\"version\": \"" ver "\"")
+            updated = 1
+        }
+        { print }
+    ' "$MODULE_JSON" > "$MODULE_JSON.tmp" && mv "$MODULE_JSON.tmp" "$MODULE_JSON"
 fi
 
 # 2. Update docs/API_REFERENCE.md
 API_REF="$MODULE_DIR/docs/API_REFERENCE.md"
 if [[ -f "$API_REF" ]]; then
     echo " -> Updating $API_REF"
-    sed -i -E "s/(\(v)[0-9]+\.[0-9]+\.[0-9]+(\))/\1$VERSION\2/" "$API_REF"
-    sed -i -E "s/(\"version\": \")[0-9]+\.[0-9]+\.[0-9]+(\")/\1$VERSION\2/" "$API_REF"
-    sed -i -E "s/(\"adapter_version\": \")[0-9]+\.[0-9]+\.[0-9]+(\")/\1$VERSION\2/" "$API_REF"
+    sed -E \
+        -e "s/(\(v)[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\))/\1$VERSION\3/g" \
+        -e "s/(\"version\": \")[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\")/\1$VERSION\3/g" \
+        -e "s/(\"adapter_version\": \")[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\")/\1$VERSION\3/g" \
+        "$API_REF" > "$API_REF.tmp" && mv "$API_REF.tmp" "$API_REF"
 fi
 
 # 3. Update docs/MODULE_FLOW_AND_SPEC.md
 SPEC_MD="$MODULE_DIR/docs/MODULE_FLOW_AND_SPEC.md"
 if [[ -f "$SPEC_MD" ]]; then
     echo " -> Updating $SPEC_MD"
-    sed -i -E "s/(\*\*Module Version\*\*: )[0-9]+\.[0-9]+\.[0-9]+/\1$VERSION/" "$SPEC_MD"
+    sed -E "s/(\*\*Module Version\*\*: )[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/\1$VERSION/g" \
+        "$SPEC_MD" > "$SPEC_MD.tmp" && mv "$SPEC_MD.tmp" "$SPEC_MD"
 fi
 
 # 4. Update docs/flowchart.html
 FLOW_HTML="$MODULE_DIR/docs/flowchart.html"
 if [[ -f "$FLOW_HTML" ]]; then
     echo " -> Updating $FLOW_HTML"
-    sed -i -E "s/(<span class=\"badge-version\">v)[0-9]+\.[0-9]+\.[0-9]+(<\/span>)/\1$VERSION\2/" "$FLOW_HTML"
+    sed -E "s/(<span class=\"badge-version\">v)[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(<\/span>)/\1$VERSION\3/g" \
+        "$FLOW_HTML" > "$FLOW_HTML.tmp" && mv "$FLOW_HTML.tmp" "$FLOW_HTML"
 fi
 
 # 5. Update root README.md table row for the target module unless --skip-readme is passed
@@ -156,7 +172,8 @@ ROOT_README="$ROOT_DIR/README.md"
 if [[ "$SKIP_README" -eq 0 && -f "$ROOT_README" ]]; then
     echo " -> Updating $ROOT_README"
     ESCAPED_MOD="$(printf '%s' "$MODULE_ID" | sed -E 's/[][(){}.^$*+?|\\/]/\\&/g')"
-    sed -i -E "s/(\|\s*\*\*\`${ESCAPED_MOD}\`\*\*[^|]*\|[^|]*\|\s*\`)[0-9]+\.[0-9]+\.[0-9]+(\`\s*\|)/\1$VERSION\2/" "$ROOT_README"
+    sed -E "s/(\|[[:space:]]*\*\*\`${ESCAPED_MOD}\`\*\*[^|]*\|[^|]*\|[[:space:]]*\`)[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\`[[:space:]]*\|)/\1$VERSION\3/" \
+        "$ROOT_README" > "$ROOT_README.tmp" && mv "$ROOT_README.tmp" "$ROOT_README"
 fi
 
 if [[ "$SKIP_BUILD" -eq 1 ]]; then
@@ -175,13 +192,20 @@ detect_build_target() {
         return 0
     fi
 
-    local host_arch
+    local host_os host_arch
+    host_os="$(uname -s 2>/dev/null || echo unknown)"
     host_arch="$(uname -m 2>/dev/null || echo unknown)"
     local desired="aarch64-unknown-linux-musl"
 
     case "$host_arch" in
         aarch64|arm64)
-            if command -v rustup >/dev/null 2>&1 && rustup target list --installed 2>/dev/null | grep -qx "$desired"; then
+            if [[ "$host_os" == "Linux" ]] && command -v rustup >/dev/null 2>&1 && rustup target list --installed 2>/dev/null | grep -qx "$desired"; then
+                printf '%s' "$desired"
+                return 0
+            fi
+            if command -v aarch64-linux-musl-gcc >/dev/null 2>&1 \
+                && command -v rustup >/dev/null 2>&1 \
+                && rustup target list --installed 2>/dev/null | grep -qx "$desired"; then
                 printf '%s' "$desired"
                 return 0
             fi
@@ -206,7 +230,7 @@ BUILD_TARGET="$(detect_build_target)"
 BUILD_DIR="${MODULE_BUILD_DIR:-${DAILY_NEWS_BUILD_DIR:-$MODULE_DIR/target}}"
 
 echo "==> Rebuilding '$PKG_NAME' release binary for v$VERSION (target: $BUILD_TARGET)..."
-CARGO_TARGET_DIR="$BUILD_DIR" cargo build --release --target "$BUILD_TARGET" --manifest-path "$CARGO_TOML"
+CARGO_TARGET_DIR="$BUILD_DIR" cargo build --release --locked --target "$BUILD_TARGET" --manifest-path "$CARGO_TOML"
 RELEASE_BINARY="$BUILD_DIR/$BUILD_TARGET/release/$PKG_NAME"
 if [[ ! -f "$RELEASE_BINARY" ]]; then
     echo "Error: expected release binary not found at $RELEASE_BINARY" >&2

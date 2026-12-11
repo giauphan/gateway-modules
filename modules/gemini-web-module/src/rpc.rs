@@ -13,9 +13,37 @@ pub fn make_json_resp(status: u16, data: Value) -> Value {
         "status": status,
         "headers": {
             "content-type": "application/json",
+            "x-content-type-options": "nosniff",
             "x-module-engine": "rust-native"
         },
         "body": serde_json::to_string(&data).unwrap_or_default()
+    })
+}
+
+pub fn make_empty_resp(status: u16) -> Value {
+    json!({
+        "status": status,
+        "headers": {
+            "x-content-type-options": "nosniff",
+            "x-module-engine": "rust-native"
+        },
+        "body": ""
+    })
+}
+
+pub fn make_method_not_allowed_resp(allowed: &str) -> Value {
+    let body = json!({
+        "error": format!("Method not allowed. Allowed: {allowed}")
+    });
+    json!({
+        "status": 405,
+        "headers": {
+            "content-type": "application/json",
+            "allow": allowed,
+            "x-content-type-options": "nosniff",
+            "x-module-engine": "rust-native"
+        },
+        "body": serde_json::to_string(&body).unwrap_or_default()
     })
 }
 
@@ -24,6 +52,10 @@ pub fn make_html_resp(status: u16, html: &str) -> Value {
         "status": status,
         "headers": {
             "content-type": "text/html; charset=utf-8",
+            "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            "x-frame-options": "DENY",
+            "x-content-type-options": "nosniff",
+            "referrer-policy": "no-referrer",
             "x-module-engine": "rust-native"
         },
         "body": html

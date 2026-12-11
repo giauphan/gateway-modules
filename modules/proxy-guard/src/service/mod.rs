@@ -60,6 +60,7 @@ pub struct ProxyGuardService {
     last_cache_epoch: AtomicU64,
     last_daemon_rules_sync_secs: AtomicU64,
     next_req_seq: AtomicU64,
+    resi_session_quotas: Mutex<std::collections::HashMap<String, (u64, Arc<AtomicU64>)>>,
 }
 
 impl ProxyGuardService {
@@ -136,6 +137,7 @@ impl ProxyGuardService {
             last_cache_epoch: AtomicU64::new(init_cache_epoch),
             last_daemon_rules_sync_secs: AtomicU64::new(current_epoch_secs()),
             next_req_seq: AtomicU64::new(initial_req_seq),
+            resi_session_quotas: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -273,6 +275,63 @@ pub fn current_utc_time_str() -> String {
 
 impl ProxyGuardService {
     /// Evaluates a request URL and records the originating `client_ip` (if known) in live logs.
+    /// Acquires (or refreshes every 60s) a rolling 25 MiB/min bandwidth quota bucket for a RESI session/client.
+    pub fn resi_session_quota_bucket(
+        &self,
+        session_id: Option<&str>,
+        client_ip: Option<&str>,
+    ) -> Arc<AtomicU64> {
+        const RESI_QUOTA_WINDOW_SECS: u64 = 60;
+        const RESI_QUOTA_BYTES_PER_WINDOW: u64 = 25 * 1024 * 1024; // 25 MiB/min per session
+        let key = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("sid:{s}"))
+            .or_else(|| {
+                client_ip
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|ip| format!("ip:{ip}"))
+            })
+            .unwrap_or_else(|| "global:default".to_string());
+        let window_id = current_epoch_secs() / RESI_QUOTA_WINDOW_SECS;
+        if let Ok(mut map) = self.resi_session_quotas.lock() {
+            if map.len() >= 4096 && !map.contains_key(&key) {
+                map.retain(|_, (w, _)| *w == window_id);
+                if map.len() >= 4096 {
+                    map.clear();
+                }
+            }
+            let entry = map.entry(key).or_insert_with(|| {
+                (
+                    window_id,
+                    Arc::new(AtomicU64::new(RESI_QUOTA_BYTES_PER_WINDOW)),
+                )
+            });
+            if entry.0 != window_id {
+                entry.0 = window_id;
+                entry
+                    .1
+                    .store(RESI_QUOTA_BYTES_PER_WINDOW, Ordering::Relaxed);
+            }
+            return Arc::clone(&entry.1);
+        }
+        Arc::new(AtomicU64::new(RESI_QUOTA_BYTES_PER_WINDOW))
+    }
+
+    /// Evaluates a live socket request (`:3128` HTTP / CONNECT / SOCKS5) where actual wire bytes
+    /// will be metered via `record_upstream_transfer`, avoiding synthetic 10 KB placeholder estimates
+    /// or double-counted `BypassDirect` savings.
+    pub fn evaluate_url_for_live_proxy(
+        &self,
+        url: &str,
+        method: &str,
+        resource_type: Option<&str>,
+        client_ip: Option<&str>,
+    ) -> FilterDecision {
+        self.evaluate_url_internal(url, method, resource_type, client_ip, true)
+    }
+
     pub fn evaluate_url_with_client(
         &self,
         url: &str,
@@ -280,13 +339,29 @@ impl ProxyGuardService {
         resource_type: Option<&str>,
         client_ip: Option<&str>,
     ) -> FilterDecision {
+        self.evaluate_url_internal(url, method, resource_type, client_ip, false)
+    }
+
+    fn evaluate_url_internal(
+        &self,
+        url: &str,
+        method: &str,
+        resource_type: Option<&str>,
+        client_ip: Option<&str>,
+        live_wire_metered: bool,
+    ) -> FilterDecision {
         let decision = if let Ok(engine) = self.cached_engine.read() {
             engine.evaluate(url, method, resource_type)
         } else {
             RulesEngine::with_builtin_rules().evaluate(url, method, resource_type)
         };
 
-        self.record_decision(&decision, None);
+        let size_override = if live_wire_metered && !decision.is_blocked() {
+            Some(0)
+        } else {
+            None
+        };
+        self.record_decision(&decision, size_override);
 
         let host = crate::rules_engine::extract_host(url);
 

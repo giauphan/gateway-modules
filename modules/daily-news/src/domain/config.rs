@@ -135,6 +135,37 @@ pub fn parse_string_list(
     Ok(list)
 }
 
+fn validate_redis_url_config(raw: &str, redis_enabled: bool) -> Result<(), String> {
+    if raw.chars().any(char::is_control) {
+        return Err("'redis_url' contains forbidden control characters".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        if redis_enabled {
+            return Err("'redis_url' cannot be empty when Redis is enabled".to_string());
+        }
+        return Ok(());
+    }
+    if let Some((scheme, _)) = trimmed.split_once("://") {
+        if scheme.eq_ignore_ascii_case("rediss") {
+            return Err(
+                "'redis_url' scheme 'rediss://' is not supported without TLS transport".to_string(),
+            );
+        }
+        if !scheme.eq_ignore_ascii_case("redis") {
+            return Err("'redis_url' must use the 'redis://' scheme".to_string());
+        }
+    } else {
+        return Err("'redis_url' must start with 'redis://'".to_string());
+    }
+    if crate::redis::parse_redis_endpoint_str(trimmed).is_none() {
+        return Err(format!(
+            "'redis_url' is invalid or points to a restricted link-local/metadata host: {trimmed}"
+        ));
+    }
+    Ok(())
+}
+
 impl ModuleConfig {
     fn apply_content_updates(
         &mut self,
@@ -201,17 +232,17 @@ impl ModuleConfig {
             let r_url = val
                 .as_str()
                 .ok_or_else(|| "'redis_url' must be a string".to_string())?;
-            if r_url.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
-                return Err("'redis_url' contains forbidden control characters".to_string());
-            }
-            self.redis_url = r_url.to_string();
+            validate_redis_url_config(r_url, self.redis_enabled)?;
+            self.redis_url = r_url.trim().to_string();
+        } else if self.redis_enabled {
+            validate_redis_url_config(&self.redis_url, true)?;
         }
 
         if let Some(val) = obj.get("redis_key") {
             let r_key = val
                 .as_str()
                 .ok_or_else(|| "'redis_key' must be a string".to_string())?;
-            if r_key.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+            if r_key.chars().any(char::is_control) {
                 return Err("'redis_key' contains forbidden CRLF/control characters".to_string());
             }
             self.redis_key = r_key.to_string();
@@ -290,9 +321,11 @@ impl ModuleConfig {
             return Err("Configuration updates payload cannot be empty".to_string());
         }
 
-        self.apply_content_updates(obj)?;
-        self.apply_redis_and_newsnow_updates(obj)?;
-        self.apply_reddit_updates(obj)?;
+        let mut staged = self.clone();
+        staged.apply_content_updates(obj)?;
+        staged.apply_redis_and_newsnow_updates(obj)?;
+        staged.apply_reddit_updates(obj)?;
+        *self = staged;
 
         Ok(())
     }
@@ -311,6 +344,8 @@ impl ModuleConfig {
     }
 
     pub fn apply_updates(&mut self, body: &serde_json::Value) {
-        let _ = self.apply_updates_validated(body);
+        if let Err(e) = self.apply_updates_validated(body) {
+            eprintln!("[daily-news] Rejected invalid config update: {e}");
+        }
     }
 }

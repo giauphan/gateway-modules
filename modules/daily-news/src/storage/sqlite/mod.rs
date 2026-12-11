@@ -25,7 +25,11 @@ pub struct SqliteStorageAdapter {
 impl SqliteStorageAdapter {
     pub fn new<P: AsRef<Path>>(base_dir: P) -> Result<Self, String> {
         let state_dir = try_resolve_state_dir(base_dir.as_ref())?;
-        let _ = fs::create_dir_all(&state_dir);
+        if let Err(e) = fs::create_dir_all(&state_dir) {
+            return Err(format!(
+                "Failed to create SQLite state directory {state_dir:?}: {e}"
+            ));
+        }
         let db_path = state_dir.join("daily_news.db");
 
         let conn = Connection::open(&db_path)
@@ -176,10 +180,8 @@ impl SqliteStorageAdapter {
             })
             .map_err(|e| format!("Failed to parse legacy candidates.json: {e}"))?;
 
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
+            let now =
+                (crate::storage::reservation::current_epoch_seconds().min(i64::MAX as u64)) as i64;
 
             for cand in candidate_list {
                 let json = serde_json::to_string(&cand).map_err(|e| {
@@ -205,10 +207,8 @@ impl SqliteStorageAdapter {
                 })
                 .map_err(|e| format!("Failed to parse legacy consumed.json: {e}"))?;
 
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
+            let now =
+                (crate::storage::reservation::current_epoch_seconds().min(i64::MAX as u64)) as i64;
 
             for cid in ids {
                 tx.execute(
@@ -241,6 +241,7 @@ impl SqliteStorageAdapter {
                     ReservationStatus::Reserved => "RESERVED",
                     ReservationStatus::Published => "PUBLISHED",
                 };
+                let safe_expires = (res.expires_at.min(i64::MAX as u64)) as i64;
                 tx.execute(
                     "INSERT INTO reservations (candidate_id, reservation_id, token_hash, worker_id, status, created_at, expires_at)
                      VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -259,16 +260,14 @@ impl SqliteStorageAdapter {
                         res.worker_id,
                         status_str,
                         res.created_at,
-                        res.expires_at as i64,
+                        safe_expires,
                     ],
                 ).map_err(|e| format!("Failed to migrate reservation {cid}: {e}"))?;
 
                 // Storage invariant: A candidate marked PUBLISHED must always be present in consumed table
                 if res.status == ReservationStatus::Published {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs() as i64;
+                    let now = (crate::storage::reservation::current_epoch_seconds()
+                        .min(i64::MAX as u64)) as i64;
                     tx.execute(
                         "INSERT OR IGNORE INTO consumed (candidate_id, consumed_at) VALUES (?, ?)",
                         params![cid, now],
@@ -286,7 +285,8 @@ impl SqliteStorageAdapter {
             let entry = serde_json::from_str::<super::file::CommitJournalEntry>(&content)
                 .map_err(|e| format!("Failed to parse legacy commit_tx.journal: {e}"))?;
             has_journal_to_clean = true;
-            let now = entry.timestamp as i64;
+            let now = (entry.timestamp.min(i64::MAX as u64)) as i64;
+            let safe_expires = (entry.published_reservation.expires_at.min(i64::MAX as u64)) as i64;
             tx.execute(
                 "INSERT OR IGNORE INTO consumed (candidate_id, consumed_at) VALUES (?, ?)",
                 params![entry.candidate_id, now],
@@ -306,16 +306,14 @@ impl SqliteStorageAdapter {
                     entry.published_reservation.reservation_id,
                     entry.published_reservation.token_hash,
                     entry.published_reservation.worker_id,
-                    entry.published_reservation.expires_at as i64,
+                    safe_expires,
                 ],
             ).map_err(|e| format!("Failed to reconcile journal published reservation {}: {e}", entry.candidate_id))?;
         }
 
         // 6. Record schema migration version 1
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let now =
+            (crate::storage::reservation::current_epoch_seconds().min(i64::MAX as u64)) as i64;
         tx.execute(
             "INSERT OR REPLACE INTO schema_migrations (version, migrated_at) VALUES (1, ?)",
             params![now],
@@ -348,15 +346,19 @@ impl SqliteStorageAdapter {
             .conn
             .lock()
             .map_err(|e| format!("SQLite lock poisoned in is_consumed: {e}"))?;
-        let count: i64 = conn.query_row(
-            "SELECT count(*) FROM (
-                SELECT candidate_id FROM consumed WHERE candidate_id = ?1
-                UNION
-                SELECT candidate_id FROM reservations WHERE candidate_id = ?1 AND (status = 'PUBLISHED' OR (status = 'RESERVED' AND expires_at > ?2))
-            )",
-            params![candidate_id, now],
-            |r| r.get(0),
-        ).map_err(|e| format!("Query failed in is_consumed for '{candidate_id}': {e}"))?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM (
+                    SELECT candidate_id FROM consumed WHERE candidate_id = ?1
+                    UNION
+                    SELECT candidate_id FROM reservations
+                    WHERE candidate_id = ?1
+                      AND (status = 'PUBLISHED' OR (status = 'RESERVED' AND expires_at > ?2))
+                )",
+                params![candidate_id, now],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Query failed in is_consumed for '{candidate_id}': {e}"))?;
         Ok(count > 0)
     }
 
@@ -366,29 +368,35 @@ impl SqliteStorageAdapter {
         candidate_id: &str,
         action: &str,
     ) -> Result<bool, String> {
+        let trimmed_key = key.trim();
+        if trimmed_key.is_empty() {
+            return Err("Idempotency key cannot be empty".to_string());
+        }
         let conn = self
             .conn
             .lock()
             .map_err(|e| format!("SQLite lock poisoned: {e}"))?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let now =
+            (crate::storage::reservation::current_epoch_seconds().min(i64::MAX as u64)) as i64;
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO idempotency_keys (key, candidate_id, action, created_at) VALUES (?, ?, ?, ?)",
-            params![key, candidate_id, action, now],
-        ).map_err(|e| format!("Failed to record idempotency key '{key}': {e}"))?;
+            params![trimmed_key, candidate_id, action, now],
+        ).map_err(|e| format!("Failed to record idempotency key '{trimmed_key}': {e}"))?;
         Ok(inserted > 0)
     }
 
     pub fn check_idempotency_key(&self, key: &str) -> Result<Option<IdempotencyRecord>, String> {
+        let trimmed_key = key.trim();
+        if trimmed_key.is_empty() {
+            return Err("Idempotency key cannot be empty".to_string());
+        }
         let conn = self
             .conn
             .lock()
             .map_err(|e| format!("SQLite lock poisoned: {e}"))?;
         let result: Result<(String, String), _> = conn.query_row(
             "SELECT candidate_id, action FROM idempotency_keys WHERE key = ?",
-            params![key],
+            params![trimmed_key],
             |r| Ok((r.get(0)?, r.get(1)?)),
         );
         match result {
@@ -397,7 +405,9 @@ impl SqliteStorageAdapter {
                 action: act,
             })),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(format!("Failed to query idempotency key '{key}': {e}")),
+            Err(e) => Err(format!(
+                "Failed to query idempotency key '{trimmed_key}': {e}"
+            )),
         }
     }
 }

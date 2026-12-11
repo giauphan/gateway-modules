@@ -12,7 +12,8 @@ use super::proxy_parser::{
     split_inline_country_and_tag, strip_cli_proxy_prefix, url_encode_userinfo,
 };
 pub use super::proxy_types::{
-    PlaywrightProxyConfig, ProxyRotationStrategy, ProxySelectionQuery, StickySessionConfig,
+    CleanProxyTier, PlaywrightProxyConfig, ProxyFeedbackSignal, ProxyRotationStrategy,
+    ProxySelectionQuery, StickySessionConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -160,7 +161,25 @@ impl UpstreamProxy {
             }
         }
 
-        let inferred_pool = merged_tags.first().cloned();
+        let inferred_pool = merged_tags
+            .iter()
+            .find(|t| {
+                matches!(
+                    t.trim().to_ascii_lowercase().as_str(),
+                    "residential"
+                        | "resi"
+                        | "static_ip"
+                        | "static_isp"
+                        | "surfshark"
+                        | "datacenter"
+                        | "dc"
+                        | "mobile"
+                        | "isp"
+                        | "vpn"
+                )
+            })
+            .or_else(|| merged_tags.first())
+            .cloned();
         let proxy = Self {
             id,
             name: proxy_name,

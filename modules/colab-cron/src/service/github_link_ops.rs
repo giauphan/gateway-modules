@@ -14,16 +14,16 @@ impl ColabCronService {
         mut link: GitHubRepoLink,
     ) -> Result<GitHubRepoLink, DomainError> {
         let now = self.now();
-        self.mutate_and_persist(|guard| {
-            link.validate(guard.config.allow_private_endpoints)?;
-            if !guard.pipelines.iter().any(|p| p.id == link.pipeline_id) {
+        self.mutate_and_persist(|state| {
+            link.validate(state.config.allow_private_endpoints)?;
+            if !state.pipelines.iter().any(|p| p.id == link.pipeline_id) {
                 return Err(DomainError::NotFound {
                     kind: "pipeline",
                     id: link.pipeline_id.to_string(),
                 });
             }
             for acc_id in &link.colab_account_ids {
-                if !guard.colab_accounts.iter().any(|a| &a.id == acc_id) {
+                if !state.colab_accounts.iter().any(|a| &a.id == acc_id) {
                     return Err(DomainError::NotFound {
                         kind: "colab_account",
                         id: acc_id.to_string(),
@@ -31,16 +31,16 @@ impl ColabCronService {
                 }
             }
             link.updated_at = now;
-            if let Some(existing) = guard.github_links.iter_mut().find(|l| l.id == link.id) {
+            if let Some(existing) = state.github_links.iter_mut().find(|l| l.id == link.id) {
                 link.created_at = existing.created_at;
                 *existing = link.clone();
             } else {
                 if link.created_at == 0 {
                     link.created_at = now;
                 }
-                guard.github_links.push(link.clone());
+                state.github_links.push(link.clone());
             }
-            Ok(link)
+            Ok((link, true))
         })
     }
 
@@ -62,16 +62,16 @@ impl ColabCronService {
     /// Returns `DomainError::NotFound` if the link does not exist.
     pub fn delete_github_link(&self, raw_id: &str) -> Result<(), DomainError> {
         let id = GitHubRepoLinkId::parse(raw_id)?;
-        self.mutate_and_persist(|guard| {
-            let before = guard.github_links.len();
-            guard.github_links.retain(|l| l.id != id);
-            if guard.github_links.len() == before {
+        self.mutate_and_persist(|state| {
+            let before = state.github_links.len();
+            state.github_links.retain(|l| l.id != id);
+            if state.github_links.len() == before {
                 return Err(DomainError::NotFound {
                     kind: "github_link",
                     id: id.to_string(),
                 });
             }
-            Ok(())
+            Ok(((), true))
         })
     }
 

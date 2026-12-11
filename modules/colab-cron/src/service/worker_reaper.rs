@@ -16,14 +16,15 @@ impl ColabCronService {
     /// Returns `DomainError::Storage` on lock or persistence failure.
     pub fn reap_stale_workers(&self) -> Result<u64, DomainError> {
         let now = self.now();
-        self.mutate_and_persist_if(|state| {
+        self.mutate_and_persist(|state| {
             let hb_timeout = state.config.heartbeat_timeout_secs;
             let (dead_ids, mut changed) =
                 sweep_worker_liveness(&mut state.workers, now, hb_timeout);
             let mut failover_count = 0_u64;
 
             if !dead_ids.is_empty() {
-                let (fo, touched) = reap_jobs_for_dead_workers(state, &dead_ids, now);
+                let (fo, touched) =
+                    failover_jobs_for_workers(state, &dead_ids, "heartbeat timed out", now);
                 failover_count = fo;
                 changed = changed || touched;
             }
@@ -38,7 +39,10 @@ impl ColabCronService {
     /// Returns `DomainError::Storage` on lock or persistence failure.
     pub fn reap_timed_out_jobs(&self) -> Result<u64, DomainError> {
         let now = self.now();
-        self.mutate_and_persist_if(|state| Ok(reap_timed_out_jobs_in_state(state, now)))
+        self.mutate_and_persist(|state| {
+            let (count, changed) = reap_timed_out_jobs_in_state(state, now);
+            Ok((count, changed))
+        })
     }
 }
 
@@ -51,23 +55,55 @@ fn sweep_worker_liveness(
     let mut changed = false;
 
     for w in workers {
+        let hb_dead = now.saturating_sub(w.last_heartbeat_at) > hb_timeout;
+
+        // 1. Any non-Offline worker (including Draining and Cooldown) whose heartbeat died goes Offline
+        //    and has all orphaned active jobs reaped.
+        if w.status != WorkerStatus::Offline && hb_dead {
+            w.status = WorkerStatus::Offline;
+            w.active_jobs = 0;
+            w.cooldown_until = None;
+            dead_ids.push(w.id.clone());
+            changed = true;
+            continue;
+        }
+
+        // 2. Offline workers must NEVER be resurrected by cooldown expiry, and any lingering active_jobs
+        //    slots are cleared and reaped defensively.
+        if w.status == WorkerStatus::Offline {
+            if w.active_jobs > 0 {
+                w.active_jobs = 0;
+                dead_ids.push(w.id.clone());
+                changed = true;
+            }
+            if let Some(until) = w.cooldown_until {
+                if now >= until {
+                    w.cooldown_until = None;
+                    changed = true;
+                }
+            }
+            continue;
+        }
+
+        // 3. Worker is alive and non-Offline: expire elapsed cooldowns without resurrecting dead nodes.
         if let Some(until) = w.cooldown_until {
-            if now >= until && w.status == WorkerStatus::Cooldown {
+            if now >= until {
                 w.cooldown_until = None;
                 w.consecutive_failures = 0;
-                w.status = WorkerStatus::Online;
+                if w.status == WorkerStatus::Cooldown {
+                    w.status = if w.should_drain_for_ttl(now) {
+                        WorkerStatus::Draining
+                    } else if w.active_jobs >= w.max_concurrent_jobs {
+                        WorkerStatus::Busy
+                    } else {
+                        WorkerStatus::Online
+                    };
+                }
                 changed = true;
             }
         }
-        if w.status == WorkerStatus::Offline {
-            continue;
-        }
-        if now.saturating_sub(w.last_heartbeat_at) > hb_timeout {
-            w.status = WorkerStatus::Offline;
-            w.active_jobs = 0;
-            dead_ids.push(w.id.clone());
-            changed = true;
-        } else if matches!(w.status, WorkerStatus::Online | WorkerStatus::Busy)
+
+        if matches!(w.status, WorkerStatus::Online | WorkerStatus::Busy)
             && w.should_drain_for_ttl(now)
         {
             w.status = WorkerStatus::Draining;
@@ -101,9 +137,10 @@ fn transition_interrupted_job(
     false
 }
 
-pub(crate) fn reap_jobs_for_dead_workers(
+pub(crate) fn failover_jobs_for_workers(
     state: &mut ClusterState,
     dead_ids: &[WorkerId],
+    reason_detail: &str,
     now: u64,
 ) -> (u64, bool) {
     let mut failovers = 0_u64;
@@ -114,7 +151,7 @@ pub(crate) fn reap_jobs_for_dead_workers(
         if run.status.is_terminal() {
             continue;
         }
-        if reap_dead_workers_in_run(run, dead_ids, now, &mut failovers) {
+        if reap_dead_workers_in_run(run, dead_ids, reason_detail, now, &mut failovers) {
             finalize_reaped_run(run, now, &mut failed_crons);
             changed = true;
         }
@@ -128,6 +165,7 @@ pub(crate) fn reap_jobs_for_dead_workers(
 fn reap_dead_workers_in_run(
     run: &mut PipelineRun,
     dead_ids: &[WorkerId],
+    reason_detail: &str,
     now: u64,
     failovers: &mut u64,
 ) -> bool {
@@ -146,8 +184,8 @@ fn reap_dead_workers_in_run(
         };
         let did_retry = transition_interrupted_job(
             job,
-            format!("Colab worker '{wid}' heartbeat timed out; re-queued for failover"),
-            format!("Colab worker '{wid}' timed out and max_retries exceeded"),
+            format!("Colab worker '{wid}' {reason_detail}; re-queued for failover"),
+            format!("Colab worker '{wid}' {reason_detail} and max_retries exceeded"),
             None,
             now,
         );

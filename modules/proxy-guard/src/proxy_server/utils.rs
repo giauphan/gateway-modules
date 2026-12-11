@@ -4,8 +4,8 @@
 
 pub(super) use super::auth_routing::constant_time_eq;
 pub use super::auth_routing::{
-    extract_proxy_query_from_headers, extract_proxy_query_from_socks5_username,
-    verify_proxy_auth_header,
+    extract_proxy_query_from_headers, extract_proxy_query_from_headers_with_password,
+    extract_proxy_query_from_socks5_username, verify_proxy_auth_header,
 };
 use crate::domain::ProxyAuth;
 use std::collections::HashMap;
@@ -558,4 +558,58 @@ pub fn perform_socks5_connect(
     auth: Option<&ProxyAuth>,
 ) -> Option<TcpStream> {
     perform_socks5_connect_detailed(stream, target_host, target_port, auth).ok()
+}
+
+/// Zero-MITM TLS `ClientHello` SNI extractor: parses the unencrypted `server_name` extension
+/// from initial client bytes (e.g. when a client tunnels to a raw IP literal on SOCKS5/CONNECT)
+/// without terminating TLS or altering JA3/JA4 fingerprints.
+pub fn extract_tls_client_hello_sni(buf: &[u8]) -> Option<String> {
+    // TLS Record header: ContentType=22 (Handshake), Version=0x0301..0x0304, Length (2 bytes)
+    if buf.len() < 44 || buf[0] != 0x16 || buf[1] != 0x03 {
+        return None;
+    }
+    let rec_len = usize::from(u16::from_be_bytes([buf[3], buf[4]]));
+    let end = buf.len().min(5usize.saturating_add(rec_len));
+    // HandshakeType=1 (ClientHello) at buf[5], 3-byte length at buf[6..9], 2-byte version at buf[9..11], 32-byte random at buf[11..43]
+    if end < 44 || buf[5] != 0x01 {
+        return None;
+    }
+    let mut pos = 43usize;
+    let sid_len = usize::from(*buf.get(pos)?);
+    pos = pos.checked_add(1 + sid_len)?;
+    if pos + 2 > end {
+        return None;
+    }
+    let cs_len = usize::from(u16::from_be_bytes([buf[pos], buf[pos + 1]]));
+    pos = pos.checked_add(2 + cs_len)?;
+    let comp_len = usize::from(*buf.get(pos)?);
+    pos = pos.checked_add(1 + comp_len)?;
+    if pos + 2 > end {
+        return None;
+    }
+    let ext_total = usize::from(u16::from_be_bytes([buf[pos], buf[pos + 1]]));
+    pos += 2;
+    let ext_end = end.min(pos.saturating_add(ext_total));
+    while pos + 4 <= ext_end {
+        let ext_type = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        let ext_len = usize::from(u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]));
+        pos += 4;
+        if pos + ext_len > ext_end {
+            break;
+        }
+        if ext_type == 0x0000 && ext_len >= 5 {
+            // ServerNameList length (2 bytes), NameType=0 (1 byte), HostName length (2 bytes)
+            let name_type = buf[pos + 2];
+            let name_len = usize::from(u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]));
+            if name_type == 0 && 5 + name_len <= ext_len {
+                let raw_name = std::str::from_utf8(&buf[pos + 5..pos + 5 + name_len]).ok()?;
+                let clean = raw_name.trim().trim_end_matches('.').to_ascii_lowercase();
+                if !clean.is_empty() && !clean.chars().any(char::is_control) {
+                    return Some(clean);
+                }
+            }
+        }
+        pos += ext_len;
+    }
+    None
 }

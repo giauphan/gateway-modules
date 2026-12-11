@@ -27,28 +27,43 @@ from .domain import (
     validate_outbound_url,
 )
 
-
 CONFIG_FILE_NAME = "config.json"
 _RUNTIME_CONFIG_LOCK = threading.RLock()
 _RUNTIME_CONFIG_CACHE: Optional[Dict[str, Any]] = None
 _RUNTIME_CONFIG_META: Optional[Tuple[str, Optional[int]]] = None
 _ORIG_URLOPEN = urllib.request.urlopen
+_MAX_HTTP_ERROR_BYTES = 65536
+_EAA_TOKEN_RE = re.compile(r"EAA[A-Za-z0-9_-]+")
+_QUERY_TOKEN_RE = re.compile(r"(?i)(access_token=)[^&\s\"']+")
+_SENSITIVE_REDIRECT_HEADERS = frozenset({"cookie", "authorization", "proxy-authorization", "x-fb-lsd"})
 
-_SENSITIVE_REDIRECT_HEADERS = frozenset({
-    "cookie",
-    "authorization",
-    "proxy-authorization",
-    "x-fb-lsd",
-})
+
+def redact_tokens(text: Any) -> str:
+    """Redacts Facebook EAA* access tokens and access_token query values from error strings."""
+    raw = _EAA_TOKEN_RE.sub("EAA[REDACTED]", str(text or ""))
+    return _QUERY_TOKEN_RE.sub(r"\1[REDACTED]", raw)
+
+
+def read_bounded_http_error(exc: urllib.error.HTTPError, max_bytes: int = _MAX_HTTP_ERROR_BYTES) -> str:
+    """Reads at most max_bytes from an HTTPError body and redacts any embedded tokens."""
+    try:
+        raw = exc.read(max_bytes)
+    except Exception:
+        raw = b""
+    decoded = bytes(raw).decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+    return redact_tokens(decoded)
+
+
+class ConfigPersistError(RuntimeError, OSError):
+    """Config persistence failure.
+
+    Subclasses both RuntimeError (legacy contract) and OSError (callers that
+    surface disk failures) so either handler keeps working.
+    """
 
 
 class SafeFacebookRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """
-    SSRF-hardened redirect handler for urllib.request.
-    Blocks redirects to non-HTTPS URLs, private/loopback/link-local/CGNAT/metadata IPs,
-    userinfo URLs, and untrusted non-Facebook hosts, and strips sensitive session headers
-    across cross-host redirects.
-    """
+    """SSRF-hardened redirect handler blocking untrusted/non-HTTPS redirects and cross-host secret leaks."""
 
     max_repeats = 4
     max_redirections = 5
@@ -67,28 +82,23 @@ class SafeFacebookRedirectHandler(urllib.request.HTTPRedirectHandler):
         orig_host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
         target_host = (urllib.parse.urlparse(resolved_url).hostname or "").lower()
         trusted_target = is_trusted_facebook_host(target_host)
-
         if not trusted_target and not self.allow_untrusted_hosts:
             raise urllib.error.URLError(f"Blocked untrusted cross-domain redirect to '{target_host}'")
 
         new_req = super().redirect_request(req, fp, code, msg, headers, resolved_url)
         if new_req is None:
             return None
-
         if target_host != orig_host or not trusted_target:
             for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
                 for key in list(hdr_dict.keys()):
                     if key.lower() in _SENSITIVE_REDIRECT_HEADERS:
                         del hdr_dict[key]
-
         return new_req
 
 
 def build_safe_opener(*, allow_untrusted_hosts: bool = False) -> urllib.request.OpenerDirector:
     """Constructs a urllib OpenerDirector protected by SafeFacebookRedirectHandler."""
-    return urllib.request.build_opener(
-        SafeFacebookRedirectHandler(allow_untrusted_hosts=allow_untrusted_hosts)
-    )
+    return urllib.request.build_opener(SafeFacebookRedirectHandler(allow_untrusted_hosts=allow_untrusted_hosts))
 
 
 _SAFE_OPENER = build_safe_opener()
@@ -106,13 +116,8 @@ def _validate_request_security(req: urllib.request.Request) -> None:
 
 def _safe_urlopen(req_or_url: Any, timeout: int = 30):
     """Validates request URL/headers and executes via SSRF-hardened redirect opener."""
-    req = (
-        req_or_url
-        if isinstance(req_or_url, urllib.request.Request)
-        else urllib.request.Request(str(req_or_url))
-    )
+    req = req_or_url if isinstance(req_or_url, urllib.request.Request) else urllib.request.Request(str(req_or_url))
     _validate_request_security(req)
-    # Preserve compatibility when unit tests patch urllib.request.urlopen
     if urllib.request.urlopen is not _ORIG_URLOPEN:
         return urllib.request.urlopen(req, timeout=timeout)
     return _SAFE_OPENER.open(req, timeout=timeout)
@@ -120,8 +125,7 @@ def _safe_urlopen(req_or_url: Any, timeout: int = 30):
 
 def get_config_path() -> Path:
     """Resolves config.json path within module directory."""
-    module_dir = Path(__file__).resolve().parent.parent
-    return module_dir / CONFIG_FILE_NAME
+    return Path(__file__).resolve().parent.parent / CONFIG_FILE_NAME
 
 
 def _stat_mtime_ns(path: Path) -> Optional[int]:
@@ -132,7 +136,7 @@ def _stat_mtime_ns(path: Path) -> Optional[int]:
 
 
 def load_module_config() -> Dict[str, Any]:
-    """Loads module configuration from config.json with safe fallbacks and mtime invalidation."""
+    """Loads module configuration from config.json with thread-safe mtime invalidation."""
     global _RUNTIME_CONFIG_CACHE, _RUNTIME_CONFIG_META
     with _RUNTIME_CONFIG_LOCK:
         path = get_config_path()
@@ -211,7 +215,6 @@ def load_module_config() -> Dict[str, Any]:
 
 
 def _validate_base_url(url: str) -> str:
-    """Validates that base_url is an https URL pointing to facebook.com or a subdomain."""
     return validate_base_url(url)
 
 
@@ -290,8 +293,7 @@ def save_module_config(updates: Dict[str, Any]) -> Dict[str, Any]:
             os.replace(tmp_name, path)
             tmp_name = ""
         except OSError as exc:
-            sys.stderr.write(f"facebook-suite: config not persisted to disk: {exc}\n")
-            raise RuntimeError(f"Failed to persist config to disk: {exc}") from exc
+            raise ConfigPersistError(f"Failed to persist config to disk: {exc}") from exc
         finally:
             if fd >= 0:
                 try:
@@ -318,7 +320,6 @@ def build_masked_config_view(cfg: Dict[str, Any]) -> Dict[str, Any]:
     fb_dtsg = cfg.get("fb_dtsg") or ""
     cookie = cfg.get("cookie") or ""
     access_token = cfg.get("access_token") or ""
-
     configured = bool(fb_dtsg or cookie or user_id or access_token)
     try:
         enabled = bool(parse_bool(cfg.get("enabled"), default=True))
@@ -351,7 +352,6 @@ def build_masked_config_view(cfg: Dict[str, Any]) -> Dict[str, Any]:
 def _format_cookie_header(cfg: Dict[str, Any]) -> str:
     raw_cookie = cfg.get("cookie")
     cookie_val = reject_crlf(raw_cookie, "cookie").strip() if raw_cookie is not None else ""
-
     raw_c_user = cfg.get("c_user") if cfg.get("c_user") is not None else cfg.get("user_id")
     uid = ""
     if raw_c_user is not None and str(raw_c_user) != "":
@@ -369,19 +369,12 @@ def _format_cookie_header(cfg: Dict[str, Any]) -> str:
     if not cookie_val:
         if uid and xs_val:
             return f"c_user={uid}; xs={xs_val};"
-        if xs_val:
-            return f"xs={xs_val};"
-        return ""
+        return f"xs={xs_val};" if xs_val else ""
 
-    # Raw xs token passed in 'cookie' field without key=value structure
     if "=" not in cookie_val and ";" not in cookie_val:
         return f"c_user={uid}; xs={cookie_val};" if uid else f"xs={cookie_val};"
 
-    cookie_names = {
-        part.strip().split("=", 1)[0].strip()
-        for part in cookie_val.split(";")
-        if "=" in part
-    }
+    cookie_names = {part.strip().split("=", 1)[0].strip() for part in cookie_val.split(";") if "=" in part}
     formatted = cookie_val
     if "c_user" not in cookie_names and uid:
         formatted = f"c_user={uid}; {formatted}"
@@ -394,32 +387,33 @@ def build_authenticated_headers(
     cfg: Dict[str, Any],
     extra_headers: Optional[Dict[str, str]] = None,
 ) -> Dict[str, str]:
-    """Constructs authenticated HTTP headers for Meta Business Suite with CRLF injection protection."""
+    """Constructs authenticated HTTP headers for Meta Business Suite with dynamic validated Origin/Referer."""
     for secret_field in ("fb_dtsg", "access_token", "jazoest"):
         if cfg.get(secret_field) is not None:
             reject_crlf(str(cfg[secret_field]), secret_field)
 
     raw_ua = cfg.get("user_agent")
-    ua = (
-        reject_crlf(str(raw_ua), "user_agent").strip()
-        if raw_ua
-        else "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    ua = reject_crlf(str(raw_ua), "user_agent").strip() if raw_ua else (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
     )
-
+    raw_base = cfg.get("base_url")
+    base_origin = (
+        validate_base_url(str(raw_base))
+        if raw_base is not None and str(raw_base).strip()
+        else "https://business.facebook.com"
+    )
     headers: Dict[str, str] = {
         "User-Agent": ua,
         "Accept": "*/*",
-        "Origin": "https://business.facebook.com",
-        "Referer": "https://business.facebook.com/",
+        "Origin": base_origin,
+        "Referer": f"{base_origin}/",
         "Sec-Fetch-Site": "same-site",
         "Sec-Fetch-Mode": "cors",
         "Sec-Fetch-Dest": "empty",
     }
-
     cookie_hdr = _format_cookie_header(cfg)
     if cookie_hdr:
         headers["Cookie"] = cookie_hdr
-
     if cfg.get("lsd") is not None and str(cfg.get("lsd")) != "":
         lsd_clean = reject_crlf(str(cfg["lsd"]), "lsd").strip()
         if lsd_clean:
@@ -430,9 +424,7 @@ def build_authenticated_headers(
             key_str = reject_crlf(str(hk), "header_name").strip()
             if not key_str or ":" in key_str or any(ch.isspace() for ch in key_str):
                 raise ValueError(f"Invalid custom header name: {hk!r}")
-            val_str = reject_crlf(str(hv), f"header '{key_str}'")
-            headers[key_str] = val_str
-
+            headers[key_str] = reject_crlf(str(hv), f"header '{key_str}'")
     return headers
 
 
@@ -444,6 +436,63 @@ class FileConfigStorage:
 
     def save_config(self, updates: Dict[str, Any]) -> Dict[str, Any]:
         return save_module_config(updates)
+
+
+def _extract_response_status(resp: Any) -> int:
+    raw_status = getattr(resp, "status", None)
+    if raw_status is None and hasattr(resp, "getcode"):
+        raw_status = resp.getcode()
+    return int(raw_status) if isinstance(raw_status, int) and not isinstance(raw_status, bool) else 200
+
+
+def _decode_upstream_json(resp: Any, *, require_dict: bool) -> Tuple[int, Optional[Any], Optional[Dict[str, Any]]]:
+    """Validates HTTP 2xx status, strips `for (;;);`, blocks HTML login redirects, and parses JSON."""
+    status_code = _extract_response_status(resp)
+    raw_text = resp.read().decode("utf-8", errors="replace")
+    if not (200 <= status_code < 300):
+        code = status_code if 400 <= status_code < 600 else 502
+        return status_code, None, {
+            "error": {"code": code, "message": f"HTTP {status_code} from Meta upstream.", "details": redact_tokens(raw_text[:400])}
+        }
+    stripped = raw_text.lstrip()
+    if stripped.startswith("for (;;);"):
+        stripped = stripped[9:].lstrip()
+    lower_head = stripped[:300].lower()
+    if lower_head.startswith("<!doctype") or "<html" in lower_head:
+        return status_code, None, {
+            "error": {
+                "code": 401,
+                "message": "Meta Business Suite session cookie expired or redirected to login.",
+                "details": redact_tokens(raw_text[:300]),
+            }
+        }
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        if "login" in lower_head:
+            return status_code, None, {
+                "error": {
+                    "code": 401,
+                    "message": "Meta Business Suite session cookie expired or redirected to login.",
+                    "details": redact_tokens(raw_text[:300]),
+                }
+            }
+        return status_code, None, {
+            "error": {"code": 502, "message": "Invalid non-JSON response from Meta upstream.", "details": redact_tokens(raw_text[:300])}
+        }
+    if require_dict and not isinstance(parsed, dict):
+        return status_code, None, {
+            "error": {"code": 502, "message": "Invalid non-object JSON response from Meta rupload.", "details": redact_tokens(raw_text[:300])}
+        }
+    if isinstance(parsed, dict) and parsed.get("error") in (1357001, 1357004):
+        return status_code, None, {
+            "error": {
+                "code": 401,
+                "message": "Meta Business Suite session cookie expired or CSRF token invalid.",
+                "details": parsed,
+            }
+        }
+    return status_code, parsed, None
 
 
 class StandardFacebookTransport:
@@ -461,61 +510,17 @@ class StandardFacebookTransport:
             encoded = urllib.parse.urlencode(form_data).encode("utf-8")
             req = urllib.request.Request(url, data=encoded, headers=headers, method="POST")
             with _safe_urlopen(req, timeout=timeout) as resp:
-                raw_text = resp.read().decode("utf-8", errors="replace")
-                stripped = raw_text.lstrip()
-                if stripped.startswith("for (;;);"):
-                    stripped = stripped[9:].lstrip()
-                lower_head = stripped[:300].lower()
-                if lower_head.startswith("<!doctype") or "<html" in lower_head:
-                    return {
-                        "error": {
-                            "code": 401,
-                            "message": "Meta Business Suite session cookie expired or redirected to login.",
-                            "details": raw_text[:300],
-                        }
-                    }
-                try:
-                    parsed = json.loads(stripped)
-                except json.JSONDecodeError:
-                    if "login" in lower_head:
-                        return {
-                            "error": {
-                                "code": 401,
-                                "message": "Meta Business Suite session cookie expired or redirected to login.",
-                                "details": raw_text[:300],
-                            }
-                        }
-                    return {
-                        "error": {
-                            "code": 502,
-                            "message": "Invalid non-JSON response from Meta upstream.",
-                            "details": raw_text[:300],
-                        }
-                    }
-                if isinstance(parsed, dict):
-                    if parsed.get("error") in (1357001, 1357004):
-                        return {
-                            "error": {
-                                "code": 401,
-                                "message": "Meta Business Suite session cookie expired or CSRF token invalid.",
-                                "details": parsed,
-                            }
-                        }
-                    return parsed
-                return {"data": parsed}
+                _status, parsed, err = _decode_upstream_json(resp, require_dict=False)
+                if err is not None:
+                    return err
+                return parsed if isinstance(parsed, dict) else {"data": parsed}
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            return {
-                "error": {
-                    "code": exc.code,
-                    "message": f"HTTP {exc.code}: {exc.reason}",
-                    "details": body[:500],
-                }
-            }
+            body = read_bounded_http_error(exc)
+            return {"error": {"code": exc.code, "message": redact_tokens(f"HTTP {exc.code}: {exc.reason}"), "details": body[:500]}}
         except ValueError as exc:
-            return {"error": {"code": 400, "message": str(exc)}}
+            return {"error": {"code": 400, "message": redact_tokens(exc)}}
         except Exception as exc:
-            return {"error": {"code": 500, "message": str(exc)}}
+            return {"error": {"code": 500, "message": redact_tokens(exc)}}
 
     def post_binary(
         self,
@@ -528,85 +533,45 @@ class StandardFacebookTransport:
             validate_outbound_url(url, require_facebook_domain=True)
             req = urllib.request.Request(url, data=data, headers=headers, method="POST")
             with _safe_urlopen(req, timeout=timeout) as resp:
-                http_status = getattr(resp, "status", 200)
-                raw_body = resp.read().decode("utf-8", errors="replace").strip()
-                if not (200 <= http_status <= 299):
-                    return {
-                        "error": {
-                            "code": http_status,
-                            "message": f"Unexpected HTTP {http_status} from rupload endpoint",
-                            "details": raw_body[:400],
-                        }
-                    }
-                if raw_body.startswith("for (;;);"):
-                    raw_body = raw_body[9:].strip()
-                if not raw_body.startswith("{"):
-                    return {
-                        "error": {
-                            "code": 502,
-                            "message": "Unexpected non-JSON response from rupload endpoint",
-                            "details": raw_body[:400],
-                        }
-                    }
-                try:
-                    parsed = json.loads(raw_body)
-                except json.JSONDecodeError:
-                    return {
-                        "error": {
-                            "code": 502,
-                            "message": "Invalid JSON response from rupload endpoint",
-                            "details": raw_body[:400],
-                        }
-                    }
-                if not isinstance(parsed, dict):
-                    return {
-                        "error": {
-                            "code": 502,
-                            "message": "Malformed rupload response payload",
-                            "details": raw_body[:400],
-                        }
-                    }
-                if "error" in parsed:
-                    return {
-                        "error": parsed["error"]
-                        if isinstance(parsed["error"], dict)
-                        else {"code": 502, "message": str(parsed["error"])}
-                    }
+                status_code, parsed, err = _decode_upstream_json(resp, require_dict=True)
+                if err is not None:
+                    return err
+                assert isinstance(parsed, dict)
+                if "error" in parsed and parsed["error"]:
+                    err_val = parsed["error"]
+                    return {"error": err_val if isinstance(err_val, dict) else {"code": 502, "message": redact_tokens(err_val)}}
                 if parsed.get("success") is False:
                     return {
                         "error": {
                             "code": 502,
                             "message": "Upload rejected by rupload endpoint (success=false)",
-                            "details": raw_body[:400],
+                            "details": redact_tokens(json.dumps(parsed)[:400]),
                         }
                     }
                 if (
-                    not any(k in parsed for k in ("h", "start_offset", "offset", "media_id", "debug_info"))
+                    not any(
+                        k in parsed
+                        for k in ("h", "start_offset", "offset", "media_id", "debug_info")
+                    )
                     and parsed.get("success") is not True
                 ):
                     return {
                         "error": {
                             "code": 502,
                             "message": "Missing rupload status fields in response",
-                            "details": raw_body[:400],
+                            "details": redact_tokens(json.dumps(parsed)[:400]),
                         }
                     }
-                result: Dict[str, Any] = {"status": 200, "bytes_written": len(data)}
+                result: Dict[str, Any] = {"status": status_code, "bytes_written": len(data)}
                 result.update(parsed)
                 return result
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            return {
-                "error": {
-                    "code": exc.code,
-                    "message": str(exc),
-                    "details": body[:400],
-                }
-            }
+            body = read_bounded_http_error(exc)
+            return {"error": {"code": exc.code, "message": redact_tokens(exc), "details": body[:400]}}
         except ValueError as exc:
-            return {"error": {"code": 400, "message": str(exc)}}
+            return {"error": {"code": 400, "message": redact_tokens(exc)}}
         except Exception as exc:
-            return {"error": {"code": 500, "message": str(exc)}}
+            return {"error": {"code": 500, "message": redact_tokens(exc)}}
 
 
 from .graph_ops import (  # noqa: E402, F401

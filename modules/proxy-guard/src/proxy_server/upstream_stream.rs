@@ -9,6 +9,7 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -182,16 +183,86 @@ fn flush_tls_writes(conn: &mut ClientConnection, sock: &mut TcpStream) -> io::Re
     Ok(wrote_any)
 }
 
-/// Non-blocking single-thread bidirectional splice between a plaintext client `TcpStream`
-/// and a TLS-wrapped upstream proxy stream, returning `(tx_bytes, rx_bytes)`.
-///
-/// Drives `rustls::ClientConnection` (`writer()` / `write_tls()` / `read_tls()` / `reader()`)
-/// directly instead of `StreamOwned::write()` so non-blocking `WouldBlock` never causes
-/// duplicate plaintext encryption into the TLS stream.
+/// Layer-3 Non-MITM Encrypted Stream Guard Policy for Residential (`RESI`) Tunnels.
+/// Preserves 100% of client JA3/JA4 TLS fingerprints while terminating runaway video/heavy
+/// downloads via per-tunnel byte ceilings, sustained streaming rate detection, and session quotas.
+#[derive(Clone)]
+pub struct TunnelBudgetPolicy {
+    pub hard_cap_rx_bytes: u64,
+    pub sustained_rate_bps: u64,
+    pub sustained_min_rx_bytes: u64,
+    pub sustained_windows_limit: u8,
+    pub session_quota_remaining: Option<Arc<AtomicU64>>,
+}
+
+impl TunnelBudgetPolicy {
+    pub fn residential_default(session_quota: Option<Arc<AtomicU64>>) -> Self {
+        Self {
+            hard_cap_rx_bytes: 4 * 1024 * 1024, // 4 MiB per CONNECT tunnel on RESI
+            sustained_rate_bps: 384 * 1024,     // 384 KiB/s sustained video flow signature
+            sustained_min_rx_bytes: 1_572_864,  // 1.5 MiB minimum before sustained-flow trip
+            sustained_windows_limit: 3,         // 3 consecutive 1-second high-rate windows
+            session_quota_remaining: session_quota,
+        }
+    }
+
+    #[inline]
+    pub fn account_rx(
+        &self,
+        delta_rx: u64,
+        total_rx: u64,
+        window_started: &mut Instant,
+        window_rx: &mut u64,
+        sustained_streak: &mut u8,
+    ) -> Result<(), &'static str> {
+        if self.hard_cap_rx_bytes > 0 && total_rx > self.hard_cap_rx_bytes {
+            return Err("RESI_TUNNEL_HARD_CAP_EXCEEDED");
+        }
+        *window_rx = window_rx.saturating_add(delta_rx);
+        if window_started.elapsed() >= Duration::from_secs(1) {
+            if *window_rx >= self.sustained_rate_bps && total_rx >= self.sustained_min_rx_bytes {
+                *sustained_streak = sustained_streak.saturating_add(1);
+                if *sustained_streak >= self.sustained_windows_limit {
+                    return Err("RESI_SUSTAINED_MEDIA_STREAM_ABORTED");
+                }
+            } else {
+                *sustained_streak = 0;
+            }
+            *window_rx = 0;
+            *window_started = Instant::now();
+        }
+        if let Some(ref quota) = self.session_quota_remaining {
+            let mut cur = quota.load(Ordering::Relaxed);
+            loop {
+                let next = cur.saturating_sub(delta_rx);
+                match quota.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => {
+                        if cur <= delta_rx {
+                            return Err("RESI_SESSION_QUOTA_EXHAUSTED");
+                        }
+                        break;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn bidirectional_splice_tls(
     client: &mut TcpStream,
     upstream: &mut StreamOwned<ClientConnection, TcpStream>,
 ) -> (u64, u64) {
+    let (tx, rx, _) = bidirectional_splice_tls_with_budget(client, upstream, None);
+    (tx, rx)
+}
+
+pub fn bidirectional_splice_tls_with_budget(
+    client: &mut TcpStream,
+    upstream: &mut StreamOwned<ClientConnection, TcpStream>,
+    budget: Option<&TunnelBudgetPolicy>,
+) -> (u64, u64, Option<&'static str>) {
     let _ = client.set_nonblocking(true);
     let _ = upstream.get_ref().set_nonblocking(true);
 
@@ -202,6 +273,10 @@ pub fn bidirectional_splice_tls(
     let mut client_eof = false;
     let mut upstream_eof = false;
     let mut last_activity = Instant::now();
+    let mut abort_reason: Option<&'static str> = None;
+    let mut win_started = Instant::now();
+    let mut win_rx = 0u64;
+    let mut streak = 0u8;
 
     while !(client_eof && upstream_eof) {
         let mut did_work = false;
@@ -298,6 +373,22 @@ pub fn bidirectional_splice_tls(
                             break;
                         }
                         rx_bytes = rx_bytes.saturating_add(n as u64);
+                        if let Some(pol) = budget {
+                            if let Err(reason) = pol.account_rx(
+                                n as u64,
+                                rx_bytes,
+                                &mut win_started,
+                                &mut win_rx,
+                                &mut streak,
+                            ) {
+                                abort_reason = Some(reason);
+                                upstream_eof = true;
+                                client_eof = true;
+                                let _ = client.shutdown(Shutdown::Both);
+                                let _ = upstream.sock.shutdown(Shutdown::Both);
+                                break;
+                            }
+                        }
                         last_activity = Instant::now();
                         did_work = true;
                     }
@@ -322,5 +413,5 @@ pub fn bidirectional_splice_tls(
 
     let _ = client.set_nonblocking(false);
     let _ = upstream.get_ref().set_nonblocking(false);
-    (tx_bytes, rx_bytes)
+    (tx_bytes, rx_bytes, abort_reason)
 }

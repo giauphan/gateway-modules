@@ -1,5 +1,6 @@
 """
-Unit tests for Meta Business Suite stdio-stream adapter routing, resilience, MCP validation, and XSS safety.
+Unit tests for Meta Business Suite stdio-stream adapter routing, resilience,
+media root sandboxing, JSON-RPC 2.0 MCP envelope, and /\evil.com namespace sanitization.
 """
 
 import io
@@ -30,11 +31,14 @@ class TestFacebookAdapter(unittest.TestCase):
         self.addCleanup(setattr, client, "_RUNTIME_CONFIG_CACHE", None)
         self.addCleanup(setattr, client, "_RUNTIME_CONFIG_META", None)
 
-    def test_ui_endpoint(self):
+    def test_ui_endpoint_and_security_headers(self):
         req = {"method": "GET", "path": "/ui", "headers": {}, "body": ""}
         resp = handle_request(req)
         self.assertEqual(resp["status"], 200)
         self.assertIn("text/html", resp["headers"]["content-type"])
+        self.assertEqual(resp["headers"]["x-frame-options"], "DENY")
+        self.assertEqual(resp["headers"]["x-content-type-options"], "nosniff")
+        self.assertIn("frame-ancestors 'none'", resp["headers"]["content-security-policy"])
         self.assertIn("Meta Business Suite", resp["body"])
 
     def test_status_endpoint(self):
@@ -75,7 +79,6 @@ class TestFacebookAdapter(unittest.TestCase):
         self.assertEqual(body["status"], "healthy")
         self.assertTrue(body["ok"])
 
-        # String "false" for probe MUST NOT evaluate truthy and bypass disabled check!
         bypass_attempt = {"method": "GET", "path": "/v1/scopes?probe=false", "headers": {}, "body": ""}
         bypass_resp = handle_request(bypass_attempt)
         self.assertEqual(bypass_resp["status"], 403)
@@ -204,6 +207,32 @@ class TestFacebookAdapter(unittest.TestCase):
         self.assertEqual(body["id"], "1435449429646177_status123")
 
     @mock.patch("adapter.upload_and_publish_video")
+    def test_default_media_root_blocks_tmp_and_cwd_exfiltration(self, mock_upload):
+        # When FACEBOOK_SUITE_MEDIA_DIR is unset, default must strictly be MODULE_DIR / "media"
+        with mock.patch.dict("os.environ", {}, clear=False):
+            os_env = dict(**__import__("os").environ)
+            os_env.pop("FACEBOOK_SUITE_MEDIA_DIR", None)
+            os_env.pop("MEDIA_DIR", None)
+            with mock.patch.dict("os.environ", os_env, clear=True):
+                self.assertEqual(adapter._allowed_media_roots(), [(adapter.MODULE_DIR / "media").resolve()])
+                tmp_secret = Path(self._tmp.name) / "gateway.db"
+                tmp_secret.write_bytes(b"sqlite secret cookies")
+                resp = handle_request({
+                    "method": "POST",
+                    "path": "/v1/upload/video",
+                    "headers": {"content-type": "application/json"},
+                    "body": json.dumps({"video_path": str(tmp_secret)}),
+                })
+                self.assertEqual(resp["status"], 400)
+                mock_upload.assert_not_called()
+
+    def test_legacy_media_dir_env_is_honored(self):
+        legacy = Path(self._tmp.name) / "legacy-media"
+        legacy.mkdir(parents=True, exist_ok=True)
+        with mock.patch.dict("os.environ", {"MEDIA_DIR": str(legacy)}, clear=True):
+            self.assertEqual(adapter._allowed_media_roots(), [legacy.resolve()])
+
+    @mock.patch("adapter.upload_and_publish_video")
     def test_upload_video_with_video_path_and_false_boolean_string(self, mock_upload):
         mock_upload.return_value = {"status": "success", "video_id": "test_vid_123"}
         tmp_video = Path(self._tmp.name) / "test.mp4"
@@ -221,8 +250,9 @@ class TestFacebookAdapter(unittest.TestCase):
                 "enable_auto_translate": "false",
             }),
         }
-        with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("adapter must not read_bytes()")):
-            resp = handle_request(req)
+        with mock.patch.dict("os.environ", {"FACEBOOK_SUITE_MEDIA_DIR": self._tmp.name}):
+            with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("adapter must not read_bytes()")):
+                resp = handle_request(req)
         self.assertEqual(resp["status"], 200)
         mock_upload.assert_called_once()
         _args, kwargs = mock_upload.call_args
@@ -234,21 +264,22 @@ class TestFacebookAdapter(unittest.TestCase):
 
     @mock.patch("adapter.upload_and_publish_video")
     def test_upload_video_path_traversal_and_config_access_rejected(self, mock_upload):
-        for bad_path in ("/etc/passwd", str(client.get_config_path())):
-            if bad_path == str(client.get_config_path()):
-                client.save_module_config({"enabled": True})
-            req = {
-                "method": "POST",
-                "path": "/v1/upload/video",
-                "headers": {"content-type": "application/json"},
-                "body": json.dumps({
-                    "video_path": bad_path,
-                    "title": "Malicious",
-                }),
-            }
-            resp = handle_request(req)
-            self.assertEqual(resp["status"], 400)
-            mock_upload.assert_not_called()
+        with mock.patch.dict("os.environ", {"FACEBOOK_SUITE_MEDIA_DIR": self._tmp.name}):
+            for bad_path in ("/etc/passwd", str(client.get_config_path())):
+                if bad_path == str(client.get_config_path()):
+                    client.save_module_config({"enabled": True})
+                req = {
+                    "method": "POST",
+                    "path": "/v1/upload/video",
+                    "headers": {"content-type": "application/json"},
+                    "body": json.dumps({
+                        "video_path": bad_path,
+                        "title": "Malicious",
+                    }),
+                }
+                resp = handle_request(req)
+                self.assertEqual(resp["status"], 400)
+                mock_upload.assert_not_called()
 
     @mock.patch("adapter.upload_and_publish_video")
     def test_one_step_publish_with_file_path(self, mock_upload):
@@ -267,7 +298,8 @@ class TestFacebookAdapter(unittest.TestCase):
                 "scheduled_publish_time": future_ts,
             }),
         }
-        resp = handle_request(req)
+        with mock.patch.dict("os.environ", {"FACEBOOK_SUITE_MEDIA_DIR": self._tmp.name}):
+            resp = handle_request(req)
         self.assertEqual(resp["status"], 200)
         mock_upload.assert_called_once()
         _args, kwargs = mock_upload.call_args
@@ -292,7 +324,6 @@ class TestFacebookAdapter(unittest.TestCase):
         _args, kwargs = mock_publish.call_args
         self.assertEqual(kwargs.get("scheduled_publish_time"), future_ts)
 
-        # Past or non-numeric schedule_time must return HTTP 400 and NEVER publish immediately
         mock_publish.reset_mock()
         for invalid_sched in ("tomorrow", True, int(time.time()) - 3600):
             bad_req = {
@@ -318,7 +349,6 @@ class TestFacebookAdapter(unittest.TestCase):
         self.assertEqual(resp["status"], 200)
         self.assertTrue(json.loads(resp["body"])["success"])
 
-        # Query string parameter on DELETE with empty body
         q_resp = handle_request({
             "method": "DELETE",
             "path": "/v1/delete?object_id=1435449429646177_status999",
@@ -335,7 +365,7 @@ class TestFacebookAdapter(unittest.TestCase):
         self.assertEqual(data["access_token"], "***")
         self.assertNotIn("EAAshort12", data["access_token"])
 
-    def test_ui_renders_publish_studio_and_escapes_xss(self):
+    def test_ui_renders_publish_studio_and_sanitizes_backslash_evil_namespace(self):
         client.save_module_config({"user_id": "100012345", "actor_id": "999888777", "enabled": True})
         req = {"method": "GET", "path": "/custom/facebook/ui", "headers": {}, "body": ""}
         resp = handle_request(req)
@@ -355,12 +385,71 @@ class TestFacebookAdapter(unittest.TestCase):
         self.assertNotIn("<script>alert(2)</script>", xss_html)
         self.assertNotIn("</script><script>", xss_html)
 
-        # Cross-origin namespace hijack is neutralized to /custom/facebook
-        hijack_html = render_module_ui_html("https://evil.com/steal")
-        self.assertNotIn("https://evil.com/steal", hijack_html)
-        self.assertIn('const NS = "/custom/facebook";', hijack_html)
+        # Backslash (/\evil.com), protocol-relative (//evil.com), and cross-origin namespaces must fall back
+        for bad_ns in ("https://evil.com/steal", "/\\evil.com", "\\\\evil.com", "//evil.com/path", "/custom/../evil"):
+            hijack_html = render_module_ui_html(bad_ns)
+            self.assertNotIn("evil.com", hijack_html, f"failed sanitizing namespace {bad_ns!r}")
+            self.assertIn('const NS = "/custom/facebook";', hijack_html)
 
-    def test_mcp_tools_list_and_call_validation(self):
+        # Double slashes inside valid relative path collapse cleanly to single slash
+        collapsed_html = render_module_ui_html("/custom//facebook_v2///")
+        self.assertIn('const NS = "/custom/facebook_v2";', collapsed_html)
+
+    def test_mcp_jsonrpc_envelope_post_enforcement_and_tool_validation(self):
+        # GET with x-mcp-tool MUST be rejected with 405
+        get_mcp = handle_request({
+            "method": "GET",
+            "path": "/status",
+            "headers": {"x-mcp-tool": "delete_object"},
+            "body": json.dumps({"object_id": "123"}),
+        })
+        self.assertEqual(get_mcp["status"], 405)
+
+        # JSON-RPC 2.0 MCP envelope on POST /mcp: initialize, notifications/initialized, tools/list, tools/call
+        init_resp = handle_request({
+            "method": "POST",
+            "path": "/mcp",
+            "headers": {"content-type": "application/json"},
+            "body": json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        })
+        self.assertEqual(init_resp["status"], 200)
+        init_body = json.loads(init_resp["body"])
+        self.assertEqual(init_body["result"]["serverInfo"]["name"], "facebook-suite")
+
+        notif_resp = handle_request({
+            "method": "POST",
+            "path": "/mcp",
+            "headers": {"content-type": "application/json"},
+            "body": json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        })
+        self.assertEqual(notif_resp["status"], 202)
+        self.assertEqual(notif_resp["body"], "")
+
+        rpc_list_resp = handle_request({
+            "method": "POST",
+            "path": "/mcp",
+            "headers": {"content-type": "application/json"},
+            "body": json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        })
+        self.assertEqual(rpc_list_resp["status"], 200)
+        rpc_tools = json.loads(rpc_list_resp["body"])["result"]["tools"]
+        self.assertGreaterEqual(len(rpc_tools), 4)
+
+        rpc_call_resp = handle_request({
+            "method": "POST",
+            "path": "/mcp",
+            "headers": {"content-type": "application/json"},
+            "body": json.dumps({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "facebook-suite__get_status", "arguments": {}},
+            }),
+        })
+        self.assertEqual(rpc_call_resp["status"], 200)
+        rpc_call_body = json.loads(rpc_call_resp["body"])
+        self.assertFalse(rpc_call_body["result"]["isError"])
+
         list_resp = handle_request({"method": "GET", "path": "/tools/list", "headers": {}, "body": ""})
         self.assertEqual(list_resp["status"], 200)
         tools = json.loads(list_resp["body"])["tools"]
@@ -380,7 +469,6 @@ class TestFacebookAdapter(unittest.TestCase):
         inner = json.loads(payload["content"][0]["text"])
         self.assertEqual(inner["version"], MODULE_VERSION)
 
-        # Non-object JSON body or non-object arguments must return HTTP 400 cleanly
         arr_resp = handle_request({
             "method": "POST",
             "path": "/tools/call",
@@ -397,7 +485,6 @@ class TestFacebookAdapter(unittest.TestCase):
         })
         self.assertEqual(bad_args_resp["status"], 400)
 
-        # MCP publish_status rejects past or non-numeric scheduled_publish_time
         past_mcp_resp = handle_request({
             "method": "POST",
             "path": "/tools/call",
@@ -410,7 +497,6 @@ class TestFacebookAdapter(unittest.TestCase):
         self.assertEqual(past_mcp_resp["status"], 400)
         self.assertTrue(json.loads(past_mcp_resp["body"])["isError"])
 
-        # Disabled module still allows tools/list and get_status, blocks operational tools
         client.save_module_config({"enabled": False})
         disabled_list = handle_request({"method": "GET", "path": "/tools/list", "headers": {}, "body": ""})
         self.assertEqual(disabled_list["status"], 200)
@@ -429,30 +515,33 @@ class TestFacebookAdapter(unittest.TestCase):
         })
         self.assertEqual(disabled_op["status"], 403)
 
-    def test_stdio_stream_main_loop_resilience(self):
-        input_lines = [
-            json.dumps({"method": "GET", "path": "/status", "headers": {}, "body": ""}),
-            "{malformed json line!!",
-            "   ",
-            "[1, 2, 3]",
-            json.dumps({"method": "POST", "path": "/v1/config", "body": "[1, 2]"}),
-            json.dumps({"method": "GET", "path": "/health", "probe": True}),
-        ]
-        fake_stdin = io.StringIO("\n".join(input_lines) + "\n")
+    def test_stdio_stream_main_loop_resilience_and_unicode_decode_error(self):
+        raw_stream = (
+            json.dumps({"method": "GET", "path": "/status", "headers": {}, "body": ""}).encode("utf-8") + b"\n"
+            + b"{malformed json line!!\n"
+            + b"   \n"
+            + b"\xff\xfeinvalid_utf8_bytes\n"
+            + b"[1, 2, 3]\n"
+            + json.dumps({"method": "POST", "path": "/v1/config", "body": "[1, 2]"}).encode("utf-8") + b"\n"
+            + json.dumps({"method": "GET", "path": "/health", "probe": True}).encode("utf-8") + b"\n"
+        )
+        fake_stdin = io.TextIOWrapper(io.BytesIO(raw_stream), encoding="utf-8")
         fake_stdout = io.StringIO()
 
         with mock.patch("sys.stdin", fake_stdin), mock.patch("sys.stdout", fake_stdout):
             adapter.main()
 
         out_lines = [ln for ln in fake_stdout.getvalue().splitlines() if ln.strip()]
-        # 5 non-empty request lines -> 5 valid single-line JSON responses
-        self.assertEqual(len(out_lines), 5)
+        # 6 non-empty lines (including invalid UTF-8 line) -> 6 valid JSON responses without crashing daemon
+        self.assertEqual(len(out_lines), 6)
         parsed = [json.loads(ln) for ln in out_lines]
         self.assertEqual(parsed[0]["status"], 200)
         self.assertEqual(parsed[1]["status"], 400)
         self.assertEqual(parsed[2]["status"], 400)
+        self.assertIn("Invalid UTF-8", parsed[2]["body"])
         self.assertEqual(parsed[3]["status"], 400)
-        self.assertEqual(parsed[4]["status"], 200)
+        self.assertEqual(parsed[4]["status"], 400)
+        self.assertEqual(parsed[5]["status"], 200)
 
 
 if __name__ == "__main__":

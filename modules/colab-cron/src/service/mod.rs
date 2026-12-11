@@ -28,6 +28,7 @@ use std::sync::{Arc, RwLock};
 pub(crate) const MAX_STORED_RUNS: usize = 200;
 pub(crate) const MAX_LOGS_PER_JOB: usize = 500;
 
+#[derive(Clone)]
 pub(crate) struct PendingPushFailure {
     pub worker_id: crate::domain::WorkerId,
     pub run_id: String,
@@ -36,6 +37,7 @@ pub(crate) struct PendingPushFailure {
     pub failed_at: u64,
 }
 
+#[derive(Clone)]
 pub(crate) struct ClusterState {
     pub config: ClusterConfig,
     pub workers: Vec<ColabWorker>,
@@ -149,14 +151,9 @@ impl ColabCronService {
         self.clock.now_secs()
     }
 
+    /// Atomically mutates `ClusterState` and persists the resulting snapshot while holding the write lock,
+    /// rolling back in-memory state if either `f` or snapshot persistence fails.
     pub(crate) fn mutate_and_persist<T, F>(&self, f: F) -> Result<T, DomainError>
-    where
-        F: FnOnce(&mut ClusterState) -> Result<T, DomainError>,
-    {
-        self.mutate_and_persist_if(|state| f(state).map(|out| (out, true)))
-    }
-
-    pub(crate) fn mutate_and_persist_if<T, F>(&self, f: F) -> Result<T, DomainError>
     where
         F: FnOnce(&mut ClusterState) -> Result<(T, bool), DomainError>,
     {
@@ -165,21 +162,33 @@ impl ColabCronService {
             .write()
             .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
         let backup = guard.to_snapshot();
-        let (out, should_persist) = f(&mut guard)?;
+        let result = f(&mut guard);
+        let (out, should_persist) = match result {
+            Ok(v) => v,
+            Err(err) => {
+                Self::restore_state(&mut guard, backup);
+                return Err(err);
+            }
+        };
         if should_persist {
             let next_snapshot = guard.to_snapshot();
             if let Err(err) = self.storage.save_snapshot(&next_snapshot) {
-                let pending_oauth = std::mem::take(&mut guard.pending_oauth);
-                let pending_push_failures = std::mem::take(&mut guard.pending_push_failures);
-                let rr_cursor = guard.rr_cursor;
-                *guard = ClusterState::from(backup);
-                guard.pending_oauth = pending_oauth;
-                guard.pending_push_failures = pending_push_failures;
-                guard.rr_cursor = rr_cursor;
+                Self::restore_state(&mut guard, backup);
                 return Err(err);
             }
         }
         Ok(out)
+    }
+
+    /// Replaces in-memory state with `backup` while preserving ephemeral, non-persisted fields.
+    fn restore_state(guard: &mut ClusterState, backup: ClusterSnapshot) {
+        let pending_oauth = std::mem::take(&mut guard.pending_oauth);
+        let pending_push_failures = std::mem::take(&mut guard.pending_push_failures);
+        let rr_cursor = guard.rr_cursor;
+        *guard = ClusterState::from(backup);
+        guard.pending_oauth = pending_oauth;
+        guard.pending_push_failures = pending_push_failures;
+        guard.rr_cursor = rr_cursor;
     }
 
     /// Stores or updates a write-only CI/CD secret.
@@ -194,23 +203,24 @@ impl ColabCronService {
             ));
         }
         let now = self.now();
-        self.mutate_and_persist(|guard| {
-            if let Some(existing) = guard.secrets.iter_mut().find(|s| s.name == name) {
+        self.mutate_and_persist(|state| {
+            if let Some(existing) = state.secrets.iter_mut().find(|s| s.name == name) {
                 existing.encrypted_or_stored_value = value.to_string();
                 existing.updated_at = now;
             } else {
-                guard.secrets.push(SecretEntry {
+                state.secrets.push(SecretEntry {
                     name: name.clone(),
                     encrypted_or_stored_value: value.to_string(),
                     updated_at: now,
                 });
             }
 
-            Ok(SecretMetadata {
+            let meta = SecretMetadata {
                 name,
                 updated_at: now,
                 value_length: value.len(),
-            })
+            };
+            Ok((meta, true))
         })
     }
 
@@ -220,16 +230,16 @@ impl ColabCronService {
     /// Returns `DomainError::NotFound` if the secret does not exist.
     pub fn delete_secret(&self, raw_name: &str) -> Result<(), DomainError> {
         let name = SecretName::parse(raw_name)?;
-        self.mutate_and_persist(|guard| {
-            let before = guard.secrets.len();
-            guard.secrets.retain(|s| s.name != name);
-            if guard.secrets.len() == before {
+        self.mutate_and_persist(|state| {
+            let before = state.secrets.len();
+            state.secrets.retain(|s| s.name != name);
+            if state.secrets.len() == before {
                 return Err(DomainError::NotFound {
                     kind: "secret",
                     id: name.to_string(),
                 });
             }
-            Ok(())
+            Ok(((), true))
         })
     }
 

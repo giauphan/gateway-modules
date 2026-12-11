@@ -67,10 +67,12 @@ pub enum ProxyRotationStrategy {
     StickySession,
     /// Selects proxy with the lowest failure count.
     LowestFailures,
-    /// Dynamic cleanliness-first load balancer:
-    /// prefers clean `static_ip` / `surfshark` proxies (least-loaded + round-robin),
-    /// then overflows to `residential` proxies with dedicated round-robin to avoid hammering one Resi IP.
+    /// Dynamic cleanliness-first load balancer (`clean_prefer`):
+    /// ranks by `CleanScore` (`0..=100`), prefers clean `static_ip` / `residential` (`>= 80`), overflows cleanly.
     DynamicClean,
+    /// Strict verified-clean SLA (`clean_strict`):
+    /// fails closed (`None` / HTTP 503) unless `CleanScore >= 85`, non-datacenter lineage, and 0 anti-bot penalties.
+    CleanStrict,
 }
 
 impl ProxyRotationStrategy {
@@ -80,8 +82,10 @@ impl ProxyRotationStrategy {
             "random" => Some(Self::Random),
             "sticky_session" | "sticky" | "sticky_10m" | "timed_10m" => Some(Self::StickySession),
             "lowest_failures" | "health" | "healthy" => Some(Self::LowestFailures),
-            "dynamic_clean" | "clean_balance" | "clean" | "static_then_resi" => {
-                Some(Self::DynamicClean)
+            "dynamic_clean" | "clean_balance" | "clean" | "clean_prefer" | "prefer_clean"
+            | "static_then_resi" => Some(Self::DynamicClean),
+            "clean_strict" | "strict_clean" | "clean-strict" | "strict-clean" | "strictclean" => {
+                Some(Self::CleanStrict)
             }
             _ => None,
         }
@@ -94,6 +98,88 @@ impl ProxyRotationStrategy {
             Self::StickySession => "sticky_session",
             Self::LowestFailures => "lowest_failures",
             Self::DynamicClean => "dynamic_clean",
+            Self::CleanStrict => "clean_strict",
+        }
+    }
+}
+
+/// Cleanliness SLA tier requested by a client (`X-Proxy-Tier`, `~clean`, `clean_strict`, `/proxies/next`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanProxyTier {
+    /// Normal pool rotation across healthy proxies.
+    #[default]
+    Standard,
+    /// Soft clean preference: ranks candidates by `CleanScore` (`0..=100`), prefers `>= 80`, overflows cleanly to `>= 55`.
+    CleanPrefer,
+    /// Hard clean SLA: fails closed (`503` / `None`) unless `CleanScore >= 85`, non-datacenter lineage, and 0 active anti-bot penalties.
+    CleanStrict,
+}
+
+impl CleanProxyTier {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "standard" | "default" | "any" | "none" => Some(Self::Standard),
+            "clean_prefer" | "clean-prefer" | "prefer_clean" | "prefer-clean" | "preferclean"
+            | "clean" | "dynamic_clean" => Some(Self::CleanPrefer),
+            "clean_strict" | "clean-strict" | "strict_clean" | "strict-clean" | "strictclean"
+            | "strict" | "verified_clean" => Some(Self::CleanStrict),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::CleanPrefer => "clean_prefer",
+            Self::CleanStrict => "clean_strict",
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
+}
+
+/// Application-layer anti-bot / reputation feedback signal reported via `POST /proxies/feedback`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyFeedbackSignal {
+    CleanOk,
+    Http429,
+    Http403,
+    Captcha,
+    CloudflareChallenge,
+    Checkpoint,
+    ExitIpRotated,
+}
+
+impl ProxyFeedbackSignal {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "clean_ok" | "ok" | "success" | "clean" => Some(Self::CleanOk),
+            "http_429" | "429" | "rate_limit" | "ratelimit" => Some(Self::Http429),
+            "http_403" | "403" | "forbidden" => Some(Self::Http403),
+            "captcha" | "recaptcha" | "hcaptcha" | "arkose" => Some(Self::Captcha),
+            "cloudflare_challenge" | "cloudflare" | "turnstile" | "cf_challenge" => {
+                Some(Self::CloudflareChallenge)
+            }
+            "checkpoint" | "account_checkpoint" | "waf_block" => Some(Self::Checkpoint),
+            "exit_ip_rotated" | "ip_drift" | "ip_rotated" => Some(Self::ExitIpRotated),
+            _ => None,
+        }
+    }
+
+    /// Penalty points (`0..=75`) subtracted from `CleanScore` for the target provider,
+    /// plus provider-scoped cooldown duration in seconds (`None` for positive recovery).
+    pub fn penalty_and_cooldown(&self) -> (i16, Option<u64>) {
+        match self {
+            Self::CleanOk => (-10, None),
+            Self::Http429 => (35, Some(300)),
+            Self::Http403 => (45, Some(600)),
+            Self::Captcha | Self::CloudflareChallenge => (60, Some(1_800)),
+            Self::Checkpoint => (70, Some(3_600)),
+            Self::ExitIpRotated => (25, Some(120)),
         }
     }
 }
@@ -134,6 +220,41 @@ pub struct ProxySelectionQuery {
     pub exclude_ids: Vec<String>,
 }
 
+impl ProxySelectionQuery {
+    /// Resolves the effective cleanliness SLA tier requested by this query.
+    ///
+    /// `round_robin` is an explicit rotation override: it must rotate across every
+    /// healthy proxy instead of letting `dynamic_clean` narrow the candidate set.
+    pub fn clean_tier(&self) -> CleanProxyTier {
+        if self.strategy == Some(ProxyRotationStrategy::CleanStrict) {
+            CleanProxyTier::CleanStrict
+        } else if self.round_robin {
+            CleanProxyTier::Standard
+        } else if self.dynamic_clean || self.strategy == Some(ProxyRotationStrategy::DynamicClean) {
+            CleanProxyTier::CleanPrefer
+        } else {
+            CleanProxyTier::Standard
+        }
+    }
+
+    /// Applies an explicit `CleanProxyTier` onto this query.
+    pub fn set_clean_tier(&mut self, tier: CleanProxyTier) {
+        match tier {
+            CleanProxyTier::CleanStrict => {
+                self.dynamic_clean = true;
+                self.strategy = Some(ProxyRotationStrategy::CleanStrict);
+            }
+            CleanProxyTier::CleanPrefer => {
+                self.dynamic_clean = true;
+                if self.strategy == Some(ProxyRotationStrategy::CleanStrict) {
+                    self.strategy = Some(ProxyRotationStrategy::DynamicClean);
+                }
+            }
+            CleanProxyTier::Standard => {}
+        }
+    }
+}
+
 /// Product tier used by the `DynamicClean` load balancer:
 /// `StaticIp` (Surfshark, Static ISP, VPN) -> `Residential` (round-robin overflow) -> `Other`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,17 +265,42 @@ pub enum ProxyProductTier {
 }
 
 impl super::UpstreamProxy {
+    /// Returns `true` when this proxy is explicitly classified as a Datacenter / Cloud Hosting proxy.
+    pub fn is_datacenter_product(&self) -> bool {
+        let host_low = self.host.to_ascii_lowercase();
+        let pool_dc = self.pool_name.as_deref().is_some_and(|p| {
+            let low = p.trim().to_ascii_lowercase();
+            matches!(low.as_str(), "datacenter" | "dc" | "hosting" | "cloud")
+        });
+        let tag_dc = self.tags.iter().any(|t| {
+            let low = t.trim().to_ascii_lowercase();
+            matches!(
+                low.as_str(),
+                "datacenter" | "dc" | "hosting" | "cloud" | "dirty"
+            )
+        });
+        let user_dc = self.auth.as_ref().is_some_and(|a| {
+            let u = a.username.to_ascii_lowercase();
+            u.starts_with("user-dc") || u.contains("-dc_") || u.contains("_dc_")
+        });
+        host_low.starts_with("dc.") || pool_dc || tag_dc || user_dc
+    }
+
     /// Returns `true` when this proxy belongs to a Residential product/pool
     /// (e.g. tagged/pooled as `residential`/`resi`, sticky-session residential gateway, or known Resi host).
     pub fn is_residential_product(&self) -> bool {
+        if self.is_datacenter_product() {
+            return false;
+        }
         let pool_match = self.pool_name.as_deref().is_some_and(|p| {
             let low = p.trim().to_ascii_lowercase();
-            low == "residential" || low == "resi" || low.contains("residential")
+            low == "residential" || low == "resi" || low == "mobile" || low.contains("residential")
         });
         let tag_match = self.tags.iter().any(|t| {
             let low = t.trim().to_ascii_lowercase();
             low == "residential"
                 || low == "resi"
+                || low == "mobile"
                 || low.contains("residential")
                 || low == "bifrost"
                 || low == "dataimpulse"
@@ -176,7 +322,7 @@ impl super::UpstreamProxy {
     /// Returns `true` when this proxy belongs to a clean Static IP / ISP / VPN product
     /// (e.g. Surfshark, `static_ip`, `static_isp`, `vpn`, `isp`) and is not a residential proxy.
     pub fn is_static_ip_product(&self) -> bool {
-        if self.is_residential_product() {
+        if self.is_datacenter_product() || self.is_residential_product() {
             return false;
         }
         let pool_match = self.pool_name.as_deref().is_some_and(|p| {
@@ -218,12 +364,46 @@ impl super::UpstreamProxy {
         }
     }
 
+    /// ASN / IP lineage cleanliness baseline (`0..=100`).
+    /// Residential/Mobile ISP = `100`, Verified Clean tag = `96`, Static ISP = `90`,
+    /// Unclassified = `86`, Datacenter/Hosting = `30`.
+    pub fn asn_lineage_score(&self) -> u8 {
+        if self.is_datacenter_product() {
+            return 30;
+        }
+        if self.tags.iter().any(|t| {
+            matches!(
+                t.trim().to_ascii_lowercase().as_str(),
+                "clean" | "verified_clean"
+            )
+        }) {
+            return 100;
+        }
+        if self.is_residential_product() {
+            return 100;
+        }
+        if self.is_static_ip_product() {
+            return 90;
+        }
+        86
+    }
+
+    /// Computes baseline `CleanScore` (`0..=100`) from ASN lineage (`35%`), global health rate (`50%`),
+    /// and failure streak penalty (`15%`) when no provider-specific snapshot is supplied.
+    pub fn base_clean_score(&self) -> u8 {
+        let asn_part = u32::from(self.asn_lineage_score()) * 35; // max 3500
+        let rate_pct = self.success_rate_bps() / 100; // 0..=100
+        let health_part = rate_pct * 55; // max 5500
+        let freshness_part: u32 = if self.failure_count == 0 { 1000 } else { 0 };
+        let streak_penalty = self.failure_count.saturating_mul(1800);
+        let raw = asn_part
+            .saturating_add(health_part)
+            .saturating_add(freshness_part)
+            .saturating_sub(streak_penalty);
+        u8::try_from((raw / 100).min(100)).unwrap_or(100)
+    }
+
     /// Deterministic success rate in basis points (`0..=10_000`, where `10_000` = 100.00%).
-    ///
-    /// - Proven 100% healthy proxies (`success_count > 0 && failure_count == 0`) score `10_000`.
-    /// - Brand-new untested proxies (`0 / 0`) score `9_500` (95%) so proven healthy proxies are
-    ///   preferred without starving untested ones, while untested proxies still beat degraded ones.
-    /// - Proxies with failures score `success_count * 10_000 / (success_count + failure_count)`.
     pub fn success_rate_bps(&self) -> u32 {
         let total = self
             .success_count

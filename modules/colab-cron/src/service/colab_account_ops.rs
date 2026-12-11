@@ -17,10 +17,10 @@ impl ColabCronService {
         mut account: ColabAccount,
     ) -> Result<ColabAccountSummary, DomainError> {
         let now = self.now();
-        self.mutate_and_persist(|guard| {
+        self.mutate_and_persist(|state| {
             account.updated_at = now;
 
-            if let Some(existing) = guard.colab_accounts.iter_mut().find(|a| a.id == account.id) {
+            if let Some(existing) = state.colab_accounts.iter_mut().find(|a| a.id == account.id) {
                 merge_existing_account_state(&mut account, existing);
                 account.validate()?;
                 *existing = account.clone();
@@ -33,9 +33,9 @@ impl ColabCronService {
                 if account.created_at == 0 {
                     account.created_at = now;
                 }
-                guard.colab_accounts.push(account.clone());
+                state.colab_accounts.push(account.clone());
             }
-            Ok(ColabAccountSummary::from(&account))
+            Ok((ColabAccountSummary::from(&account), true))
         })
     }
 
@@ -61,16 +61,16 @@ impl ColabCronService {
     /// Returns `DomainError::NotFound` if the account does not exist.
     pub fn delete_colab_account(&self, raw_id: &str) -> Result<(), DomainError> {
         let id = AccountId::parse(raw_id)?;
-        self.mutate_and_persist(|guard| {
-            let before = guard.colab_accounts.len();
-            guard.colab_accounts.retain(|a| a.id != id);
-            if guard.colab_accounts.len() == before {
+        self.mutate_and_persist(|state| {
+            let before = state.colab_accounts.len();
+            state.colab_accounts.retain(|a| a.id != id);
+            if state.colab_accounts.len() == before {
                 return Err(DomainError::NotFound {
                     kind: "colab_account",
                     id: id.to_string(),
                 });
             }
-            Ok(())
+            Ok(((), true))
         })
     }
 
@@ -102,8 +102,8 @@ impl ColabCronService {
         let account = self.get_colab_account_cloned(raw_id)?;
         let tier = self.colab_api.check_auth_status(&account)?;
         let now = self.now();
-        self.mutate_and_persist(|guard| {
-            let acc = guard
+        self.mutate_and_persist(|state| {
+            let acc = state
                 .colab_accounts
                 .iter_mut()
                 .find(|a| a.id == account.id)
@@ -115,7 +115,7 @@ impl ColabCronService {
             acc.last_verified_at = Some(now);
             acc.cooldown_until = None;
             acc.updated_at = now;
-            Ok(ColabAccountSummary::from(&*acc))
+            Ok((ColabAccountSummary::from(&*acc), true))
         })
     }
 
@@ -146,33 +146,26 @@ impl ColabCronService {
         {
             Ok(rt) => {
                 let is_gpu = rt.classify_is_gpu().unwrap_or_else(|| !target_gpu.is_cpu());
-                if let Err(err) = self.mutate_and_persist(|guard| {
-                    if let Some(acc) = guard.colab_accounts.iter_mut().find(|a| a.id == account.id)
+                let rt_name = rt.name.clone();
+                self.mutate_and_persist(|state| {
+                    if let Some(acc) = state.colab_accounts.iter_mut().find(|a| a.id == account.id)
                     {
-                        acc.record_runtime_provisioned(rt.name.clone(), is_gpu);
+                        acc.record_runtime_provisioned(rt_name, is_gpu);
                         acc.cooldown_until = None;
                         acc.updated_at = now;
                     }
-                    Ok(())
-                }) {
-                    if let Err(del_err) = self.colab_api.delete_runtime(&account, &rt.name) {
-                        eprintln!(
-                            "[colab-cron] Warning: failed to roll back orphaned runtime '{}': {del_err}",
-                            rt.name
-                        );
-                    }
-                    return Err(err);
-                }
+                    Ok(((), true))
+                })?;
                 Ok(rt)
             }
             Err(e) => {
-                self.mutate_and_persist(|guard| {
-                    if let Some(acc) = guard.colab_accounts.iter_mut().find(|a| a.id == account.id)
+                self.mutate_and_persist(|state| {
+                    if let Some(acc) = state.colab_accounts.iter_mut().find(|a| a.id == account.id)
                     {
                         acc.cooldown_until = Some(now.saturating_add(300));
                         acc.updated_at = now;
                     }
-                    Ok(())
+                    Ok(((), true))
                 })?;
                 Err(e)
             }
@@ -194,12 +187,12 @@ impl ColabCronService {
             .map(|r| (r.name.clone(), r.classify_is_gpu()))
             .collect();
         let now = self.now();
-        self.mutate_and_persist(|guard| {
-            if let Some(acc) = guard.colab_accounts.iter_mut().find(|a| a.id == account.id) {
+        self.mutate_and_persist(|state| {
+            if let Some(acc) = state.colab_accounts.iter_mut().find(|a| a.id == account.id) {
                 acc.resync_active_runtimes(&classified);
                 acc.updated_at = now;
             }
-            Ok(())
+            Ok(((), true))
         })?;
         Ok(runtimes)
     }
@@ -216,12 +209,12 @@ impl ColabCronService {
         let account = self.get_colab_account_cloned(raw_account_id)?;
         self.colab_api.delete_runtime(&account, runtime_name)?;
         let now = self.now();
-        self.mutate_and_persist(|guard| {
-            if let Some(acc) = guard.colab_accounts.iter_mut().find(|a| a.id == account.id) {
+        self.mutate_and_persist(|state| {
+            if let Some(acc) = state.colab_accounts.iter_mut().find(|a| a.id == account.id) {
                 acc.record_runtime_deleted(runtime_name);
                 acc.updated_at = now;
             }
-            Ok(())
+            Ok(((), true))
         })
     }
 }

@@ -41,7 +41,8 @@ fn build_capture_agent(timeout: Duration, allow_http_for_tests: bool) -> ureq::A
     let mut builder = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
-        .timeout_global(Some(timeout));
+        .timeout_global(Some(timeout))
+        .timeout_connect(Some(Duration::from_secs(3).min(timeout)));
     if !allow_http_for_tests {
         builder = builder.tls_config(
             ureq::tls::TlsConfig::builder()
@@ -140,11 +141,19 @@ impl HttpSourceCaptureAdapter {
             file.write_all(bytes)
                 .and_then(|_| file.sync_all())
                 .map_err(|e| {
-                    let _ = fs::remove_file(&tmp);
+                    if let Err(rm_err) = fs::remove_file(&tmp) {
+                        eprintln!(
+                            "[daily-news] Warning: failed to remove staging file {tmp:?}: {rm_err}"
+                        );
+                    }
                     format!("Failed to write snapshot bytes: {e}")
                 })?;
             fs::rename(&tmp, &path).map_err(|e| {
-                let _ = fs::remove_file(&tmp);
+                if let Err(rm_err) = fs::remove_file(&tmp) {
+                    eprintln!(
+                        "[daily-news] Warning: failed to remove staging file {tmp:?}: {rm_err}"
+                    );
+                }
                 format!("Failed to finalize snapshot {path:?}: {e}")
             })?;
         }

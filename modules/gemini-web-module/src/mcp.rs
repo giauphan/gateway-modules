@@ -4,7 +4,7 @@ use crate::domain::{DomainError, MODULE_ID};
 use crate::rpc::{
     execute_create_task_op, execute_delete_task_op, execute_get_conversation_op,
     execute_import_har_op, execute_list_conversations_op, execute_list_tasks_op,
-    execute_update_task_op, make_json_resp, to_json_val,
+    execute_update_task_op, make_empty_resp, make_json_resp, to_json_val,
 };
 use crate::service::GeminiWebService;
 use serde_json::{json, Value};
@@ -135,7 +135,10 @@ pub fn handle_mcp_tool_request(
     header_tool: Option<&str>,
 ) -> Value {
     if let Some(method) = body.get("method").and_then(Value::as_str) {
-        let id = body.get("id").cloned().unwrap_or(Value::Null);
+        let Some(id) = body.get("id").cloned() else {
+            // JSON-RPC 2.0 notification (id omitted): return HTTP 202 Accepted with empty body.
+            return make_empty_resp(202);
+        };
         return match method {
             "initialize" => make_json_resp(
                 200,
@@ -149,7 +152,10 @@ pub fn handle_mcp_tool_request(
                     }
                 }),
             ),
-            "notifications/initialized" | "initialized" => {
+            "notifications/initialized" | "initialized" | "ping" => {
+                make_json_resp(200, json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+            }
+            m if m.starts_with("notifications/") => {
                 make_json_resp(200, json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
             }
             "tools/list" => make_json_resp(

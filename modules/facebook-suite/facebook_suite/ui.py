@@ -13,6 +13,9 @@ from .domain import DEFAULT_TRANSLATED_LANGUAGES, MODULE_VERSION, parse_bool
 from .ui_assets import UI_CSS, UI_JS
 
 
+_UI_NAMESPACE_RE = re.compile(r"^/[A-Za-z0-9/_-]*$")
+
+
 def safe_json_for_script(value: Any) -> str:
     """
     Serializes a value as JSON safe for embedding inside an HTML <script> block.
@@ -28,22 +31,22 @@ def safe_json_for_script(value: Any) -> str:
     )
 
 
-_SAFE_NS_RE = re.compile(r"^/[A-Za-z0-9/_-]*$")
-
 
 def _normalize_ui_namespace(namespace: Optional[str]) -> str:
-    raw = str(namespace or "/custom/facebook").replace("\r", "").replace("\n", "").replace("\x00", "").strip()
-    if (
-        not raw
-        or "\\" in raw
-        or raw.lower().startswith(("http://", "https://", "javascript:", "data:", "vbscript:"))
-    ):
+    if namespace is None:
         return "/custom/facebook"
-    normalized = "/" + raw.lstrip("/")
-    normalized = normalized.rstrip("/")
-    if not normalized or not _SAFE_NS_RE.match(normalized):
+    raw = str(namespace).strip()
+    if not raw or "\\" in raw or "\r" in raw or "\n" in raw or "\x00" in raw:
         return "/custom/facebook"
-    return normalized
+    if "://" in raw or raw.startswith("//") or ":" in raw:
+        return "/custom/facebook"
+    candidate = "/" + raw.lstrip("/")
+    candidate = re.sub(r"/+", "/", candidate).rstrip("/")
+    if not candidate or candidate == "/":
+        return "/custom/facebook"
+    if ".." in candidate.split("/") or not _UI_NAMESPACE_RE.match(candidate):
+        return "/custom/facebook"
+    return candidate
 
 
 def render_module_ui_html(
@@ -284,8 +287,8 @@ def render_module_ui_html(
       </div>
       <div class="grid-2">
         <div class="field">
-          <label for="pubVideoPath">Server File Path (within MEDIA_DIR or /tmp)</label>
-          <input type="text" id="pubVideoPath" placeholder="/tmp/reel.mp4">
+          <label for="pubVideoPath">Server File Path (within FACEBOOK_SUITE_MEDIA_DIR or media/)</label>
+          <input type="text" id="pubVideoPath" placeholder="media/reel.mp4">
         </div>
         <div class="field">
           <label for="pubVideoFile">Or Select Local Video File (base64 upload)</label>

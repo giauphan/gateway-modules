@@ -2,13 +2,16 @@
 //!
 //! Synchronous, non-panicking RESP2-compatible client over `std::net::TcpStream`.
 //! Implements binary-safe framing, partial-read handling, `-ERR` / `$-1` safety,
-//! CRLF injection defense, and support for Redis Streams (`XREVRANGE`) and Lists (`LRANGE`).
+//! CRLF injection defense, fail-closed `rediss://` rejection, single `BufReader`
+//! framing across `AUTH`/`SELECT`/read commands, and support for Redis Streams (`XREVRANGE`)
+//! and Lists (`LRANGE`).
 
 use crate::domain::{format_utc_timestamp, RawNewsItem, StoryboardEvidence};
+use crate::url::parse_flexible_ipv4;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 const MAX_RESP_LINE_BYTES: usize = 64 * 1024;
@@ -37,16 +40,190 @@ impl RespValue {
 }
 
 pub fn is_safe_redis_key(s: &str) -> bool {
-    !s.is_empty() && !s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+    !s.is_empty() && !s.chars().any(char::is_control)
+}
+
+pub(crate) fn is_restricted_redis_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    // Block unspecified 0.0.0.0/8, link-local / cloud metadata 169.254.0.0/16,
+    // Alibaba cloud metadata 100.100.100.200, and multicast/broadcast 224.0.0.0/4.
+    o[0] == 0
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 100 && o[1] == 100 && o[2] == 100 && o[3] == 200)
+        || o[0] >= 224
+}
+
+pub(crate) fn is_restricted_redis_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() {
+        return true;
+    }
+    let s = ip.segments();
+    if (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xff00) == 0xff00 {
+        return true;
+    }
+    let mapped_v4 = match (s[0], s[1], s[2], s[3], s[4], s[5]) {
+        (0, 0, 0, 0, 0, 0xffff) | (0, 0, 0, 0, 0xffff, 0) => Some(Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            (s[6] & 0xff) as u8,
+            (s[7] >> 8) as u8,
+            (s[7] & 0xff) as u8,
+        )),
+        (0x0064, 0xff9b, 0, 0, 0, 0) | (0x0064, 0xff9b, 0x0001, _, _, _) => Some(Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            (s[6] & 0xff) as u8,
+            (s[7] >> 8) as u8,
+            (s[7] & 0xff) as u8,
+        )),
+        _ => None,
+    };
+    mapped_v4.is_some_and(is_restricted_redis_ipv4)
+}
+
+pub(crate) fn is_restricted_redis_host(raw_host: &str) -> bool {
+    let clean = raw_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty() || clean.contains('%') {
+        return true;
+    }
+    if clean == "metadata"
+        || clean == "instance-data"
+        || clean == "metadata.google.internal"
+        || clean.ends_with(".metadata.google.internal")
+        || clean.ends_with(".internal")
+        || clean == "local"
+        || clean.ends_with(".local")
+    {
+        return true;
+    }
+    if let Some(v4) = parse_flexible_ipv4(&clean) {
+        if is_restricted_redis_ipv4(v4) {
+            return true;
+        }
+    }
+    if let Ok(v6) = clean.parse::<Ipv6Addr>() {
+        if is_restricted_redis_ipv6(v6) {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RedisEndpoint {
-    host: String,
-    port: u16,
-    username: Option<String>,
-    password: Option<String>,
-    db: Option<u32>,
+pub(crate) struct RedisEndpoint {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) username: Option<String>,
+    pub(crate) password: Option<String>,
+    pub(crate) db: Option<u32>,
+}
+
+pub(crate) fn parse_redis_endpoint_str(raw_url: &str) -> Option<RedisEndpoint> {
+    if raw_url.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Fail closed on TLS `rediss://` or any non-`redis://` scheme so AUTH credentials
+    // are never silently downgraded over a plaintext TcpStream.
+    let clean = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("redis") {
+            return None;
+        }
+        rest
+    } else {
+        trimmed
+    };
+
+    if clean.is_empty() || clean.contains('\\') || clean.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    let before_query_frag = clean.split(['?', '#']).next().unwrap_or(clean);
+    let (authority, db) = match before_query_frag.split_once('/') {
+        Some((auth, path_rest)) => {
+            let db_seg = path_rest.split('/').next().unwrap_or("").trim();
+            let parsed_db = if db_seg.is_empty() {
+                None
+            } else {
+                Some(db_seg.parse::<u32>().ok()?)
+            };
+            (auth, parsed_db)
+        }
+        None => (before_query_frag, None),
+    };
+
+    if authority.is_empty() {
+        return None;
+    }
+
+    let (userinfo, host_port) = match authority.rsplit_once('@') {
+        Some((u, hp)) => (Some(u), hp),
+        None => (None, authority),
+    };
+
+    if host_port.is_empty() {
+        return None;
+    }
+
+    let (username, password) = match userinfo {
+        Some(u) => match u.split_once(':') {
+            Some((user, pass)) => (
+                (!user.is_empty()).then(|| user.to_string()),
+                (!pass.is_empty()).then(|| pass.to_string()),
+            ),
+            None => (None, (!u.is_empty()).then(|| u.to_string())),
+        },
+        None => (None, None),
+    };
+
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let h = rest.get(..end)?;
+        if h.is_empty() || h.contains('%') {
+            return None;
+        }
+        let tail = rest.get(end + 1..).unwrap_or("");
+        let p = if tail.is_empty() {
+            6379
+        } else {
+            let ps = tail.strip_prefix(':')?;
+            ps.parse::<u16>().ok()?
+        };
+        if p == 0 {
+            return None;
+        }
+        (format!("[{h}]"), p)
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return None;
+        }
+        let p = p_str.parse::<u16>().ok()?;
+        if p == 0 {
+            return None;
+        }
+        (h.to_string(), p)
+    } else {
+        (host_port.to_string(), 6379)
+    };
+
+    if is_restricted_redis_host(&host) {
+        return None;
+    }
+
+    Some(RedisEndpoint {
+        host,
+        port,
+        username,
+        password,
+        db,
+    })
 }
 
 pub struct RedisFeedProvider {
@@ -71,103 +248,7 @@ impl RedisFeedProvider {
     }
 
     fn parse_endpoint(&self) -> Option<RedisEndpoint> {
-        if self
-            .redis_url
-            .bytes()
-            .any(|b| matches!(b, b'\r' | b'\n' | 0))
-        {
-            return None;
-        }
-        let trimmed = self.redis_url.trim();
-        if trimmed
-            .get(..9)
-            .is_some_and(|p| p.eq_ignore_ascii_case("rediss://"))
-        {
-            // Fail closed: TLS connector is not supported on raw TcpStream; never downgrade to plaintext.
-            return None;
-        }
-        let clean = if trimmed
-            .get(..8)
-            .is_some_and(|p| p.eq_ignore_ascii_case("redis://"))
-        {
-            &trimmed[8..]
-        } else {
-            trimmed
-        };
-        let (authority, rest) = match clean.split_once(['/', '?', '#']) {
-            Some((auth, tail)) => {
-                let sep = clean.as_bytes()[auth.len()];
-                (auth, if sep == b'/' { tail } else { "" })
-            }
-            None => (clean, ""),
-        };
-        let db_part = rest.split(['?', '#']).next().unwrap_or("").trim();
-        let db = if db_part.is_empty() {
-            None
-        } else {
-            Some(db_part.parse::<u32>().ok()?)
-        };
-
-        let (userinfo, host_port) = match authority.rsplit_once('@') {
-            Some((u, hp)) => (Some(u), hp),
-            None => (None, authority),
-        };
-
-        let (username, password) = match userinfo {
-            Some(u) => match u.split_once(':') {
-                Some((user, pass)) => (
-                    (!user.is_empty()).then(|| user.to_string()),
-                    (!pass.is_empty()).then(|| pass.to_string()),
-                ),
-                None => (None, (!u.is_empty()).then(|| u.to_string())),
-            },
-            None => (None, None),
-        };
-
-        let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
-            let end = rest.find(']')?;
-            let h = rest.get(..end).unwrap_or("::1");
-            let tail = rest.get(end + 1..).unwrap_or("");
-            let p = tail
-                .strip_prefix(':')
-                .and_then(|ps| ps.parse::<u16>().ok())
-                .unwrap_or(6379);
-            (
-                if h.is_empty() {
-                    "::1".to_string()
-                } else {
-                    format!("[{h}]")
-                },
-                p,
-            )
-        } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
-            let port = p_str.parse::<u16>().unwrap_or(6379);
-            (
-                if h.is_empty() {
-                    "127.0.0.1".to_string()
-                } else {
-                    h.to_string()
-                },
-                port,
-            )
-        } else {
-            (
-                if host_port.is_empty() {
-                    "127.0.0.1".to_string()
-                } else {
-                    host_port.to_string()
-                },
-                6379,
-            )
-        };
-
-        Some(RedisEndpoint {
-            host,
-            port,
-            username,
-            password,
-            db,
-        })
+        parse_redis_endpoint_str(&self.redis_url)
     }
 
     pub fn parse_addr(&self) -> (String, u16) {
@@ -177,7 +258,7 @@ impl RedisFeedProvider {
     }
 
     pub fn fetch_items(&self, limit: usize) -> Vec<RawNewsItem> {
-        if !is_safe_redis_key(&self.key) {
+        if limit == 0 || !is_safe_redis_key(&self.key) {
             return Vec::new();
         }
         let Some(endpoint) = self.parse_endpoint() else {
@@ -192,15 +273,28 @@ impl RedisFeedProvider {
         let Some(target_addr) = socket_addrs.first() else {
             return Vec::new();
         };
+        let is_blocked_ip = match target_addr.ip() {
+            IpAddr::V4(v4) => is_restricted_redis_ipv4(v4),
+            IpAddr::V6(v6) => is_restricted_redis_ipv6(v6),
+        };
+        if is_blocked_ip {
+            return Vec::new();
+        }
 
         let stream = match TcpStream::connect_timeout(target_addr, self.timeout) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
 
-        let _ = stream.set_read_timeout(Some(self.timeout));
-        let _ = stream.set_write_timeout(Some(self.timeout));
+        if let Err(e) = stream.set_read_timeout(Some(self.timeout)) {
+            eprintln!("[daily-news] Warning: failed to set Redis read timeout: {e}");
+        }
+        if let Err(e) = stream.set_write_timeout(Some(self.timeout)) {
+            eprintln!("[daily-news] Warning: failed to set Redis write timeout: {e}");
+        }
 
+        // Keep a single BufReader across AUTH, optional SELECT, and LRANGE/XREVRANGE
+        // so any buffered bytes received after `+OK\r\n` are preserved.
         let mut reader = BufReader::new(stream);
 
         if let Some(ref pass) = endpoint.password {
@@ -219,8 +313,8 @@ impl RedisFeedProvider {
             }
         }
 
-        if let Some(db) = endpoint.db.filter(|&d| d != 0) {
-            let db_str = db.to_string();
+        if let Some(db_idx) = endpoint.db.filter(|&d| d > 0) {
+            let db_str = db_idx.to_string();
             let select_cmd = encode_resp_command(&[b"SELECT", db_str.as_bytes()]);
             if reader.get_mut().write_all(&select_cmd).is_err() || reader.get_mut().flush().is_err()
             {
@@ -618,15 +712,25 @@ mod tests {
         );
         let p3 = RedisFeedProvider::new(&url_with_auth, "k", "stream");
         assert_eq!(p3.parse_addr(), ("10.0.0.5".to_string(), 6381));
+        assert_eq!(p3.parse_endpoint().and_then(|e| e.db), Some(2));
+
+        let p_tls = RedisFeedProvider::new("rediss://default:secret@10.0.0.5:6380/0", "k", "list");
+        assert!(
+            p_tls.parse_endpoint().is_none(),
+            "rediss:// MUST fail closed"
+        );
     }
 
     #[test]
     fn test_parse_raw_entry() {
         let raw = r#"{"title": "Agent Benchmark Matrix", "url": "https://example.com/matrix", "publisher": "AgentBench"}"#;
-        let item = parse_raw_entry(raw, "msg-123", "news:queue", "list").unwrap();
-        assert_eq!(item.title, "Agent Benchmark Matrix");
-        assert_eq!(item.url, "https://example.com/matrix");
-        assert_eq!(item.publisher.as_deref(), Some("AgentBench"));
+        let item = parse_raw_entry(raw, "msg-123", "news:queue", "list");
+        assert!(item.is_some());
+        if let Some(item) = item {
+            assert_eq!(item.title, "Agent Benchmark Matrix");
+            assert_eq!(item.url, "https://example.com/matrix");
+            assert_eq!(item.publisher.as_deref(), Some("AgentBench"));
+        }
     }
 
     #[test]

@@ -10,7 +10,8 @@ pub mod workers;
 use crate::mcp::handle_mcp_tool_request;
 use crate::rpc::{
     domain_error_resp, extract_admin_token, extract_header_value, extract_request_body,
-    extract_worker_token, make_error_resp, make_json_resp, make_text_resp,
+    extract_worker_token, make_error_resp, make_json_resp, make_method_not_allowed_resp,
+    make_text_resp,
 };
 use crate::service::ColabCronService;
 use serde_json::{json, Value};
@@ -58,7 +59,7 @@ pub fn handle_request_with_origin(
         return auth_err;
     }
 
-    if let Some(resp) = handle_mcp_route(req, clean_path, service) {
+    if let Some(resp) = handle_mcp_route(req, clean_path, &method, service) {
         return resp;
     }
     if let Some(resp) = handle_core_route(req, clean_path, &method, service) {
@@ -69,6 +70,14 @@ pub fn handle_request_with_origin(
     }
 
     make_error_resp(404, &format!("Not Found: {method} {raw_path}"))
+}
+
+fn require_methods(method: &str, allowed: &[&str], clean_path: &str) -> Option<Value> {
+    if allowed.contains(&method) {
+        None
+    } else {
+        Some(make_method_not_allowed_resp(clean_path, method, allowed))
+    }
 }
 
 fn classify_route_access(req: &Value, clean_path: &str) -> RouteAccess {
@@ -118,7 +127,12 @@ fn enforce_transport_auth(
     }
 }
 
-fn handle_mcp_route(req: &Value, clean_path: &str, service: &ColabCronService) -> Option<Value> {
+fn handle_mcp_route(
+    req: &Value,
+    clean_path: &str,
+    method: &str,
+    service: &ColabCronService,
+) -> Option<Value> {
     if let Some(tool_name) = extract_header_value(req, "x-mcp-tool") {
         let body = extract_request_body(req).unwrap_or_else(|_| json!({}));
         let args = body.get("arguments").unwrap_or(&body);
@@ -129,6 +143,9 @@ fn handle_mcp_route(req: &Value, clean_path: &str, service: &ColabCronService) -
     }
 
     if clean_path == "/tools/call" || clean_path.ends_with("/tools/call") {
+        if let Some(err) = require_methods(method, &["POST"], clean_path) {
+            return Some(err);
+        }
         let body = extract_request_body(req).unwrap_or_else(|_| json!({}));
         let tool_name = body.get("name").and_then(Value::as_str).unwrap_or("");
         let default_args = json!({});
@@ -173,10 +190,13 @@ fn handle_core_route(
                 Err(e) => domain_error_resp(&e),
             });
         }
-        return Some(match service.get_config() {
-            Ok(cfg) => make_json_resp(200, &json!({ "config": cfg.to_public_view() })),
-            Err(e) => domain_error_resp(&e),
-        });
+        if method == "GET" {
+            return Some(match service.get_config() {
+                Ok(cfg) => make_json_resp(200, &json!({ "config": cfg.to_public_view() })),
+                Err(e) => domain_error_resp(&e),
+            });
+        }
+        return require_methods(method, &["GET", "POST", "PUT"], clean_path);
     }
 
     if clean_path.is_empty() || clean_path == "/ui" || clean_path.ends_with("/ui") {
@@ -192,6 +212,9 @@ fn handle_core_route(
         || clean_path == "/v1/chat/completions"
         || clean_path.ends_with("/chat/completions")
     {
+        if let Some(err) = require_methods(method, &["POST"], clean_path) {
+            return Some(err);
+        }
         let body = extract_request_body(req).unwrap_or_else(|_| json!({}));
         return Some(chat::handle_chat_completions(&body, service));
     }
@@ -221,22 +244,40 @@ fn handle_account_routes(
     service: &ColabCronService,
 ) -> Option<Value> {
     if clean_path.ends_with("/oauth/start") {
-        return Some(oauth::handle_oauth_start(req, service));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| oauth::handle_oauth_start(req, service)),
+        );
     }
     if clean_path.ends_with("/oauth/callback") {
-        return Some(oauth::handle_oauth_callback(query_str, service));
+        return Some(
+            require_methods(method, &["GET"], clean_path)
+                .unwrap_or_else(|| oauth::handle_oauth_callback(query_str, service)),
+        );
     }
     if clean_path.ends_with("/accounts/refresh") {
-        return Some(oauth::handle_refresh_account(req, service));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| oauth::handle_refresh_account(req, service)),
+        );
     }
     if clean_path.ends_with("/accounts/import-cli") {
-        return Some(oauth::handle_import_cli_profiles(service));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| oauth::handle_import_cli_profiles(service)),
+        );
     }
     if clean_path.ends_with("/accounts/token") {
-        return Some(oauth::handle_export_account_token(req, service));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| oauth::handle_export_account_token(req, service)),
+        );
     }
     if clean_path.ends_with("/accounts/upsert") {
-        return Some(colab_accounts::handle_upsert_account(req, service));
+        return Some(
+            require_methods(method, &["POST", "PUT"], clean_path)
+                .unwrap_or_else(|| colab_accounts::handle_upsert_account(req, service)),
+        );
     }
     if clean_path.ends_with("/accounts/list")
         || (clean_path.ends_with("/accounts") && method == "GET")
@@ -244,19 +285,31 @@ fn handle_account_routes(
         return Some(colab_accounts::handle_list_accounts(service));
     }
     if clean_path.ends_with("/accounts/delete") {
-        return Some(colab_accounts::handle_delete_account(req, service));
+        return Some(
+            require_methods(method, &["POST", "DELETE"], clean_path)
+                .unwrap_or_else(|| colab_accounts::handle_delete_account(req, service)),
+        );
     }
     if clean_path.ends_with("/accounts/verify") {
-        return Some(colab_accounts::handle_verify_account(req, service));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| colab_accounts::handle_verify_account(req, service)),
+        );
     }
     if clean_path.ends_with("/accounts/runtimes/provision") {
-        return Some(colab_accounts::handle_provision_runtime(req, service));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| colab_accounts::handle_provision_runtime(req, service)),
+        );
     }
     if clean_path.ends_with("/accounts/runtimes/list") {
         return Some(colab_accounts::handle_list_account_runtimes(req, service));
     }
     if clean_path.ends_with("/accounts/runtimes/delete") {
-        return Some(colab_accounts::handle_delete_account_runtime(req, service));
+        return Some(
+            require_methods(method, &["POST", "DELETE"], clean_path)
+                .unwrap_or_else(|| colab_accounts::handle_delete_account_runtime(req, service)),
+        );
     }
     None
 }
@@ -268,7 +321,10 @@ fn handle_github_link_routes(
     service: &ColabCronService,
 ) -> Option<Value> {
     if clean_path.ends_with("/github-links/upsert") {
-        return Some(colab_accounts::handle_upsert_github_link(req, service));
+        return Some(
+            require_methods(method, &["POST", "PUT"], clean_path)
+                .unwrap_or_else(|| colab_accounts::handle_upsert_github_link(req, service)),
+        );
     }
     if clean_path.ends_with("/github-links/list")
         || (clean_path.ends_with("/github-links") && method == "GET")
@@ -276,7 +332,10 @@ fn handle_github_link_routes(
         return Some(colab_accounts::handle_list_github_links(service));
     }
     if clean_path.ends_with("/github-links/delete") {
-        return Some(colab_accounts::handle_delete_github_link(req, service));
+        return Some(
+            require_methods(method, &["POST", "DELETE"], clean_path)
+                .unwrap_or_else(|| colab_accounts::handle_delete_github_link(req, service)),
+        );
     }
     None
 }
@@ -288,7 +347,10 @@ fn handle_pipeline_and_cron_routes(
     service: &ColabCronService,
 ) -> Option<Value> {
     if clean_path.ends_with("/pipelines/upsert") {
-        return Some(pipelines::handle_upsert_pipeline(req, service));
+        return Some(
+            require_methods(method, &["POST", "PUT"], clean_path)
+                .unwrap_or_else(|| pipelines::handle_upsert_pipeline(req, service)),
+        );
     }
     if clean_path.ends_with("/pipelines/list")
         || (clean_path.ends_with("/pipelines") && method == "GET")
@@ -296,28 +358,49 @@ fn handle_pipeline_and_cron_routes(
         return Some(pipelines::handle_list_pipelines(service));
     }
     if clean_path.ends_with("/pipelines/delete") {
-        return Some(pipelines::handle_delete_pipeline(req, service));
+        return Some(
+            require_methods(method, &["POST", "DELETE"], clean_path)
+                .unwrap_or_else(|| pipelines::handle_delete_pipeline(req, service)),
+        );
     }
     if clean_path.ends_with("/pipelines/trigger") {
-        return Some(pipelines::handle_trigger_pipeline(req, service));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| pipelines::handle_trigger_pipeline(req, service)),
+        );
     }
     if clean_path.ends_with("/cron/upsert") {
-        return Some(pipelines::handle_upsert_cron(req, service));
+        return Some(
+            require_methods(method, &["POST", "PUT"], clean_path)
+                .unwrap_or_else(|| pipelines::handle_upsert_cron(req, service)),
+        );
     }
     if clean_path.ends_with("/cron/list") || (clean_path.ends_with("/cron") && method == "GET") {
         return Some(pipelines::handle_list_cron(service));
     }
     if clean_path.ends_with("/cron/toggle") {
-        return Some(pipelines::handle_toggle_cron(req, service));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| pipelines::handle_toggle_cron(req, service)),
+        );
     }
     if clean_path.ends_with("/cron/delete") {
-        return Some(pipelines::handle_delete_cron(req, service));
+        return Some(
+            require_methods(method, &["POST", "DELETE"], clean_path)
+                .unwrap_or_else(|| pipelines::handle_delete_cron(req, service)),
+        );
     }
     if clean_path.ends_with("/cron/evaluate") {
-        return Some(pipelines::handle_evaluate_cron(req));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| pipelines::handle_evaluate_cron(req)),
+        );
     }
     if clean_path.ends_with("/tick") {
-        return Some(pipelines::handle_tick(service));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| pipelines::handle_tick(service)),
+        );
     }
     None
 }
@@ -330,13 +413,22 @@ fn handle_run_and_secret_routes(
     service: &ColabCronService,
 ) -> Option<Value> {
     if clean_path.ends_with("/jobs/poll") {
-        return Some(runs::handle_poll_job(req, service));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| runs::handle_poll_job(req, service)),
+        );
     }
     if clean_path.ends_with("/jobs/log") || clean_path.ends_with("/jobs/logs") {
-        return Some(runs::handle_ingest_logs(req, service));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| runs::handle_ingest_logs(req, service)),
+        );
     }
     if clean_path.ends_with("/jobs/complete") {
-        return Some(runs::handle_complete_job(req, service));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| runs::handle_complete_job(req, service)),
+        );
     }
     if clean_path.ends_with("/runs/list") || (clean_path.ends_with("/runs") && method == "GET") {
         return Some(runs::handle_list_runs(req, query_str, service));
@@ -345,22 +437,37 @@ fn handle_run_and_secret_routes(
         return Some(runs::handle_get_run(req, query_str, service));
     }
     if clean_path.ends_with("/runs/cancel") {
-        return Some(runs::handle_cancel_run(req, service));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| runs::handle_cancel_run(req, service)),
+        );
     }
     if clean_path.ends_with("/artifacts/upload") {
-        return Some(runs::handle_upload_artifact(req, service));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| runs::handle_upload_artifact(req, service)),
+        );
     }
     if clean_path.ends_with("/secrets/set") {
-        return Some(runs::handle_set_secret(req, service));
+        return Some(
+            require_methods(method, &["POST", "PUT"], clean_path)
+                .unwrap_or_else(|| runs::handle_set_secret(req, service)),
+        );
     }
     if clean_path.ends_with("/secrets/list") {
         return Some(runs::handle_list_secrets(service));
     }
     if clean_path.ends_with("/secrets/delete") {
-        return Some(runs::handle_delete_secret(req, service));
+        return Some(
+            require_methods(method, &["POST", "DELETE"], clean_path)
+                .unwrap_or_else(|| runs::handle_delete_secret(req, service)),
+        );
     }
     if clean_path.ends_with("/webhooks/github") {
-        return Some(runs::handle_github_webhook(req, query_str, service));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| runs::handle_github_webhook(req, query_str, service)),
+        );
     }
     if clean_path.ends_with("/metrics") {
         return Some(match service.get_metrics() {
@@ -379,7 +486,10 @@ fn handle_worker_routes(
     service: &ColabCronService,
 ) -> Option<Value> {
     if clean_path.ends_with("/workers/register") {
-        return Some(workers::handle_register_worker(req, service));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| workers::handle_register_worker(req, service)),
+        );
     }
     if clean_path.ends_with("/workers/list")
         || (clean_path.ends_with("/workers") && method == "GET")
@@ -387,10 +497,16 @@ fn handle_worker_routes(
         return Some(workers::handle_list_workers(service));
     }
     if clean_path.ends_with("/workers/remove") {
-        return Some(workers::handle_remove_worker(req, service));
+        return Some(
+            require_methods(method, &["POST", "DELETE"], clean_path)
+                .unwrap_or_else(|| workers::handle_remove_worker(req, service)),
+        );
     }
     if clean_path.ends_with("/workers/heartbeat") {
-        return Some(workers::handle_heartbeat_worker(req, service));
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| workers::handle_heartbeat_worker(req, service)),
+        );
     }
     if clean_path.ends_with("/notebooks/colab-worker.ipynb") {
         return Some(workers::handle_colab_artifact_generation(

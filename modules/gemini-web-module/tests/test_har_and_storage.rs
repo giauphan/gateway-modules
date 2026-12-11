@@ -3,7 +3,7 @@ use gemini_web_module::domain::{
     CreateTaskInput, GeminiConfig, TaskStatus, UpdateTaskInput, MODULE_ID, PHYSICAL_TABLE_TASK,
     TABLE_TASK,
 };
-use gemini_web_module::har::parse_har_str;
+use gemini_web_module::har::{parse_har_file, parse_har_str};
 use gemini_web_module::ports::TaskRepository;
 use gemini_web_module::service::GeminiWebService;
 use gemini_web_module::storage::{resolve_db_path_with_env, SqliteTaskRepository};
@@ -12,12 +12,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[test]
-fn sqlite_registers_task_table_and_crud() {
+fn sqlite_registers_task_table_enforces_0600_and_crud() {
     let tmp = std::env::temp_dir().join(format!(
         "gemini_web_test_{}.db",
         uuid::Uuid::new_v4().simple()
     ));
     let repo = SqliteTaskRepository::open_path(&tmp).expect("open sqlite");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&tmp)
+            .expect("db metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "SQLite DB file must enforce 0600 permissions");
+    }
 
     let created = repo
         .create_task(
@@ -109,6 +120,97 @@ fn resolve_db_path_uses_only_env_config_or_base_dir() {
     assert_eq!(cfg_resolved, base.join("data/local_cfg.db"));
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn har_coalesces_h2_split_cookies_preserves_auth_across_clients6_and_extracts_wiz_data() {
+    let fixture = serde_json::json!({
+        "log": {
+            "entries": [
+                {
+                    "request": {
+                        "url": "https://gemini.google.com/u/3/app",
+                        "headers": [
+                            { "name": "cookie", "value": "__Secure-1PSID=psid_primary" },
+                            { "name": "cookie", "value": "__Secure-1PSIDTS=ts_primary" },
+                            { "name": "cookie", "value": "SAPISID=sapisid_primary" },
+                            { "name": "cookie", "value": "SID=sid_primary" }
+                        ]
+                    },
+                    "response": {
+                        "content": {
+                            "text": "<html><script>window.WIZ_global_data = {\"SNlM0e\":\"ANboWQ_wiz_at:999\",\"cfb2h\":\"boq_gemini-web-uiserver_20261211.05_p0\"};</script></html>"
+                        }
+                    }
+                },
+                {
+                    "request": {
+                        "url": "https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&%24httpHeaders=x-goog-api-key%3AAIzaSyLowerKey%0D%0Ax-goog-authuser%3A4%0D%0A",
+                        "headers": [
+                            { "name": "cookie", "value": "NID=clients6_nid" },
+                            { "name": "cookie", "value": "SID=clients6_should_not_clobber" }
+                        ]
+                    },
+                    "response": { "content": { "text": "" } }
+                },
+                {
+                    "request": {
+                        "url": "https://gemini.google.com/favicon.ico",
+                        "headers": [
+                            { "name": "cookie", "value": "OTZ=unauth_asset" }
+                        ]
+                    },
+                    "response": { "content": { "text": "" } }
+                }
+            ]
+        }
+    });
+
+    let (cfg, summary) =
+        parse_har_str(&fixture.to_string(), &GeminiConfig::default()).expect("parse har");
+    assert!(cfg.cookie.contains("__Secure-1PSID=psid_primary"));
+    assert!(cfg.cookie.contains("__Secure-1PSIDTS=ts_primary"));
+    assert!(cfg.cookie.contains("SAPISID=sapisid_primary"));
+    assert!(cfg.cookie.contains("SID=sid_primary"));
+    assert!(cfg.cookie.contains("NID=clients6_nid"));
+    assert!(cfg.cookie.contains("OTZ=unauth_asset"));
+    assert!(!cfg.cookie.contains("clients6_should_not_clobber"));
+    assert_eq!(cfg.sapisid, "sapisid_primary");
+    assert_eq!(cfg.at_token, "ANboWQ_wiz_at:999");
+    assert_eq!(cfg.build_label, "boq_gemini-web-uiserver_20261211.05_p0");
+    assert_eq!(cfg.api_key, "AIzaSyLowerKey");
+    assert_eq!(cfg.authuser, 4);
+    assert_eq!(
+        summary.build_label.as_deref(),
+        Some("boq_gemini-web-uiserver_20261211.05_p0")
+    );
+}
+
+#[test]
+fn parse_har_file_rejects_symlinks_and_non_har_extensions() {
+    let dir =
+        std::env::temp_dir().join(format!("gemini_har_sec_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let bad_ext = dir.join("secrets.db");
+    std::fs::write(&bad_ext, r#"{"log":{"entries":[]}}"#).expect("write bad ext");
+    assert!(parse_har_file(&bad_ext, &GeminiConfig::default()).is_err());
+
+    let valid_json = dir.join("capture.json");
+    std::fs::write(&valid_json, r#"{"log":{"entries":[]}}"#).expect("write valid json");
+    assert!(parse_har_file(&valid_json, &GeminiConfig::default()).is_ok());
+
+    #[cfg(unix)]
+    {
+        let symlink_har = dir.join("linked.har");
+        std::os::unix::fs::symlink(&valid_json, &symlink_har).expect("create symlink");
+        assert!(
+            parse_har_file(&symlink_har, &GeminiConfig::default()).is_err(),
+            "symlink HAR path must be rejected"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -243,7 +345,6 @@ fn reimporting_same_har_twice_is_idempotent_and_skips_duplicate_tasks() {
     assert!(second.seeded_task_ids.is_empty());
     assert_eq!(repo.count_tasks().expect("count after second"), 1);
 
-    // Also verify continuation lookup resolves response_id + candidate_id from HAR-seeded task
     let ctx = repo
         .find_latest_conversation_context("c_fixture_001")
         .expect("query context")

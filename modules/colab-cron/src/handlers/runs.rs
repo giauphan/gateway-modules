@@ -10,6 +10,9 @@ use crate::transport::crypto::{decode_base64, verify_github_signature};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+/// Allowed environment variable prefix for `Pipeline::webhook_secret_ref` fallback lookups.
+pub const WEBHOOK_SECRET_ENV_PREFIX: &str = "COLAB_CRON_WEBHOOK_SECRET_";
+
 pub fn handle_poll_job(req: &Value, service: &ColabCronService) -> Value {
     if let Err(e) = service.authorize_worker_token(extract_worker_token(req)) {
         return domain_error_resp(&e);
@@ -44,6 +47,10 @@ pub fn handle_ingest_logs(req: &Value, service: &ColabCronService) -> Value {
     };
     let run_id = body.get("run_id").and_then(Value::as_str).unwrap_or("");
     let exec_id = body.get("exec_id").and_then(Value::as_str).unwrap_or("");
+    let worker_id = body
+        .get("worker_id")
+        .and_then(Value::as_str)
+        .or_else(|| extract_header_value(req, "x-worker-id"));
     let stream = body
         .get("stream")
         .and_then(Value::as_str)
@@ -58,7 +65,7 @@ pub fn handle_ingest_logs(req: &Value, service: &ColabCronService) -> Value {
                 .collect()
         });
 
-    match service.ingest_job_logs(run_id, exec_id, stream, &lines) {
+    match service.ingest_job_logs(run_id, exec_id, worker_id, stream, &lines) {
         Ok(appended) => make_json_resp(200, &json!({ "status": "ok", "appended": appended })),
         Err(e) => domain_error_resp(&e),
     }
@@ -74,7 +81,10 @@ pub fn handle_complete_job(req: &Value, service: &ColabCronService) -> Value {
     };
     let run_id = body.get("run_id").and_then(Value::as_str).unwrap_or("");
     let exec_id = body.get("exec_id").and_then(Value::as_str).unwrap_or("");
-    let worker_id = body.get("worker_id").and_then(Value::as_str);
+    let worker_id = body
+        .get("worker_id")
+        .and_then(Value::as_str)
+        .or_else(|| extract_header_value(req, "x-worker-id"));
     let succeeded = body
         .get("succeeded")
         .and_then(Value::as_bool)
@@ -164,6 +174,10 @@ pub fn handle_upload_artifact(req: &Value, service: &ColabCronService) -> Value 
     };
     let run_id = body.get("run_id").and_then(Value::as_str).unwrap_or("");
     let exec_id = body.get("exec_id").and_then(Value::as_str).unwrap_or("");
+    let worker_id = body
+        .get("worker_id")
+        .and_then(Value::as_str)
+        .or_else(|| extract_header_value(req, "x-worker-id"));
     let name = body.get("name").and_then(Value::as_str).unwrap_or("");
     let b64 = body
         .get("content_base64")
@@ -174,7 +188,7 @@ pub fn handle_upload_artifact(req: &Value, service: &ColabCronService) -> Value 
         Err(e) => return domain_error_resp(&e),
     };
 
-    match service.register_artifact(run_id, exec_id, name, &bytes) {
+    match service.register_artifact(run_id, exec_id, worker_id, name, &bytes) {
         Ok(art) => make_json_resp(200, &json!({ "status": "ok", "artifact": art })),
         Err(e) => domain_error_resp(&e),
     }
@@ -345,6 +359,14 @@ fn resolve_webhook_target(
     Ok((pipeline, Some(candidate_link)))
 }
 
+fn is_allowed_webhook_secret_env(name: &str) -> bool {
+    name.starts_with(WEBHOOK_SECRET_ENV_PREFIX)
+        && name.len() > WEBHOOK_SECRET_ENV_PREFIX.len()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
 fn verify_webhook_hmac<'a>(
     pipeline: &Pipeline,
     bound_link: Option<&GitHubRepoLink>,
@@ -370,8 +392,7 @@ fn verify_webhook_hmac<'a>(
                 .ok()
                 .and_then(|sn| service.get_secret_value(&sn).ok().flatten())
                 .or_else(|| {
-                    secret_ref
-                        .starts_with("COLAB_CRON_WEBHOOK_SECRET_")
+                    is_allowed_webhook_secret_env(secret_ref)
                         .then(|| std::env::var(secret_ref).ok())
                         .flatten()
                 })

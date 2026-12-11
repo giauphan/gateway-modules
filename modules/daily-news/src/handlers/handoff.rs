@@ -6,6 +6,71 @@ use crate::source_capture::sanitize_snapshot_hash;
 use serde_json::{json, Value};
 use std::path::Path;
 
+fn find_header_ci<'a>(req: &'a Value, names: &[&str]) -> Option<&'a Value> {
+    let headers = req.get("headers")?;
+    if let Some(map) = headers.as_object() {
+        for (k, v) in map {
+            if names.iter().any(|n| k.eq_ignore_ascii_case(n)) {
+                return Some(v);
+            }
+        }
+    } else if let Some(arr) = headers.as_array() {
+        for entry in arr {
+            if let Some(pair) = entry.as_array() {
+                if pair.len() == 2 {
+                    if let Some(k) = pair[0].as_str() {
+                        if names.iter().any(|n| k.eq_ignore_ascii_case(n)) {
+                            return Some(&pair[1]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts an optional `Idempotency-Key` from JSON body (`idempotency_key` / `idempotencyKey`)
+/// or HTTP headers (`Idempotency-Key` / `X-Idempotency-Key`, matched case-insensitively).
+/// If a key field/header is explicitly provided as `""`, whitespace-only, or non-string,
+/// returns `Err(400 response)` instead of silently ignoring it.
+fn extract_optional_idempotency_key<'a>(
+    body: &'a Value,
+    req: Option<&'a Value>,
+) -> Result<Option<&'a str>, Value> {
+    let candidate_val = body
+        .get("idempotency_key")
+        .filter(|v| !v.is_null())
+        .or_else(|| body.get("idempotencyKey").filter(|v| !v.is_null()))
+        .or_else(|| {
+            req.and_then(|r| {
+                find_header_ci(r, &["idempotency-key", "x-idempotency-key"])
+                    .filter(|v| !v.is_null())
+            })
+        });
+
+    let Some(val) = candidate_val else {
+        return Ok(None);
+    };
+
+    let Some(raw_str) = val.as_str() else {
+        return Err(make_json_resp(
+            400,
+            json!({ "error": "Invalid 'idempotency_key': expected non-empty string" }),
+        ));
+    };
+
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Err(make_json_resp(
+            400,
+            json!({ "error": "Invalid 'idempotency_key': cannot be empty" }),
+        ));
+    }
+
+    Ok(Some(trimmed))
+}
+
 pub fn handle_verify_research_readiness(
     service: &DailyNewsService,
     base_dir: &Path,
@@ -44,7 +109,25 @@ pub fn handle_verify_research_readiness(
 }
 
 pub fn handle_handoff(service: &DailyNewsService, body: &Value) -> Value {
-    let action = body["action"].as_str().unwrap_or("reserve");
+    handle_handoff_with_req(service, body, None)
+}
+
+pub fn handle_handoff_with_req(
+    service: &DailyNewsService,
+    body: &Value,
+    req: Option<&Value>,
+) -> Value {
+    let action_norm = match body.get("action") {
+        None | Some(Value::Null) => "reserve".to_string(),
+        Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+        Some(_) => {
+            return make_json_resp(
+                400,
+                json!({ "error": "Invalid 'action': expected 'reserve', 'release', or 'commit'" }),
+            );
+        }
+    };
+
     let cid = body["candidate_id"]
         .as_str()
         .or_else(|| body["id"].as_str())
@@ -57,64 +140,83 @@ pub fn handle_handoff(service: &DailyNewsService, body: &Value) -> Value {
         );
     }
 
-    if action == "release" {
-        let token = body["token"]
-            .as_str()
-            .or_else(|| body["reservation_token"].as_str())
-            .unwrap_or("");
-        if token.is_empty() {
-            return make_json_resp(
-                400,
-                json!({ "error": "Missing required parameter: 'token'" }),
-            );
+    match action_norm.as_str() {
+        "release" => {
+            let token = body["token"]
+                .as_str()
+                .or_else(|| body["reservation_token"].as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if token.is_empty() {
+                return make_json_resp(
+                    400,
+                    json!({ "error": "Missing required parameter: 'token'" }),
+                );
+            }
+            match service.release_handoff(cid, token) {
+                Ok(true) => {
+                    make_json_resp(200, json!({ "status": "RELEASED", "candidate_id": cid }))
+                }
+                Ok(false) => {
+                    make_json_resp(404, json!({ "status": "NOT_FOUND", "candidate_id": cid }))
+                }
+                Err(e) => make_json_resp(422, json!({ "status": "REJECTED", "error": e })),
+            }
         }
-        return match service.release_handoff(cid, token) {
-            Ok(true) => make_json_resp(200, json!({ "status": "RELEASED", "candidate_id": cid })),
-            Ok(false) => make_json_resp(404, json!({ "status": "NOT_FOUND", "candidate_id": cid })),
-            Err(e) => make_json_resp(422, json!({ "status": "REJECTED", "error": e })),
-        };
-    }
-
-    if action == "commit" {
-        let token = body["token"]
-            .as_str()
-            .or_else(|| body["reservation_token"].as_str())
-            .unwrap_or("");
-        if token.is_empty() {
-            return make_json_resp(
-                400,
-                json!({ "error": "Missing required parameter: 'token'" }),
-            );
+        "commit" => {
+            let token = body["token"]
+                .as_str()
+                .or_else(|| body["reservation_token"].as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if token.is_empty() {
+                return make_json_resp(
+                    400,
+                    json!({ "error": "Missing required parameter: 'token'" }),
+                );
+            }
+            let idemp_key = match extract_optional_idempotency_key(body, req) {
+                Ok(k) => k,
+                Err(err_resp) => return err_resp,
+            };
+            match service.commit_handoff_with_idempotency(cid, token, idemp_key) {
+                Ok(true) => {
+                    make_json_resp(200, json!({ "status": "PUBLISHED", "candidate_id": cid }))
+                }
+                Ok(false) => {
+                    make_json_resp(404, json!({ "status": "NOT_FOUND", "candidate_id": cid }))
+                }
+                Err(e) => make_json_resp(422, json!({ "status": "REJECTED", "error": e })),
+            }
         }
-        let idemp_key = body["idempotency_key"]
-            .as_str()
-            .or_else(|| body["idempotencyKey"].as_str());
-        return match service.commit_handoff_with_idempotency(cid, token, idemp_key) {
-            Ok(true) => make_json_resp(200, json!({ "status": "PUBLISHED", "candidate_id": cid })),
-            Ok(false) => make_json_resp(404, json!({ "status": "NOT_FOUND", "candidate_id": cid })),
-            Err(e) => make_json_resp(422, json!({ "status": "REJECTED", "error": e })),
-        };
-    }
-
-    match service.verify_production_handoff(cid) {
-        Ok(handoff) => make_json_resp(
-            200,
+        "reserve" => match service.verify_production_handoff(cid) {
+            Ok(handoff) => make_json_resp(
+                200,
+                json!({
+                    "status": "APPROVED",
+                    "candidate_id": cid,
+                    "readiness": handoff.candidate.research.research_readiness.as_ref().map(|r| r.status.as_str()).unwrap_or("UNKNOWN"),
+                    "candidate": handoff.candidate,
+                    "reservation_token": handoff.reservation_token,
+                    "lease_seconds": handoff.lease_seconds,
+                    "expires_at": handoff.expires_at,
+                }),
+            ),
+            Err((code, msg)) => make_json_resp(
+                422,
+                json!({
+                    "status": "REJECTED",
+                    "code": code,
+                    "error": msg,
+                }),
+            ),
+        },
+        unknown => make_json_resp(
+            400,
             json!({
-                "status": "APPROVED",
-                "candidate_id": cid,
-                "readiness": handoff.candidate.research.research_readiness.as_ref().map(|r| r.status.as_str()).unwrap_or("UNKNOWN"),
-                "candidate": handoff.candidate,
-                "reservation_token": handoff.reservation_token,
-                "lease_seconds": handoff.lease_seconds,
-                "expires_at": handoff.expires_at,
-            }),
-        ),
-        Err((code, msg)) => make_json_resp(
-            422,
-            json!({
-                "status": "REJECTED",
-                "code": code,
-                "error": msg,
+                "error": format!(
+                    "Unsupported handoff action '{unknown}': expected 'reserve', 'release', or 'commit'"
+                )
             }),
         ),
     }
@@ -194,19 +296,10 @@ pub fn handle_commit_handoff(service: &DailyNewsService, body: &Value, req: &Val
         );
     }
 
-    let idempotency_key = body["idempotency_key"]
-        .as_str()
-        .or_else(|| body["idempotencyKey"].as_str())
-        .or_else(|| {
-            req.get("headers")
-                .and_then(|h| h["idempotency-key"].as_str())
-        })
-        .or_else(|| {
-            req.get("headers")
-                .and_then(|h| h["x-idempotency-key"].as_str())
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let idempotency_key = match extract_optional_idempotency_key(body, Some(req)) {
+        Ok(k) => k,
+        Err(err_resp) => return err_resp,
+    };
 
     let token = body["token"]
         .as_str()

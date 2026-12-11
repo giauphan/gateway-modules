@@ -641,6 +641,13 @@ pub(super) fn load_rules_conn(conn: &Connection) -> Vec<Rule> {
     if out.is_empty() {
         RulesEngine::builtin_rules()
     } else {
+        let existing_ids: std::collections::HashSet<String> =
+            out.iter().map(|r| r.id.clone()).collect();
+        for builtin in RulesEngine::builtin_rules() {
+            if !existing_ids.contains(&builtin.id) {
+                out.push(builtin);
+            }
+        }
         out
     }
 }
