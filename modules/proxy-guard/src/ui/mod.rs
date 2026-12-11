@@ -99,6 +99,7 @@ pub fn render_dashboard_html_with_context(
         ProxyRotationStrategy::LowestFailures => "Lowest Failures",
         ProxyRotationStrategy::Random => "Random",
         ProxyRotationStrategy::DynamicClean => "Dynamic Clean (Static → Resi RR)",
+        ProxyRotationStrategy::CleanStrict => "Clean Strict (Verified ≥85 SLA)",
     };
 
     let default_route_str = html_escape(&default_route_label(&default_route));

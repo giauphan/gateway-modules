@@ -223,9 +223,13 @@ fn handle_custom_route(
     service: &ProxyGuardService,
 ) -> Option<Value> {
     if clean_path.ends_with("/evaluate") {
-        let mut body = match extract_request_body(req) {
-            Ok(b) => b,
-            Err(e) => return Some(make_error_resp(400, &e)),
+        let mut body = if query_str.is_empty() {
+            match extract_request_body(req) {
+                Ok(b) => b,
+                Err(e) => return Some(make_error_resp(400, &e)),
+            }
+        } else {
+            extract_body_with_query(req, query_str)
         };
         attach_client_ip(&mut body, req);
         return Some(handle_evaluate_url(&body, service));
@@ -363,6 +367,15 @@ fn handle_proxy_subroutes(
         };
         attach_client_ip(&mut body, req);
         return Some(handle_report_proxy(&body, service));
+    }
+
+    if clean_path.ends_with("/proxies/feedback") {
+        let mut body = match extract_request_body(req) {
+            Ok(b) => b,
+            Err(e) => return Some(make_error_resp(400, &e)),
+        };
+        attach_client_ip(&mut body, req);
+        return Some(handle_proxy_feedback(&body, service));
     }
 
     if clean_path.ends_with("/proxies/test-all") {

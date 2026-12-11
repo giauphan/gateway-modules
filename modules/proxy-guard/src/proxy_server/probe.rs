@@ -450,6 +450,42 @@ fn probe_via_http_or_https_proxy(
     }
 
     match status {
+        Some(code) if (200..300).contains(&code) && target.is_https && !use_tls => {
+            // Complete end-to-end TLS handshake over the established CONNECT tunnel to fetch exit_ip
+            if let UpstreamStream::Plain(tunneled_tcp) = stream {
+                if let Ok(mut target_tls) = UpstreamStream::connect_tls(tunneled_tcp, target.host) {
+                    let inner_req = format!(
+                        "GET {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: proxy-guard/{}\r\nAccept: application/json, text/plain, */*\r\nConnection: close\r\n\r\n",
+                        target.path_and_query,
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    if target_tls
+                        .write_all(inner_req.as_bytes())
+                        .and_then(|()| target_tls.flush())
+                        .is_ok()
+                    {
+                        let inner_raw = read_bounded_bytes(&mut target_tls);
+                        res.latency_ms = started.elapsed().as_millis() as u64;
+                        if let Some(inner_code) = parse_http_status_code(&inner_raw) {
+                            res.http_status = Some(inner_code);
+                            res.ok = (200..400).contains(&inner_code);
+                            if !res.ok {
+                                res.error =
+                                    Some(format!("HTTPS target returned HTTP {inner_code}"));
+                            }
+                        } else {
+                            res.ok = true;
+                        }
+                        if let Some(body_str) = extract_probe_body(&inner_raw) {
+                            res.exit_ip = extract_exit_ip_from_body(&body_str);
+                            res.body_preview = Some(body_str.chars().take(240).collect());
+                        }
+                        return res;
+                    }
+                }
+            }
+            res.ok = true;
+        }
         Some(code) if (200..400).contains(&code) => {
             res.ok = true;
         }

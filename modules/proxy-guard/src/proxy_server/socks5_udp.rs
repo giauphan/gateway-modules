@@ -512,10 +512,8 @@ pub(super) fn handle_socks5_udp_associate(
     let mut buf = vec![0u8; UDP_MAX_DATAGRAM_BYTES];
 
     loop {
-        if relay_state.stop_flag.load(Ordering::Acquire)
-            || is_tcp_control_closed(client_tcp)
-            || upstream_router.any_control_closed(service)
-        {
+        let _ = upstream_router.any_control_closed(service);
+        if relay_state.stop_flag.load(Ordering::Acquire) || is_tcp_control_closed(client_tcp) {
             break;
         }
         let idle_ms = current_epoch_millis()
@@ -545,7 +543,7 @@ pub(super) fn handle_socks5_udp_associate(
                     format!("{}:{}", parsed.target_host, parsed.target_port)
                 };
                 let fake_url = format!("https://{host_port}/");
-                let decision = service.evaluate_url_with_client(
+                let decision = service.evaluate_url_for_live_proxy(
                     &fake_url,
                     "UDP",
                     None,

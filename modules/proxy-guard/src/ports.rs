@@ -103,6 +103,9 @@ pub trait MetricsPort: Send + Sync {
     /// Records a safe HTTP response cache hit and bytes saved.
     fn record_cache_hit(&self, bytes_saved: u64);
 
+    /// Records an aborted heavy/video stream terminated by `TunnelBudgetPolicy` or Layer-2 MIME Guard.
+    fn record_aborted_heavy_stream(&self, _estimated_saved_bytes: u64) {}
+
     /// Records a safe HTTP response cache miss.
     fn record_cache_miss(&self);
 
@@ -447,6 +450,24 @@ pub trait ProxyPoolManagementPort: Send + Sync {
     /// Restores all quarantined or failing proxies back to healthy status.
     fn restore_unhealthy_proxies(&self) -> Result<usize, String> {
         Ok(0)
+    }
+
+    /// Records an application-layer anti-bot / reputation feedback signal (`CleanOk`, `Captcha`, `Http429`, etc.)
+    /// for `(id, provider)` and returns the updated `CleanScore` (`0..=100`).
+    fn record_proxy_feedback_signal(
+        &self,
+        _id: &str,
+        _provider: Option<&str>,
+        _signal: crate::domain::ProxyFeedbackSignal,
+        _client_ip: Option<&str>,
+        _session_id: Option<&str>,
+    ) -> u8 {
+        85
+    }
+
+    /// Computes the live `CleanScore` (`0..=100`) of a proxy for an optional target provider.
+    fn compute_proxy_clean_score(&self, proxy: &UpstreamProxy, _provider: Option<&str>) -> u8 {
+        proxy.base_clean_score()
     }
 }
 

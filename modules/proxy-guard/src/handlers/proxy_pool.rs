@@ -165,9 +165,58 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
     let exclude_ids = parse_exclude_ids(query_val);
 
     let round_robin = parse_bool_flag(query_val, &["round_robin", "round_robin_proxy"]);
-    let dynamic_clean = parse_bool_flag(query_val, &["dynamic_clean", "clean_balance"]);
+    let parsed_tier = query_val
+        .get("clean_tier")
+        .or_else(|| query_val.get("tier"))
+        .and_then(|v| v.as_str())
+        .and_then(crate::domain::CleanProxyTier::parse)
+        .unwrap_or_else(|| {
+            let strict_flag = query_val
+                .get("require_clean")
+                .or_else(|| query_val.get("clean_strict"))
+                .and_then(|v| {
+                    v.as_bool().or_else(|| {
+                        v.as_str().map(|s| {
+                            matches!(
+                                s.trim().to_ascii_lowercase().as_str(),
+                                "1" | "true" | "yes" | "on" | "strict"
+                            )
+                        })
+                    })
+                })
+                .unwrap_or(false);
+            if strict_flag {
+                crate::domain::CleanProxyTier::CleanStrict
+            } else {
+                crate::domain::CleanProxyTier::Standard
+            }
+        });
 
-    let query = ProxySelectionQuery {
+    let dynamic_clean = parsed_tier != crate::domain::CleanProxyTier::Standard
+        || query_val
+            .get("dynamic_clean")
+            .or_else(|| query_val.get("clean_balance"))
+            .or_else(|| query_val.get("clean"))
+            .and_then(|v| {
+                v.as_bool().or_else(|| {
+                    v.as_str().map(|s| {
+                        matches!(
+                            s.trim().to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"
+                        )
+                    })
+                })
+            })
+            .unwrap_or(false);
+    let effective_clean_tier = if parsed_tier != crate::domain::CleanProxyTier::Standard {
+        parsed_tier
+    } else if dynamic_clean {
+        crate::domain::CleanProxyTier::CleanPrefer
+    } else {
+        crate::domain::CleanProxyTier::Standard
+    };
+
+    let mut query = ProxySelectionQuery {
         session_id: query_val
             .get("session_id")
             .and_then(|v| v.as_str())
@@ -209,6 +258,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
         lease_affinity: false,
         exclude_ids,
     };
+    query.set_clean_tier(effective_clean_tier);
 
     let use_interceptor = query_val
         .get("mode")
@@ -262,8 +312,8 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             let password_required = auth_password.is_some();
             let module_password = if mask_credentials && password_required {
                 "***"
-            } else if password_required {
-                "<PROXY_PASSWORD>"
+            } else if let Some(ref pw) = auth_password {
+                pw.as_str()
             } else {
                 "x"
             };
@@ -299,7 +349,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 playwright_cfg.password = Some(if mask_credentials && password_required {
                     "***".to_string()
                 } else {
-                    auth_password.unwrap_or_else(|| "x".to_string())
+                    auth_password.as_deref().unwrap_or("x").to_string()
                 });
             }
 
@@ -345,11 +395,14 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 upstream_proxy: Some(proxy.id.clone()),
             });
 
+            let clean_score = service.compute_proxy_clean_score(&proxy, query.provider.as_deref());
             make_json_resp(
                 200,
                 json!({
                     "status": "ok",
                     "strategy_applied": applied_strategy,
+                    "clean_score": clean_score,
+                    "clean_tier": effective_clean_tier.as_str(),
                     "playwright_socks5_bridged": auto_socks5_http_bridge,
                     "proxy": output_proxy,
                     "playwright_config": playwright_cfg,
@@ -414,7 +467,14 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 client_ip,
                 upstream_proxy: None,
             });
-            make_error_resp(404, &msg)
+            if effective_clean_tier == crate::domain::CleanProxyTier::CleanStrict {
+                make_error_resp(
+                    503,
+                    "No clean upstream proxy available meeting strict CleanScore >= 85 SLA",
+                )
+            } else {
+                make_error_resp(404, &msg)
+            }
         }
     }
 }
@@ -439,4 +499,59 @@ fn parse_exclude_ids(val: &Value) -> Vec<String> {
             .collect();
     }
     Vec::new()
+}
+
+/// POST /proxies/feedback — Records application-layer anti-bot / clean-proxy feedback signals
+/// (`clean_ok`, `http_429`, `http_403`, `captcha`, `cloudflare_challenge`, `checkpoint`, `exit_ip_rotated`).
+pub fn handle_proxy_feedback(body: &Value, service: &ProxyGuardService) -> Value {
+    let proxy_id = body
+        .get("proxy_id")
+        .or_else(|| body.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if proxy_id.is_empty() {
+        return make_error_resp(400, "Missing required 'proxy_id' field");
+    }
+    let raw_signal = body
+        .get("signal")
+        .or_else(|| body.get("outcome"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let Some(signal) = crate::domain::ProxyFeedbackSignal::parse(raw_signal) else {
+        return make_error_resp(
+            400,
+            "Invalid 'signal' (expected: clean_ok, http_429, http_403, captcha, cloudflare_challenge, checkpoint, exit_ip_rotated)",
+        );
+    };
+    let provider = body
+        .get("provider")
+        .or_else(|| body.get("target_provider"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let client_ip = body
+        .get("client_ip")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let session_id = body
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let updated_score =
+        service.record_proxy_feedback_signal(proxy_id, provider, signal, client_ip, session_id);
+    make_json_resp(
+        200,
+        json!({
+            "status": "ok",
+            "proxy_id": proxy_id,
+            "provider": provider.unwrap_or("global"),
+            "signal": signal,
+            "clean_score": updated_score,
+            "clean_strict_eligible": updated_score >= 85
+        }),
+    )
 }

@@ -47,6 +47,8 @@ pub struct FlowMetrics {
     #[serde(default)]
     pub bytes_rx: u64,
     #[serde(default)]
+    pub aborted_heavy_streams: u64,
+    #[serde(default)]
     pub pool_stats: HashMap<String, PoolTrafficStats>,
     #[serde(default)]
     pub cache_hits: u64,
@@ -92,6 +94,7 @@ impl FlowMetrics {
         if pool_key != "direct" {
             self.bytes_tx = self.bytes_tx.saturating_add(bytes_tx);
             self.bytes_rx = self.bytes_rx.saturating_add(bytes_rx);
+            self.upstream_bytes_used = self.upstream_bytes_used.saturating_add(total);
         }
         let entry = self.pool_stats.entry(pool_key.to_string()).or_default();
         entry.requests = entry.requests.saturating_add(1);
@@ -101,6 +104,14 @@ impl FlowMetrics {
             self.bytes_saved = self.bytes_saved.saturating_add(total);
             self.recompute_cost_saved();
         }
+    }
+
+    /// Records an aborted heavy/video stream terminated by `TunnelBudgetPolicy` or Layer-2 MIME Guard.
+    pub fn record_aborted_heavy_stream(&mut self, estimated_saved_bytes: u64) {
+        self.aborted_heavy_streams = self.aborted_heavy_streams.saturating_add(1);
+        self.blocked_requests = self.blocked_requests.saturating_add(1);
+        self.bytes_saved = self.bytes_saved.saturating_add(estimated_saved_bytes);
+        self.recompute_cost_saved();
     }
 
     pub fn record_cache_hit(&mut self, bytes_saved: u64) {

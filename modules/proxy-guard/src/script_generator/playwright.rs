@@ -1,78 +1,184 @@
-//! Playwright TypeScript & Python Launcher Generators (with Optional Local Asset Disk Cache).
+//! Playwright TypeScript & Python Launcher Generators (CDP Media/Font Guard + HTTP Disk Cache Preservation).
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn playwright_ts() -> String {
-    r#"// [Proxy Guard] Bandwidth-Optimized Playwright Launcher (TypeScript/Node.js)
-// Preserves Chromium's HTTP disk cache AND original JA3/JA4 TLS fingerprint!
+    r#"// [Proxy Guard v2.0] Bandwidth-Optimized Playwright Launcher (TypeScript/Node.js)
+// Preserves 100% of Chromium's native HTTP Disk Cache AND original JA3/JA4 TLS fingerprint!
 //
-// IMPORTANT (HTTP Cache Trap):
-// Enabling context.route() / page.route() disables Chromium's native HTTP disk cache,
-// forcing heavy JS bundles to re-download on every navigation.
-// By default (`enablePageRouteBlocking = false`), ALL ad/font/tracker blocking and
-// domain split-routing (`Reject` / `Direct` / `Pool`) are offloaded to Proxy Guard
-// at the local proxy layer (http://127.0.0.1:3128).
-// For direct upstream proxy runs without local port 3128, enable `enablePageRouteBlocking`
-// and `enableLocalAssetCache` to store static JS/CSS bundles in `cache/browser_assets/`.
+// ARCHITECTURE (Solving the HTTP Cache Trap + Encrypted Video Streaming):
+// 1. Global `context.route('**/*')` disables Chromium's native HTTP disk cache on all JS/CSS/HTML!
+// 2. Instead, `enableCdpMediaGuard = true` (DEFAULT) uses Chromium DevTools Protocol (CDP):
+//    - `Network.setBlockedURLs` blocks all video/streaming extensions & video CDNs at 0 network bytes.
+//    - `Fetch.enable` scoped STRICTLY to `resourceType: 'Media' | 'Font'` aborts media/font streams
+//      while leaving Document/Script/Stylesheet/XHR untouched so Chromium's HTTP Disk Cache stays 100% active!
+//    - `context.addInitScript` neutralizes HTMLMediaElement autoplay, preload, and MediaSource (MSE) video buffers.
+// 3. `cleanTier` ('standard' | 'clean_prefer' | 'clean_strict') requests verified clean Exit-IPs from Proxy Guard.
 
-import { chromium, BrowserContext, Route } from 'playwright';
+import { chromium, BrowserContext, Page, Route } from 'playwright';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
+export type CleanProxyTier = 'standard' | 'clean_prefer' | 'clean_strict';
+
 export interface ProxyGuardLaunchOptions {
   proxyServer?: string;
+  proxyPassword?: string;
   userDataDir?: string;
   assetCacheDir?: string;
   sessionId?: string;
   pool?: string;
+  country?: string;
+  cleanTier?: CleanProxyTier;
   timezoneId?: string;
   locale?: string;
   headless?: boolean;
-  /** Opt-in fallback when not routing via Proxy Guard port 3128. Defaults to `false`. */
+  /** Zero-cache-penalty CDP Media/Video/Font blocker. Defaults to `true`. */
+  enableCdpMediaGuard?: boolean;
+  /** Opt-in page.route fallback when not using Chromium CDP or port 3128. Defaults to `false`. */
   enablePageRouteBlocking?: boolean;
   /** Disk cache static JS/CSS assets locally (`cache/browser_assets/`). Defaults to `false`. */
   enableLocalAssetCache?: boolean;
 }
 
-export const FIREFOX_CAMOUFOX_PREFS: Record<string, boolean> = {
+export const FIREFOX_CAMOUFOX_PREFS: Record<string, boolean | number> = {
   'media.gmp-provider.enabled': false,
   'media.gmp-gmpopenh264.enabled': false,
+  'media.autoplay.default': 5,
+  'media.autoplay.blocking_policy': 2,
+  'media.mediasource.enabled': false,
   'app.update.auto': false,
   'app.update.enabled': false,
 };
+
+const CDP_BLOCKED_VIDEO_AND_FONT_URLS: string[] = [
+  '*.mp4', '*.mp4?*', '*.webm', '*.webm?*', '*.m3u8', '*.m3u8?*',
+  '*.mpd', '*.mpd?*', '*.m4s', '*.m4s?*', '*.m4v', '*.mkv', '*.mov', '*.avi', '*.flv',
+  '*/videoplayback*', '*/segment/*.ts*',
+  '*://*.googlevideo.com/*', '*://video.twimg.com/*', '*://*.tiktokcdn.com/*',
+  '*://*.tiktokcdn-us.com/*', '*://*.byteoversea.com/*', '*://*.ttvnw.net/*',
+  '*://*.vimeocdn.com/*', '*://*.jwpcdn.com/*', '*://*.mux.com/*', '*://*.wistia.net/*',
+  '*.woff2', '*.woff2?*', '*.woff', '*.ttf', '*.otf', '*.eot',
+  '*://fonts.gstatic.com/*', '*://fonts.googleapis.com/*', '*://*.fonts.net/*',
+];
+
+const MEDIA_AUTOPLAY_KILL_INIT_SCRIPT = `
+(() => {
+  try {
+    if (typeof HTMLMediaElement !== 'undefined') {
+      HTMLMediaElement.prototype.play = function() {
+        this.pause();
+        this.removeAttribute('src');
+        return Promise.reject(new DOMException('Blocked by Proxy Guard Media Saver', 'NotAllowedError'));
+      };
+    }
+    if (typeof MediaSource !== 'undefined') {
+      MediaSource.isTypeSupported = () => false;
+    }
+    document.addEventListener('DOMContentLoaded', () => {
+      document.querySelectorAll('video, audio').forEach((el) => {
+        el.setAttribute('preload', 'none');
+        el.removeAttribute('autoplay');
+      });
+    }, { once: true });
+  } catch (_) {}
+})();
+`;
+
+function buildProxyUsername(opts: {
+  pool: string;
+  country?: string;
+  sessionId: string;
+  cleanTier: CleanProxyTier;
+}): string {
+  const tierSuffix =
+    opts.cleanTier === 'clean_strict'
+      ? '~clean_strict'
+      : opts.cleanTier === 'clean_prefer'
+      ? '~clean'
+      : '';
+  if (opts.country || tierSuffix) {
+    const cc = (opts.country || '').toUpperCase();
+    return `${opts.pool}~${cc}~${opts.sessionId}${tierSuffix}`;
+  }
+  return opts.pool ? `${opts.pool}:${opts.sessionId}` : `session-${opts.sessionId}`;
+}
+
+async function attachCdpMediaGuardToPage(page: Page): Promise<void> {
+  try {
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Network.enable');
+    await cdp.send('Network.setBlockedURLs', { urls: CDP_BLOCKED_VIDEO_AND_FONT_URLS });
+    // Intercept ONLY Media & Font resource types — HTML/JS/CSS/XHR bypass Fetch completely and use Chromium Disk Cache!
+    await cdp.send('Fetch.enable', {
+      patterns: [
+        { urlPattern: '*', resourceType: 'Media', requestStage: 'Request' },
+        { urlPattern: '*', resourceType: 'Font', requestStage: 'Request' },
+      ],
+    });
+    cdp.on('Fetch.requestPaused', async (event: { requestId: string }) => {
+      try {
+        await cdp.send('Fetch.failRequest', {
+          requestId: event.requestId,
+          errorReason: 'BlockedByClient',
+        });
+      } catch {
+        // Page or session already closed
+      }
+    });
+  } catch {
+    // Non-Chromium engine (e.g. Firefox/WebKit); handled by Proxy Guard :3128 + initScript
+  }
+}
 
 export async function launchWithProxyGuard(
   opts: ProxyGuardLaunchOptions = {}
 ): Promise<BrowserContext> {
   const {
     proxyServer = 'http://127.0.0.1:3128',
+    proxyPassword = 'x',
     userDataDir = './cache/pw-profile',
     assetCacheDir = './cache/browser_assets',
     sessionId = 'domain-session-01',
     pool = 'residential',
+    country,
+    cleanTier = 'standard',
     timezoneId = 'America/New_York',
     locale = 'en-US',
     headless = true,
+    enableCdpMediaGuard = true,
     enablePageRouteBlocking = false,
     enableLocalAssetCache = false,
   } = opts;
 
-  const proxyUsername = pool ? `${pool}:${sessionId}` : `session-${sessionId}`;
+  const proxyUsername = buildProxyUsername({ pool, country, sessionId, cleanTier });
 
   const context = await chromium.launchPersistentContext(userDataDir, {
     headless,
     timezoneId,
     locale,
-    proxy: { server: proxyServer, username: proxyUsername, password: 'x' },
+    proxy: { server: proxyServer, username: proxyUsername, password: proxyPassword },
     args: [
       '--disable-background-networking',
       '--disable-component-update',
       '--disable-default-apps',
       '--no-default-browser-check',
       '--disable-sync',
+      '--autoplay-policy=document-user-activation-required',
       '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
       '--enforce-webrtc-ip-permission-check',
     ],
   });
+
+  if (enableCdpMediaGuard) {
+    await context.addInitScript(MEDIA_AUTOPLAY_KILL_INIT_SCRIPT);
+    for (const page of context.pages()) {
+      await attachCdpMediaGuardToPage(page);
+    }
+    context.on('page', (page: Page) => {
+      void attachCdpMediaGuardToPage(page);
+    });
+  }
 
   if (enablePageRouteBlocking || enableLocalAssetCache) {
     await attachFallbackRouteBlocker(context, {
@@ -83,14 +189,15 @@ export async function launchWithProxyGuard(
   return context;
 }
 
-const FALLBACK_BLOCKED_EXTENSIONS = ['.mp4', '.webm', '.m3u8', '.ts', '.ogg', '.woff2', '.woff', '.ttf'];
+const FALLBACK_BLOCKED_EXTENSIONS = ['.mp4', '.webm', '.m3u8', '.mpd', '.m4s', '.ts', '.ogg', '.woff2', '.woff', '.ttf'];
 const FALLBACK_BLOCKED_DOMAINS = [
   'hatch.metaaivm.com', 'gvt1.com', 'ciscobinary.openh264.org', 'scontent',
+  'googlevideo.com', 'video.twimg.com', 'tiktokcdn.com', 'ttvnw.net', 'vimeocdn.com',
   'fbthirdpartypixel.com', 'doubleclick.net', 'bam.nr-data.net', 'newrelic.com',
   'events.launchdarkly.com', 'clientstream.launchdarkly.com', 'mediavine.com',
   'consentmanager.net', 'ingage.tech', 'analytics.tiktok.com', 'fonts.gstatic.com',
   'fonts.googleapis.com', 'fonts.net', 'update.googleapis.com', 'aus5.mozilla.org',
-  'online-metrix.net', 'activity.windows.com', 'events.data.microsoft.com', 'radar.cedexis.com',
+  'activity.windows.com', 'events.data.microsoft.com', 'radar.cedexis.com',
 ];
 const FALLBACK_STUB_SCRIPTS = ['connect.facebook.net', 'googletagmanager.com', 'google-analytics.com', 'analytics.google.com'];
 const CACHEABLE_CDN_HOSTS = [
@@ -108,10 +215,11 @@ const SAFE_REPLAY_HEADERS = [
   'access-control-allow-methods', 'access-control-allow-headers', 'access-control-expose-headers',
   'cache-control', 'etag', 'last-modified',
 ];
+// Includes LexisNexis ThreatMetrix (`online-metrix.net`) so anti-fraud fingerprinting is never blocked or cached
 const NEVER_CACHE_DOMAINS = [
   'auth.meta.com', 'auth.muse.ai', 'api.muse.ai', 'auth.app.example', 'api.app.example',
   'm.stripe.com', 'm.stripe.network', 'api.stripe.com', 'challenges.cloudflare.com',
-  'services.sheerid.com', 'services.domain.example', 'dt.sheerid.com',
+  'online-metrix.net', 'services.sheerid.com', 'services.domain.example', 'dt.sheerid.com',
   'accounts.google.com', 'one.google.com', 'safelinks.protection.outlook.com',
   'api.ipify.org', 'ipinfo.io', 'ip-api.com',
 ];
@@ -262,15 +370,17 @@ async function attachFallbackRouteBlocker(
     .to_string()
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn playwright_py() -> String {
-    r#"# [Proxy Guard] Bandwidth-Optimized Playwright Launcher (Python)
-# Preserves Chromium's HTTP disk cache AND original JA3/JA4 TLS fingerprint!
+    r#"# [Proxy Guard v2.0] Bandwidth-Optimized Playwright Launcher (Python)
+# Preserves 100% of Chromium's native HTTP Disk Cache AND original JA3/JA4 TLS fingerprint!
 #
-# IMPORTANT (HTTP Cache Trap):
-# Enabling context.route() / page.route() disables Chromium's native HTTP disk cache.
-# By default (`enable_page_route_blocking=False`), ALL ad/font/tracker blocking and
-# domain split-routing (`Reject` / `Direct` / `Pool`) are offloaded to Proxy Guard (127.0.0.1:3128).
-# For Camoufox/Firefox, apply `FIREFOX_CAMOUFOX_PREFS` to suppress OpenH264/telemetry downloads.
+# ARCHITECTURE (Solving the HTTP Cache Trap + Encrypted Video Streaming):
+# - Enabling `context.route("**/*", ...)` disables Chromium's native HTTP disk cache.
+# - By default (`enable_cdp_media_guard=True`, `enable_page_route_blocking=False`), this launcher
+#   uses Chromium CDP (`Network.setBlockedURLs` + `Fetch.enable` scoped ONLY to `Media` & `Font`)
+#   plus an `add_init_script` MediaSource/autoplay blocker so 100% of video/audio/font waste is
+#   aborted at 0 bytes while HTML/JS/CSS keep full Chromium HTTP Disk Cache!
 
 import email.utils
 import hashlib
@@ -280,22 +390,52 @@ import re
 import time
 from pathlib import Path
 from urllib.parse import urlparse
-from playwright.sync_api import Playwright, BrowserContext
+from playwright.sync_api import Playwright, BrowserContext, Page
 
 FIREFOX_CAMOUFOX_PREFS = {
     "media.gmp-provider.enabled": False,
     "media.gmp-gmpopenh264.enabled": False,
+    "media.autoplay.default": 5,
+    "media.autoplay.blocking_policy": 2,
+    "media.mediasource.enabled": False,
     "app.update.auto": False,
     "app.update.enabled": False,
 }
-FALLBACK_BLOCKED_EXTENSIONS = (".mp4", ".webm", ".m3u8", ".ts", ".ogg", ".woff2", ".woff", ".ttf")
+CDP_BLOCKED_VIDEO_AND_FONT_URLS = [
+    "*.mp4", "*.mp4?*", "*.webm", "*.webm?*", "*.m3u8", "*.m3u8?*",
+    "*.mpd", "*.mpd?*", "*.m4s", "*.m4s?*", "*.m4v", "*.mkv", "*.mov", "*.avi", "*.flv",
+    "*/videoplayback*", "*/segment/*.ts*",
+    "*://*.googlevideo.com/*", "*://video.twimg.com/*", "*://*.tiktokcdn.com/*",
+    "*://*.tiktokcdn-us.com/*", "*://*.byteoversea.com/*", "*://*.ttvnw.net/*",
+    "*://*.vimeocdn.com/*", "*://*.jwpcdn.com/*", "*://*.mux.com/*", "*://*.wistia.net/*",
+    "*.woff2", "*.woff2?*", "*.woff", "*.ttf", "*.otf", "*.eot",
+    "*://fonts.gstatic.com/*", "*://fonts.googleapis.com/*", "*://*.fonts.net/*",
+]
+MEDIA_AUTOPLAY_KILL_INIT_SCRIPT = """
+(() => {
+  try {
+    if (typeof HTMLMediaElement !== 'undefined') {
+      HTMLMediaElement.prototype.play = function() {
+        this.pause();
+        this.removeAttribute('src');
+        return Promise.reject(new DOMException('Blocked by Proxy Guard Media Saver', 'NotAllowedError'));
+      };
+    }
+    if (typeof MediaSource !== 'undefined') {
+      MediaSource.isTypeSupported = () => false;
+    }
+  } catch (_) {}
+})();
+"""
+FALLBACK_BLOCKED_EXTENSIONS = (".mp4", ".webm", ".m3u8", ".mpd", ".m4s", ".ts", ".ogg", ".woff2", ".woff", ".ttf")
 FALLBACK_BLOCKED_DOMAINS = (
     "hatch.metaaivm.com", "gvt1.com", "ciscobinary.openh264.org", "scontent",
+    "googlevideo.com", "video.twimg.com", "tiktokcdn.com", "ttvnw.net", "vimeocdn.com",
     "fbthirdpartypixel.com", "doubleclick.net", "bam.nr-data.net", "newrelic.com",
     "events.launchdarkly.com", "clientstream.launchdarkly.com", "mediavine.com",
     "consentmanager.net", "ingage.tech", "analytics.tiktok.com", "fonts.gstatic.com",
     "fonts.googleapis.com", "fonts.net", "update.googleapis.com", "aus5.mozilla.org",
-    "online-metrix.net", "activity.windows.com", "events.data.microsoft.com", "radar.cedexis.com",
+    "activity.windows.com", "events.data.microsoft.com", "radar.cedexis.com",
 )
 FALLBACK_STUB_SCRIPTS = ("connect.facebook.net", "googletagmanager.com", "google-analytics.com", "analytics.google.com")
 CACHEABLE_CDN_HOSTS = (
@@ -316,7 +456,7 @@ SAFE_REPLAY_HEADERS = (
 NEVER_CACHE_DOMAINS = (
     "auth.meta.com", "auth.muse.ai", "api.muse.ai", "auth.app.example", "api.app.example",
     "m.stripe.com", "m.stripe.network", "api.stripe.com", "challenges.cloudflare.com",
-    "services.sheerid.com", "services.domain.example", "dt.sheerid.com",
+    "online-metrix.net", "services.sheerid.com", "services.domain.example", "dt.sheerid.com",
     "accounts.google.com", "one.google.com", "safelinks.protection.outlook.com",
     "api.ipify.org", "ipinfo.io", "ip-api.com",
 )
@@ -382,37 +522,86 @@ def _parse_freshness_secs(hdrs: dict[str, str]) -> int:
     return 3_600
 
 
+def _build_proxy_username(pool: str, session_id: str, country: str | None, clean_tier: str) -> str:
+    tier_low = (clean_tier or "standard").strip().lower()
+    suffix = "~clean_strict" if tier_low == "clean_strict" else ("~clean" if tier_low in ("clean", "clean_prefer") else "")
+    if country or suffix:
+        cc = (country or "").strip().upper()
+        return f"{pool}~{cc}~{session_id}{suffix}"
+    return f"{pool}:{session_id}" if pool else f"session-{session_id}"
+
+
+def _attach_cdp_media_guard(page: Page) -> None:
+    try:
+        cdp = page.context.new_cdp_session(page)
+        cdp.send("Network.enable")
+        cdp.send("Network.setBlockedURLs", {"urls": CDP_BLOCKED_VIDEO_AND_FONT_URLS})
+        cdp.send(
+            "Fetch.enable",
+            {
+                "patterns": [
+                    {"urlPattern": "*", "resourceType": "Media", "requestStage": "Request"},
+                    {"urlPattern": "*", "resourceType": "Font", "requestStage": "Request"},
+                ]
+            },
+        )
+
+        def _on_paused(event: dict) -> None:
+            try:
+                cdp.send(
+                    "Fetch.failRequest",
+                    {"requestId": event["requestId"], "errorReason": "BlockedByClient"},
+                )
+            except Exception:
+                pass
+
+        cdp.on("Fetch.requestPaused", _on_paused)
+    except Exception:
+        pass
+
+
 def launch_with_proxy_guard(
     playwright: Playwright,
     proxy_server: str = "http://127.0.0.1:3128",
+    proxy_password: str = "x",
     user_data_dir: str = "./cache/pw-profile",
     asset_cache_dir: str = "./cache/browser_assets",
     session_id: str = "domain-session-01",
     pool: str = "residential",
+    country: str | None = None,
+    clean_tier: str = "standard",
     timezone_id: str = "America/New_York",
     locale: str = "en-US",
     headless: bool = True,
+    enable_cdp_media_guard: bool = True,
     enable_page_route_blocking: bool = False,
     enable_local_asset_cache: bool = False,
 ) -> BrowserContext:
-    proxy_username = f"{pool}:{session_id}" if pool else f"session-{session_id}"
+    proxy_username = _build_proxy_username(pool, session_id, country, clean_tier)
 
     context = playwright.chromium.launch_persistent_context(
         user_data_dir=user_data_dir,
         headless=headless,
         timezone_id=timezone_id,
         locale=locale,
-        proxy={"server": proxy_server, "username": proxy_username, "password": "x"},
+        proxy={"server": proxy_server, "username": proxy_username, "password": proxy_password},
         args=[
             "--disable-background-networking",
             "--disable-component-update",
             "--disable-default-apps",
             "--no-default-browser-check",
             "--disable-sync",
+            "--autoplay-policy=document-user-activation-required",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--enforce-webrtc-ip-permission-check",
         ],
     )
+
+    if enable_cdp_media_guard:
+        context.add_init_script(MEDIA_AUTOPLAY_KILL_INIT_SCRIPT)
+        for p in context.pages:
+            _attach_cdp_media_guard(p)
+        context.on("page", _attach_cdp_media_guard)
 
     if enable_page_route_blocking or enable_local_asset_cache:
         _attach_fallback_route_blocker(

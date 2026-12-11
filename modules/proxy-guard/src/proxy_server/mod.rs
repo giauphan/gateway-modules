@@ -19,7 +19,7 @@ pub mod utils;
 use http::handle_http_request;
 use tunnel::handle_https_connect;
 use utils::{
-    extract_host_from_headers, extract_host_port, extract_proxy_query_from_headers,
+    extract_host_from_headers, extract_host_port, extract_proxy_query_from_headers_with_password,
     find_header_end, is_client_ip_allowed, verify_proxy_auth_header,
 };
 
@@ -256,8 +256,9 @@ fn handle_client_connection(
 
     service.sync_proxy_daemon_state_if_due();
 
-    if let Some(expected_pw) = service.get_proxy_auth_password() {
-        if !verify_proxy_auth_header(header_str, &expected_pw) {
+    let expected_pw = service.get_proxy_auth_password();
+    if let Some(ref pw) = expected_pw {
+        if !verify_proxy_auth_header(header_str, pw) {
             let resp = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Proxy Guard\"\r\nContent-Type: text/plain\r\nContent-Length: 29\r\nConnection: close\r\n\r\nProxy Authentication Required";
             let _ = client.write_all(resp);
             let _ = client.flush();
@@ -265,7 +266,8 @@ fn handle_client_connection(
         }
     }
 
-    let mut proxy_query = extract_proxy_query_from_headers(header_str);
+    let mut proxy_query =
+        extract_proxy_query_from_headers_with_password(header_str, expected_pw.as_deref());
     proxy_query.client_ip = client.peer_addr().ok().map(|a| a.ip().to_string());
 
     // If origin-form request target (e.g. GET /index.html), reconstruct absolute target from Host header

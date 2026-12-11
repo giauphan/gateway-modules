@@ -361,7 +361,7 @@ pub fn handle_socks5_client(
                 fallback_upstream.as_deref(),
             ) {
                 Ok(t) => t,
-                Err(TunnelOpenError::Blocked) => {
+                Err(TunnelOpenError::Blocked | TunnelOpenError::NoCleanProxy) => {
                     let _ok = send_socks5_reply(client, REP_NOT_ALLOWED_BY_RULESET);
                     return;
                 }

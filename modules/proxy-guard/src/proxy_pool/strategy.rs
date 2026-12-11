@@ -159,14 +159,16 @@ impl ProxyPool {
                 let idx = current % active.len();
                 Some(active[idx].clone())
             }
-            ProxyRotationStrategy::DynamicClean => select_dynamic_clean_candidate(
-                &active,
-                active_slots,
-                &self.rr_counter,
-                &self.resi_rr_counter,
-                provider_snap,
-                client_cursor,
-            ),
+            ProxyRotationStrategy::DynamicClean | ProxyRotationStrategy::CleanStrict => {
+                select_dynamic_clean_candidate(
+                    &active,
+                    active_slots,
+                    &self.rr_counter,
+                    &self.resi_rr_counter,
+                    provider_snap,
+                    client_cursor,
+                )
+            }
         }
     }
 }

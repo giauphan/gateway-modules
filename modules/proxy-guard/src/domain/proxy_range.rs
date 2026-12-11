@@ -127,9 +127,10 @@ fn parse_label_suffix_range(host: &str) -> Option<(usize, usize, &str, &str)> {
             let left = &label[..dotdot_pos];
             let right = &label[dotdot_pos + 2..];
             let left_digit_start = left
-                .rfind(|c: char| !c.is_ascii_digit())
-                .map(|i| i + 1)
-                .unwrap_or(0);
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| !c.is_ascii_digit())
+                .map_or(0, |(i, c)| i + c.len_utf8());
             let right_digit_end = right
                 .find(|c: char| !c.is_ascii_digit())
                 .unwrap_or(right.len());
@@ -146,12 +147,15 @@ fn parse_label_suffix_range(host: &str) -> Option<(usize, usize, &str, &str)> {
             let after_dash = &label[dash_pos + 1..];
             if !after_dash.is_empty() && after_dash.bytes().all(|b| b.is_ascii_digit()) {
                 let digit_start = before_dash
-                    .rfind(|c: char| !c.is_ascii_digit())
-                    .map(|i| i + 1)
-                    .unwrap_or(0);
+                    .char_indices()
+                    .rev()
+                    .find(|&(_, c)| !c.is_ascii_digit())
+                    .map_or(0, |(i, c)| i + c.len_utf8());
                 let start_digits = &before_dash[digit_start..];
-                let preceding_is_letter = digit_start > 0
-                    && before_dash.as_bytes()[digit_start - 1].is_ascii_alphabetic();
+                let preceding_is_letter = before_dash[..digit_start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphabetic);
                 if preceding_is_letter && !start_digits.is_empty() {
                     let prefix_end = offset + digit_start;
                     let suffix_start = label_end;

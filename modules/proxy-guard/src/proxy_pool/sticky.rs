@@ -27,10 +27,21 @@ pub(super) fn sticky_session_key(query: &ProxySelectionQuery) -> String {
         .map(str::to_string)
         .unwrap_or_else(|| {
             format!(
-                "__timed10m__:pool={}:cc={}:tag={}",
+                "__timed10m__:pool={}:cc={}:tag={}:prov={}:tier={}:cip={}",
                 query.pool.as_deref().unwrap_or("*").to_ascii_lowercase(),
                 query.country.as_deref().unwrap_or("*").to_ascii_uppercase(),
-                query.tag.as_deref().unwrap_or("*").to_ascii_lowercase()
+                query.tag.as_deref().unwrap_or("*").to_ascii_lowercase(),
+                query
+                    .provider
+                    .as_deref()
+                    .unwrap_or("*")
+                    .to_ascii_lowercase(),
+                query.clean_tier().as_str(),
+                query
+                    .client_ip
+                    .as_deref()
+                    .unwrap_or("local")
+                    .to_ascii_lowercase()
             )
         })
 }
@@ -87,8 +98,9 @@ impl ProxyPool {
             }
             if let Some(cfg) = sticky_cfg {
                 let key = format!(
-                    "sid:{}:{}",
+                    "sid:{}:{}:{}",
                     selected.pool_name.as_deref().unwrap_or("default"),
+                    query.country.as_deref().unwrap_or("*").to_ascii_uppercase(),
                     trimmed
                 );
                 if let Ok(sessions) = self.sticky_sessions.read() {
@@ -113,8 +125,20 @@ impl ProxyPool {
                 return Some(format!("auto-rr-{epoch}"));
             }
             let auto_key = format!(
-                "auto:{}",
-                selected.pool_name.as_deref().unwrap_or(&selected.id)
+                "auto:{}:cc={}:prov={}:tier={}:cip={}",
+                selected.pool_name.as_deref().unwrap_or(&selected.id),
+                query.country.as_deref().unwrap_or("*").to_ascii_uppercase(),
+                query
+                    .provider
+                    .as_deref()
+                    .unwrap_or("*")
+                    .to_ascii_lowercase(),
+                query.clean_tier().as_str(),
+                query
+                    .client_ip
+                    .as_deref()
+                    .unwrap_or("local")
+                    .to_ascii_lowercase()
             );
             if let Ok(sessions) = self.sticky_sessions.read() {
                 if let Some(existing) = sessions.get(&auto_key) {

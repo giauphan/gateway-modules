@@ -49,6 +49,41 @@ pub fn extract_request_body(req: &Value) -> Result<Value, String> {
     Ok(json!({}))
 }
 
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    if !bytes.iter().any(|&b| b == b'%' || b == b'+') {
+        return raw.trim().to_string();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    if let Ok(decoded_byte) = u8::try_from((h << 4) | l) {
+                        out.push(decoded_byte);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).trim().to_string()
+}
+
 pub fn parse_query_params(query_str: &str) -> serde_json::Map<String, Value> {
     let mut map = serde_json::Map::new();
     if query_str.is_empty() {
@@ -56,9 +91,9 @@ pub fn parse_query_params(query_str: &str) -> serde_json::Map<String, Value> {
     }
     for pair in query_str.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
-            let key = k.trim();
+            let key = percent_decode(k);
             if !key.is_empty() {
-                map.insert(key.to_string(), Value::String(v.trim().to_string()));
+                map.insert(key, Value::String(percent_decode(v)));
             }
         }
     }

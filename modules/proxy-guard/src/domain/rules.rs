@@ -39,6 +39,15 @@ pub enum RuleAction {
     ForwardUpstream,
 }
 
+impl RuleAction {
+    pub fn is_blocked(&self) -> bool {
+        !matches!(
+            self,
+            Self::ForwardUpstream | Self::BypassDirect | Self::RoutePool(_)
+        )
+    }
+}
+
 /// Fallback route applied when no explicit rule or built-in catalog rule matches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]

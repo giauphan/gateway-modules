@@ -60,7 +60,7 @@ impl RuleManagementPort for ProxyGuardService {
             PatternType::DomainSuffix,
             clean,
             RuleAction::Block204,
-            120,
+            126,
             "User defined custom blocked domain",
         );
 
@@ -345,6 +345,14 @@ impl MetricsPort for ProxyGuardService {
     fn record_cache_hit(&self, bytes_saved: u64) {
         if let Ok(mut metrics) = self.cached_metrics.write() {
             metrics.record_cache_hit(bytes_saved);
+            drop(metrics);
+            self.mark_metrics_dirty();
+        }
+    }
+
+    fn record_aborted_heavy_stream(&self, estimated_saved_bytes: u64) {
+        if let Ok(mut metrics) = self.cached_metrics.write() {
+            metrics.record_aborted_heavy_stream(estimated_saved_bytes);
             drop(metrics);
             self.mark_metrics_dirty();
         }
