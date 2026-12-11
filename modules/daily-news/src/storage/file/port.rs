@@ -158,6 +158,10 @@ impl StoragePort for FileStorageAdapter {
         token: &str,
         idempotency_key: Option<&str>,
     ) -> Result<bool, String> {
+        let idempotency_key = match idempotency_key {
+            Some(k) => Some(reservation::normalize_idempotency_key(k)?),
+            None => None,
+        };
         self.with_lock(|| {
             let mut idemp_records = self.load_idempotency_map()?;
             if let Some(key) = idempotency_key {
@@ -390,6 +394,7 @@ impl StoragePort for FileStorageAdapter {
         candidate_id: &str,
         action: &str,
     ) -> Result<bool, String> {
+        let key = reservation::normalize_idempotency_key(key)?;
         self.with_lock(|| {
             let mut records = self.load_idempotency_map()?;
             if records.contains_key(key) {
@@ -408,6 +413,7 @@ impl StoragePort for FileStorageAdapter {
     }
 
     fn check_idempotency_key(&self, key: &str) -> Result<Option<IdempotencyRecord>, String> {
+        let key = reservation::normalize_idempotency_key(key)?;
         let records = self.load_idempotency_map()?;
         Ok(records.get(key).cloned())
     }

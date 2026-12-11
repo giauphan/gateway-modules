@@ -226,7 +226,7 @@ pub(crate) fn verify_cryptographic_provenance(
         };
         if actual_body.is_empty() {
             return false;
-        };
+        }
         let audit_text_sha = crate::url::compute_sha256(audit_text);
         let actual_body_sha = crate::url::compute_sha256(actual_body);
         if find_accredited_issuer(&parsed.issuer) == Some(accred)
@@ -287,7 +287,7 @@ pub(crate) fn verify_trusted_fetch_attestation(
     };
     if actual_body.is_empty() {
         return false;
-    };
+    }
     let audit_text_sha = crate::url::compute_sha256(audit_text);
     let actual_body_sha = crate::url::compute_sha256(actual_body);
     super::crypto::verify_parsed_attestation_with_body(

@@ -405,3 +405,93 @@ fn test_concurrent_snapshot_staging_config_redis_ssrf_handoff_actions_and_stdin_
     let _ = child.wait();
     Ok(())
 }
+
+#[test]
+fn test_run_sh_darwin_arm64_skips_linux_elf_and_handoff_commit_x_idempotency_key() -> TestResult {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    let sandbox = make_temp_dir("run_sh_darwin_posix");
+    let mod_dir = sandbox.join("mod");
+    let bin_dir = sandbox.join("bin");
+    fs::create_dir_all(&mod_dir)?;
+    fs::create_dir_all(&bin_dir)?;
+
+    let src_run_sh = Path::new(env!("CARGO_MANIFEST_DIR")).join("run.sh");
+    let run_sh = mod_dir.join("run.sh");
+    fs::copy(&src_run_sh, &run_sh)?;
+    fs::set_permissions(&run_sh, fs::Permissions::from_mode(0o755))?;
+
+    let pre_bin = mod_dir.join("daily-news");
+    fs::write(&pre_bin, "#!/bin/sh\necho PRECOMPILED_LINUX_ELF\n")?;
+    fs::set_permissions(&pre_bin, fs::Permissions::from_mode(0o755))?;
+
+    let fake_uname = bin_dir.join("uname");
+    fs::write(
+        &fake_uname,
+        "#!/bin/sh\nif [ \"$1\" = \"-s\" ]; then echo Darwin; else echo arm64; fi\n",
+    )?;
+    fs::set_permissions(&fake_uname, fs::Permissions::from_mode(0o755))?;
+
+    let fake_cargo = bin_dir.join("cargo");
+    fs::write(&fake_cargo, "#!/bin/sh\necho CARGO_DARWIN_FALLBACK\n")?;
+    fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755))?;
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{orig_path}", bin_dir.display());
+
+    let out_darwin = Command::new("/bin/sh")
+        .arg(&run_sh)
+        .arg("--version")
+        .env("PATH", &test_path)
+        .output()?;
+    assert!(out_darwin.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_darwin.stdout).contains("CARGO_DARWIN_FALLBACK"),
+        "Darwin arm64 must never execute precompiled Linux ELF binary"
+    );
+
+    // Also verify /api/v1/handoff/commit respects case-insensitive X-Idempotency-Key and rejects ""
+    let storage = Arc::new(SqliteStorageAdapter::new(&sandbox)?);
+    let service = DailyNewsService::new(
+        Arc::new(daily_news::fetcher::LiveFeedFetcher::new(None)),
+        storage.clone(),
+        CandidateScorer::default(),
+    );
+    let cid = "cand_handoff_commit_hdr";
+    storage.save_candidates(&[NormalizedCandidate {
+        candidate_id: cid.to_string(),
+        title: "Handoff Commit Header Test".to_string(),
+        canonical_url: "https://example.com/handoff-hdr".to_string(),
+        published_at_utc: "2026-12-10T00:00:00Z".to_string(),
+        ..Default::default()
+    }])?;
+    let token = storage.reserve_handoff(cid, 3600, "worker_hdr")?;
+
+    let empty_hdr = handle_request(
+        json!({
+            "path": "/api/v1/handoff/commit",
+            "method": "POST",
+            "headers": [["X-Idempotency-Key", ""]],
+            "body": { "candidate_id": cid, "token": token }
+        }),
+        &service,
+        &sandbox,
+    );
+    assert_eq!(empty_hdr["status"], 400);
+
+    let ok_hdr = handle_request(
+        json!({
+            "path": "/api/v1/handoff/commit",
+            "method": "POST",
+            "headers": [["X-IDEMPOTENCY-KEY", "x-hdr-key-99"]],
+            "body": { "candidate_id": cid, "token": token }
+        }),
+        &service,
+        &sandbox,
+    );
+    assert_eq!(ok_hdr["status"], 200);
+    assert!(service.check_publish_idempotency("x-hdr-key-99")?.is_some());
+    Ok(())
+}

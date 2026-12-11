@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "daily-news"
-version = "1.22.3"
+version = "1.22.4"
 dependencies = [
  "crc32fast",
  "daily-news",

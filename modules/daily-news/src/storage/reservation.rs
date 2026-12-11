@@ -14,6 +14,16 @@ pub fn compute_lease_expiry(now: u64, lease_seconds: u64) -> u64 {
     now.saturating_add(lease_seconds).min(i64::MAX as u64)
 }
 
+#[inline]
+pub fn normalize_idempotency_key(key: &str) -> Result<&str, String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        Err("Idempotency key cannot be empty".to_string())
+    } else {
+        Ok(trimmed)
+    }
+}
+
 pub fn check_reservation_claimable(
     existing: Option<&HandoffReservation>,
     candidate_id: &str,
