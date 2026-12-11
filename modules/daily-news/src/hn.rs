@@ -1,6 +1,6 @@
 //! Hacker News Firebase API client, comment enrichment, and discussion thread parser.
 
-use crate::arctic::{effective_user_agent, http_agent};
+use crate::arctic::{effective_user_agent, http_agent, http_agent_for_url};
 use crate::discussion::{DiscussionComment, DiscussionThread};
 use crate::domain::{clean_html_text, extract_domain, format_utc_timestamp, RawNewsItem};
 use serde_json::Value;
@@ -16,7 +16,7 @@ pub fn fetch_hn_item(id: u64) -> Option<RawNewsItem> {
 fn fetch_single_comment(base: &str, kid: u64) -> Option<String> {
     let kid_url = format!("{base}/item/{kid}.json");
     let ua = effective_user_agent(HN_USER_AGENT);
-    let res = http_agent()
+    let res = http_agent_for_url(base)
         .get(&kid_url)
         .header("User-Agent", ua.as_ref())
         .call()
@@ -67,7 +67,7 @@ pub fn fetch_hn_item_with_base(base_url: Option<&str>, id: u64) -> Option<RawNew
     }
     let item_url = format!("{base}/item/{id}.json");
     let ua = effective_user_agent(HN_USER_AGENT);
-    let val: Value = http_agent()
+    let val: Value = http_agent_for_url(base)
         .get(&item_url)
         .header("User-Agent", ua.as_ref())
         .call()
@@ -284,7 +284,7 @@ pub fn fetch_hn_discussion_thread(
     }
     let item_endpoint = format!("{base}/item/{hn_id}.json");
     let ua = effective_user_agent(HN_USER_AGENT);
-    let val: Value = http_agent()
+    let val: Value = http_agent_for_url(base)
         .get(&item_endpoint)
         .header("Accept", "application/json")
         .header("User-Agent", ua.as_ref())
@@ -338,7 +338,7 @@ pub fn parse_hn_story_metadata(val: &Value, hn_id: u64) -> DiscussionThread {
 fn fetch_hn_comment_node(base: &str, id: u64, depth: usize) -> Option<DiscussionComment> {
     let endpoint = format!("{base}/item/{id}.json");
     let ua = effective_user_agent(HN_USER_AGENT);
-    let val: Value = http_agent()
+    let val: Value = http_agent_for_url(base)
         .get(&endpoint)
         .header("Accept", "application/json")
         .header("User-Agent", ua.as_ref())

@@ -3,7 +3,7 @@
 //! Provides on-demand thread inspection (comments tree, authors, upvotes,
 //! discussion hierarchy) using Arctic Shift's zero-key APIs.
 
-use crate::arctic::{effective_user_agent, http_agent, is_safe_feed_slug};
+use crate::arctic::{effective_user_agent, http_agent_for_url, is_safe_feed_slug};
 use crate::domain::{extract_hn_item_id, format_utc_timestamp};
 use crate::hn::fetch_hn_discussion_thread;
 use crate::ports::DiscussionFetcherPort;
@@ -99,10 +99,11 @@ pub fn fetch_discussion_thread_with_base(
     }
     let ua = effective_user_agent(user_agent.unwrap_or(DEFAULT_USER_AGENT));
     let max_comments = limit.unwrap_or(50);
+    let agent = http_agent_for_url(base);
 
     // 1. Fetch post metadata
     let post_endpoint = format!("{}/api/posts/ids?ids={post_id}", base.trim_end_matches('/'));
-    let post_val: Value = http_agent()
+    let post_val: Value = agent
         .get(&post_endpoint)
         .header("User-Agent", ua.as_ref())
         .header("Accept", "application/json")
@@ -119,7 +120,7 @@ pub fn fetch_discussion_thread_with_base(
         "{}/api/comments/tree?link_id=t3_{post_id}",
         base.trim_end_matches('/')
     );
-    let comments_val: Value = match http_agent()
+    let comments_val: Value = match agent
         .get(&comments_endpoint)
         .header("User-Agent", ua.as_ref())
         .header("Accept", "application/json")
@@ -221,7 +222,12 @@ fn parse_comment_node(node: &Value, max_depth_comments: usize) -> Option<Discuss
     let score = d["score"].as_i64().unwrap_or(0);
     let created_utc = d["created_utc"]
         .as_u64()
-        .or_else(|| d["created_utc"].as_f64().map(|f| f as u64))
+        .or_else(|| {
+            d["created_utc"]
+                .as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f as u64)
+        })
         .unwrap_or(0);
     let created_at = format_utc_timestamp(created_utc);
     let permalink = d["permalink"].as_str().map(|p| {

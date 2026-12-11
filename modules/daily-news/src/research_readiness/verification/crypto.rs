@@ -1,6 +1,7 @@
 //! Cryptographic signature verification, Trust Store, and In-Toto/Gateway attestation parsing.
 //!
-//! Enforces strict trust boundaries: mock signatures and unverified tokens fail closed.
+//! Enforces strict trust boundaries: mock signatures, trailing unsigned text,
+//! and substring-spoofed issuers fail closed.
 
 use crate::source_capture::find_ascii_ci;
 use ring::hmac;
@@ -8,6 +9,11 @@ use ring::signature::{UnparsedPublicKey, ED25519};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
+
+pub(crate) const BEGIN_GW_ATTESTATION: &str = "-----begin gateway fetch attestation-----";
+pub(crate) const END_GW_ATTESTATION: &str = "-----end gateway fetch attestation-----";
+pub(crate) const BEGIN_TRUSTED_ATTESTATION: &str = "-----begin trusted attestation-----";
+pub(crate) const END_TRUSTED_ATTESTATION: &str = "-----end trusted attestation-----";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedAttestation {
@@ -224,12 +230,40 @@ pub fn compute_canonical_attestation_payload(
     .into_bytes()
 }
 
-pub fn parse_attestation_envelope(text: &str) -> Option<ParsedAttestation> {
-    let start_idx = find_ascii_ci(text, "-----begin gateway fetch attestation-----")
-        .or_else(|| find_ascii_ci(text, "-----begin trusted attestation-----"))?;
-    let end_idx = find_ascii_ci(text, "-----end gateway fetch attestation-----")
-        .or_else(|| find_ascii_ci(text, "-----end trusted attestation-----"))?;
+pub(crate) fn locate_attestation_bounds(text: &str) -> Option<(usize, usize, usize)> {
+    let gw_start = find_ascii_ci(text, BEGIN_GW_ATTESTATION);
+    let tr_start = find_ascii_ci(text, BEGIN_TRUSTED_ATTESTATION);
 
+    let (start_idx, begin_marker, end_marker) = match (gw_start, tr_start) {
+        (Some(g), Some(t)) if g <= t => (g, BEGIN_GW_ATTESTATION, END_GW_ATTESTATION),
+        (Some(_), Some(t)) => (t, BEGIN_TRUSTED_ATTESTATION, END_TRUSTED_ATTESTATION),
+        (Some(g), None) => (g, BEGIN_GW_ATTESTATION, END_GW_ATTESTATION),
+        (None, Some(t)) => (t, BEGIN_TRUSTED_ATTESTATION, END_TRUSTED_ATTESTATION),
+        (None, None) => return None,
+    };
+
+    let after_begin = text.get(start_idx + begin_marker.len()..)?;
+    if find_ascii_ci(after_begin, BEGIN_GW_ATTESTATION).is_some()
+        || find_ascii_ci(after_begin, BEGIN_TRUSTED_ATTESTATION).is_some()
+    {
+        return None;
+    }
+
+    let end_rel = find_ascii_ci(after_begin, end_marker)?;
+    let end_idx = start_idx + begin_marker.len() + end_rel;
+    let after_end_idx = end_idx + end_marker.len();
+
+    // Fail closed if ANY non-whitespace trailing text follows the END marker.
+    let trailing = text.get(after_end_idx..)?;
+    if !trailing.trim().is_empty() {
+        return None;
+    }
+
+    Some((start_idx, end_idx, after_end_idx))
+}
+
+pub fn parse_attestation_envelope(text: &str) -> Option<ParsedAttestation> {
+    let (start_idx, end_idx, _) = locate_attestation_bounds(text)?;
     if start_idx >= end_idx {
         return None;
     }
@@ -363,11 +397,11 @@ fn verify_attestation_freshness(fetched_at: u64) -> bool {
         .map(|d| d.as_secs())
         .unwrap_or(1793618000);
     const MAX_CLOCK_SKEW_SECS: u64 = 3600;
-    if fetched_at > now + MAX_CLOCK_SKEW_SECS {
+    if fetched_at > now.saturating_add(MAX_CLOCK_SKEW_SECS) {
         return false;
     }
     const MAX_ATTESTATION_TTL_SECS: u64 = 180 * 86400;
-    now <= fetched_at + MAX_ATTESTATION_TTL_SECS
+    now <= fetched_at.saturating_add(MAX_ATTESTATION_TTL_SECS)
 }
 
 fn verify_content_hash_binding(
@@ -406,12 +440,27 @@ fn verify_content_hash_binding(
 }
 
 fn is_issuer_authorized(trusted_entry: &TrustedKeyEntry, attestation_issuer: &str) -> bool {
-    if trusted_entry.allowed_issuer == "*" {
+    let issuer_trimmed = attestation_issuer.trim();
+    if issuer_trimmed.is_empty() {
+        return false;
+    }
+    let allowed_trimmed = trusted_entry.allowed_issuer.trim();
+    if allowed_trimmed == "*" {
         return true;
     }
-    let allowed = trusted_entry.allowed_issuer.trim();
-    let issuer = attestation_issuer.trim();
-    !issuer.is_empty() && issuer.eq_ignore_ascii_case(allowed)
+    if allowed_trimmed.is_empty() {
+        return false;
+    }
+    if issuer_trimmed.eq_ignore_ascii_case(allowed_trimmed) {
+        return true;
+    }
+    match (
+        super::issuers::find_accredited_issuer(allowed_trimmed),
+        super::issuers::find_accredited_issuer(issuer_trimmed),
+    ) {
+        (Some(allowed_accred), Some(issuer_accred)) => allowed_accred == issuer_accred,
+        _ => false,
+    }
 }
 
 fn verify_crypto_signature(

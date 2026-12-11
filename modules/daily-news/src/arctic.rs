@@ -7,7 +7,9 @@ use crate::domain::RawNewsItem;
 use crate::source_capture::SsrfSafeResolver;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::net::Ipv6Addr;
 use std::sync::OnceLock;
+use std::time::Duration;
 use ureq::unversioned::transport::DefaultConnector;
 use ureq::Agent;
 
@@ -34,22 +36,51 @@ pub fn is_safe_feed_slug(slug: &str) -> bool {
         && !slug.contains("..")
 }
 
+fn build_feed_http_agent(allow_loopback: bool) -> Agent {
+    let config = Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .timeout_connect(Some(Duration::from_secs(3)))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build();
+    let resolver = SsrfSafeResolver { allow_loopback };
+    Agent::with_parts(config, DefaultConnector::default(), resolver)
+}
+
+pub fn is_loopback_base_url(url: &str) -> bool {
+    let Ok(host) = crate::url::parse_url_host_strict(url, true) else {
+        return false;
+    };
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    if let Some(v4) = crate::url::parse_flexible_ipv4(&host) {
+        return v4.is_loopback();
+    }
+    if let Ok(v6) = host.parse::<Ipv6Addr>() {
+        return v6.is_loopback();
+    }
+    false
+}
+
+/// Default bounded HTTP agent for external feeds (`allow_loopback: false` to block loopback redirect SSRF).
 pub fn http_agent() -> &'static Agent {
     static AGENT: OnceLock<Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        let config = Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(15)))
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                    .build(),
-            )
-            .build();
-        let resolver = SsrfSafeResolver {
-            allow_loopback: false,
-        };
-        Agent::with_parts(config, DefaultConnector::default(), resolver)
-    })
+    AGENT.get_or_init(|| build_feed_http_agent(false))
+}
+
+/// Selects the strict external HTTP agent (`allow_loopback: false`) unless `target_url`
+/// itself is explicitly configured to a loopback endpoint (e.g. local NewsNow `127.0.0.1:4444`).
+pub fn http_agent_for_url(target_url: &str) -> &'static Agent {
+    static LOOPBACK_AGENT: OnceLock<Agent> = OnceLock::new();
+    if is_loopback_base_url(target_url) {
+        LOOPBACK_AGENT.get_or_init(|| build_feed_http_agent(true))
+    } else {
+        http_agent()
+    }
 }
 
 pub fn fetch_arctic_subreddit(
@@ -81,7 +112,7 @@ pub fn fetch_arctic_subreddit_with_base(
         base.trim_end_matches('/')
     );
 
-    let val: Value = match http_agent()
+    let val: Value = match http_agent_for_url(base)
         .get(&endpoint)
         .header("User-Agent", ua.as_ref())
         .header("Accept", "application/json")

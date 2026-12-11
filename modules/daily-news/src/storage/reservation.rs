@@ -9,6 +9,11 @@ pub fn current_epoch_seconds() -> u64 {
         .unwrap_or(1793618000)
 }
 
+#[inline]
+pub fn compute_lease_expiry(now: u64, lease_seconds: u64) -> u64 {
+    now.saturating_add(lease_seconds).min(i64::MAX as u64)
+}
+
 pub fn check_reservation_claimable(
     existing: Option<&HandoffReservation>,
     candidate_id: &str,
@@ -48,7 +53,7 @@ pub fn create_handoff_reservation(
         token_hash,
         worker_id: worker_id.to_string(),
         created_at: crate::date::current_utc_timestamp(),
-        expires_at: now + lease_seconds,
+        expires_at: compute_lease_expiry(now, lease_seconds),
         status: ReservationStatus::Reserved,
     };
     (token, reservation)

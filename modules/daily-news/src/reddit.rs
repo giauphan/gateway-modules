@@ -3,7 +3,7 @@
 //! Ingests technical and community discussions from Reddit with support for
 //! configurable subreddits, OAuth client credentials, and public endpoints.
 
-use crate::arctic::{effective_user_agent, http_agent, is_safe_feed_slug};
+use crate::arctic::{effective_user_agent, http_agent, http_agent_for_url, is_safe_feed_slug};
 use crate::domain::{extract_domain, format_utc_timestamp, RawNewsItem};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -172,7 +172,7 @@ impl RedditFeedProvider {
         );
         let ua = effective_user_agent(&self.user_agent);
 
-        let val: Value = match http_agent()
+        let val: Value = match http_agent_for_url(base)
             .get(&endpoint)
             .header("Accept", "application/json")
             .header("User-Agent", ua.as_ref())
@@ -224,7 +224,12 @@ pub fn parse_reddit_post_data(
 
     let created_utc = d["created_utc"]
         .as_u64()
-        .or_else(|| d["created_utc"].as_f64().map(|f| f as u64))
+        .or_else(|| {
+            d["created_utc"]
+                .as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f as u64)
+        })
         .unwrap_or(1793618000);
 
     let pub_timestamp = format_utc_timestamp(created_utc);
@@ -252,7 +257,7 @@ pub fn parse_reddit_post_data(
     if let Some(p) = provider {
         extra.insert("provider".to_string(), Value::String(p.to_string()));
     }
-    if let Some(ratio) = d["upvote_ratio"].as_f64() {
+    if let Some(ratio) = d["upvote_ratio"].as_f64().filter(|r| r.is_finite()) {
         if let Some(n) = serde_json::Number::from_f64(ratio) {
             extra.insert("upvote_ratio".to_string(), Value::Number(n));
         }

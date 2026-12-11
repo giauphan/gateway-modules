@@ -81,7 +81,7 @@ fn test_run_sh_cross_arch_selection_and_cargo_fallback() {
     let fake_uname = bin_dir.join("uname");
     fs::write(
         &fake_uname,
-        "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; *) echo x86_64 ;; esac\n",
+        "#!/bin/sh\nif [ \"$1\" = \"-s\" ]; then echo Linux; else echo x86_64; fi\n",
     )
     .unwrap();
     fs::set_permissions(&fake_uname, fs::Permissions::from_mode(0o755)).unwrap();
@@ -124,10 +124,30 @@ fn test_run_sh_cross_arch_selection_and_cargo_fallback() {
     assert!(out_x86_fallback.status.success());
     assert!(String::from_utf8_lossy(&out_x86_fallback.stdout).contains("CARGO_FALLBACK_EXEC"));
 
-    // Case 3: On Linux aarch64, when ./daily-news exists and no target/release exists, exec ./daily-news
+    // Case 3: On macOS (Darwin) arm64 without target/release/daily-news, run.sh MUST NOT
+    // exec the Linux ELF precompiled binary and MUST fall back to cargo!
     fs::write(
         &fake_uname,
-        "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; *) echo aarch64 ;; esac\n",
+        "#!/bin/sh\nif [ \"$1\" = \"-s\" ]; then echo Darwin; else echo arm64; fi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_uname, fs::Permissions::from_mode(0o755)).unwrap();
+    let out_macos_arm = Command::new("/bin/sh")
+        .arg(&run_sh)
+        .arg("--version")
+        .env("PATH", &test_path)
+        .output()
+        .unwrap();
+    assert!(out_macos_arm.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_macos_arm.stdout).contains("CARGO_FALLBACK_EXEC"),
+        "Darwin arm64 must never execute precompiled Linux ELF binary"
+    );
+
+    // Case 4: On Linux aarch64, when ./daily-news exists and no target/release exists, exec ./daily-news
+    fs::write(
+        &fake_uname,
+        "#!/bin/sh\nif [ \"$1\" = \"-s\" ]; then echo Linux; else echo aarch64; fi\n",
     )
     .unwrap();
     fs::set_permissions(&fake_uname, fs::Permissions::from_mode(0o755)).unwrap();
@@ -142,7 +162,7 @@ fn test_run_sh_cross_arch_selection_and_cargo_fallback() {
         "PRECOMPILED_ARM64_EXEC"
     );
 
-    // Case 4: On aarch64, when target/release/daily-news is newer (-nt), prefer target/release!
+    // Case 5: On Linux aarch64, when target/release/daily-news is newer, prefer target/release!
     thread::sleep(Duration::from_millis(1100));
     fs::write(&rel_bin, "#!/bin/sh\necho NEWER_TARGET_RELEASE_EXEC\n").unwrap();
     fs::set_permissions(&rel_bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -253,10 +273,6 @@ fn test_sync_version_script_supports_module_and_skip_build_flags() {
 
 #[test]
 fn test_utf8_multibyte_slicing_never_panics_in_attestation_and_html_extractors() {
-    // 'İ' (U+0130, 2 UTF-8 bytes) lowercases to "i\u{307}" (3 UTF-8 bytes),
-    // which previously shifted byte indices and panicked `&text[start_idx..end_idx]`.
-    // Also includes multi-byte line prefixes ("🔍 Note: ...") inside the envelope
-    // which previously panicked `line[..prefix.len()]` in `extract_kv`.
     let unicode_audit = concat!(
         "İstanbul Research Lab Ⱥ K 🚀 — Empirical latency audit report.\n",
         "-----BEGIN GATEWAY FETCH ATTESTATION-----\n",
@@ -279,7 +295,6 @@ fn test_utf8_multibyte_slicing_never_panics_in_attestation_and_html_extractors()
     assert_eq!(parsed.issuer, "CertiK");
     assert_eq!(parsed.url, "https://certik.com/reports/audit-1");
 
-    // HTML title and meta date extraction surrounded by multi-byte UTF-8 and tricky `<title-bar>` / quoted `>`
     let unicode_html = r#"<!DOCTYPE html>
 <html>
 <head>
@@ -326,7 +341,6 @@ fn test_ssrf_blocks_trailing_dot_userinfo_spoofing_flexible_ips_and_protocol_rel
     let tmp_dir = std::env::temp_dir().join(format!("dn_ssrf_v1221_{}", uuid::Uuid::new_v4()));
     let adapter = HttpSourceCaptureAdapter::new(&tmp_dir);
 
-    // 1. Trailing-dot FQDN bypasses
     for blocked_host in [
         "https://localhost./admin",
         "https://sub.localhost./admin",
@@ -340,7 +354,6 @@ fn test_ssrf_blocks_trailing_dot_userinfo_spoofing_flexible_ips_and_protocol_rel
         );
     }
 
-    // 2. Userinfo `@` spoofing & WHATWG backslash `\` authority confusion
     let mut allowed = HashSet::new();
     allowed.insert("docs.anthropic.com".to_string());
     for spoofed in [
@@ -363,7 +376,6 @@ fn test_ssrf_blocks_trailing_dot_userinfo_spoofing_flexible_ips_and_protocol_rel
         );
     }
 
-    // 3. Flexible IPv4 notations (hex, octal, shorthand, CGNAT, 0.0.0.0, broadcast) & IPv6 mappings/zones
     assert_eq!(
         parse_flexible_ipv4("0xa9fea9fe")
             .map(|ip| ip.to_string())
@@ -401,7 +413,6 @@ fn test_ssrf_blocks_trailing_dot_userinfo_spoofing_flexible_ips_and_protocol_rel
         );
     }
 
-    // 4. Protocol-relative HTTP redirect `Location: //169.254.169.254/latest/meta-data`
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = thread::spawn(move || {
@@ -424,8 +435,6 @@ fn test_ssrf_blocks_trailing_dot_userinfo_spoofing_flexible_ips_and_protocol_rel
     );
     let _ = server.join();
 
-    // 5. FeedFetcher & ModuleConfig refuse SSRF bases before any network request:
-    // `is_safe_url` rejects metadata IPs and the shared agent's resolver rejects loopback.
     let mut cfg = ModuleConfig::default();
     assert!(
         cfg.apply_updates_validated(&json!({ "reddit_base_url": "http://169.254.169.254" }))
@@ -446,7 +455,6 @@ fn test_ssrf_blocks_trailing_dot_userinfo_spoofing_flexible_ips_and_protocol_rel
 
 #[test]
 fn test_redis_resp_partial_reads_crlf_binary_safety_errors_and_key_injection_defense() {
-    // 1. Unit parser checks: -ERR, $-1 nil bulk strings, embedded CRLF inside payload, and bad trailer rejection
     let err_frame = b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
     let mut err_reader = BufReader::new(&err_frame[..]);
     assert!(matches!(
@@ -456,7 +464,6 @@ fn test_redis_resp_partial_reads_crlf_binary_safety_errors_and_key_injection_def
     let mut err_arr_reader = BufReader::new(&err_frame[..]);
     assert!(read_resp_array_strings(&mut err_arr_reader).is_none());
 
-    // Array with $-1 nil element and embedded \r\n inside JSON bulk payload
     let payload_with_crlf =
         "{\"title\":\"Line1\\r\\nLine2\r\nEmbedded\",\"url\":\"https://example.com/1\"}";
     let mixed_array = format!(
@@ -470,12 +477,10 @@ fn test_redis_resp_partial_reads_crlf_binary_safety_errors_and_key_injection_def
     assert!(parsed_list[0].contains("Embedded"));
     assert!(parsed_list[1].contains("Second Entry"));
 
-    // Corrupt bulk string missing CRLF trailer must fail closed
     let bad_trailer = b"$5\r\nhelloXX";
     let mut bad_reader = BufReader::new(&bad_trailer[..]);
     assert!(read_resp_value(&mut bad_reader).is_err());
 
-    // Single-JSON-field Redis Stream entry (`payload` field containing JSON object)
     let stream_json =
         r#"{"title":"Stream Single Payload Story","url":"https://openai.com/blog/stream"}"#;
     let stream_resp = format!(
@@ -488,7 +493,6 @@ fn test_redis_resp_partial_reads_crlf_binary_safety_errors_and_key_injection_def
     assert_eq!(stream_entries.len(), 1);
     assert_eq!(stream_entries[0].0, "1796920000000-0");
 
-    // 2. CRLF command injection in Redis key blocked in both Config and RedisFeedProvider
     let mut cfg = ModuleConfig::default();
     assert!(
         cfg.apply_updates_validated(&json!({ "redis_key": "news:incoming\r\nFLUSHALL\r\n" }))
@@ -517,20 +521,17 @@ fn test_redis_resp_partial_reads_crlf_binary_safety_errors_and_key_injection_def
         "RedisFeedProvider must abort before connecting when key contains CRLF"
     );
 
-    // 3. Live TCP partial-read dripping test (2 bytes at a time) with AUTH + XREVRANGE
     let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let tcp_port = tcp_listener.local_addr().unwrap().port();
     let server = thread::spawn(move || {
         if let Ok((mut sock, _)) = tcp_listener.accept() {
             let mut buf = [0u8; 256];
-            // Read AUTH command
             let n = sock.read(&mut buf).unwrap_or(0);
             let auth_req = String::from_utf8_lossy(&buf[..n]);
             assert!(auth_req.contains("AUTH") && auth_req.contains("s3cr3t"));
             sock.write_all(b"+OK\r\n").unwrap();
             sock.flush().unwrap();
 
-            // Read XREVRANGE command
             let _ = sock.read(&mut buf);
             let inner = "{\"title\":\"Dripped Partial Socket News 🚀\",\"url\":\"https://arxiv.org/abs/2612.00001\"}";
             let full_resp = format!(
@@ -567,7 +568,6 @@ impl FeedFetcherPort for EmptyFetcher {
 
 #[test]
 fn test_date_edge_cases_rpc_percent_decoding_and_ui_control_char_xss() {
-    // Date edge cases
     assert!(parse_iso_to_epoch("2026-12-10t08:30:00z").is_ok());
     assert!(parse_iso_to_epoch("2026-12-10T08:30:00.125+0530").is_ok());
     assert!(parse_iso_to_epoch("2026-12-10T08:30:00+053099").is_err());
@@ -579,7 +579,6 @@ fn test_date_edge_cases_rpc_percent_decoding_and_ui_control_char_xss() {
     let unpadded_end = parse_boundary_datetime("2026-12-5", true).unwrap();
     assert_eq!(unpadded_end - unpadded_start, 86399);
 
-    // RPC percent-decoding & preserving string types for numeric `key` and `id`
     let parsed_body = try_parse_request_body(
         &json!({}),
         "from_date=2026-12-01T00%3A00%3A00Z&topics=agent_tool_use%2Ccontext_memory&key=123456&id=50346981&limit=7",
@@ -591,7 +590,6 @@ fn test_date_edge_cases_rpc_percent_decoding_and_ui_control_char_xss() {
     assert_eq!(parsed_body["id"].as_str(), Some("50346981"));
     assert_eq!(parsed_body["limit"].as_i64(), Some(7));
 
-    // UI control-character URL injection rejected
     assert_eq!(
         sanitize_url("https://example.com/ok"),
         "https://example.com/ok"
@@ -599,7 +597,6 @@ fn test_date_edge_cases_rpc_percent_decoding_and_ui_control_char_xss() {
     assert_eq!(sanitize_url("https://example.com/\r\nalert(1)"), "#");
     assert_eq!(sanitize_url("javascript:alert(1)"), "#");
 
-    // Handler inverted date bounds on POST /api/v1/candidates rejected with 400
     let svc = DailyNewsService::new(
         Arc::new(EmptyFetcher),
         Arc::new(InMemoryStorageAdapter::new()),

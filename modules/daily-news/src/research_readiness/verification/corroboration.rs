@@ -1,8 +1,11 @@
 //! Independent claim verification and audit artifact corroboration rules.
 
 use super::attribution::has_auditor_attribution;
-use super::issuers::{is_verification_record_valid, ACCREDITED_ORGANIZATIONS, MOCK_ORGANIZATIONS};
-use super::provenance::{extract_verified_audit_body, has_untrusted_audit_markers};
+use super::issuers::{
+    contains_accredited_phrase, find_accredited_issuer, find_mock_issuer,
+    is_verification_record_valid,
+};
+use super::provenance::{extract_audit_body, has_untrusted_audit_markers};
 use crate::research_readiness::types::{AuditResolver, ClaimEvidence, VerificationRecord};
 
 pub fn is_audit_artifact_corroborated(
@@ -10,27 +13,32 @@ pub fn is_audit_artifact_corroborated(
     rec: &VerificationRecord,
     claim: &ClaimEvidence,
 ) -> bool {
-    let Some(verified_body) = extract_verified_audit_body(audit_text) else {
+    let Some(signed_body) = extract_audit_body(audit_text) else {
         return false;
     };
-    let trimmed = verified_body.trim();
-    if trimmed.len() < 100 {
+    if signed_body.len() < 100 {
         return false;
     }
 
-    let lower = trimmed.to_lowercase().replace('\u{2019}', "'");
+    let full_lower = audit_text.trim().to_lowercase().replace('\u{2019}', "'");
+    if has_untrusted_audit_markers(&full_lower) {
+        return false;
+    }
+
+    let lower = signed_body.to_lowercase().replace('\u{2019}', "'");
 
     let org_lower = rec.organization.trim().to_lowercase();
     if org_lower.is_empty() {
         return false;
     }
-    let declared_accred = ACCREDITED_ORGANIZATIONS
-        .iter()
-        .chain(MOCK_ORGANIZATIONS.iter())
-        .find(|&&a| org_lower.contains(a) && lower.contains(a));
-    let Some(&accred_name) = declared_accred else {
+    let Some(accred_name) =
+        find_accredited_issuer(&org_lower).or_else(|| find_mock_issuer(&org_lower))
+    else {
         return false;
     };
+    if !contains_accredited_phrase(&lower, accred_name) {
+        return false;
+    }
 
     if !has_auditor_attribution(&lower, accred_name) {
         return false;

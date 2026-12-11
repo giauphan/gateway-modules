@@ -2,7 +2,7 @@
 //!
 //! Pulls breaking stories from Hacker News, NewsNow, and Redis providers using `ureq`.
 
-use crate::arctic::{effective_user_agent, http_agent, is_safe_feed_slug};
+use crate::arctic::{effective_user_agent, http_agent_for_url, is_safe_feed_slug};
 use crate::domain::{
     clean_html_text, current_utc_timestamp, extract_domain, extract_hn_item_id,
     format_utc_timestamp, RawNewsItem,
@@ -107,7 +107,7 @@ impl LiveFeedFetcher {
         }
         let endpoint = format!("{}/api/s?id={clean_src}", base_url.trim_end_matches('/'));
         let ua = effective_user_agent(FETCHER_USER_AGENT);
-        let val: Value = match http_agent()
+        let val: Value = match http_agent_for_url(base_url)
             .get(&endpoint)
             .header("Accept", "application/json")
             .header("User-Agent", ua.as_ref())

@@ -32,19 +32,29 @@ fn make_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     data
 }
 
-// Helper to construct a valid 28-byte VisualSampleEntry stsd box
+// Helper to construct a spec-compliant 86-byte ISO/IEC 14496-12 VisualSampleEntry stsd box
+// with width at +32..34 and height at +34..36.
 fn make_valid_stsd_box(width: u16, height: u16) -> Vec<u8> {
-    let mut stsd_payload = Vec::new();
+    let mut stsd_payload = Vec::with_capacity(94);
     stsd_payload.extend_from_slice(&[0u8; 4]); // version & flags
     stsd_payload.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
 
-    // First sample entry (VisualSampleEntry)
-    let entry_len = 28u32;
-    stsd_payload.extend_from_slice(&entry_len.to_be_bytes());
-    stsd_payload.extend_from_slice(b"avc1");
-    stsd_payload.extend_from_slice(&[0u8; 16]); // bytes 8..24
-    stsd_payload.extend_from_slice(&width.to_be_bytes()); // bytes 24..26
-    stsd_payload.extend_from_slice(&height.to_be_bytes()); // bytes 26..28
+    // First sample entry (ISO/IEC 14496-12 VisualSampleEntry: 86 bytes)
+    let entry_len = 86u32;
+    stsd_payload.extend_from_slice(&entry_len.to_be_bytes()); // 0..4: size
+    stsd_payload.extend_from_slice(b"avc1"); // 4..8: format
+    stsd_payload.extend_from_slice(&[0u8; 6]); // 8..14: SampleEntry reserved
+    stsd_payload.extend_from_slice(&1u16.to_be_bytes()); // 14..16: data_reference_index
+    stsd_payload.extend_from_slice(&[0u8; 16]); // 16..32: VisualSampleEntry pre_defined & reserved
+    stsd_payload.extend_from_slice(&width.to_be_bytes()); // 32..34: width
+    stsd_payload.extend_from_slice(&height.to_be_bytes()); // 34..36: height
+    stsd_payload.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // 36..40: horizresolution (72 dpi)
+    stsd_payload.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // 40..44: vertresolution (72 dpi)
+    stsd_payload.extend_from_slice(&0u32.to_be_bytes()); // 44..48: reserved
+    stsd_payload.extend_from_slice(&1u16.to_be_bytes()); // 48..50: frame_count = 1
+    stsd_payload.extend_from_slice(&[0u8; 32]); // 50..82: compressorname
+    stsd_payload.extend_from_slice(&0x0018u16.to_be_bytes()); // 82..84: depth = 24
+    stsd_payload.extend_from_slice(&0xFFFFu16.to_be_bytes()); // 84..86: pre_defined = -1
 
     make_box(b"stsd", &stsd_payload)
 }
@@ -180,8 +190,8 @@ fn test_valid_isobmff_mp4_with_video_track_and_samples_accepted() {
     let moov = make_box(b"moov", &trak);
 
     let mdat_start = ftyp.len() + moov.len();
-    // In decode_mp4_stream, mdat_range is (c_start, c_end) which is the payload range!
-    // The mdat box header is 8 bytes, so payload starts at mdat_start + 8
+    // In decode_mp4_stream, mdat_ranges stores (c_start, c_end) payload ranges.
+    // The mdat box header is 8 bytes, so payload starts at mdat_start + 8.
     let mdat_sample_offset = (mdat_start + 8) as u32;
 
     // Now construct real stco pointing right to the start of the mdat payload

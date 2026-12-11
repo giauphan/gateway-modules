@@ -3,6 +3,7 @@
 use super::DailyNewsService;
 use crate::date::parse_iso_to_epoch;
 use crate::domain::{ContentOrigin, IdempotencyRecord, ProductionHandoff, ReadinessStatus};
+use crate::storage::reservation::compute_lease_expiry;
 
 impl DailyNewsService {
     pub fn verify_production_handoff(
@@ -36,12 +37,13 @@ impl DailyNewsService {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(1793618000);
-        let max_age_secs = (cfg.max_age_days as u64) * 86400;
-        let window_secs = if cfg.freshness_window_hours > 0.0 {
-            ((cfg.freshness_window_hours * 3600.0) as u64).min(max_age_secs)
-        } else {
-            max_age_secs
-        };
+        let max_age_secs = (cfg.max_age_days as u64).saturating_mul(86400);
+        let window_secs =
+            if cfg.freshness_window_hours.is_finite() && cfg.freshness_window_hours > 0.0 {
+                ((cfg.freshness_window_hours * 3600.0) as u64).min(max_age_secs)
+            } else {
+                max_age_secs
+            };
         let cutoff_epoch = ref_epoch.saturating_sub(window_secs);
 
         let effective_ts = cand.updated_at.as_deref().unwrap_or(&cand.published_at_utc);
@@ -146,7 +148,7 @@ impl DailyNewsService {
             candidate: cand,
             reservation_token: token,
             lease_seconds,
-            expires_at: now + lease_seconds,
+            expires_at: compute_lease_expiry(now, lease_seconds),
         })
     }
 
@@ -160,8 +162,18 @@ impl DailyNewsService {
         token: &str,
         idempotency_key: Option<&str>,
     ) -> Result<bool, String> {
+        let clean_key = match idempotency_key {
+            Some(k) => {
+                let tr = k.trim();
+                if tr.is_empty() {
+                    return Err("Idempotency key cannot be empty".to_string());
+                }
+                Some(tr)
+            }
+            None => None,
+        };
         self.storage
-            .commit_consumed_with_idempotency(candidate_id, token, idempotency_key)
+            .commit_consumed_with_idempotency(candidate_id, token, clean_key)
     }
 
     pub fn commit_handoff(&self, candidate_id: &str, token: &str) -> Result<bool, String> {
@@ -174,14 +186,22 @@ impl DailyNewsService {
         candidate_id: &str,
         action: &str,
     ) -> Result<bool, String> {
+        let tr = key.trim();
+        if tr.is_empty() {
+            return Err("Idempotency key cannot be empty".to_string());
+        }
         self.storage
-            .register_idempotency_key(key, candidate_id, action)
+            .register_idempotency_key(tr, candidate_id, action)
     }
 
     pub fn check_publish_idempotency(
         &self,
         key: &str,
     ) -> Result<Option<IdempotencyRecord>, String> {
-        self.storage.check_idempotency_key(key)
+        let tr = key.trim();
+        if tr.is_empty() {
+            return Err("Idempotency key cannot be empty".to_string());
+        }
+        self.storage.check_idempotency_key(tr)
     }
 }
