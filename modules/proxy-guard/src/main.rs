@@ -20,7 +20,7 @@ use proxy_guard::rpc::make_json_resp;
 use proxy_guard::service::ProxyGuardService;
 use proxy_guard::storage::{resolve_gateway_db_path, FileStorageAdapter, GatewaySqliteStorage};
 use serde_json::{json, Value};
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -96,8 +96,7 @@ fn parse_cli_and_env(args: &[String]) -> Result<Option<CliConfig>, ()> {
     let mut resi_allowed_providers: Option<Vec<String>> =
         std::env::var("PROXY_GUARD_RESI_ALLOWED_PROVIDERS")
             .ok()
-            .map(|raw| parse_provider_list_str(&raw))
-            .filter(|v| !v.is_empty());
+            .map(|raw| parse_provider_list_str(&raw));
 
     let mut i = 1;
     while i < args.len() {
@@ -116,10 +115,7 @@ fn parse_cli_and_env(args: &[String]) -> Result<Option<CliConfig>, ()> {
             round_robin = true;
             i += 1;
         } else if args[i] == "--resi-allowed-providers" && i + 1 < args.len() {
-            let parsed = parse_provider_list_str(&args[i + 1]);
-            if !parsed.is_empty() {
-                resi_allowed_providers = Some(parsed);
-            }
+            resi_allowed_providers = Some(parse_provider_list_str(&args[i + 1]));
             i += 2;
         } else {
             i += 1;
@@ -370,9 +366,7 @@ fn init_proxies(
                                 }
                             }
                         }
-                        if !entries.is_empty() {
-                            service.set_runtime_client_ip_allowlist(entries);
-                        }
+                        service.set_runtime_client_ip_allowlist(entries);
                     }
                     if let Some(max_conc) =
                         val.get("max_concurrent_per_proxy").and_then(|v| v.as_u64())
@@ -395,9 +389,7 @@ fn init_proxies(
                             providers = parse_provider_list_str(raw_str);
                         }
                         let normalized = normalize_resi_allowed_providers(providers);
-                        if !normalized.is_empty() {
-                            service.set_runtime_resi_allowed_providers(normalized);
-                        }
+                        service.set_runtime_resi_allowed_providers(normalized);
                     }
                     break;
                 }
@@ -469,9 +461,7 @@ fn init_proxies(
     }
 
     if let Some(cli_resi_providers) = resi_allowed_providers {
-        if !cli_resi_providers.is_empty() {
-            service.set_runtime_resi_allowed_providers(cli_resi_providers);
-        }
+        service.set_runtime_resi_allowed_providers(cli_resi_providers);
     }
 
     if let Some(port) = effective_port {
@@ -507,12 +497,50 @@ fn start_optional_proxy_server(proxy_port: Option<u16>, service: Arc<ProxyGuardS
     }
 }
 
+const MAX_STDIN_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
 fn run_stdio_loop(service: &ProxyGuardService) {
     let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
+    let mut reader = stdin.lock();
+    let mut buf = Vec::with_capacity(4096);
+
+    loop {
+        buf.clear();
+        let read_res = reader
+            .by_ref()
+            .take((MAX_STDIN_FRAME_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf);
+        let n = match read_res {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if n > MAX_STDIN_FRAME_BYTES && !buf.ends_with(b"\n") {
+            loop {
+                match reader.fill_buf() {
+                    Ok([]) | Err(_) => break,
+                    Ok(chunk) => {
+                        if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+                            reader.consume(nl + 1);
+                            break;
+                        }
+                        let consume_len = chunk.len();
+                        reader.consume(consume_len);
+                    }
+                }
+            }
+            let err_resp = make_json_resp(
+                413,
+                json!({ "error": "Request frame exceeds 4 MiB maximum size" }),
+            );
+            println!("{}", serde_json::to_string(&err_resp).unwrap_or_default());
+            continue;
+        }
+
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            let err_resp =
+                make_json_resp(400, json!({ "error": "Invalid UTF-8 in request frame" }));
+            println!("{}", serde_json::to_string(&err_resp).unwrap_or_default());
+            continue;
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {

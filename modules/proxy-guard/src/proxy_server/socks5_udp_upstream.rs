@@ -9,7 +9,7 @@ use super::socks5::{
 use super::socks5_udp_codec::{
     current_epoch_millis, normalize_ip, UdpRelayState, UDP_MAX_DATAGRAM_BYTES, UDP_POLL_INTERVAL,
 };
-use super::utils::{resolve_cached_addrs, try_connect_socket};
+use super::utils::{is_private_or_restricted, resolve_cached_addrs, try_connect_socket};
 use super::ProxySlotGuard;
 use crate::domain::{ProxyProtocol, ProxySelectionQuery, UpstreamProxy};
 use crate::ports::ProxyPoolManagementPort;
@@ -122,7 +122,14 @@ fn read_socks5_reply_addr(stream: &mut TcpStream) -> UdpReplyAddrResult {
     };
 
     match addr {
-        Some(a) => UdpReplyAddrResult::Ready(a),
+        Some(a) => {
+            if peer_ip.is_some_and(|p| !is_private_or_restricted(&p))
+                && is_private_or_restricted(&a.ip())
+            {
+                return UdpReplyAddrResult::TransportError;
+            }
+            UdpReplyAddrResult::Ready(a)
+        }
         None => UdpReplyAddrResult::TransportError,
     }
 }

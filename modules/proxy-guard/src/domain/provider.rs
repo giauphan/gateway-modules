@@ -82,8 +82,49 @@ pub fn infer_provider_from_host(raw_host: &str) -> Option<Cow<'_, str>> {
         || lower.ends_with(".meta.com")
         || lower == "facebook.com"
         || lower.ends_with(".facebook.com")
+        || lower == "fbcdn.net"
+        || lower.ends_with(".fbcdn.net")
+        || lower == "instagram.com"
+        || lower.ends_with(".instagram.com")
+        || lower == "cdninstagram.com"
+        || lower.ends_with(".cdninstagram.com")
     {
         return Some(Cow::Borrowed("meta"));
+    }
+    if lower == "youtube.com"
+        || lower.ends_with(".youtube.com")
+        || lower == "googlevideo.com"
+        || lower.ends_with(".googlevideo.com")
+        || lower == "ytimg.com"
+        || lower.ends_with(".ytimg.com")
+        || lower == "youtu.be"
+    {
+        return Some(Cow::Borrowed("youtube"));
+    }
+    if lower == "netflix.com"
+        || lower.ends_with(".netflix.com")
+        || lower == "nflxvideo.net"
+        || lower.ends_with(".nflxvideo.net")
+    {
+        return Some(Cow::Borrowed("netflix"));
+    }
+    if lower == "twitch.tv"
+        || lower.ends_with(".twitch.tv")
+        || lower == "ttvnw.net"
+        || lower.ends_with(".ttvnw.net")
+    {
+        return Some(Cow::Borrowed("twitch"));
+    }
+    if lower == "tiktok.com"
+        || lower.ends_with(".tiktok.com")
+        || lower == "tiktokcdn.com"
+        || lower.ends_with(".tiktokcdn.com")
+        || lower == "tiktokcdn-us.com"
+        || lower.ends_with(".tiktokcdn-us.com")
+        || lower == "byteoversea.com"
+        || lower.ends_with(".byteoversea.com")
+    {
+        return Some(Cow::Borrowed("tiktok"));
     }
 
     let labels: Vec<&str> = lower.split('.').filter(|s| !s.is_empty()).collect();
@@ -91,7 +132,10 @@ pub fn infer_provider_from_host(raw_host: &str) -> Option<Cow<'_, str>> {
         return None;
     }
     let idx = if labels.len() >= 3
-        && matches!(labels[labels.len() - 2], "co" | "com" | "net" | "org")
+        && matches!(
+            labels[labels.len() - 2],
+            "co" | "com" | "net" | "org" | "gov" | "edu" | "ac" | "mil" | "or" | "ne" | "go"
+        )
         && labels[labels.len() - 1].len() == 2
     {
         labels.len() - 3
@@ -161,4 +205,43 @@ pub fn is_proxy_allowed_for_resi_policy(
     allowed_providers: &[String],
 ) -> bool {
     !proxy.is_residential_product() || is_resi_allowed_for_provider(provider, allowed_providers)
+}
+
+/// Returns `true` when `provider` is a high-bandwidth video/streaming platform that must never
+/// piggyback on a different provider's RESI session credentials (`~meta`, `~sheerid`, etc.)
+/// unless explicitly permitted in `resi_allowed_providers`.
+pub fn is_high_bandwidth_streaming_provider(provider: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "youtube" | "netflix" | "twitch" | "vimeo" | "dailymotion" | "tiktok"
+    )
+}
+
+/// Resolves the effective provider for data-plane RESI policy checks:
+/// - Preserves explicit `caller_provider` for normal sub-CDNs and CAPTCHA hosts.
+/// - Overrides `caller_provider` when the actual target host resolves to a distinct
+///   high-bandwidth streaming platform (e.g. `youtube`, `netflix`, `twitch`, `tiktok`)
+///   that is NOT permitted by `allowed_providers`, preventing accidental browser video leaks.
+pub fn resolve_effective_target_provider(
+    caller_provider: Option<&str>,
+    target_host_port: &str,
+    allowed_providers: &[String],
+) -> Option<String> {
+    let explicit = caller_provider
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_ascii_lowercase);
+    let inferred = infer_provider_from_host(target_host_port).map(Cow::into_owned);
+
+    if let (Some(ref exp), Some(ref inf)) = (&explicit, &inferred) {
+        if exp != inf
+            && !allowed_providers.is_empty()
+            && !is_shared_captcha_host(target_host_port)
+            && is_high_bandwidth_streaming_provider(inf)
+            && !is_resi_allowed_for_provider(Some(inf), allowed_providers)
+        {
+            return Some(inf.clone());
+        }
+    }
+    explicit.or(inferred)
 }

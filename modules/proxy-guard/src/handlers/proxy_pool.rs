@@ -171,21 +171,13 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
         .and_then(|v| v.as_str())
         .and_then(crate::domain::CleanProxyTier::parse)
         .unwrap_or_else(|| {
-            let strict_flag = query_val
-                .get("require_clean")
-                .or_else(|| query_val.get("clean_strict"))
-                .and_then(|v| {
-                    v.as_bool().or_else(|| {
-                        v.as_str().map(|s| {
-                            matches!(
-                                s.trim().to_ascii_lowercase().as_str(),
-                                "1" | "true" | "yes" | "on" | "strict"
-                            )
-                        })
-                    })
-                })
-                .unwrap_or(false);
-            if strict_flag {
+            if parse_bool_flag(query_val, &["require_clean", "clean_strict"])
+                || query_val
+                    .get("require_clean")
+                    .or_else(|| query_val.get("clean_strict"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("strict"))
+            {
                 crate::domain::CleanProxyTier::CleanStrict
             } else {
                 crate::domain::CleanProxyTier::Standard
@@ -193,21 +185,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
         });
 
     let dynamic_clean = parsed_tier != crate::domain::CleanProxyTier::Standard
-        || query_val
-            .get("dynamic_clean")
-            .or_else(|| query_val.get("clean_balance"))
-            .or_else(|| query_val.get("clean"))
-            .and_then(|v| {
-                v.as_bool().or_else(|| {
-                    v.as_str().map(|s| {
-                        matches!(
-                            s.trim().to_ascii_lowercase().as_str(),
-                            "1" | "true" | "yes" | "on"
-                        )
-                    })
-                })
-            })
-            .unwrap_or(false);
+        || parse_bool_flag(query_val, &["dynamic_clean", "clean_balance", "clean"]);
     let effective_clean_tier = if parsed_tier != crate::domain::CleanProxyTier::Standard {
         parsed_tier
     } else if dynamic_clean {
@@ -470,7 +448,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             if effective_clean_tier == crate::domain::CleanProxyTier::CleanStrict {
                 make_error_resp(
                     503,
-                    "No clean upstream proxy available meeting strict CleanScore >= 85 SLA",
+                    &format!("No clean upstream proxy available meeting strict CleanScore >= 85 SLA: {msg}"),
                 )
             } else {
                 make_error_resp(404, &msg)

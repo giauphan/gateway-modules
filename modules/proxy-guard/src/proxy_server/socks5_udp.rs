@@ -17,8 +17,8 @@ use super::socks5_udp_upstream::{
 };
 use super::utils::{is_private_or_restricted, resolve_cached_addrs};
 use crate::domain::{
-    infer_provider_from_host, is_resi_allowed_for_provider, DefaultRoute, ProxySelectionQuery,
-    RequestLogEntry, RuleAction,
+    is_resi_allowed_for_provider, resolve_effective_target_provider, DefaultRoute,
+    ProxySelectionQuery, RequestLogEntry, RuleAction,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use crate::service::{current_utc_time_str, ProxyGuardService};
@@ -142,15 +142,11 @@ impl<'a> UpstreamPoolRouter<'a> {
         // Relays of permitted providers stay shared; only traffic that may not reuse a RESI
         // upstream gets a separate bucket. Without an allowlist everything shares one relay.
         let allowed_providers = service.get_resi_allowed_providers();
-        let explicit_provider = self
-            .default_query
-            .provider
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(str::to_string);
-        let provider = explicit_provider
-            .or_else(|| infer_provider_from_host(target_host_port).map(|c| c.into_owned()));
+        let provider = resolve_effective_target_provider(
+            self.default_query.provider.as_deref(),
+            target_host_port,
+            &allowed_providers,
+        );
         let scope = if !allowed_providers.is_empty()
             && !is_resi_allowed_for_provider(provider.as_deref(), &allowed_providers)
         {
