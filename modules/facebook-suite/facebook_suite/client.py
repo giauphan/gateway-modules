@@ -161,9 +161,14 @@ def load_module_config() -> Dict[str, Any]:
             ),
         }
 
+        loaded_mtime = current_mtime
         if path.is_file():
             try:
                 with open(path, "r", encoding="utf-8") as f:
+                    try:
+                        loaded_mtime = os.fstat(f.fileno()).st_mtime_ns
+                    except OSError:
+                        pass
                     data = json.load(f)
                 if isinstance(data, dict):
                     for k in default_cfg:
@@ -201,7 +206,7 @@ def load_module_config() -> Dict[str, Any]:
                     pass
 
         _RUNTIME_CONFIG_CACHE = dict(default_cfg)
-        _RUNTIME_CONFIG_META = (str(path), _stat_mtime_ns(path))
+        _RUNTIME_CONFIG_META = (str(path), loaded_mtime)
         return dict(default_cfg)
 
 
@@ -263,6 +268,7 @@ def save_module_config(updates: Dict[str, Any]) -> Dict[str, Any]:
         path = get_config_path()
         fd = -1
         tmp_name = ""
+        saved_mtime: Optional[int] = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=str(path.parent))
@@ -276,6 +282,10 @@ def save_module_config(updates: Dict[str, Any]) -> Dict[str, Any]:
                 f.write("\n")
                 f.flush()
                 os.fsync(f.fileno())
+                try:
+                    saved_mtime = os.fstat(f.fileno()).st_mtime_ns
+                except OSError:
+                    saved_mtime = None
             os.chmod(tmp_name, 0o600)
             os.replace(tmp_name, path)
             tmp_name = ""
@@ -295,7 +305,7 @@ def save_module_config(updates: Dict[str, Any]) -> Dict[str, Any]:
                     pass
 
         _RUNTIME_CONFIG_CACHE = dict(current)
-        _RUNTIME_CONFIG_META = (str(path), _stat_mtime_ns(path))
+        _RUNTIME_CONFIG_META = (str(path), saved_mtime if saved_mtime is not None else _stat_mtime_ns(path))
         return dict(current)
 
 
@@ -561,6 +571,14 @@ class StandardFacebookTransport:
                         "error": parsed["error"]
                         if isinstance(parsed["error"], dict)
                         else {"code": 502, "message": str(parsed["error"])}
+                    }
+                if parsed.get("success") is False:
+                    return {
+                        "error": {
+                            "code": 502,
+                            "message": "Upload rejected by rupload endpoint (success=false)",
+                            "details": raw_body[:400],
+                        }
                     }
                 if (
                     not any(k in parsed for k in ("h", "start_offset", "offset", "media_id", "debug_info"))

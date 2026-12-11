@@ -47,6 +47,13 @@ class TestFacebookSecurityRegressions(unittest.TestCase):
 
         with patch(
             "facebook_suite.client._safe_urlopen",
+            return_value=_FakeResp(200, json.dumps({"success": False, "debug_info": {}})),
+        ):
+            res_fail = tp.post_binary("https://rupload.facebook.com/video/123", b"abc", {})
+        self.assertIn("error", res_fail)
+
+        with patch(
+            "facebook_suite.client._safe_urlopen",
             return_value=_FakeResp(200, json.dumps({"h": "handle_123"})),
         ):
             res3 = tp.post_binary("https://rupload.facebook.com/video/123", b"abc", {})

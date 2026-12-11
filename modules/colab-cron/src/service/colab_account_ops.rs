@@ -146,7 +146,7 @@ impl ColabCronService {
         {
             Ok(rt) => {
                 let is_gpu = rt.classify_is_gpu().unwrap_or_else(|| !target_gpu.is_cpu());
-                self.mutate_and_persist(|guard| {
+                if let Err(err) = self.mutate_and_persist(|guard| {
                     if let Some(acc) = guard.colab_accounts.iter_mut().find(|a| a.id == account.id)
                     {
                         acc.record_runtime_provisioned(rt.name.clone(), is_gpu);
@@ -154,7 +154,15 @@ impl ColabCronService {
                         acc.updated_at = now;
                     }
                     Ok(())
-                })?;
+                }) {
+                    if let Err(del_err) = self.colab_api.delete_runtime(&account, &rt.name) {
+                        eprintln!(
+                            "[colab-cron] Warning: failed to roll back orphaned runtime '{}': {del_err}",
+                            rt.name
+                        );
+                    }
+                    return Err(err);
+                }
                 Ok(rt)
             }
             Err(e) => {

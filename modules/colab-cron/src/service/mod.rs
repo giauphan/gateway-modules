@@ -28,6 +28,14 @@ use std::sync::{Arc, RwLock};
 pub(crate) const MAX_STORED_RUNS: usize = 200;
 pub(crate) const MAX_LOGS_PER_JOB: usize = 500;
 
+pub(crate) struct PendingPushFailure {
+    pub worker_id: crate::domain::WorkerId,
+    pub run_id: String,
+    pub exec_id: String,
+    pub err_msg: String,
+    pub failed_at: u64,
+}
+
 pub(crate) struct ClusterState {
     pub config: ClusterConfig,
     pub workers: Vec<ColabWorker>,
@@ -38,6 +46,7 @@ pub(crate) struct ClusterState {
     pub colab_accounts: Vec<ColabAccount>,
     pub github_links: Vec<GitHubRepoLink>,
     pub pending_oauth: Vec<PendingOAuthFlow>,
+    pub pending_push_failures: Vec<PendingPushFailure>,
     pub total_cron_triggers: u64,
     pub total_failovers: u64,
     pub rr_cursor: usize,
@@ -55,6 +64,7 @@ impl From<ClusterSnapshot> for ClusterState {
             colab_accounts: snap.colab_accounts,
             github_links: snap.github_links,
             pending_oauth: Vec::new(),
+            pending_push_failures: Vec::new(),
             total_cron_triggers: snap.total_cron_triggers,
             total_failovers: snap.total_failovers,
             rr_cursor: 0,
@@ -160,9 +170,11 @@ impl ColabCronService {
             let next_snapshot = guard.to_snapshot();
             if let Err(err) = self.storage.save_snapshot(&next_snapshot) {
                 let pending_oauth = std::mem::take(&mut guard.pending_oauth);
+                let pending_push_failures = std::mem::take(&mut guard.pending_push_failures);
                 let rr_cursor = guard.rr_cursor;
                 *guard = ClusterState::from(backup);
                 guard.pending_oauth = pending_oauth;
+                guard.pending_push_failures = pending_push_failures;
                 guard.rr_cursor = rr_cursor;
                 return Err(err);
             }

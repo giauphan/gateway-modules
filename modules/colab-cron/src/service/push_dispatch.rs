@@ -11,12 +11,14 @@ impl ColabCronService {
         now: u64,
     ) -> Result<Vec<(ColabWorker, DispatchPayload)>, DomainError> {
         self.mutate_and_persist_if(|guard| {
+            let flushed_failures = flush_pending_push_failures(guard);
+
             let has_push_workers = guard
                 .workers
                 .iter()
                 .any(|w| w.transport_mode == TransportMode::PushTunnel);
             if !has_push_workers {
-                return Ok((Vec::new(), false));
+                return Ok((Vec::new(), flushed_failures));
             }
 
             let strategy = guard.config.worker_selection_strategy;
@@ -137,36 +139,81 @@ impl ColabCronService {
         err_msg: &str,
         now: u64,
     ) -> Result<(), DomainError> {
-        self.mutate_and_persist(|guard| {
-            if let Some(w) = guard.workers.iter_mut().find(|w| w.id == worker.id) {
-                w.record_completion(false, now);
+        if let Err(err) = self.mutate_and_persist(|guard| {
+            apply_push_failure_to_state(
+                guard,
+                &worker.id,
+                &payload.run_id,
+                &payload.exec_id,
+                err_msg,
+                now,
+            );
+            Ok(())
+        }) {
+            if let Ok(mut guard) = self.state.write() {
+                guard
+                    .pending_push_failures
+                    .push(crate::service::PendingPushFailure {
+                        worker_id: worker.id.clone(),
+                        run_id: payload.run_id.clone(),
+                        exec_id: payload.exec_id.clone(),
+                        err_msg: err_msg.to_string(),
+                        failed_at: now,
+                    });
             }
-            for run in &mut guard.runs {
-                if run.id.as_str() == payload.run_id {
-                    if let Some(job) = run
-                        .job_executions
-                        .iter_mut()
-                        .find(|j| j.exec_id == payload.exec_id)
-                    {
-                        if job.attempt <= job.max_retries {
-                            job.status = JobStatus::Queued;
-                            job.assigned_worker_id = None;
-                            job.dispatched_at = None;
-                            job.failure_reason = Some(format!(
-                                "Push to '{}' failed ({err_msg}); re-queued for failover",
-                                worker.id
-                            ));
-                        } else {
-                            job.status = JobStatus::Failed;
-                            job.finished_at = Some(now);
-                            job.failure_reason = Some(err_msg.to_string());
-                        }
-                    }
-                    run.recompute_status(now);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+fn flush_pending_push_failures(guard: &mut crate::service::ClusterState) -> bool {
+    if guard.pending_push_failures.is_empty() {
+        return false;
+    }
+    let pending = std::mem::take(&mut guard.pending_push_failures);
+    for f in pending {
+        apply_push_failure_to_state(
+            guard,
+            &f.worker_id,
+            &f.run_id,
+            &f.exec_id,
+            &f.err_msg,
+            f.failed_at,
+        );
+    }
+    true
+}
+
+fn apply_push_failure_to_state(
+    guard: &mut crate::service::ClusterState,
+    worker_id: &crate::domain::WorkerId,
+    run_id: &str,
+    exec_id: &str,
+    err_msg: &str,
+    now: u64,
+) {
+    if let Some(w) = guard.workers.iter_mut().find(|w| &w.id == worker_id) {
+        w.record_completion(false, now);
+    }
+    for run in &mut guard.runs {
+        if run.id.as_str() == run_id {
+            if let Some(job) = run.job_executions.iter_mut().find(|j| j.exec_id == exec_id) {
+                if job.attempt <= job.max_retries {
+                    job.status = JobStatus::Queued;
+                    job.assigned_worker_id = None;
+                    job.dispatched_at = None;
+                    job.failure_reason = Some(format!(
+                        "Push to '{worker_id}' failed ({err_msg}); re-queued for failover",
+                    ));
+                } else {
+                    job.status = JobStatus::Failed;
+                    job.finished_at = Some(now);
+                    job.failure_reason = Some(err_msg.to_string());
                 }
             }
-            guard.total_failovers = guard.total_failovers.saturating_add(1);
-            Ok(())
-        })
+            run.recompute_status(now);
+        }
     }
+    guard.total_failovers = guard.total_failovers.saturating_add(1);
 }

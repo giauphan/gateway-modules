@@ -25,8 +25,12 @@ impl ColabCronService {
             let mut re_registered_id: Option<WorkerId> = None;
             let result_worker =
                 if let Some(existing) = guard.workers.iter_mut().find(|w| w.id == new_worker.id) {
-                    apply_re_registration(existing, new_worker, now);
-                    re_registered_id = Some(existing.id.clone());
+                    let new_session = existing.status == WorkerStatus::Offline
+                        || existing.transport_mode == TransportMode::PullAgent;
+                    apply_re_registration(existing, new_worker, now, new_session);
+                    if new_session {
+                        re_registered_id = Some(existing.id.clone());
+                    }
                     existing.clone()
                 } else {
                     guard.workers.push(new_worker.clone());
@@ -143,7 +147,12 @@ impl ColabCronService {
     }
 }
 
-fn apply_re_registration(existing: &mut ColabWorker, new_worker: ColabWorker, now: u64) {
+fn apply_re_registration(
+    existing: &mut ColabWorker,
+    new_worker: ColabWorker,
+    now: u64,
+    new_session: bool,
+) {
     existing.name = new_worker.name;
     existing.account_label = new_worker.account_label;
     existing.gpu_type = new_worker.gpu_type;
@@ -154,9 +163,15 @@ fn apply_re_registration(existing: &mut ColabWorker, new_worker: ColabWorker, no
     existing.max_concurrent_jobs = new_worker.max_concurrent_jobs;
     existing.max_session_secs = new_worker.max_session_secs;
     existing.last_heartbeat_at = now;
-    existing.session_started_at = now;
     existing.cooldown_until = None;
     existing.consecutive_failures = 0;
-    existing.active_jobs = 0;
-    existing.status = WorkerStatus::Online;
+    if new_session {
+        existing.session_started_at = now;
+        existing.active_jobs = 0;
+        existing.status = WorkerStatus::Online;
+    } else if existing.active_jobs >= existing.max_concurrent_jobs {
+        existing.status = WorkerStatus::Busy;
+    } else {
+        existing.status = WorkerStatus::Online;
+    }
 }
