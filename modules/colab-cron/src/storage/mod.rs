@@ -2,7 +2,7 @@
 
 pub mod sqlite;
 
-pub use sqlite::{resolve_gateway_db_path, SqliteClusterStorage};
+pub use sqlite::{resolve_gateway_db_path, resolve_gateway_db_path_with_env, SqliteClusterStorage};
 
 use crate::domain::DomainError;
 use crate::ports::{ClusterSnapshot, ClusterStoragePort};

@@ -5,7 +5,7 @@ use crate::domain::{
     ConversationSummary, ConversationTurn, CreateTaskInput, DomainError, GeminiConfig, GeminiTask,
     HarImportSummary, TaskStatus, UpdateTaskInput, DEFAULT_MODEL,
 };
-use crate::har::parse_har_file;
+use crate::har::{parse_har_file, parse_har_str};
 use crate::ports::{GeminiClientPort, TaskRepository};
 use std::path::Path;
 use std::sync::Arc;
@@ -61,6 +61,16 @@ impl GeminiWebService {
         patch: &UpdateTaskInput,
     ) -> Result<GeminiTask, DomainError> {
         self.repo.update_task(id, patch)
+    }
+
+    pub fn cancel_task(&self, id: &str) -> Result<GeminiTask, DomainError> {
+        self.repo.update_task(
+            id,
+            &UpdateTaskInput {
+                status: Some(TaskStatus::Cancelled.as_str().to_string()),
+                ..Default::default()
+            },
+        )
     }
 
     pub fn delete_task(&self, id: &str) -> Result<bool, DomainError> {
@@ -162,16 +172,35 @@ impl GeminiWebService {
         self.run_task(&created.id)
     }
 
-    /// Imports a `.har` file, persists extracted session config, and idempotently seeds `task` rows.
+    /// Imports a `.har` file from disk, persists extracted session config, and idempotently seeds `task` rows.
     pub fn import_har(
         &self,
         har_path: &Path,
         seed_tasks: bool,
     ) -> Result<HarImportSummary, DomainError> {
         let current_cfg = self.repo.load_config();
-        let (new_cfg, mut summary) = parse_har_file(har_path, &current_cfg)?;
-        self.repo.save_config(&new_cfg)?;
+        let (new_cfg, summary) = parse_har_file(har_path, &current_cfg)?;
+        self.apply_imported_har(&new_cfg, summary, seed_tasks)
+    }
 
+    /// Imports raw `.har` JSON content uploaded from a browser or Gateway HAR dropzone.
+    pub fn import_har_str(
+        &self,
+        raw_har_json: &str,
+        seed_tasks: bool,
+    ) -> Result<HarImportSummary, DomainError> {
+        let current_cfg = self.repo.load_config();
+        let (new_cfg, summary) = parse_har_str(raw_har_json, &current_cfg)?;
+        self.apply_imported_har(&new_cfg, summary, seed_tasks)
+    }
+
+    fn apply_imported_har(
+        &self,
+        new_cfg: &GeminiConfig,
+        mut summary: HarImportSummary,
+        seed_tasks: bool,
+    ) -> Result<HarImportSummary, DomainError> {
+        self.repo.save_config(new_cfg)?;
         if seed_tasks {
             for turn in &summary.captured_turns {
                 let prompt = if turn.prompt.trim().is_empty() {

@@ -448,3 +448,64 @@ fn real_har_file_imports_and_seeds_sqlite_task_table() {
 
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[test]
+fn gateway_db_discovery_and_legacy_sqlite_migration_work() {
+    let root =
+        std::env::temp_dir().join(format!("gemini_gw_mig_{}", uuid::Uuid::new_v4().simple()));
+    let mod_dir = root.join("modules").join("gemini-web-module");
+    let gw_state = root.join(".gw_state");
+    std::fs::create_dir_all(&mod_dir).expect("create mod_dir");
+    std::fs::create_dir_all(&gw_state).expect("create gw_state");
+
+    // 1. Seed a task into legacy .state/gemini-web.db before gateway.db exists
+    {
+        let legacy_repo = SqliteTaskRepository::new(&mod_dir).expect("open legacy");
+        assert_eq!(
+            legacy_repo.db_path(),
+            mod_dir.join(".state").join("gemini-web.db")
+        );
+        legacy_repo
+            .create_task(
+                &CreateTaskInput {
+                    title: Some("Legacy Task".to_string()),
+                    prompt: "Migrate me into gateway.db".to_string(),
+                    model: None,
+                    conversation_id: None,
+                    authuser: None,
+                    metadata_json: None,
+                },
+                "gemini-4-carbon",
+                2,
+            )
+            .expect("create legacy task");
+    }
+
+    // 2. Create gateway.db in ancestor .gw_state/gateway.db and verify auto-discovery + migration
+    let gw_db = gw_state.join("gateway.db");
+    let _ = Connection::open(&gw_db).expect("touch gateway.db");
+
+    let resolved = resolve_db_path_with_env(&mod_dir, |_| None);
+    assert_eq!(resolved, gw_db);
+
+    let gw_mod_env = resolve_db_path_with_env(&mod_dir, |k| {
+        (k == "GW_MODULE_DB_PATH").then(|| "/tmp/gw_mod_override.db".to_string())
+    });
+    assert_eq!(gw_mod_env, PathBuf::from("/tmp/gw_mod_override.db"));
+
+    let gw_state_env = resolve_db_path_with_env(&mod_dir, |k| {
+        (k == "GW_STATE_DIR").then(|| "/tmp/gw_state_override".to_string())
+    });
+    assert_eq!(
+        gw_state_env,
+        PathBuf::from("/tmp/gw_state_override/gateway.db")
+    );
+
+    let migrated_repo = SqliteTaskRepository::new(&mod_dir).expect("open migrated gateway.db");
+    assert_eq!(migrated_repo.db_path(), gw_db);
+    assert_eq!(migrated_repo.count_tasks().expect("count migrated"), 1);
+    let tasks = migrated_repo.list_tasks(None, 10).expect("list migrated");
+    assert_eq!(tasks[0].title, "Legacy Task");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

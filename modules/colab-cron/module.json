@@ -2,7 +2,7 @@
   "id": "colab-cron",
   "name": "Colab CI/CD & Cron Orchestrator",
   "short_name": "Colab Cron",
-  "version": "1.2.3",
+  "version": "1.3.0",
   "namespace": "/custom/colab-cron",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -10,12 +10,100 @@
     "cron",
     "cicd",
     "colab_cluster",
+    "tasks",
     "mcp",
     "persistent_stdio",
     "models",
     "chat_completions"
   ],
-  "icon": "⚡",
+  "icon": "\u26a1",
+  "database": {
+    "tables": [
+      {
+        "name": "task",
+        "columns": [
+          {
+            "name": "id",
+            "type": "TEXT",
+            "primary_key": true,
+            "not_null": true
+          },
+          {
+            "name": "title",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "command",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "pipeline_id",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": false
+          },
+          {
+            "name": "required_gpu",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": false
+          },
+          {
+            "name": "status",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "run_id",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": false
+          },
+          {
+            "name": "worker_id",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": false
+          },
+          {
+            "name": "result_text",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": false
+          },
+          {
+            "name": "error_message",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": false
+          },
+          {
+            "name": "metadata_json",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "created_at",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "updated_at",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          }
+        ]
+      }
+    ]
+  },
   "config_schema": {
     "title": "Colab CI/CD & Cron Orchestrator Config",
     "module_id": "colab-cron",
@@ -113,6 +201,142 @@
     ]
   },
   "tools": [
+    {
+      "name": "create_task",
+      "description": "Create a new Colab task in the module's SQLite 'task' table (mod_colab_cron__task) running an ad-hoc shell/Python command or triggering a pipeline_id.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "Short task title"
+          },
+          "command": {
+            "type": "string",
+            "description": "Shell or Python command to execute on an eligible Colab worker (alias: prompt)"
+          },
+          "pipeline_id": {
+            "type": "string",
+            "description": "Optional existing CI/CD pipeline ID to run instead of an ad-hoc command"
+          },
+          "required_gpu": {
+            "type": "string",
+            "enum": [
+              "CPU",
+              "T4",
+              "L4",
+              "V100",
+              "A100",
+              "TPU_V2"
+            ]
+          },
+          "run_immediately": {
+            "type": "boolean",
+            "description": "Dispatch the task onto the Colab worker fleet immediately after creation"
+          }
+        }
+      }
+    },
+    {
+      "name": "list_tasks",
+      "description": "List tasks from the SQLite 'task' table (mod_colab_cron__task) with optional status filter and limit.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "Filter by status: pending, running, completed, failed, cancelled"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum number of tasks to return (default: 50)"
+          }
+        }
+      }
+    },
+    {
+      "name": "get_task",
+      "description": "Retrieve a single Colab task by ID from the SQLite 'task' table.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Task ID"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "update_task_status",
+      "description": "Update a Colab task's status, title, command, GPU requirement, or output fields.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Task ID"
+          },
+          "status": {
+            "type": "string",
+            "description": "New status: pending, running, completed, failed, cancelled"
+          },
+          "title": {
+            "type": "string"
+          },
+          "command": {
+            "type": "string"
+          },
+          "required_gpu": {
+            "type": "string"
+          },
+          "result_text": {
+            "type": "string"
+          },
+          "error_message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "delete_task",
+      "description": "Delete a Colab task by ID from the SQLite 'task' table.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Task ID"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "run_task",
+      "description": "Dispatch a pending/failed Colab task by ID onto the Google Colab worker fleet and track its PipelineRun.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Task ID"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      }
+    },
     {
       "name": "register_worker",
       "description": "Register or update a Google Colab worker node (pull_agent or push_tunnel) with GPU type, labels, and session TTL.",

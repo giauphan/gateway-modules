@@ -131,14 +131,161 @@ fn health_models_ui_security_headers_and_mount_prefix_boundary() {
         &svc,
     );
     assert_eq!(ui["status"], 200);
-    assert_eq!(ui["headers"]["x-frame-options"], "DENY");
+    assert_eq!(ui["headers"]["x-frame-options"], "SAMEORIGIN");
     assert_eq!(ui["headers"]["x-content-type-options"], "nosniff");
     assert!(ui["headers"]["content-security-policy"]
         .as_str()
-        .is_some_and(|csp| csp.contains("frame-ancestors 'none'")));
+        .is_some_and(|csp| csp.contains("frame-ancestors 'self'")));
     assert!(ui["body"]
         .as_str()
         .is_some_and(|s| s.contains("mod_gemini_web_module__task")));
+}
+
+#[test]
+fn gateway_modules_mount_config_html_trailing_slashes_and_restful_tasks_routes() {
+    let svc = make_service();
+
+    // 1. GET /modules/gemini-web-module/config with Accept: text/html returns tabbed UI HTML
+    let cfg_html = handle_request(
+        &json!({
+            "method": "GET",
+            "path": "/modules/gemini-web-module/config/",
+            "headers": { "accept": "text/html,application/xhtml+xml" }
+        }),
+        &svc,
+    );
+    assert_eq!(cfg_html["status"], 200);
+    assert!(cfg_html["headers"]["content-type"]
+        .as_str()
+        .is_some_and(|ct| ct.contains("text/html")));
+    assert!(cfg_html["body"]
+        .as_str()
+        .is_some_and(|b| b.contains("tab-btn-tasks")));
+
+    // 2. GET /modules/gemini-web-module/config without HTML Accept returns JSON
+    let cfg_json = handle_request(
+        &json!({
+            "method": "GET",
+            "path": "/modules/gemini-web-module/config"
+        }),
+        &svc,
+    );
+    assert_eq!(cfg_json["status"], 200);
+    assert_eq!(parse_body(&cfg_json)["status"], "ok");
+
+    // 3. POST /custom/gemini-web/tasks/ (REST create with trailing slash)
+    let created = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/custom/gemini-web/tasks/",
+            "body": json!({
+                "title": "REST Created Task",
+                "prompt": "Hello REST task"
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(created["status"], 200);
+    let tid = parse_body(&created)["id"].as_str().unwrap().to_string();
+
+    // 4. GET /tasks/<id>, PATCH /tasks/<id>, POST /tasks/<id>/run, POST /tasks/<id>/cancel, DELETE /tasks/<id>
+    let get_one = handle_request(
+        &json!({"method": "GET", "path": format!("/tasks/{tid}")}),
+        &svc,
+    );
+    assert_eq!(get_one["status"], 200);
+    assert_eq!(parse_body(&get_one)["title"], "REST Created Task");
+
+    let patched = handle_request(
+        &json!({
+            "method": "PATCH",
+            "path": format!("/tasks/{tid}"),
+            "body": json!({ "title": "Edited Title", "prompt": "Updated prompt" }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(patched["status"], 200);
+    assert_eq!(parse_body(&patched)["title"], "Edited Title");
+    assert_eq!(parse_body(&patched)["prompt"], "Updated prompt");
+
+    let ran = handle_request(
+        &json!({"method": "POST", "path": format!("/tasks/{tid}/run")}),
+        &svc,
+    );
+    assert_eq!(ran["status"], 200);
+    assert_eq!(parse_body(&ran)["status"], "completed");
+    assert!(parse_body(&ran)["result_text"]
+        .as_str()
+        .is_some_and(|t| t.contains("Updated prompt")));
+
+    let cancelled = handle_request(
+        &json!({"method": "POST", "path": format!("/tasks/{tid}/cancel")}),
+        &svc,
+    );
+    assert_eq!(cancelled["status"], 200);
+    assert_eq!(parse_body(&cancelled)["status"], "cancelled");
+
+    let deleted = handle_request(
+        &json!({"method": "DELETE", "path": format!("/tasks/{tid}")}),
+        &svc,
+    );
+    assert_eq!(deleted["status"], 200);
+    assert_eq!(parse_body(&deleted)["deleted"], true);
+}
+
+#[test]
+fn browser_inline_har_content_and_raw_har_dropzone_seed_tasks() {
+    let svc = make_service();
+    let hnv_inner = serde_json::json!([[[
+        ["c_inline_01", "r_inline_01"],
+        null,
+        [["inline prompt"]],
+        [[["rc_inline_01", ["inline reply"]]]]
+    ]]])
+    .to_string();
+    let envelope =
+        serde_json::json!([["wrb.fr", "hNvQHb", hnv_inner, null, null, null, "generic"]])
+            .to_string();
+    let har_obj = json!({
+        "log": {
+            "entries": [{
+                "request": {
+                    "url": "https://gemini.google.com/u/2/_/BardChatUi/data/batchexecute?rpcids=hNvQHb",
+                    "headers": [{ "name": "Cookie", "value": "SAPISID=inline_sapi" }]
+                },
+                "response": {
+                    "content": { "text": format!(")]}}'\n\n100\n{envelope}") }
+                }
+            }]
+        }
+    });
+
+    let resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/custom/gemini-web/har/import",
+            "body": json!({ "har_content": har_obj.to_string(), "seed_tasks": true }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(resp["status"], 200);
+    assert_eq!(
+        parse_body(&resp)["seeded_task_ids"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    // Direct raw HAR dropzone body on /v1/config/har
+    let drop_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/custom/gemini-web/v1/config/har",
+            "body": har_obj.to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(drop_resp["status"], 200);
 }
 
 #[test]
@@ -151,6 +298,7 @@ fn get_requests_on_mutating_routes_rejected_with_405() {
         "/tasks/update",
         "/tasks/delete",
         "/tasks/run",
+        "/tasks/cancel",
         "/har/import",
         "/tools/call",
     ] {

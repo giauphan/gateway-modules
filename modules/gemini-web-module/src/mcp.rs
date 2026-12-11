@@ -49,18 +49,21 @@ pub fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "update_task_status",
-            "description": "Update task status and optional output fields.",
+            "description": "Update task status, title, prompt, model, and optional output fields.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
                     "status": { "type": "string" },
+                    "title": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "model": { "type": "string" },
                     "result_text": { "type": "string" },
                     "conversation_id": { "type": "string" },
                     "response_id": { "type": "string" },
                     "error_message": { "type": "string" }
                 },
-                "required": ["id", "status"]
+                "required": ["id"]
             }
         },
         {
@@ -96,14 +99,14 @@ pub fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "import_har_session",
-            "description": "Import session metadata and captured turns from a Gemini Web .har file.",
+            "description": "Import session metadata and captured turns from a Gemini Web .har file or inline JSON.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "har_path": { "type": "string" },
+                    "har_content": { "type": "string" },
                     "seed_tasks": { "type": "boolean" }
-                },
-                "required": ["har_path"]
+                }
             }
         },
         {
@@ -209,15 +212,23 @@ fn execute_tool(service: &GeminiWebService, raw_name: &str, args: &Value) -> Val
         .unwrap_or(raw_name)
         .trim();
 
-    let id_arg = || args.get("id").and_then(Value::as_str).unwrap_or("");
+    let id_arg = || {
+        args.get("id")
+            .or_else(|| args.get("task_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    };
     let res: Result<Value, DomainError> = match tool {
         "create_task" => execute_create_task_op(service, args).and_then(to_json_val),
         "list_tasks" => execute_list_tasks_op(service, args),
         "get_task" => service.get_task(id_arg()).and_then(to_json_val),
-        "update_task_status" => execute_update_task_op(service, args).and_then(to_json_val),
+        "update_task_status" | "update_task" => {
+            execute_update_task_op(service, args).and_then(to_json_val)
+        }
         "delete_task" => execute_delete_task_op(service, args),
         "run_task" => service.run_task(id_arg()).and_then(to_json_val),
-        "send_prompt" => {
+        "cancel_task" => service.cancel_task(id_arg()).and_then(to_json_val),
+        "send_prompt" | "chat" => {
             let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("");
             let model = args
                 .get("model")

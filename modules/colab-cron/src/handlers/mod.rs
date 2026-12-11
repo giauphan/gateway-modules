@@ -5,16 +5,21 @@ pub mod colab_accounts;
 pub mod oauth;
 pub mod pipelines;
 pub mod runs;
+pub mod tasks;
 pub mod workers;
 
-use crate::mcp::handle_mcp_tool_request;
+use crate::domain::{MODULE_ID, PHYSICAL_TABLE_TASK};
+use crate::mcp::{get_mcp_tools_list, handle_mcp_jsonrpc_or_tool, handle_mcp_tool_request};
 use crate::rpc::{
     domain_error_resp, extract_admin_token, extract_header_value, extract_request_body,
-    extract_worker_token, make_error_resp, make_json_resp, make_method_not_allowed_resp,
-    make_text_resp,
+    extract_worker_token, make_error_resp, make_html_resp, make_json_resp,
+    make_method_not_allowed_resp, make_text_resp, parse_query_params, wants_html,
 };
 use crate::service::ColabCronService;
 use serde_json::{json, Value};
+
+const MOUNT_PREFIX: &str = "/custom/colab-cron";
+const GATEWAY_MOUNT_PREFIX: &str = "/modules/colab-cron";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportOrigin {
@@ -29,6 +34,21 @@ enum RouteAccess {
     Public,
     Worker,
     Admin,
+}
+
+#[must_use]
+pub fn strip_mount_prefix(path: &str) -> &str {
+    for prefix in [MOUNT_PREFIX, GATEWAY_MOUNT_PREFIX] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            if rest.is_empty() {
+                return "";
+            }
+            if rest.starts_with('/') {
+                return rest;
+            }
+        }
+    }
+    path
 }
 
 #[must_use]
@@ -53,16 +73,17 @@ pub fn handle_request_with_origin(
 
     let raw_path = req.get("path").and_then(Value::as_str).unwrap_or("/");
     let (path_only, query_str) = raw_path.split_once('?').unwrap_or((raw_path, ""));
-    let clean_path = path_only.trim_end_matches('/');
+    let stripped = strip_mount_prefix(path_only);
+    let clean_path = stripped.trim_end_matches('/');
 
-    if let Some(auth_err) = enforce_transport_auth(req, clean_path, origin, service) {
+    if let Some(auth_err) = enforce_transport_auth(req, clean_path, &method, origin, service) {
         return auth_err;
     }
 
     if let Some(resp) = handle_mcp_route(req, clean_path, &method, service) {
         return resp;
     }
-    if let Some(resp) = handle_core_route(req, clean_path, &method, service) {
+    if let Some(resp) = handle_core_route(req, clean_path, query_str, &method, origin, service) {
         return resp;
     }
     if let Some(resp) = handle_domain_routes(req, clean_path, query_str, &method, service) {
@@ -80,7 +101,7 @@ fn require_methods(method: &str, allowed: &[&str], clean_path: &str) -> Option<V
     }
 }
 
-fn classify_route_access(req: &Value, clean_path: &str) -> RouteAccess {
+fn classify_route_access(req: &Value, clean_path: &str, method: &str) -> RouteAccess {
     if extract_header_value(req, "x-mcp-tool").is_some() {
         return RouteAccess::Admin;
     }
@@ -88,6 +109,7 @@ fn classify_route_access(req: &Value, clean_path: &str) -> RouteAccess {
         || clean_path.ends_with("/health")
         || clean_path.ends_with("/webhooks/github")
         || clean_path.ends_with("/oauth/callback")
+        || (method == "GET" && matches!(clean_path, "" | "/ui" | "/tasks/ui"))
     {
         return RouteAccess::Public;
     }
@@ -107,10 +129,11 @@ fn classify_route_access(req: &Value, clean_path: &str) -> RouteAccess {
 fn enforce_transport_auth(
     req: &Value,
     clean_path: &str,
+    method: &str,
     origin: TransportOrigin,
     service: &ColabCronService,
 ) -> Option<Value> {
-    match (origin, classify_route_access(req, clean_path)) {
+    match (origin, classify_route_access(req, clean_path, method)) {
         (_, RouteAccess::Public) | (TransportOrigin::GatewayStdio, RouteAccess::Admin) => None,
         (TransportOrigin::DirectHttp, RouteAccess::Worker) => service
             .authorize_worker_token_strict(extract_worker_token(req), true)
@@ -142,6 +165,13 @@ fn handle_mcp_route(
         ));
     }
 
+    if clean_path == "/tools/list" || clean_path.ends_with("/tools/list") {
+        return Some(make_json_resp(
+            200,
+            &json!({ "tools": get_mcp_tools_list() }),
+        ));
+    }
+
     if clean_path == "/tools/call" || clean_path.ends_with("/tools/call") {
         if let Some(err) = require_methods(method, &["POST"], clean_path) {
             return Some(err);
@@ -156,22 +186,75 @@ fn handle_mcp_route(
         ));
     }
 
+    if matches!(clean_path, "/mcp" | "/v1/mcp" | "/api/v1/mcp") {
+        if method == "GET" {
+            return Some(make_json_resp(
+                200,
+                &json!({ "tools": get_mcp_tools_list() }),
+            ));
+        }
+        if method == "POST" {
+            let body = extract_request_body(req).unwrap_or_else(|_| json!({}));
+            return Some(handle_mcp_jsonrpc_or_tool(&body, service));
+        }
+        return require_methods(method, &["GET", "POST"], clean_path);
+    }
+
     None
+}
+
+fn resolve_initial_tab(clean_path: &str, query_str: &str) -> &'static str {
+    let q = parse_query_params(query_str);
+    if let Some(tab) = q.get("tab").and_then(Value::as_str) {
+        return match tab.trim().to_ascii_lowercase().as_str() {
+            "workers" | "pipelines" | "cron" => "workers",
+            "accounts" | "github" => "accounts",
+            "logs" | "secrets" => "logs",
+            "all" => "all",
+            _ => "tasks",
+        };
+    }
+    if clean_path == "/tasks/ui" || clean_path.ends_with("/tasks/ui") {
+        "tasks"
+    } else {
+        "all"
+    }
+}
+
+fn render_dashboard_for_origin(
+    req: &Value,
+    origin: TransportOrigin,
+    initial_tab: &str,
+    service: &ColabCronService,
+) -> Value {
+    let include_cfg = origin == TransportOrigin::GatewayStdio
+        || service
+            .authorize_admin_token(extract_admin_token(req), true)
+            .is_ok();
+    let html = crate::ui::render_dashboard_html_opts(service, initial_tab, include_cfg);
+    make_html_resp(200, &html)
 }
 
 fn handle_core_route(
     req: &Value,
     clean_path: &str,
+    query_str: &str,
     method: &str,
+    origin: TransportOrigin,
     service: &ColabCronService,
 ) -> Option<Value> {
     if clean_path == "/health" || clean_path.ends_with("/health") {
+        let task_count = service.count_tasks().unwrap_or(0);
         return Some(make_json_resp(
             200,
             &json!({
                 "status": "healthy",
-                "module": "colab-cron",
-                "version": env!("CARGO_PKG_VERSION")
+                "ok": true,
+                "healthy": true,
+                "module": MODULE_ID,
+                "version": env!("CARGO_PKG_VERSION"),
+                "table": PHYSICAL_TABLE_TASK,
+                "task_count": task_count
             }),
         ));
     }
@@ -191,17 +274,30 @@ fn handle_core_route(
             });
         }
         if method == "GET" {
+            if origin == TransportOrigin::GatewayStdio && wants_html(req, query_str) {
+                let tab = resolve_initial_tab(clean_path, query_str);
+                return Some(render_dashboard_for_origin(req, origin, tab, service));
+            }
             return Some(match service.get_config() {
-                Ok(cfg) => make_json_resp(200, &json!({ "config": cfg.to_public_view() })),
+                Ok(cfg) => make_json_resp(
+                    200,
+                    &json!({ "status": "ok", "config": cfg.to_public_view() }),
+                ),
                 Err(e) => domain_error_resp(&e),
             });
         }
         return require_methods(method, &["GET", "POST", "PUT"], clean_path);
     }
 
-    if clean_path.is_empty() || clean_path == "/ui" || clean_path.ends_with("/ui") {
-        let html = crate::ui::render_dashboard_html(service);
-        return Some(make_text_resp(200, "text/html; charset=utf-8", &html));
+    if clean_path.is_empty()
+        || matches!(
+            clean_path,
+            "/ui" | "/tasks/ui" | "/settings" | "/config-page"
+        )
+        || clean_path.ends_with("/ui")
+    {
+        let tab = resolve_initial_tab(clean_path, query_str);
+        return Some(render_dashboard_for_origin(req, origin, tab, service));
     }
 
     if clean_path == "/models" || clean_path == "/v1/models" || clean_path.ends_with("/models") {
@@ -229,7 +325,8 @@ fn handle_domain_routes(
     method: &str,
     service: &ColabCronService,
 ) -> Option<Value> {
-    handle_account_routes(req, clean_path, query_str, method, service)
+    tasks::handle_task_routes(req, clean_path, query_str, method, service)
+        .or_else(|| handle_account_routes(req, clean_path, query_str, method, service))
         .or_else(|| handle_github_link_routes(req, clean_path, method, service))
         .or_else(|| handle_worker_routes(req, clean_path, query_str, method, service))
         .or_else(|| handle_pipeline_and_cron_routes(req, clean_path, method, service))

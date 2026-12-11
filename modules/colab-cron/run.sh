@@ -2,7 +2,13 @@
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
 HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
-RELEASE_BIN="$SCRIPT_DIR/target/release/colab-cron"
+if [ -f "$SCRIPT_DIR/target/release/colab-cron" ]; then
+    RELEASE_BIN="$SCRIPT_DIR/target/release/colab-cron"
+elif [ -n "${CARGO_TARGET_DIR:-}" ] && [ -f "$CARGO_TARGET_DIR/release/colab-cron" ]; then
+    RELEASE_BIN="$CARGO_TARGET_DIR/release/colab-cron"
+else
+    RELEASE_BIN="$SCRIPT_DIR/target/release/colab-cron"
+fi
 PREBUILT_BIN="$SCRIPT_DIR/colab-cron"
 
 IS_LINUX_ARM64=0

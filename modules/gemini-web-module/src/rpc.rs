@@ -1,7 +1,9 @@
 //! Interface Adapters: JSON-RPC Framing, Response Builders, Shared Parameter Parsers,
 //! and Shared Action Dispatchers for HTTP and MCP Transports.
 
-use crate::domain::{CreateTaskInput, DomainError, GeminiTask, HarImportSummary, UpdateTaskInput};
+use crate::domain::{
+    CreateTaskInput, DomainError, GeminiTask, HarImportSummary, UpdateTaskInput, MODULE_ID,
+};
 use crate::service::GeminiWebService;
 use crate::wire::percent_decode;
 use serde::Serialize;
@@ -14,7 +16,8 @@ pub fn make_json_resp(status: u16, data: Value) -> Value {
         "headers": {
             "content-type": "application/json",
             "x-content-type-options": "nosniff",
-            "x-module-engine": "rust-native"
+            "x-module-engine": "rust-native",
+            "x-module-id": MODULE_ID
         },
         "body": serde_json::to_string(&data).unwrap_or_default()
     })
@@ -25,7 +28,8 @@ pub fn make_empty_resp(status: u16) -> Value {
         "status": status,
         "headers": {
             "x-content-type-options": "nosniff",
-            "x-module-engine": "rust-native"
+            "x-module-engine": "rust-native",
+            "x-module-id": MODULE_ID
         },
         "body": ""
     })
@@ -41,7 +45,8 @@ pub fn make_method_not_allowed_resp(allowed: &str) -> Value {
             "content-type": "application/json",
             "allow": allowed,
             "x-content-type-options": "nosniff",
-            "x-module-engine": "rust-native"
+            "x-module-engine": "rust-native",
+            "x-module-id": MODULE_ID
         },
         "body": serde_json::to_string(&body).unwrap_or_default()
     })
@@ -52,11 +57,12 @@ pub fn make_html_resp(status: u16, html: &str) -> Value {
         "status": status,
         "headers": {
             "content-type": "text/html; charset=utf-8",
-            "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
-            "x-frame-options": "DENY",
+            "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'",
+            "x-frame-options": "SAMEORIGIN",
             "x-content-type-options": "nosniff",
             "referrer-policy": "no-referrer",
-            "x-module-engine": "rust-native"
+            "x-module-engine": "rust-native",
+            "x-module-id": MODULE_ID
         },
         "body": html
     })
@@ -76,14 +82,21 @@ pub fn try_parse_request_body(req: &Value, query: &str) -> Result<Value, String>
         json!({})
     };
 
-    if !query.trim().is_empty() {
-        if let Some(map) = body.as_object_mut() {
+    if let Some(map) = body.as_object_mut() {
+        if !query.trim().is_empty() {
             for pair in query.split('&') {
                 let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
                 let k = percent_decode(raw_k.trim());
                 let v = percent_decode(raw_v.trim());
                 if !k.is_empty() && !map.contains_key(&k) {
                     map.insert(k, Value::String(v));
+                }
+            }
+        }
+        if let Some(req_q) = req.get("query").and_then(Value::as_object) {
+            for (k, v) in req_q {
+                if !k.is_empty() && !map.contains_key(k) {
+                    map.insert(k.clone(), v.clone());
                 }
             }
         }
@@ -113,6 +126,17 @@ pub fn extract_header(req: &Value, header_name: &str) -> Option<String> {
         }
     }
     None
+}
+
+pub fn wants_html(req: &Value, query: &str) -> bool {
+    if query
+        .split('&')
+        .any(|p| p.eq_ignore_ascii_case("format=json"))
+    {
+        return false;
+    }
+    extract_header(req, "accept")
+        .is_some_and(|accept| accept.to_ascii_lowercase().contains("text/html"))
 }
 
 /// Parses a `usize` parameter from either a JSON number or a query-string `Value::String`.
@@ -168,9 +192,12 @@ pub fn execute_create_task_op(
     service: &GeminiWebService,
     args: &Value,
 ) -> Result<GeminiTask, DomainError> {
+    let prompt = opt_str_field(args, "prompt")
+        .or_else(|| opt_str_field(args, "command"))
+        .unwrap_or_default();
     let input = CreateTaskInput {
         title: opt_str_field(args, "title"),
-        prompt: opt_str_field(args, "prompt").unwrap_or_default(),
+        prompt,
         model: opt_str_field(args, "model"),
         conversation_id: opt_str_field(args, "conversation_id"),
         authuser: extract_i64_param(args, "authuser"),
@@ -199,10 +226,17 @@ pub fn execute_update_task_op(
     service: &GeminiWebService,
     args: &Value,
 ) -> Result<GeminiTask, DomainError> {
-    let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+    let id = args
+        .get("id")
+        .or_else(|| args.get("task_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let patch = UpdateTaskInput {
         status: opt_str_field(args, "status"),
         title: opt_str_field(args, "title"),
+        prompt: opt_str_field(args, "prompt"),
+        model: opt_str_field(args, "model"),
+        authuser: extract_i64_param(args, "authuser"),
         conversation_id: opt_str_field(args, "conversation_id"),
         response_id: opt_str_field(args, "response_id"),
         result_text: opt_str_field(args, "result_text"),
@@ -216,7 +250,11 @@ pub fn execute_delete_task_op(
     service: &GeminiWebService,
     args: &Value,
 ) -> Result<Value, DomainError> {
-    let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+    let id = args
+        .get("id")
+        .or_else(|| args.get("task_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let deleted = service.delete_task(id)?;
     Ok(json!({ "id": id, "deleted": deleted }))
 }
@@ -225,8 +263,25 @@ pub fn execute_import_har_op(
     service: &GeminiWebService,
     args: &Value,
 ) -> Result<HarImportSummary, DomainError> {
-    let har_path = args.get("har_path").and_then(Value::as_str).unwrap_or("");
     let seed_tasks = extract_bool_param(args, "seed_tasks", true);
+    for inline_key in ["har_content", "har_json", "har"] {
+        if let Some(val) = args.get(inline_key) {
+            if let Some(raw_str) = val.as_str().filter(|s| !s.trim().is_empty()) {
+                return service.import_har_str(raw_str, seed_tasks);
+            }
+            if val.is_object() {
+                let serialized = serde_json::to_string(val)
+                    .map_err(|e| DomainError::Validation(format!("Invalid HAR object: {e}")))?;
+                return service.import_har_str(&serialized, seed_tasks);
+            }
+        }
+    }
+    if args.get("log").is_some_and(Value::is_object) {
+        let serialized = serde_json::to_string(args)
+            .map_err(|e| DomainError::Validation(format!("Invalid HAR payload: {e}")))?;
+        return service.import_har_str(&serialized, seed_tasks);
+    }
+    let har_path = args.get("har_path").and_then(Value::as_str).unwrap_or("");
     service.import_har(Path::new(har_path), seed_tasks)
 }
 

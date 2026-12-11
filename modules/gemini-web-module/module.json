@@ -2,7 +2,7 @@
   "id": "gemini-web-module",
   "name": "Gemini Web Module",
   "short_name": "Gemini Web",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "namespace": "/custom/gemini-web",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -40,6 +40,8 @@
     "title": "Gemini Web Module Configuration",
     "module_id": "gemini-web-module",
     "namespace": "/custom/gemini-web",
+    "har_endpoint": "/custom/gemini-web/har/import",
+    "har_hint": "Drop gemini.google.com.har here or select file (.har, .json) to auto-extract session cookies, XSRF token, and seed tasks",
     "fields": [
       {
         "key": "authuser",
@@ -137,18 +139,21 @@
     },
     {
       "name": "update_task_status",
-      "description": "Update a task's status, result_text, conversation_id, response_id, or error_message.",
+      "description": "Update a task's status, title, prompt, model, result_text, conversation_id, response_id, or error_message.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "id": { "type": "string", "description": "Task ID" },
           "status": { "type": "string", "description": "New status: pending, running, completed, failed, cancelled" },
+          "title": { "type": "string", "description": "Optional updated title" },
+          "prompt": { "type": "string", "description": "Optional updated prompt" },
+          "model": { "type": "string", "description": "Optional updated model" },
           "result_text": { "type": "string", "description": "Optional output text" },
           "conversation_id": { "type": "string", "description": "Optional Gemini conversation ID" },
           "response_id": { "type": "string", "description": "Optional Gemini response ID" },
           "error_message": { "type": "string", "description": "Optional error details" }
         },
-        "required": ["id", "status"]
+        "required": ["id"]
       }
     },
     {
@@ -188,14 +193,14 @@
     },
     {
       "name": "import_har_session",
-      "description": "Parse a Gemini Web .har capture file (e.g. /home/ubuntu/Downloads/gemini.google.com.har), extract session tokens/conversations, and optionally seed tasks.",
+      "description": "Parse a Gemini Web .har capture (via har_path or raw har_content JSON), extract session tokens/conversations, and optionally seed tasks.",
       "inputSchema": {
         "type": "object",
         "properties": {
-          "har_path": { "type": "string", "description": "Path to the .har file" },
+          "har_path": { "type": "string", "description": "Server-side path to the .har file" },
+          "har_content": { "type": "string", "description": "Optional inline .har JSON string" },
           "seed_tasks": { "type": "boolean", "description": "Create completed task records for captured conversation turns (default: true)" }
-        },
-        "required": ["har_path"]
+        }
       }
     },
     {

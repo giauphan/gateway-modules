@@ -55,6 +55,7 @@ async function viewRunLogs(runId) {
       if (j.failure_reason) lines.push(`FAILURE: ${j.failure_reason}`);
     }
     document.getElementById('run-logs-box').textContent = lines.join('\n') || '(No logs captured yet)';
+    switchColabTab('logs');
   } catch (e) { toast('Error: ' + e.message); }
 }
 
@@ -67,7 +68,7 @@ async function cancelRun(runId) {
 
 function badgeClass(st) {
   const s = String(st).toLowerCase();
-  if (['online','succeeded'].includes(s)) return 'b-ok';
+  if (['online','succeeded','completed'].includes(s)) return 'b-ok';
   if (['busy','running','dispatched','queued','draining','pending'].includes(s)) return 'b-info';
   if (['cooldown','partially_failed'].includes(s)) return 'b-warn';
   if (['failed','offline','cancelled'].includes(s)) return 'b-err';
@@ -88,16 +89,66 @@ function syncOAuthConfigInputs(cfg) {
   }
 }
 
+function syncTaskPipelineOptions(pipelines) {
+  const sel = document.getElementById('task-pipeline');
+  if (!sel || document.activeElement === sel) return;
+  const current = sel.value;
+  const opts = ['<option value="">(Ad-hoc Shell / Python Command)</option>'];
+  for (const p of (pipelines || [])) {
+    opts.push(`<option value="${esc(p.id)}">Pipeline: ${esc(p.id)} (${esc(p.name)})</option>`);
+  }
+  sel.innerHTML = opts.join('');
+  sel.value = current;
+}
+
+function renderTasksTable(tasks) {
+  const list = tasks || [];
+  const cntEl = document.getElementById('tab-tasks-count');
+  if (cntEl) cntEl.textContent = String(list.length);
+  const tbody = document.getElementById('tasks-tbody');
+  if (!tbody) return;
+  if (!list.length) {
+    tbody.innerHTML = '<tr><td colspan="7">No Colab tasks in mod_colab_cron__task yet.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = list.map(t => {
+    const outRaw = (t.status === 'failed' ? (t.error_message || t.result_text) : (t.result_text || t.error_message)) || '-';
+    const outShort = outRaw.length > 80 ? outRaw.slice(0, 80) + '...' : outRaw;
+    const canCancel = t.status === 'pending' || t.status === 'running';
+    return `<tr>
+      <td><code>${esc(t.id)}</code><br><b>${esc(t.title)}</b></td>
+      <td>${t.pipeline_id ? `<span class="badge b-info">${esc(t.pipeline_id)}</span> ` : ''}<code>${esc(t.command.length > 60 ? t.command.slice(0, 60) + '...' : t.command)}</code></td>
+      <td><span class="badge b-muted">${esc(t.required_gpu || 'ANY')}</span></td>
+      <td><span class="badge ${badgeClass(t.status)}">${esc(t.status)}</span></td>
+      <td><small>Run: <code>${esc(t.run_id || '-')}</code><br>Worker: <code>${esc(t.worker_id || '-')}</code></small></td>
+      <td>${esc(outShort)}</td>
+      <td>
+        <button class="ok" onclick="runColabTask('${escJs(t.id)}')">Run</button>
+        <button class="sec" onclick="inspectColabTask('${escJs(t.id)}')">View</button>
+        ${canCancel ? `<button class="sec" onclick="cancelColabTask('${escJs(t.id)}')">Cancel</button>` : ''}
+        <button class="danger" onclick="deleteColabTask('${escJs(t.id)}')">Del</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
 async function refreshAll() {
   try {
-    const [cfgRes, mRes, wRes, pRes, cRes, rRes, sRes, aRes, gRes] = await Promise.all([
-      getJson('/config'), getJson('/metrics'), getJson('/workers/list'), getJson('/pipelines/list'),
-      getJson('/cron/list'), getJson('/runs/list?limit=15'), getJson('/secrets/list'),
-      getJson('/accounts/list'), getJson('/github-links/list')
+    const stFilter = (document.getElementById('task-status-filter') || {}).value || '';
+    const tasksPath = stFilter ? (`/tasks?limit=40&status=${encodeURIComponent(stFilter)}`) : '/tasks?limit=40';
+    const [cfgRes, mRes, tRes, wRes, pRes, cRes, rRes, sRes, aRes, gRes] = await Promise.all([
+      getJson('/config'), getJson('/metrics'), getJson(tasksPath), getJson('/workers/list'),
+      getJson('/pipelines/list'), getJson('/cron/list'), getJson('/runs/list?limit=15'),
+      getJson('/secrets/list'), getJson('/accounts/list'), getJson('/github-links/list')
     ]);
+    const authBanner = document.getElementById('auth-banner');
+    if (authBanner) authBanner.style.display = 'none';
     syncOAuthConfigInputs(cfgRes.config);
+    syncTaskPipelineOptions(pRes.pipelines);
+    renderTasksTable(tRes.tasks);
 
     const m = mRes.metrics;
+    document.getElementById('kpi-tasks').textContent = `${m.running_tasks || 0} run / ${m.completed_tasks || 0} ok / ${m.total_tasks || 0}`;
     document.getElementById('kpi-workers').textContent = `${m.online_workers + m.busy_workers}/${m.total_workers}`;
     document.getElementById('kpi-slots').textContent = `${m.used_slots}/${m.total_slots}`;
     document.getElementById('kpi-cron').textContent = `${m.enabled_cron_jobs}/${m.total_cron_jobs}`;
@@ -174,7 +225,13 @@ async function refreshAll() {
         <td>${(g.colab_account_ids || []).map(esc).join(', ')}${g.auto_provision_runtime ? ' · <span class="badge b-ok">auto</span>' : ''}</td>
         <td><button class="danger" onclick="deleteGithubLink('${escJs(g.id)}')">Del</button></td>
       </tr>`).join('') || '<tr><td colspan="4">No GitHub repo links configured.</td></tr>';
-  } catch (e) { console.error(e); }
+  } catch (e) {
+    if (e && e.status === 401) {
+      const authBanner = document.getElementById('auth-banner');
+      if (authBanner) authBanner.style.display = 'block';
+    }
+    console.error(e);
+  }
 }
 
 (() => {
@@ -183,6 +240,7 @@ async function refreshAll() {
     try { tokEl.value = sessionStorage.getItem('colab_cron_admin_token') || ''; } catch (_) {}
   }
 })();
+switchColabTab(typeof INITIAL_TAB === 'string' ? INITIAL_TAB : 'all');
 loadPreset('rust_ci');
 previewBootstrap();
 refreshAll();

@@ -1,10 +1,12 @@
 //! Model Context Protocol (MCP) Tool Dispatcher.
 
 mod account_tools;
+mod task_tools;
 
-use crate::domain::{format_utc_iso8601, CronExpression, TriggerSource, WorkerId};
+use crate::domain::{format_utc_iso8601, CronExpression, TriggerSource, WorkerId, MODULE_ID};
 use crate::handlers::pipelines::{upsert_cron_from_json, upsert_pipeline_from_json};
 use crate::handlers::workers::register_worker_from_json;
+use crate::rpc::{make_empty_resp, make_json_resp};
 use crate::service::notebook_gen::{
     generate_colab_bootstrap_python, generate_colab_notebook_json, ColabBootstrapOptions,
 };
@@ -12,6 +14,108 @@ use crate::service::ColabCronService;
 use account_tools::dispatch_account_and_github_tools;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use task_tools::{dispatch_task_tools, get_task_mcp_tools_schema};
+
+#[must_use]
+pub fn get_mcp_tools_list() -> Value {
+    let mut tools = get_task_mcp_tools_schema();
+    for name in [
+        "register_worker",
+        "list_workers",
+        "remove_worker",
+        "generate_colab_notebook",
+        "upsert_pipeline",
+        "list_pipelines",
+        "delete_pipeline",
+        "trigger_pipeline",
+        "upsert_cron_job",
+        "list_cron_jobs",
+        "toggle_cron_job",
+        "evaluate_cron_schedule",
+        "list_runs",
+        "get_run_logs",
+        "cancel_run",
+        "dispatch_tick",
+        "set_secret",
+        "list_secrets",
+        "get_cluster_metrics",
+        "upsert_colab_account",
+        "list_colab_accounts",
+        "delete_colab_account",
+        "provision_colab_runtime",
+        "list_colab_runtimes",
+        "delete_colab_runtime",
+        "upsert_github_link",
+        "list_github_links",
+        "delete_github_link",
+        "start_google_oauth_login",
+        "import_colab_cli_profiles",
+        "refresh_colab_account_token",
+    ] {
+        tools.push(json!({
+            "name": name,
+            "inputSchema": { "type": "object", "properties": {} }
+        }));
+    }
+    Value::Array(tools)
+}
+
+#[must_use]
+pub fn handle_mcp_jsonrpc_or_tool(body: &Value, service: &ColabCronService) -> Value {
+    if let Some(method) = body.get("method").and_then(Value::as_str) {
+        let Some(id) = body.get("id").cloned() else {
+            return make_empty_resp(202);
+        };
+        return match method {
+            "initialize" => make_json_resp(
+                200,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "serverInfo": { "name": MODULE_ID, "version": env!("CARGO_PKG_VERSION") },
+                        "capabilities": { "tools": {} }
+                    }
+                }),
+            ),
+            "notifications/initialized" | "initialized" | "ping" => {
+                make_json_resp(200, &json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+            }
+            m if m.starts_with("notifications/") => {
+                make_json_resp(200, &json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+            }
+            "tools/list" => make_json_resp(
+                200,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "tools": get_mcp_tools_list() }
+                }),
+            ),
+            "tools/call" => {
+                let params = body.get("params").unwrap_or(&Value::Null);
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = params.get("arguments").unwrap_or(params);
+                let res = handle_mcp_tool_request(name, args, service);
+                make_json_resp(200, &json!({ "jsonrpc": "2.0", "id": id, "result": res }))
+            }
+            _ => make_json_resp(
+                400,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": format!("Unsupported MCP method: {method}") }
+                }),
+            ),
+        };
+    }
+
+    let tool_name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let default_args = json!({});
+    let args = body.get("arguments").unwrap_or(&default_args);
+    make_json_resp(200, &handle_mcp_tool_request(tool_name, args, service))
+}
 
 #[must_use]
 pub fn handle_mcp_tool_request(
@@ -19,7 +123,13 @@ pub fn handle_mcp_tool_request(
     arguments: &Value,
     service: &ColabCronService,
 ) -> Value {
-    let clean_tool = tool_name.strip_prefix("colab-cron__").unwrap_or(tool_name);
+    let clean_tool = tool_name
+        .strip_prefix("colab-cron__")
+        .or_else(|| tool_name.strip_prefix("colab_cron__"))
+        .unwrap_or(tool_name);
+    if let Some(res) = dispatch_task_tools(clean_tool, arguments, service) {
+        return res;
+    }
     if let Some(res) = dispatch_worker_and_pipeline_tools(clean_tool, arguments, service) {
         return res;
     }
