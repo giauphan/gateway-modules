@@ -4243,6 +4243,15 @@ fn test_resi_fallback_for_countries_without_static_ips_strict() {
         service.select_proxy(&q_br_clean).is_none(),
         "Static-only pool must fail closed for unavailable country BR rather than leaking US/GB"
     );
+    let br_404 = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/next",
+            "body": { "country": "BR", "dynamic_clean": true }
+        }),
+        &service,
+    );
+    assert_eq!(br_404["status"], 404);
 
     let mut resi_oxy = UpstreamProxy::parse(
         "http://customer-resi_aaa-cc-us:pass1@pr.oxylabs.io:7777",
@@ -4300,6 +4309,76 @@ fn test_resi_fallback_for_countries_without_static_ips_strict() {
         })
         .expect("explicit residential US");
     assert!(explicit_resi_us.id == resi_oxy_id || explicit_resi_us.id == resi_bifrost_id);
+
+    // Explicit static_ip pool for unavailable country BR remains fail-closed
+    assert!(
+        service
+            .select_proxy(&ProxySelectionQuery {
+                country: Some("BR".to_string()),
+                pool: Some("static_ip".to_string()),
+                dynamic_clean: true,
+                ..Default::default()
+            })
+            .is_none(),
+        "Explicit static_ip pool must not leak into residential for unavailable country"
+    );
+
+    // REST POST /proxies/next with unavailable country + session_id adapts country & sticky session
+    let next_vn = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/next",
+            "body": {
+                "country": "VN",
+                "dynamic_clean": true,
+                "session_id": "worker-vn-42"
+            }
+        }),
+        &service,
+    );
+    assert_eq!(next_vn["status"], 200);
+    let next_body: serde_json::Value =
+        serde_json::from_str(next_vn["body"].as_str().expect("body str")).expect("json");
+    assert_eq!(next_body["strategy_applied"], "dynamic_clean");
+    assert_eq!(next_body["proxy"]["country"], "VN");
+    let upstream_user = next_body["proxy"]["auth"]["username"]
+        .as_str()
+        .expect("upstream proxy username")
+        .to_ascii_lowercase();
+    assert!(
+        upstream_user.contains("-cc-vn") || upstream_user.contains("-country-vn"),
+        "Expected VN geo-targeting in proxy.auth.username, got {upstream_user}"
+    );
+    let pw_user = next_body["playwright_config"]["username"]
+        .as_str()
+        .expect("playwright username")
+        .to_ascii_lowercase();
+    assert!(
+        pw_user.contains("residential~vn~worker-vn-42~clean")
+            || pw_user.contains("-cc-vn")
+            || pw_user.contains("-country-vn"),
+        "Expected VN routing/geo-targeting in playwright_config.username, got {pw_user}"
+    );
+
+    // Health reporting on adapted RESI ID updates underlying parent RESI proxy
+    let report_resp = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/report",
+            "body": {
+                "id": "pr.oxylabs.io:7777:customer-resi_aaa-cc-br",
+                "success": true
+            }
+        }),
+        &service,
+    );
+    assert_eq!(report_resp["status"], 200);
+    let updated_oxy = service
+        .list_proxies()
+        .into_iter()
+        .find(|p| p.id == resi_oxy_id)
+        .expect("resi_oxy in pool");
+    assert_eq!(updated_oxy.success_count, 1);
 
     // Active lease affinity MUST preserve geo-adapted RESI country (e.g. JP) across consecutive :3128 connections!
     let q_jp_affinity = ProxySelectionQuery {
