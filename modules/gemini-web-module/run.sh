@@ -5,31 +5,38 @@ PRE="$SCRIPT_DIR/gemini-web-module"
 HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
 HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
 
-is_arm64() {
-    [ "$HOST_OS" = "Linux" ] && { [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]; }
-}
+IS_LINUX_ARM64=0
+if [ "$HOST_OS" = "Linux" ]; then
+    case "$HOST_ARCH" in
+        aarch64|arm64) IS_LINUX_ARM64=1 ;;
+    esac
+fi
 
 if [ -f "$REL" ] && [ ! -x "$REL" ]; then
     chmod +x "$REL" 2>/dev/null
-fi
-
-if [ -x "$REL" ]; then
-    if [ ! -e "$PRE" ] || [ "$REL" -nt "$PRE" ] || ! is_arm64; then
-        exec "$REL" "$@"
-    fi
 fi
 
 if [ -f "$PRE" ] && [ ! -x "$PRE" ]; then
     chmod +x "$PRE" 2>/dev/null
 fi
 
-if [ -x "$PRE" ] && is_arm64; then
+if [ -x "$REL" ]; then
+    if [ "$IS_LINUX_ARM64" -ne 1 ] || [ ! -x "$PRE" ] || [ -n "$(find "$REL" -prune -newer "$PRE" 2>/dev/null)" ]; then
+        exec "$REL" "$@"
+    fi
+fi
+
+if [ "$IS_LINUX_ARM64" -eq 1 ] && [ -x "$PRE" ]; then
     exec "$PRE" "$@"
 fi
 
-if command -v cargo >/dev/null 2>&1; then
-    exec cargo run --release --manifest-path "$SCRIPT_DIR/Cargo.toml" -- "$@"
+if [ -x "$REL" ]; then
+    exec "$REL" "$@"
 fi
 
-echo '{"status": 500, "body": "{\"error\": \"gemini-web-module native Rust binary not found and cargo is not installed\"}"}'
+if command -v cargo >/dev/null 2>&1; then
+    exec cargo run --release --locked --manifest-path "$SCRIPT_DIR/Cargo.toml" -- "$@"
+fi
+
+printf '%s\n' '{"status": 500, "body": "{\"error\": \"gemini-web-module native Rust binary not found and cargo is not installed\"}"}'
 exit 1
