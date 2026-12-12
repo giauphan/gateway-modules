@@ -130,7 +130,8 @@ pub(crate) fn build_detached_runner_python(runner_bash_script: &str, reg_token: 
     let script_json =
         serde_json::to_string(runner_bash_script).unwrap_or_else(|_| "\"\"".to_string());
     format!(
-        r#"import os, subprocess, time
+        r#"import os, subprocess, sys, time
+subprocess.run(["pkill", "-f", "Runner.Listener|gh_runner_boot.sh"], check=False)
 script_path = "/tmp/gh_runner_boot.sh"
 log_path = "/tmp/gh-runner.log"
 with open(script_path, "w", encoding="utf-8") as f:
@@ -147,8 +148,12 @@ proc = subprocess.Popen(
     stderr=subprocess.STDOUT,
     start_new_session=True,
 )
-time.sleep(2)
-print(f"STARTED pid={{proc.pid}} alive={{proc.poll() is None}}")
+time.sleep(3)
+if proc.poll() is not None:
+    tail = open(log_path, "r", encoding="utf-8", errors="replace").read()[-600:]
+    sys.stderr.write(f"Runner exited early (code={{proc.returncode}}): {{tail}}\n")
+    sys.exit(1)
+print(f"STARTED pid={{proc.pid}} alive=True")
 "#
     )
 }
