@@ -93,6 +93,14 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
         let escaped_account =
             html_escape(p.auth.as_ref().map(|a| a.username.as_str()).unwrap_or(""));
         let escaped_tags = html_escape(&p.tags.join(", "));
+        let tags_csv = p
+            .tags
+            .iter()
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        let escaped_tags_attr = html_escape(&tags_csv);
         let enabled_str = if p.enabled { "true" } else { "false" };
         let sticky_enabled_str = if p.sticky_session.as_ref().is_some_and(|s| s.enabled) {
             "true"
@@ -141,7 +149,7 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
 
         let escaped_name = html_escape(&p.name);
         proxy_rows.push_str(&format!(
-            r#"<tr data-proxy-row="1" data-pool="{escaped_pool}" data-country="{escaped_cc}" data-status="{status_key}">
+            r#"<tr data-proxy-row="1" data-pool="{escaped_pool}" data-country="{escaped_cc}" data-tags="{escaped_tags_attr}" data-status="{status_key}">
                 <td style='text-align:center;'><input type='checkbox' class='proxy-select-chk' value='{}' aria-label='Select proxy {}' onchange='updateSelectedProxiesBar()' style='width:auto;margin:0;'></td>
                 <td><strong>{}</strong></td>
                 <td><span class='badge info'>{}</span></td>

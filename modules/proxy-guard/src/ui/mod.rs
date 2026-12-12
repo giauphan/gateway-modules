@@ -8,6 +8,7 @@ mod options;
 mod routing;
 mod scripts;
 mod scripts_bulk;
+mod scripts_grouping;
 mod scripts_module_proxy;
 mod styles;
 mod tables;
@@ -205,6 +206,29 @@ pub fn render_dashboard_html_with_context(
         };
         country_options.push_str(&format!("<option value=\"{ec}\">{label}</option>"));
     }
+    let mut tag_options = String::from("<option value=\"all\">All Tags</option>");
+    let mut unique_tags: BTreeSet<&str> = BTreeSet::new();
+    let mut has_untagged = false;
+    for p in &proxies {
+        let mut row_has_tag = false;
+        for tag in &p.tags {
+            let trimmed = tag.trim();
+            if !trimmed.is_empty() {
+                unique_tags.insert(trimmed);
+                row_has_tag = true;
+            }
+        }
+        if !row_has_tag {
+            has_untagged = true;
+        }
+    }
+    for tag in unique_tags {
+        let et = html_escape(tag);
+        tag_options.push_str(&format!("<option value=\"{et}\">{et}</option>"));
+    }
+    if has_untagged {
+        tag_options.push_str("<option value=\"-\">Untagged</option>");
+    }
     let cache_saved_compact = crate::domain::format_bytes_compact(metrics.cache_bytes_saved);
     let resi_compact = crate::domain::format_bytes_compact(resi_upstream_bytes);
     let tx_compact = crate::domain::format_bytes_compact(metrics.bytes_tx);
@@ -231,8 +255,9 @@ pub fn render_dashboard_html_with_context(
     let storage_label = html_escape(service.storage_backend_label());
     let css = styles::DASHBOARD_CSS;
     let js = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         scripts_bulk::BULK_ACTIONS_JS,
+        scripts_grouping::GROUPING_JS,
         scripts_module_proxy::MODULE_PROXY_JS,
         scripts::DASHBOARD_JS
     );
@@ -363,7 +388,9 @@ pub fn render_dashboard_html_with_context(
       <input type="text" id="proxySearch" oninput="filterProxies()" placeholder="Filter name, host, country, tag..." style="flex:2;min-width:190px;padding:4px 8px;font-size:12px;">
       <select id="proxyPoolFilter" aria-label="Filter by pool" onchange="filterProxies()" style="width:auto;min-width:130px;padding:4px 8px;font-size:12px;">{pool_options}</select>
       <select id="proxyCountryFilter" aria-label="Filter by country" onchange="filterProxies()" style="width:auto;min-width:125px;padding:4px 8px;font-size:12px;">{country_options}</select>
+      <select id="proxyTagFilter" aria-label="Filter by tag" onchange="filterProxies()" style="width:auto;min-width:125px;padding:4px 8px;font-size:12px;">{tag_options}</select>
       <button type="button" id="groupByCountryBtn" class="btn btn-secondary btn-sm filter-chip active" onclick="toggleGroupByCountry(this)" title="Group proxy rows by country">🌍 Group by Country</button>
+      <button type="button" id="groupByTagBtn" class="btn btn-secondary btn-sm filter-chip" onclick="toggleGroupByTag(this)" title="Group proxy rows by tag">🏷️ Group by Tags</button>
       <button type="button" class="btn btn-secondary btn-sm filter-chip proxy-status-chip active" onclick="setProxyStatusFilter('all', this)">All</button>
       <button type="button" class="btn btn-secondary btn-sm filter-chip proxy-status-chip" onclick="setProxyStatusFilter('healthy', this)">Healthy</button>
       <button type="button" class="btn btn-secondary btn-sm filter-chip proxy-status-chip" onclick="setProxyStatusFilter('issues', this)">Issues / 407</button>

@@ -231,14 +231,18 @@ function saveProxyFilterState() {
     sessionStorage.setItem('pg_proxy_search', document.getElementById('proxySearch')?.value || '');
     sessionStorage.setItem('pg_proxy_pool', document.getElementById('proxyPoolFilter')?.value || 'all');
     sessionStorage.setItem('pg_proxy_country', document.getElementById('proxyCountryFilter')?.value || 'all');
+    sessionStorage.setItem('pg_proxy_tag', document.getElementById('proxyTagFilter')?.value || 'all');
     sessionStorage.setItem('pg_proxy_status', window.__proxyStatusFilter || 'all');
     sessionStorage.setItem('pg_proxy_group_by_country', window.__groupByCountry ? '1' : '0');
+    sessionStorage.setItem('pg_proxy_group_by_tag', window.__groupByTag ? '1' : '0');
   } catch (_) {}
 }
 
 window.__proxyStatusFilter = 'all';
 window.__groupByCountry = true;
+window.__groupByTag = false;
 window.__collapsedCountries = {};
+window.__collapsedTags = {};
 
 function setProxyStatusFilter(status, btn) {
   window.__proxyStatusFilter = status || 'all';
@@ -252,6 +256,7 @@ function filterProxies() {
   const q = (document.getElementById('proxySearch')?.value || '').trim().toLowerCase();
   const pool = (document.getElementById('proxyPoolFilter')?.value || 'all').toLowerCase();
   const country = (document.getElementById('proxyCountryFilter')?.value || 'all').toUpperCase();
+  const tagFilter = (document.getElementById('proxyTagFilter')?.value || 'all').toLowerCase();
   const statusFilter = window.__proxyStatusFilter || 'all';
   const tbody = document.querySelector('#proxies tbody');
   const rows = Array.from(document.querySelectorAll('#proxies tbody tr[data-proxy-row]'));
@@ -259,20 +264,28 @@ function filterProxies() {
   rows.forEach((tr) => {
     const rowPool = (tr.dataset.pool || '').toLowerCase();
     const rowCountry = (tr.dataset.country || '-').toUpperCase();
+    const rowTags = (tr.dataset.tags || '').split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
     const rowStatus = tr.dataset.status || '';
     const textOk = !q || tr.textContent.toLowerCase().includes(q);
     const poolOk = pool === 'all' || rowPool === pool;
     const countryOk = country === 'ALL' || rowCountry === country;
+    const tagOk = tagFilter === 'all'
+      || (tagFilter === '-' && rowTags.length === 0)
+      || (tagFilter !== '-' && rowTags.includes(tagFilter));
     const statusOk = statusFilter === 'all'
       || (statusFilter === 'healthy' && rowStatus === 'healthy')
       || (statusFilter === 'issues' && rowStatus !== 'healthy');
-    const show = textOk && poolOk && countryOk && statusOk;
+    const show = textOk && poolOk && countryOk && tagOk && statusOk;
     tr.dataset.filterMatch = show ? '1' : '0';
     tr.style.display = show ? '' : 'none';
     if (show) visible += 1;
   });
   if (tbody && rows.length > 0) {
-    renderCountryGrouping(tbody, rows);
+    if (window.__groupByTag) {
+      renderTagGrouping(tbody, rows);
+    } else {
+      renderCountryGrouping(tbody, rows);
+    }
   }
   const label = document.getElementById('proxyFilterCount');
   if (label) label.textContent = visible + ' shown';
@@ -515,8 +528,10 @@ function restoreFilterState() {
     const ps = sessionStorage.getItem('pg_proxy_search');
     const pp = sessionStorage.getItem('pg_proxy_pool');
     const pc = sessionStorage.getItem('pg_proxy_country');
+    const pt = sessionStorage.getItem('pg_proxy_tag');
     const pst = sessionStorage.getItem('pg_proxy_status');
     const pgc = sessionStorage.getItem('pg_proxy_group_by_country');
+    const pgt = sessionStorage.getItem('pg_proxy_group_by_tag');
     const ls = sessionStorage.getItem('pg_log_search');
     const la = sessionStorage.getItem('pg_log_action');
 
@@ -533,9 +548,22 @@ function restoreFilterState() {
       ccEl.value = pc;
     }
 
-    window.__groupByCountry = pgc !== '0';
+    const tagEl = document.getElementById('proxyTagFilter');
+    if (tagEl && pt && Array.from(tagEl.options).some((o) => o.value === pt)) {
+      tagEl.value = pt;
+    }
+
+    if (pgt === '1') {
+      window.__groupByTag = true;
+      window.__groupByCountry = false;
+    } else {
+      window.__groupByTag = false;
+      window.__groupByCountry = pgc !== '0';
+    }
     const gBtn = document.getElementById('groupByCountryBtn');
     if (gBtn) gBtn.classList.toggle('active', window.__groupByCountry);
+    const gtBtn = document.getElementById('groupByTagBtn');
+    if (gtBtn) gtBtn.classList.toggle('active', window.__groupByTag);
 
     if (pst) {
       window.__proxyStatusFilter = pst;

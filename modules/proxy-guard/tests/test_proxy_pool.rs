@@ -2713,6 +2713,59 @@ fn test_ui_group_proxies_by_country_and_load_balancer_controls() {
 }
 
 #[test]
+fn test_ui_group_proxies_by_tags_filter_and_controls() {
+    let temp_dir = std::env::temp_dir().join(format!("pg_ui_group_tags_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    let p_vip = UpstreamProxy::parse(
+        "http://u1:p1@1.1.1.1:8080",
+        Some("residential"),
+        Some("US"),
+        Some(vec!["vip".to_string(), "sheerid".to_string()]),
+    )
+    .expect("parse vip");
+    let p_untagged = UpstreamProxy::parse(
+        "http://u2:p2@2.2.2.2:8080",
+        Some("datacenter"),
+        Some("JP"),
+        None,
+    )
+    .expect("parse untagged");
+    service.add_proxy(p_vip).expect("add vip");
+    service.add_proxy(p_untagged).expect("add untagged");
+
+    let html = proxy_guard::ui::render_dashboard_html(&service);
+    assert!(html.contains(r#"id="proxyTagFilter""#));
+    assert!(html.contains(r#"id="groupByTagBtn" class="btn btn-secondary btn-sm filter-chip""#));
+    assert!(html.contains(r#"<option value="all">All Tags</option>"#));
+    assert!(html.contains(r#"<option value="vip">vip</option>"#));
+    assert!(html.contains(r#"<option value="sheerid">sheerid</option>"#));
+    assert!(html.contains(r#"<option value="-">Untagged</option>"#));
+    assert!(html.contains(r#"data-tags="vip,sheerid""#));
+    assert!(html.contains(r#"data-tags="""#));
+    assert!(html.contains("window.__groupByTag = false;"));
+    assert!(html.contains("function toggleGroupByTag("));
+    assert!(html.contains("function renderTagGrouping("));
+    assert!(html.contains("function toggleTagGroupSelection("));
+    assert!(html.contains("function syncTagGroupCheckboxes("));
+    assert!(html.contains("async function testTagGroup("));
+    assert!(html.contains("function focusTagGroup("));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
 fn test_dynamic_clean_prioritizes_static_ip_then_round_robins_residential() {
     let temp_dir =
         std::env::temp_dir().join(format!("pg_dynamic_clean_tiered_{}", std::process::id()));
