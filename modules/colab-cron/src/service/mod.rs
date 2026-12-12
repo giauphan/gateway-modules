@@ -5,6 +5,7 @@ pub mod colab_account_ops;
 pub mod gh_runner_multi;
 pub mod gh_runner_ops;
 pub mod gh_runner_targets;
+pub mod gh_runner_templates;
 pub mod github_link_ops;
 pub mod notebook_gen;
 pub mod oauth_ops;

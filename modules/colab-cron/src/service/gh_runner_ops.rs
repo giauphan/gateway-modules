@@ -2,12 +2,15 @@
 
 use crate::domain::{CreateTaskInput, DomainError, GpuType, SecretName};
 use crate::ports::{ColabRuntimeInfo, GitHubActionsRunnerInfo, GitHubRegistrationToken};
+use crate::service::gh_runner_templates::{
+    build_colab_cell_snippet, build_detached_runner_python, build_runner_bash_script,
+    build_runner_notebook, gpu_label, sanitize_labels, sanitize_runner_token,
+    validate_registration_token,
+};
 use crate::service::ColabCronService;
 use crate::transport::github_actions::validate_owner_repo;
 use serde::Serialize;
 use serde_json::{json, Value};
-
-const ACTIONS_RUNNER_VERSION: &str = "2.323.0";
 
 #[derive(Debug, Clone)]
 pub struct GitHubRunnerSpec {
@@ -207,35 +210,28 @@ impl ColabCronService {
 
         let mut dispatched_task_id = None;
         let status_message = if has_online_worker {
-            let cmd = format!(
-                "GITHUB_RUNNER_TOKEN='{}' bash -c '{}'",
-                reg.token.replace('\'', "'\"'\"'"),
-                bundle.runner_script.replace('\'', "'\"'\"'")
-            );
-            let meta = json!({
-                "kind": "github_self_hosted_runner",
-                "repo": bundle.repo_full_name,
-                "runner_name": bundle.runner_name,
-                "labels": bundle.labels
-            })
-            .to_string();
-            let task = self.create_task(&CreateTaskInput {
-                id: None,
-                title: Some(format!(
-                    "GH Self-Hosted Runner: {} ({})",
-                    bundle.repo_full_name, bundle.runner_name
-                )),
-                command: Some(cmd),
-                pipeline_id: None,
-                required_gpu: Some(gpu_label(&spec.gpu).to_string()),
-                metadata_json: Some(meta),
-            })?;
-            let dispatched = self.run_task(task.id.as_str())?;
-            dispatched_task_id = Some(dispatched.id.as_str().to_string());
+            let task_id = self.dispatch_runner_to_online_worker(spec, &bundle, &reg.token)?;
+            dispatched_task_id = Some(task_id.clone());
             format!(
-                "{provision_note}Dispatched GitHub Actions runner '{}' (task {}) to your online Colab worker!",
-                bundle.runner_name, dispatched.id
+                "{provision_note}Dispatched GitHub Actions runner '{}' (task {task_id}) to your online Colab worker!",
+                bundle.runner_name
             )
+        } else if auto_provision {
+            match self.try_headless_colab_runner_boot(spec, &bundle, &reg.token) {
+                Ok((acct_id, exec_summary)) => {
+                    dispatched_task_id = Some(format!("colab-session:{}", bundle.runner_name));
+                    format!(
+                        "Booted Colab session '{}' on '{}' via colab-cli ({exec_summary}) — runner will appear Active/Idle on GitHub in ~20-30s!",
+                        bundle.runner_name, acct_id
+                    )
+                }
+                Err(boot_err) => {
+                    format!(
+                        "{provision_note}Headless Colab boot skipped ({boot_err}). Registration token ready (expires {}). Download the .ipynb or copy the Colab cell below to boot '{}' on Google Colab.",
+                        reg.expires_at, bundle.runner_name
+                    )
+                }
+            }
         } else {
             format!(
                 "{provision_note}Registration token ready (expires {}). Download the .ipynb or copy the Colab cell below to boot '{}' on Google Colab.",
@@ -253,6 +249,112 @@ impl ColabCronService {
             status_message,
             bundle,
         })
+    }
+
+    fn dispatch_runner_to_online_worker(
+        &self,
+        spec: &GitHubRunnerSpec,
+        bundle: &GitHubRunnerBundle,
+        reg_token: &str,
+    ) -> Result<String, DomainError> {
+        let cmd = format!(
+            "GITHUB_RUNNER_TOKEN='{}' bash -c '{}'",
+            reg_token.replace('\'', "'\"'\"'"),
+            bundle.runner_script.replace('\'', "'\"'\"'")
+        );
+        let meta = json!({
+            "kind": "github_self_hosted_runner",
+            "repo": bundle.repo_full_name,
+            "runner_name": bundle.runner_name,
+            "labels": bundle.labels
+        })
+        .to_string();
+        let task = self.create_task(&CreateTaskInput {
+            id: None,
+            title: Some(format!(
+                "GH Self-Hosted Runner: {} ({})",
+                bundle.repo_full_name, bundle.runner_name
+            )),
+            command: Some(cmd),
+            pipeline_id: None,
+            required_gpu: Some(gpu_label(&spec.gpu).to_string()),
+            metadata_json: Some(meta),
+        })?;
+        let dispatched = self.run_task(task.id.as_str())?;
+        Ok(dispatched.id.as_str().to_string())
+    }
+
+    /// Attempts to boot a headless Google Colab session (`colab new` + `colab exec`) for the
+    /// target account (or first enabled logged-in account) and start the GitHub Actions runner
+    /// detached in the background.
+    fn try_headless_colab_runner_boot(
+        &self,
+        spec: &GitHubRunnerSpec,
+        bundle: &GitHubRunnerBundle,
+        reg_token: &str,
+    ) -> Result<(String, String), DomainError> {
+        self.sync_from_storage();
+        let (account, oauth_pair) = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+            let acct = if let Some(ref explicit_id) = spec.account_id {
+                let needle = explicit_id.trim();
+                guard
+                    .colab_accounts
+                    .iter()
+                    .find(|a| a.id.as_str() == needle)
+                    .cloned()
+            } else {
+                guard
+                    .colab_accounts
+                    .iter()
+                    .find(|a| {
+                        a.enabled
+                            && a.access_token
+                                .as_deref()
+                                .is_some_and(|t| !t.trim().is_empty())
+                    })
+                    .cloned()
+            }
+            .ok_or_else(|| {
+                DomainError::Validation(
+                    "no enabled Google Colab account with OAuth token logged in".to_string(),
+                )
+            })?;
+            let pair = guard
+                .config
+                .oauth_client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|cid| {
+                    (
+                        cid.to_string(),
+                        guard
+                            .config
+                            .oauth_client_secret
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_string(),
+                    )
+                });
+            (acct, pair)
+        };
+
+        let boot_py = build_detached_runner_python(&bundle.runner_script, reg_token);
+        let oauth_ref = oauth_pair
+            .as_ref()
+            .map(|(cid, csec)| (cid.as_str(), csec.as_str()));
+        let exec_out = self.colab_api.execute_script_on_session(
+            &account,
+            &bundle.runner_name,
+            &spec.gpu,
+            &boot_py,
+            oauth_ref,
+        )?;
+        Ok((account.id.as_str().to_string(), exec_out))
     }
 
     /// Launches `count` (`1..=16`) uniquely named GitHub Actions self-hosted runners in one click,
@@ -321,155 +423,4 @@ impl ColabCronService {
             summary_message,
         })
     }
-}
-
-fn validate_registration_token(raw: &str) -> Result<String, DomainError> {
-    let clean = raw.trim();
-    if clean.is_empty()
-        || clean.len() > 256
-        || clean
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\'' | '"' | '\\'))
-    {
-        return Err(DomainError::Validation(
-            "registration_token must be 1..=256 non-whitespace printable characters without quotes"
-                .to_string(),
-        ));
-    }
-    Ok(clean.to_string())
-}
-
-fn sanitize_runner_token(raw: &str, fallback: &str) -> Result<String, DomainError> {
-    let candidate = if raw.trim().is_empty() {
-        fallback
-    } else {
-        raw.trim()
-    };
-    if candidate.len() > 64
-        || !candidate
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        return Err(DomainError::Validation(format!(
-            "runner_name '{candidate}' must match [A-Za-z0-9_.-]{{1,64}}"
-        )));
-    }
-    Ok(candidate.to_string())
-}
-
-fn gpu_label(gpu: &GpuType) -> &str {
-    match gpu {
-        GpuType::Cpu => "CPU",
-        GpuType::T4 => "T4",
-        GpuType::L4 => "L4",
-        GpuType::V100 => "V100",
-        GpuType::A100 => "A100",
-        GpuType::TpuV2 => "TPU_V2",
-        GpuType::Custom(s) => s.as_str(),
-    }
-}
-
-fn sanitize_labels(raw: &[String], gpu: &GpuType) -> Result<Vec<String>, DomainError> {
-    let mut out: Vec<String> = Vec::new();
-    let defaults = ["self-hosted", "linux", "colab", gpu_label(gpu)];
-    for item in raw
-        .iter()
-        .map(String::as_str)
-        .chain(defaults.iter().copied())
-    {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.len() > 48
-            || !trimmed
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
-            return Err(DomainError::Validation(format!(
-                "invalid runner label '{trimmed}'"
-            )));
-        }
-        if !out
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
-        {
-            out.push(trimmed.to_string());
-        }
-    }
-    Ok(out)
-}
-
-fn build_runner_bash_script(
-    repo: &str,
-    runner_name: &str,
-    labels_csv: &str,
-    ephem_flag: &str,
-) -> String {
-    format!(
-        r#"set -euo pipefail
-: "${{GITHUB_RUNNER_TOKEN:?Set GITHUB_RUNNER_TOKEN (from GitHub Settings -> Actions -> Runners or colab-cron)}}"
-RUNNER_DIR="${{RUNNER_DIR:-/content/actions-runner}}"
-mkdir -p "$RUNNER_DIR" && cd "$RUNNER_DIR"
-ARCH="$(uname -m)"
-if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then GHA_ARCH="arm64"; else GHA_ARCH="x64"; fi
-TARBALL="actions-runner-linux-${{GHA_ARCH}}-{ACTIONS_RUNNER_VERSION}.tar.gz"
-if [ ! -x "./run.sh" ]; then
-  curl -fsSL -o "$TARBALL" "https://github.com/actions/runner/releases/download/v{ACTIONS_RUNNER_VERSION}/${{TARBALL}}"
-  tar xzf "$TARBALL" && rm -f "$TARBALL"
-fi
-export RUNNER_ALLOW_RUNASROOT=1
-./config.sh --unattended --url "https://github.com/{repo}" --token "$GITHUB_RUNNER_TOKEN" --name "{runner_name}" --labels "{labels_csv}" --replace{ephem_flag}
-exec ./run.sh
-"#
-    )
-}
-
-fn build_colab_cell_snippet(
-    repo: &str,
-    runner_name: &str,
-    labels_csv: &str,
-    ephem_flag: &str,
-    reg_token: Option<&str>,
-) -> String {
-    let token_val = reg_token.unwrap_or("<PASTE_REGISTRATION_TOKEN>");
-    format!(
-        r#"import os, subprocess
-os.environ.setdefault("GITHUB_RUNNER_TOKEN", "{token_val}")
-script = r'''
-{script}'''
-subprocess.run(["bash", "-lc", script], check=True)"#,
-        script = build_runner_bash_script(repo, runner_name, labels_csv, ephem_flag)
-    )
-}
-
-fn build_runner_notebook(repo: &str, runner_name: &str, labels_csv: &str, snippet: &str) -> Value {
-    let lines: Vec<String> = snippet.lines().map(|l| format!("{l}\n")).collect();
-    json!({
-        "nbformat": 4,
-        "nbformat_minor": 5,
-        "metadata": {
-            "kernelspec": { "display_name": "Python 3", "language": "python", "name": "python3" },
-            "colab": { "name": format!("GitHub_Runner_{runner_name}.ipynb"), "provenance": [] }
-        },
-        "cells": [
-            {
-                "cell_type": "markdown",
-                "metadata": {},
-                "source": [
-                    format!("# 🚀 GitHub Actions Self-Hosted Runner (`{repo}`)\n"),
-                    format!("- **Runner Name**: `{runner_name}`\n"),
-                    format!("- **Labels**: `{labels_csv}`\n"),
-                    "- Use `runs-on: [self-hosted, colab]` in `.github/workflows/*.yml`.\n"
-                ]
-            },
-            {
-                "cell_type": "code",
-                "execution_count": null,
-                "metadata": {},
-                "outputs": [],
-                "source": lines
-            }
-        ]
-    })
 }

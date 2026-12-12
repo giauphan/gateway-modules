@@ -239,6 +239,24 @@ pub trait ColabApiPort: Send + Sync {
     /// # Errors
     /// Returns `DomainError::Unauthorized` or `DomainError::Dispatch`.
     fn check_auth_status(&self, account: &ColabAccount) -> Result<String, DomainError>;
+
+    /// Provisions a Colab session (`colab new`) and executes `python_script` (`colab exec`)
+    /// headlessly using `account`'s OAuth credentials.
+    ///
+    /// # Errors
+    /// Returns `DomainError::Dispatch` or `DomainError::Unauthorized` if unsupported or execution fails.
+    fn execute_script_on_session(
+        &self,
+        _account: &ColabAccount,
+        _session_name: &str,
+        _gpu: &GpuType,
+        _python_script: &str,
+        _oauth_client: Option<(&str, &str)>,
+    ) -> Result<String, DomainError> {
+        Err(DomainError::Dispatch(
+            "headless Colab session execution is not configured for this adapter".to_string(),
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
