@@ -4,6 +4,8 @@
 //! framework dependencies, so both domain/application logic and infrastructure
 //! adapters can share them without violating the dependency rule.
 
+use std::borrow::Cow;
+
 fn decode_html_entity(entity: &str) -> Option<char> {
     if let Some(num_str) = entity.strip_prefix('#') {
         let code = if let Some(hex) = num_str
@@ -257,8 +259,15 @@ fn normalize_extracted_text(text: &str) -> String {
 }
 
 pub fn extract_main_text(html: &str) -> String {
-    let chars: Vec<char> = html.chars().collect();
-    let mut cleaned = String::with_capacity(html.len());
+    // U+001E is the internal block-boundary marker; drop any that arrive from the
+    // source so caller text can never forge a block split during normalization.
+    let source = if html.contains(BLOCK_BOUNDARY) {
+        Cow::Owned(html.replace(BLOCK_BOUNDARY, ""))
+    } else {
+        Cow::Borrowed(html)
+    };
+    let chars: Vec<char> = source.chars().collect();
+    let mut cleaned = String::with_capacity(source.len());
     let mut state = HtmlScanState {
         tag_buf: String::with_capacity(32),
         ..Default::default()
@@ -341,6 +350,22 @@ mod tests {
         assert_eq!(
             extract_main_text(html),
             "Latency regressed under concurrent load\nBatching restored throughput"
+        );
+    }
+
+    #[test]
+    fn test_extract_main_text_strips_source_block_boundary_marker() {
+        // U+001E is internal to the normalizer; source text must not be able to forge a split.
+        assert_eq!(extract_main_text("<p>Alpha\u{1e}Beta</p>"), "AlphaBeta");
+        assert_eq!(
+            extract_main_text("<p>Alpha</p>\u{1e}<p>Beta</p>"),
+            "Alpha\nBeta",
+            "a source U+001E must not double the real block boundary"
+        );
+        assert_eq!(
+            extract_main_text("<p>A\u{1e} B\u{1e}\u{1e}C</p>"),
+            "A BC",
+            "stripping must leave ordinary spacing intact"
         );
     }
 
