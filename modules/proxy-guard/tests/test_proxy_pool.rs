@@ -5289,3 +5289,57 @@ fn test_reconciles_stale_upstream_bytes_used_when_tx_rx_or_resi_pool_is_larger()
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_single_dead_static_ip_fails_fast_on_exclude_ids_after_unhealthy_threshold() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pg_dead_static_1ip_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let service = make_service_with_pool(&temp_dir);
+
+    let static_dc = UpstreamProxy::parse(
+        "http://203.0.113.55:8080",
+        Some("static-dc-1"),
+        Some("US"),
+        Some(vec!["datacenter".to_string()]),
+    )
+    .expect("parse static dc");
+    let static_id = service.add_proxy(static_dc).expect("add static dc");
+
+    for _ in 0..3 {
+        let rep = handle_request(
+            serde_json::json!({
+                "method": "POST",
+                "path": "/proxies/report",
+                "body": { "id": static_id, "success": false }
+            }),
+            &service,
+        );
+        assert_eq!(rep["status"], 200);
+    }
+
+    let retry_resp = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/next",
+            "body": {
+                "strategy": "round_robin",
+                "exclude_ids": [static_id]
+            }
+        }),
+        &service,
+    );
+    assert_eq!(
+        retry_resp["status"], 404,
+        "Unhealthy static 1-IP pool must fail fast (404) when excluded: {retry_resp}"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

@@ -110,21 +110,22 @@ pub(super) fn filter_candidates<'a>(
         .map(Cow::Borrowed)
         .collect();
     let eligible = apply_pool_country_tag_filters(single_pool_base, query);
+    let can_rotate_exit_session = eligible.first().is_some_and(|p| {
+        p.is_residential_product() || p.sticky_session.as_ref().is_some_and(|s| s.enabled)
+    });
     if eligible.len() == 1
         && !eligible[0].is_auth_quarantined(now_secs)
         && !eligible[0].is_in_cooldown(now_secs)
         && !is_proxy_saturated(&eligible[0].id, ctx.active_slots, ctx.max_concurrent)
-        && (eligible[0]
-            .sticky_session
-            .as_ref()
-            .is_some_and(|s| s.enabled)
-            || matches!(
-                ctx.strategy,
-                ProxyRotationStrategy::RoundRobin
-                    | ProxyRotationStrategy::DynamicClean
-                    | ProxyRotationStrategy::LowestFailures
-                    | ProxyRotationStrategy::Random
-            ))
+        && (can_rotate_exit_session
+            || (eligible[0].failure_count < UNHEALTHY_FAILURE_THRESHOLD
+                && matches!(
+                    ctx.strategy,
+                    ProxyRotationStrategy::RoundRobin
+                        | ProxyRotationStrategy::DynamicClean
+                        | ProxyRotationStrategy::LowestFailures
+                        | ProxyRotationStrategy::Random
+                )))
     {
         return eligible;
     }

@@ -241,13 +241,6 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
             } else {
                 auth_password.unwrap_or_else(|| "x".to_string())
             };
-            let module_password = if mask_credentials && password_required {
-                "***".to_string()
-            } else if password_required {
-                "<PROXY_PASSWORD>".to_string()
-            } else {
-                "x".to_string()
-            };
             let auto_socks5_http_bridge = !use_interceptor
                 && explicit_interceptor != Some(false)
                 && proxy.protocol == ProxyProtocol::Socks5
@@ -256,7 +249,7 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
             if use_interceptor || auto_socks5_http_bridge {
                 playwright_cfg.server = force_http_bridge_scheme(&interceptor_server);
                 playwright_cfg.username = Some(module_username.clone());
-                playwright_cfg.password = Some(resolved_password);
+                playwright_cfg.password = Some(resolved_password.clone());
             }
             let playwright_socks5_bridged = auto_socks5_http_bridge
                 || (use_interceptor
@@ -276,7 +269,7 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
                 &interceptor_server,
                 listener_port,
                 &module_username,
-                &module_password,
+                &resolved_password,
                 password_required,
             );
             let curl_target = if use_interceptor {

@@ -1273,6 +1273,13 @@ fn test_v1_37_0_rule_crud_cache_clear_restore_all_and_ui_controls() {
         exec_inner["playwright_config"]["password"].as_str(),
         Some("mcp_secret_pw")
     );
+    assert_eq!(
+        exec_inner["module_proxy"]["password"].as_str(),
+        Some("mcp_secret_pw")
+    );
+    assert!(exec_inner["curl_arg"]
+        .as_str()
+        .is_some_and(|s| s.contains(":mcp_secret_pw@") && !s.contains("PROXY_PASSWORD")));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

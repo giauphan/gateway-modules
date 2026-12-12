@@ -6,7 +6,6 @@
   "default_max_session_secs": 39600,
   "worker_selection_strategy": "gpu_priority",
   "public_orchestrator_url": "https://ci.example.com/custom/colab-cron",
-  "proxy_url": "",
   "allow_private_endpoints": false,
   "workers": [
     {
