@@ -302,14 +302,33 @@ function renderSavedGhRunnerTargets(targets) {
   if (!tbody) return;
   tbody.innerHTML = LAST_SAVED_GH_TARGETS.map(t => `
     <tr>
-      <td><b>${esc(t.repo_full_name)}</b>${t.has_registration_token ? ' <span class="badge b-ok">Token</span>' : ' <span class="badge b-muted">PAT</span>'}<br><small>${esc(t.runner_name)}</small></td>
-      <td><b>x${esc(t.count)}</b> · <span class="badge b-info">${esc(t.gpu)}</span>${t.account_id ? ` · <small>${esc(t.account_id)}</small>` : ''}</td>
+      <td><b>${esc(t.repo_full_name)}</b>${t.keep_alive ? ' <span class="badge b-ok">♻ 24/7</span>' : ''}${t.has_registration_token ? ' <span class="badge b-info">Token</span>' : ' <span class="badge b-muted">PAT</span>'}<br><small>${esc(t.runner_name)}${t.last_heal_message ? ` · ${esc(t.last_heal_message)}` : ''}</small></td>
+      <td><b>x${esc(t.count)}</b> · <span class="badge b-info">${esc(t.gpu)}</span>${t.last_online_count != null ? ` · <small>${esc(t.last_online_count)}/${esc(t.count)} online</small>` : ''}${t.account_id ? ` · <small>${esc(t.account_id)}</small>` : ''}</td>
       <td>
         <button class="ok" onclick="launchSavedGhTarget('${escJs(t.id)}')">🚀 Launch</button>
+        <button class="sec" onclick="toggleSavedGhKeepAlive('${escJs(t.id)}', ${!t.keep_alive})">${t.keep_alive ? '⏸ Stop 24/7' : '♻ 24/7'}</button>
         <button class="sec" onclick="loadSavedGhTarget('${escJs(t.id)}')">✏ Load</button>
         <button class="danger" onclick="deleteSavedGhTarget('${escJs(t.id)}')">Del</button>
       </td>
     </tr>`).join('') || '<tr><td colspan="3">No saved targets yet — click 💾 Save Target or 💾 Save List to DB.</td></tr>';
+}
+
+async function toggleSavedGhKeepAlive(id, enable) {
+  try {
+    const res = await postJson('/github-runners/targets/toggle-keepalive', { id, keep_alive: Boolean(enable) });
+    toast(`${res.target.repo_full_name}: 24/7 Watchdog ${res.target.keep_alive ? 'ENABLED' : 'PAUSED'}`);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function healSavedGhTargetsNow() {
+  try {
+    toast('Checking GitHub runners & healing offline Colab workers...');
+    const res = await postJson('/github-runners/targets/heal', { force: true });
+    const r = res.report || {};
+    toast(`Checked ${r.checked_targets || 0} target(s), auto-healed ${r.healed_runners || 0} runner(s)`);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
 }
 
 async function saveGhRunnerTarget() {
@@ -320,6 +339,7 @@ async function saveGhRunnerTarget() {
       return;
     }
     payload.count = Math.max(1, Math.min(16, Number((document.getElementById('ghr-count') || {}).value || 1) || 1));
+    payload.keep_alive = Boolean((document.getElementById('ghr-keepalive') || {}).checked);
     const res = await postJson('/github-runners/targets/upsert', payload);
     toast(`Saved ${res.target.repo_full_name} (x${res.target.count} ${res.target.gpu}) to DB`);
     await refreshAll();
@@ -351,6 +371,7 @@ function loadSavedGhTarget(id) {
   if (document.getElementById('ghr-labels')) document.getElementById('ghr-labels').value = (t.labels || []).join(',');
   if (document.getElementById('ghr-account')) document.getElementById('ghr-account').value = t.account_id || '';
   if (document.getElementById('ghr-ephemeral')) document.getElementById('ghr-ephemeral').checked = Boolean(t.ephemeral);
+  if (document.getElementById('ghr-keepalive')) document.getElementById('ghr-keepalive').checked = Boolean(t.keep_alive);
   saveGhRunnerTemplateLocal();
   toast(`Loaded ${t.repo_full_name} into form`);
 }

@@ -2,7 +2,7 @@
   "id": "colab-cron",
   "name": "Colab CI/CD & Cron Orchestrator",
   "short_name": "Colab Cron",
-  "version": "1.12.3",
+  "version": "1.13.0",
   "namespace": "/custom/colab-cron",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -160,14 +160,6 @@
         "type": "number",
         "default": 5,
         "description": "How often the background daemon evaluates cron schedules, DAG dependencies, and worker health."
-      },
-      {
-        "key": "proxy_url",
-        "label": "Optional Proxy Guard URL",
-        "type": "text",
-        "default": "",
-        "placeholder": "http://127.0.0.1:3128",
-        "description": "Optional HTTP proxy for outbound webhook notifications and push-tunnel dispatches."
       },
       {
         "key": "oauth_client_id",

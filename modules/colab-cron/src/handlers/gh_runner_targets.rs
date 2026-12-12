@@ -49,6 +49,18 @@ pub fn route(
                 .unwrap_or_else(|| handle_launch_all_targets(req, service)),
         );
     }
+    if clean_path.ends_with("/github-runners/targets/toggle-keepalive") {
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| handle_toggle_keepalive(req, service)),
+        );
+    }
+    if clean_path.ends_with("/github-runners/targets/heal") {
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| handle_heal_targets(req, service)),
+        );
+    }
     None
 }
 
@@ -89,6 +101,8 @@ fn handle_upsert_target(req: &Value, service: &ColabCronService) -> Value {
         ephemeral: spec.ephemeral,
         github_secret_name: spec.github_secret_name,
         registration_token: spec.registration_token,
+        keep_alive: body.get("keep_alive").and_then(Value::as_bool),
+        check_interval_secs: body.get("check_interval_secs").and_then(Value::as_u64),
     };
     match service.upsert_saved_runner_target(&input) {
         Ok(target) => make_json_resp(200, &json!({ "status": "ok", "target": target })),
@@ -190,6 +204,36 @@ fn handle_launch_all_targets(req: &Value, service: &ColabCronService) -> Value {
                 "message": batch.summary_message
             }),
         ),
+        Err(e) => domain_error_resp(&e),
+    }
+}
+
+fn handle_toggle_keepalive(req: &Value, service: &ColabCronService) -> Value {
+    let body = match extract_request_body(req) {
+        Ok(b) => b,
+        Err(e) => return make_error_resp(400, &e),
+    };
+    let id = body
+        .get("id")
+        .or_else(|| body.get("target_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let keep_alive = body
+        .get("keep_alive")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let interval = body.get("check_interval_secs").and_then(Value::as_u64);
+    match service.toggle_saved_runner_keep_alive(id, keep_alive, interval) {
+        Ok(target) => make_json_resp(200, &json!({ "status": "ok", "target": target })),
+        Err(e) => domain_error_resp(&e),
+    }
+}
+
+fn handle_heal_targets(req: &Value, service: &ColabCronService) -> Value {
+    let body = extract_request_body(req).unwrap_or_else(|_| json!({}));
+    let force = body.get("force").and_then(Value::as_bool).unwrap_or(true);
+    match service.reconcile_saved_runner_targets(force) {
+        Ok(report) => make_json_resp(200, &json!({ "status": "ok", "report": report })),
         Err(e) => domain_error_resp(&e),
     }
 }

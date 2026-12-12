@@ -26,8 +26,6 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub public_orchestrator_url: String,
     #[serde(default)]
-    pub proxy_url: String,
-    #[serde(default)]
     pub allow_private_endpoints: bool,
     #[serde(default)]
     pub worker_registration_token: Option<String>,
@@ -50,7 +48,6 @@ pub struct PublicClusterConfig {
     pub default_max_session_secs: u64,
     pub worker_selection_strategy: WorkerSelectionStrategy,
     pub public_orchestrator_url: String,
-    pub proxy_url: String,
     pub allow_private_endpoints: bool,
     pub oauth_client_id: Option<String>,
     pub has_worker_registration_token: bool,
@@ -69,7 +66,6 @@ impl ClusterConfig {
             default_max_session_secs: self.default_max_session_secs,
             worker_selection_strategy: self.worker_selection_strategy,
             public_orchestrator_url: self.public_orchestrator_url.clone(),
-            proxy_url: self.proxy_url.clone(),
             allow_private_endpoints: self.allow_private_endpoints,
             oauth_client_id: self.oauth_client_id.clone(),
             has_worker_registration_token: self
@@ -118,7 +114,6 @@ impl Default for ClusterConfig {
             default_max_session_secs: default_max_session(),
             worker_selection_strategy: WorkerSelectionStrategy::GpuPriority,
             public_orchestrator_url: String::new(),
-            proxy_url: String::new(),
             allow_private_endpoints: false,
             worker_registration_token: None,
             admin_api_token: None,

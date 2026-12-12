@@ -74,7 +74,6 @@ pub struct LiveOAuthAdapter {
     token_url: String,
     userinfo_url: String,
     cli_config_dir: Option<PathBuf>,
-    proxy_url: Option<String>,
 }
 
 impl LiveOAuthAdapter {
@@ -83,7 +82,6 @@ impl LiveOAuthAdapter {
         token_url: Option<String>,
         userinfo_url: Option<String>,
         cli_config_dir: Option<PathBuf>,
-        proxy_url: Option<String>,
     ) -> Self {
         Self {
             token_url: token_url
@@ -93,24 +91,19 @@ impl LiveOAuthAdapter {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_USERINFO_URL.to_string()),
             cli_config_dir,
-            proxy_url: proxy_url.filter(|s| !s.trim().is_empty()),
         }
     }
 
-    fn build_agent(&self) -> Result<ureq::Agent, DomainError> {
-        let mut builder = ureq::Agent::config_builder()
+    fn build_agent() -> ureq::Agent {
+        ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(15)))
-            .timeout_connect(Some(Duration::from_secs(5)));
-        if let Some(ref p_url) = self.proxy_url {
-            let proxy = ureq::Proxy::new(p_url)
-                .map_err(|e| DomainError::Dispatch(format!("invalid proxy_url '{p_url}': {e}")))?;
-            builder = builder.proxy(Some(proxy));
-        }
-        Ok(builder.build().into())
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .build()
+            .into()
     }
 
     fn fetch_email(&self, access_token: &str) -> Option<String> {
-        let agent = self.build_agent().ok()?;
+        let agent = Self::build_agent();
         let mut resp = agent
             .get(&self.userinfo_url)
             .header("authorization", &format!("Bearer {access_token}"))
@@ -160,7 +153,7 @@ impl OAuthPort for LiveOAuthAdapter {
             form.push(("client_secret", secret));
         }
 
-        let agent = self.build_agent()?;
+        let agent = Self::build_agent();
         let mut resp = agent
             .post(&self.token_url)
             .send_form(form)
@@ -209,7 +202,7 @@ impl OAuthPort for LiveOAuthAdapter {
             form.push(("client_secret", secret));
         }
 
-        let agent = self.build_agent()?;
+        let agent = Self::build_agent();
         let mut resp = agent
             .post(&self.token_url)
             .send_form(form)

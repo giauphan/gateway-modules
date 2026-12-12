@@ -76,15 +76,13 @@ impl Resolver for PinnedSsrfResolver {
 
 pub struct UreqWorkerDispatcher {
     allow_private_endpoints: bool,
-    proxy_url: Option<String>,
 }
 
 impl UreqWorkerDispatcher {
     #[must_use]
-    pub fn new(allow_private_endpoints: bool, proxy_url: Option<String>) -> Self {
+    pub fn new(allow_private_endpoints: bool) -> Self {
         Self {
             allow_private_endpoints,
-            proxy_url: proxy_url.filter(|s| !s.trim().is_empty()),
         }
     }
 
@@ -92,28 +90,10 @@ impl UreqWorkerDispatcher {
         &self,
         raw_url: &str,
     ) -> Result<(String, ureq::Agent), DomainError> {
-        let mut builder = ureq::Agent::config_builder()
+        let builder = ureq::Agent::config_builder()
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(15)))
             .timeout_connect(Some(Duration::from_secs(5)));
-
-        if let Some(ref p_url) = self.proxy_url {
-            let (clean_url, _) = resolve_and_validate_url(raw_url, self.allow_private_endpoints)?;
-            let proxy = ureq::Proxy::new(p_url)
-                .map_err(|e| DomainError::Dispatch(format!("invalid proxy_url '{p_url}': {e}")))?;
-            builder = builder.proxy(Some(proxy));
-            let config = builder.build();
-            let agent = ureq::Agent::with_parts(
-                config,
-                DefaultConnector::default(),
-                PinnedSsrfResolver {
-                    allow_private: self.allow_private_endpoints,
-                    pinned_addrs: Vec::new(),
-                    fallback: DefaultResolver::default(),
-                },
-            );
-            return Ok((clean_url, agent));
-        }
 
         let (clean_url, pinned_addrs) =
             resolve_and_validate_url(raw_url, self.allow_private_endpoints)?;

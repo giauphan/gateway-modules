@@ -1,8 +1,9 @@
 //! Application Layer: Persisted GitHub Actions Self-Hosted Runner Targets (SQLite CRUD & Launch).
 
 use crate::domain::{
-    DomainError, GpuType, SavedRunnerTarget, SavedRunnerTargetSummary, MAX_SAVED_RUNNER_TARGETS,
-    MAX_TARGET_RUNNERS,
+    DomainError, GpuType, SavedRunnerTarget, SavedRunnerTargetSummary,
+    DEFAULT_KEEP_ALIVE_INTERVAL_SECS, MAX_KEEP_ALIVE_INTERVAL_SECS, MAX_SAVED_RUNNER_TARGETS,
+    MAX_TARGET_RUNNERS, MIN_KEEP_ALIVE_INTERVAL_SECS,
 };
 use crate::service::gh_runner_multi::MultiRepoRunnerEntry;
 use crate::service::gh_runner_ops::{GitHubRunnerBatchResult, GitHubRunnerSpec};
@@ -21,6 +22,8 @@ pub struct SaveRunnerTargetInput {
     pub ephemeral: bool,
     pub github_secret_name: String,
     pub registration_token: Option<String>,
+    pub keep_alive: Option<bool>,
+    pub check_interval_secs: Option<u64>,
 }
 
 fn default_runner_name_for(repo: &str) -> String {
@@ -125,6 +128,13 @@ impl ColabCronService {
                 if clean_token.is_some() {
                     existing.registration_token = clean_token;
                 }
+                if let Some(ka) = input.keep_alive {
+                    existing.keep_alive = ka;
+                }
+                if let Some(interval) = input.check_interval_secs {
+                    existing.check_interval_secs =
+                        interval.clamp(MIN_KEEP_ALIVE_INTERVAL_SECS, MAX_KEEP_ALIVE_INTERVAL_SECS);
+                }
                 existing.updated_at = now;
                 return Ok((existing.to_summary(), true));
             }
@@ -144,6 +154,14 @@ impl ColabCronService {
                 ephemeral: input.ephemeral,
                 github_secret_name: secret_name,
                 registration_token: clean_token,
+                keep_alive: input.keep_alive.unwrap_or(false),
+                check_interval_secs: input
+                    .check_interval_secs
+                    .unwrap_or(DEFAULT_KEEP_ALIVE_INTERVAL_SECS)
+                    .clamp(MIN_KEEP_ALIVE_INTERVAL_SECS, MAX_KEEP_ALIVE_INTERVAL_SECS),
+                last_checked_at: None,
+                last_online_count: None,
+                last_heal_message: None,
                 updated_at: now,
             };
             let summary = target.to_summary();
@@ -179,6 +197,8 @@ impl ColabCronService {
                 ephemeral: base_spec.ephemeral,
                 github_secret_name: base_spec.github_secret_name.clone(),
                 registration_token: entry.registration_token.clone(),
+                keep_alive: None,
+                check_interval_secs: None,
             };
             saved.push(self.upsert_saved_runner_target(&input)?);
         }

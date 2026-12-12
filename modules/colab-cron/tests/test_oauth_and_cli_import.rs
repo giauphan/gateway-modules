@@ -126,7 +126,6 @@ fn build_oauth_service(
         mock_base.map(|b| format!("{b}/token")),
         mock_base.map(|b| format!("{b}/userinfo")),
         Some(cli_dir),
-        None,
     ));
     Ok(ColabCronService::new(
         storage,
@@ -688,7 +687,6 @@ fn oauth_flow_succeeds_across_separate_service_instances_sharing_storage(
             Some(format!("{mock_base}/token")),
             Some(format!("{mock_base}/userinfo")),
             Some(cli_dir.clone()),
-            None,
         ));
         Ok(ColabCronService::new(
             storage,

@@ -11,32 +11,24 @@ const DEFAULT_COLAB_API_BASE: &str = "https://colaboratory.googleapis.com/v1beta
 
 pub struct LiveColabApiAdapter {
     api_base_url: String,
-    proxy_url: Option<String>,
 }
 
 impl LiveColabApiAdapter {
     #[must_use]
-    pub fn new(api_base_url: Option<String>, proxy_url: Option<String>) -> Self {
+    pub fn new(api_base_url: Option<String>) -> Self {
         let base = api_base_url
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_COLAB_API_BASE.to_string());
-        Self {
-            api_base_url: base,
-            proxy_url: proxy_url.filter(|s| !s.trim().is_empty()),
-        }
+        Self { api_base_url: base }
     }
 
-    fn build_agent(&self) -> Result<ureq::Agent, DomainError> {
-        let mut builder = ureq::Agent::config_builder()
+    fn build_agent() -> ureq::Agent {
+        ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(20)))
-            .timeout_connect(Some(Duration::from_secs(5)));
-        if let Some(ref p_url) = self.proxy_url {
-            let proxy = ureq::Proxy::new(p_url)
-                .map_err(|e| DomainError::Dispatch(format!("invalid proxy_url '{p_url}': {e}")))?;
-            builder = builder.proxy(Some(proxy));
-        }
-        Ok(builder.build().into())
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .build()
+            .into()
     }
 
     fn require_bearer(account: &ColabAccount) -> Result<&str, DomainError> {
@@ -81,7 +73,7 @@ impl ColabApiPort for LiveColabApiAdapter {
             ColabAuthMode::OAuthToken => {
                 let token = Self::require_bearer(account)?;
                 let url = format!("{}/runtimes", self.api_base_url);
-                let agent = self.build_agent()?;
+                let agent = Self::build_agent();
                 let mut resp = agent
                     .get(&url)
                     .header("authorization", &format!("Bearer {token}"))
@@ -121,7 +113,7 @@ impl ColabApiPort for LiveColabApiAdapter {
                         "machineType": machine_type
                     }
                 });
-                let agent = self.build_agent()?;
+                let agent = Self::build_agent();
                 let mut resp = agent
                     .post(&url)
                     .header("authorization", &format!("Bearer {token}"))
@@ -178,7 +170,7 @@ impl ColabApiPort for LiveColabApiAdapter {
                     format!("runtimes/{clean_name}")
                 };
                 let url = format!("{}/{path_part}", self.api_base_url);
-                let agent = self.build_agent()?;
+                let agent = Self::build_agent();
                 agent
                     .delete(&url)
                     .header("authorization", &format!("Bearer {token}"))
@@ -201,7 +193,7 @@ impl ColabApiPort for LiveColabApiAdapter {
             ColabAuthMode::OAuthToken => {
                 let token = Self::require_bearer(account)?;
                 let url = format!("{}/subscription", self.api_base_url);
-                let agent = self.build_agent()?;
+                let agent = Self::build_agent();
                 let mut resp = agent
                     .get(&url)
                     .header("authorization", &format!("Bearer {token}"))

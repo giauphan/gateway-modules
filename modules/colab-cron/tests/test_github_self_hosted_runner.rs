@@ -160,7 +160,7 @@ fn github_runner_token_list_launch_and_ui_markers() -> Result<(), Box<dyn Error>
     let dir = temp_dir("live_flow")?;
     let mock_gh = spawn_mock_github_api()?;
     let storage = Arc::new(FileStorageAdapter::try_new(&dir)?);
-    let gh_adapter = Arc::new(LiveGitHubActionsAdapter::new(Some(mock_gh), None));
+    let gh_adapter = Arc::new(LiveGitHubActionsAdapter::new(Some(mock_gh)));
     let svc = ColabCronService::new(
         storage,
         Arc::new(NoopDispatcher),
@@ -671,6 +671,132 @@ fn headless_colab_cli_auto_boots_github_runner_session() -> Result<(), Box<dyn E
     assert_eq!(calls[0].1, "colab-auto-1");
     assert!(calls[0].2.contains("AHEADLESS_TOK_99"));
     assert!(calls[0].2.contains("nohup"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+struct MockWatchdogGitHubApi {
+    online_runners: std::sync::Mutex<Vec<colab_cron::ports::GitHubActionsRunnerInfo>>,
+}
+
+impl colab_cron::ports::GitHubActionsPort for MockWatchdogGitHubApi {
+    fn create_registration_token(
+        &self,
+        _repo_full_name: &str,
+        _github_pat: &str,
+    ) -> Result<colab_cron::ports::GitHubRegistrationToken, colab_cron::domain::DomainError> {
+        Ok(colab_cron::ports::GitHubRegistrationToken {
+            token: "AFRESH_PAT_TOKEN_777".to_string(),
+            expires_at: "2026-12-12T16:00:00Z".to_string(),
+        })
+    }
+
+    fn list_repo_runners(
+        &self,
+        _repo_full_name: &str,
+        _github_pat: &str,
+    ) -> Result<Vec<colab_cron::ports::GitHubActionsRunnerInfo>, colab_cron::domain::DomainError>
+    {
+        Ok(self.online_runners.lock().map_or_default(|g| g.clone()))
+    }
+}
+
+#[test]
+fn keep_alive_watchdog_detects_offline_runners_and_heals_via_pat() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("keep_alive_watchdog")?;
+    let storage = Arc::new(FileStorageAdapter::try_new(&dir)?);
+    let mock_colab = Arc::new(MockHeadlessColabApi {
+        executed: std::sync::Mutex::new(Vec::new()),
+    });
+    let mock_gh = Arc::new(MockWatchdogGitHubApi {
+        online_runners: std::sync::Mutex::new(vec![
+            colab_cron::ports::GitHubActionsRunnerInfo {
+                id: 101,
+                name: "colab-keep-1".to_string(),
+                os: "linux".to_string(),
+                status: "online".to_string(),
+                busy: false,
+                labels: vec!["self-hosted".to_string(), "colab".to_string()],
+            },
+            colab_cron::ports::GitHubActionsRunnerInfo {
+                id: 102,
+                name: "colab-keep-2".to_string(),
+                os: "linux".to_string(),
+                status: "offline".to_string(),
+                busy: false,
+                labels: vec!["self-hosted".to_string(), "colab".to_string()],
+            },
+        ]),
+    });
+    let svc = ColabCronService::new(
+        storage,
+        Arc::new(NoopDispatcher),
+        Arc::new(NoopDispatcher),
+        Arc::new(StaticClock(1_760_000_000)),
+    )?
+    .with_colab_api(Arc::clone(&mock_colab) as Arc<dyn colab_cron::ports::ColabApiPort>)
+    .with_github_actions(Arc::clone(&mock_gh) as Arc<dyn colab_cron::ports::GitHubActionsPort>);
+
+    // 1. Save PAT + Colab account + Saved Runner Target (count=2, keep_alive=true)
+    svc.set_secret("GITHUB_TOKEN", "ghp_watchdog_pat")?;
+    let acct_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/accounts/upsert",
+            "body": json!({
+                "id": "acct-wd",
+                "access_token": "ya29.wd-token",
+                "preferred_gpu": "CPU"
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(acct_resp.get("status").and_then(Value::as_u64), Some(200));
+
+    let save_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/targets/upsert",
+            "body": json!({
+                "repo_full_name": "giauphan-kingking",
+                "runner_name": "colab-keep",
+                "gpu": "CPU",
+                "count": 2,
+                "keep_alive": true,
+                "check_interval_secs": 120
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(save_resp.get("status").and_then(Value::as_u64), Some(200));
+
+    // 2. Run tick() -> detects only colab-keep-1 is online, auto-heals ONLY colab-keep-2 via PAT!
+    svc.tick()?;
+    let calls = mock_colab
+        .executed
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .clone();
+    assert_eq!(calls.len(), 1, "must boot only the 1 missing runner");
+    assert_eq!(calls[0].1, "colab-keep-2");
+    assert!(calls[0].2.contains("AFRESH_PAT_TOKEN_777"));
+
+    // 3. Once both are online, forced heal does not boot any extra sessions
+    if let Ok(mut g) = mock_gh.online_runners.lock() {
+        g[1].status = "online".to_string();
+    }
+    let heal_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/targets/heal",
+            "body": json!({ "force": true }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(heal_resp.get("status").and_then(Value::as_u64), Some(200));
+    let heal_body = parse_body_json(&heal_resp)?;
+    assert_eq!(heal_body["report"]["healed_runners"].as_u64(), Some(0));
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

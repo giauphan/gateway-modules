@@ -299,7 +299,7 @@ fn ssrf_blocks_nat64_ipv4_compat_reserved_zone_id_dns_and_redirects() -> Result<
         }
     });
 
-    let disp = UreqWorkerDispatcher::new(true, None);
+    let disp = UreqWorkerDispatcher::new(true);
     let redir_res = disp.send_webhook(&format!("http://127.0.0.1:{port}/hook"), r#"{"ok":true}"#);
     assert!(
         redir_res.is_err(),

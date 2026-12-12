@@ -9,33 +9,25 @@ const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 
 pub struct LiveGitHubActionsAdapter {
     api_base: String,
-    proxy_url: Option<String>,
 }
 
 impl LiveGitHubActionsAdapter {
     #[must_use]
-    pub fn new(api_base: Option<String>, proxy_url: Option<String>) -> Self {
+    pub fn new(api_base: Option<String>) -> Self {
         Self {
             api_base: api_base
                 .map(|s| s.trim().trim_end_matches('/').to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| DEFAULT_GITHUB_API_BASE.to_string()),
-            proxy_url: proxy_url
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
         }
     }
 
-    fn build_agent(&self) -> Result<ureq::Agent, DomainError> {
-        let mut builder = ureq::Agent::config_builder()
+    fn build_agent() -> ureq::Agent {
+        ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(15)))
-            .timeout_connect(Some(Duration::from_secs(5)));
-        if let Some(ref p_url) = self.proxy_url {
-            let proxy = ureq::Proxy::new(p_url)
-                .map_err(|e| DomainError::Dispatch(format!("invalid proxy_url '{p_url}': {e}")))?;
-            builder = builder.proxy(Some(proxy));
-        }
-        Ok(builder.build().into())
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .build()
+            .into()
     }
 }
 
@@ -97,7 +89,7 @@ impl GitHubActionsPort for LiveGitHubActionsAdapter {
             "{}/registration-token",
             runners_api_prefix(&self.api_base, &repo)
         );
-        let agent = self.build_agent()?;
+        let agent = Self::build_agent();
         let mut resp = agent
             .post(&url)
             .header("Authorization", &format!("Bearer {pat}"))
@@ -150,7 +142,7 @@ impl GitHubActionsPort for LiveGitHubActionsAdapter {
             ));
         }
         let url = runners_api_prefix(&self.api_base, &repo);
-        let agent = self.build_agent()?;
+        let agent = Self::build_agent();
         let mut resp = agent
             .get(&url)
             .header("Authorization", &format!("Bearer {pat}"))
