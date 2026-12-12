@@ -2,7 +2,7 @@
   "id": "gemini-web-module",
   "name": "Gemini Web Module",
   "short_name": "Gemini Web",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "namespace": "/custom/gemini-web",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -200,6 +200,18 @@
           "har_path": { "type": "string", "description": "Server-side path to the .har file" },
           "har_content": { "type": "string", "description": "Optional inline .har JSON string" },
           "seed_tasks": { "type": "boolean", "description": "Create completed task records for captured conversation turns (default: true)" }
+        }
+      }
+    },
+    {
+      "name": "bootstrap_session",
+      "description": "1-step setup: paste a raw Cookie header, Chrome DevTools Copy-as-cURL command, or Netscape cookies.txt (or omit input to test current session) to auto-fetch SNlM0e/build_label and verify login.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "input": { "type": "string", "description": "Raw Cookie header, Copy-as-cURL command, or Netscape cookies.txt" },
+          "authuser": { "type": "integer", "description": "Optional Google authuser index override" },
+          "verify_live": { "type": "boolean", "description": "Fetch gemini.google.com/app live to auto-extract SNlM0e & verify auth (default: true)" }
         }
       }
     },

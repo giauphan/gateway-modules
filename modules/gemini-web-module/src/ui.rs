@@ -157,6 +157,17 @@ pre{{background:var(--panel2);border:1px solid var(--border);border-radius:6px;p
 
   <div class="tab-pane" id="pane-session">
     <div class="card">
+      <h2>⚡ Quick 1-Step Setup (Paste Cookie, Copy as cURL, or cookies.txt)</h2>
+      <p class="meta">Paste a raw Cookie header, Chrome DevTools "Copy as cURL" from any <code>gemini.google.com</code> request, or Netscape <code>cookies.txt</code>. Tokens (<code>SNlM0e</code>, <code>bl</code>) and login state are refreshed automatically.</p>
+      <textarea id="quickSessionInput" rows="4" placeholder="Paste Cookie (__Secure-1PSID=...; SAPISID=...) OR curl 'https://gemini.google.com/...' -H 'cookie: ...'"></textarea>
+      <div class="row">
+        <button class="ok" id="btnBootstrap" onclick="bootstrapSession(false)">⚡ Save &amp; Auto-Verify Session</button>
+        <button class="sec" id="btnTestSession" onclick="bootstrapSession(true)">🔍 Test &amp; Refresh Current Session</button>
+      </div>
+      <pre id="bootstrapOut">(Paste Cookie or Copy as cURL above, or click "Test &amp; Refresh Current Session")</pre>
+    </div>
+
+    <div class="card">
       <h2>Import HAR Capture (Browser Upload or Server Path)</h2>
       <div class="row">
         <input type="file" id="harFile" accept=".har,.json,application/json" />
@@ -430,6 +441,27 @@ async function saveTaskEdits() {{
     await refreshTasks();
     await inspectTask(id);
   }} catch (e) {{ showErr(e.message); }}
+}}
+
+async function bootstrapSession(testExistingOnly) {{
+  const input = testExistingOnly ? '' : document.getElementById('quickSessionInput').value.trim();
+  if (!testExistingOnly && !input) {{ showErr('Paste a Cookie header, Copy as cURL, or cookies.txt first'); return; }}
+  const btn = document.getElementById(testExistingOnly ? 'btnTestSession' : 'btnBootstrap');
+  try {{
+    btn.disabled = true;
+    document.getElementById('bootstrapOut').textContent = 'Verifying session with gemini.google.com/app...';
+    const payload = {{ verify_live: true }};
+    if (input) payload.input = input;
+    const res = await apiJson('/session/bootstrap', {{
+      method: 'POST', headers: {{ 'content-type': 'application/json' }}, body: JSON.stringify(payload)
+    }});
+    document.getElementById('bootstrapOut').textContent = JSON.stringify(res, null, 2);
+    if (!testExistingOnly) document.getElementById('quickSessionInput').value = '';
+    toast(res.authenticated ? ('Session OK: ' + (res.email || 'authenticated')) : 'Session saved (not authenticated)');
+  }} catch (e) {{
+    document.getElementById('bootstrapOut').textContent = 'Bootstrap error: ' + e.message;
+    showErr(e.message);
+  }} finally {{ btn.disabled = false; }}
 }}
 
 async function importHar() {{

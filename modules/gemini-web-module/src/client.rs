@@ -1,5 +1,6 @@
 //! Infrastructure Adapter: Live Gemini Web HTTP Client (`batchexecute` + `processSession`).
 
+use crate::bootstrap::extract_bootstrap_from_app_html;
 use crate::domain::{
     compute_sapisidhash, extract_https_origin, extract_sapisid_from_cookie, validate_header_safe,
     validate_upstream_url, ChatReply, ConversationContext, ConversationSummary, ConversationTurn,
@@ -308,17 +309,21 @@ impl LiveGeminiClient {
         headers
     }
 
-    fn call_batchexecute(
+    fn call_batchexecute_once(
         &self,
         cfg: &GeminiConfig,
+        origin: &str,
         rpcid: &str,
         payload_json: &str,
-    ) -> Result<Value, DomainError> {
-        let (origin, _) = Self::validate_ready_config(cfg)?;
+    ) -> Result<Option<Value>, DomainError> {
         let reqid = self.next_req_id();
+        let path_prefix = if cfg.authuser > 0 {
+            format!("/u/{}", cfg.authuser)
+        } else {
+            String::new()
+        };
         let url = format!(
-            "{origin}/u/{}/_/BardChatUi/data/batchexecute?rpcids={rpcid}&bl={}&hl=en&_reqid={reqid}&rt=c",
-            cfg.authuser,
+            "{origin}{path_prefix}/_/BardChatUi/data/batchexecute?rpcids={rpcid}&bl={}&hl=en&_reqid={reqid}&rt=c",
             url_encode(&cfg.build_label)
         );
         let freq = json!([[[rpcid, payload_json, Value::Null, "generic"]]]).to_string();
@@ -331,7 +336,7 @@ impl LiveGeminiClient {
 
         let headers = Self::build_headers(
             cfg,
-            &origin,
+            origin,
             Some("application/x-www-form-urlencoded;charset=UTF-8"),
             false,
         );
@@ -343,11 +348,38 @@ impl LiveGeminiClient {
                 DomainError::Upstream(format!("batchexecute '{rpcid}' failed: {safe}"))
             })?;
 
-        extract_wrb_json(&resp.body, rpcid).ok_or_else(|| {
-            DomainError::Upstream(format!(
-                "No valid wrb.fr payload returned for rpcid '{rpcid}' (session may be expired)"
-            ))
-        })
+        Ok(extract_wrb_json(&resp.body, rpcid))
+    }
+
+    fn call_batchexecute(
+        &self,
+        cfg: &GeminiConfig,
+        rpcid: &str,
+        payload_json: &str,
+    ) -> Result<Value, DomainError> {
+        let (origin, _) = Self::validate_ready_config(cfg)?;
+        if let Some(val) = self.call_batchexecute_once(cfg, &origin, rpcid, payload_json)? {
+            return Ok(val);
+        }
+        // Auto-refresh XSRF (`SNlM0e`) once from `/app` if batchexecute returned an empty/expired payload.
+        if let Ok(html) = self.fetch_app_page(cfg) {
+            let info = extract_bootstrap_from_app_html(&html);
+            if let Some(fresh_at) = info.at_token.filter(|t| t != cfg.at_token.trim()) {
+                let mut refreshed = cfg.clone();
+                refreshed.at_token = fresh_at;
+                if let Some(bl) = info.build_label {
+                    refreshed.build_label = bl;
+                }
+                if let Some(val) =
+                    self.call_batchexecute_once(&refreshed, &origin, rpcid, payload_json)?
+                {
+                    return Ok(val);
+                }
+            }
+        }
+        Err(DomainError::Upstream(format!(
+            "No valid wrb.fr payload returned for rpcid '{rpcid}' (session may be expired)"
+        )))
     }
 }
 
@@ -521,5 +553,30 @@ impl GeminiClientPort for LiveGeminiClient {
         let mut turns = Vec::new();
         parse_hnvqhb_turns(&inner, &mut turns);
         Ok(turns)
+    }
+
+    fn fetch_app_page(&self, cfg: &GeminiConfig) -> Result<String, DomainError> {
+        let (origin, _) = Self::validate_ready_config(cfg)?;
+        let url = if cfg.authuser > 0 {
+            format!("{origin}/u/{}/app", cfg.authuser)
+        } else {
+            format!("{origin}/app")
+        };
+        let headers = vec![
+            ("cookie".to_string(), cfg.cookie.trim().to_string()),
+            ("referer".to_string(), format!("{origin}/")),
+            (
+                "user-agent".to_string(),
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string(),
+            ),
+        ];
+        let resp = self
+            .transport
+            .get(&url, &headers, cfg.timeout_secs)
+            .map_err(|e| {
+                let safe = redact_upstream_error(&e.to_string());
+                DomainError::Upstream(format!("Failed fetching Gemini /app page: {safe}"))
+            })?;
+        Ok(resp.body)
     }
 }

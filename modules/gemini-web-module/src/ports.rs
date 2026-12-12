@@ -63,4 +63,11 @@ pub trait GeminiClientPort: Send + Sync {
         conversation_id: &str,
         limit: usize,
     ) -> Result<Vec<ConversationTurn>, DomainError>;
+
+    /// Fetches the Gemini Web `/app` HTML document to extract live `WIZ_global_data` tokens (`SNlM0e`, `cfb2h`, email).
+    fn fetch_app_page(&self, _cfg: &GeminiConfig) -> Result<String, DomainError> {
+        Err(DomainError::Upstream(
+            "fetch_app_page is not supported by this client".to_string(),
+        ))
+    }
 }

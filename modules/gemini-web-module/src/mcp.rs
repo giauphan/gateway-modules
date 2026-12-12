@@ -2,9 +2,9 @@
 
 use crate::domain::{DomainError, MODULE_ID};
 use crate::rpc::{
-    execute_create_task_op, execute_delete_task_op, execute_get_conversation_op,
-    execute_import_har_op, execute_list_conversations_op, execute_list_tasks_op,
-    execute_update_task_op, make_empty_resp, make_json_resp, to_json_val,
+    execute_bootstrap_session_op, execute_create_task_op, execute_delete_task_op,
+    execute_get_conversation_op, execute_import_har_op, execute_list_conversations_op,
+    execute_list_tasks_op, execute_update_task_op, make_empty_resp, make_json_resp, to_json_val,
 };
 use crate::service::GeminiWebService;
 use serde_json::{json, Value};
@@ -106,6 +106,18 @@ pub fn get_mcp_tools_list() -> Value {
                     "har_path": { "type": "string" },
                     "har_content": { "type": "string" },
                     "seed_tasks": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "bootstrap_session",
+            "description": "1-step setup: paste a raw Cookie header, Copy-as-cURL command, or Netscape cookies.txt (or omit input to test current session) to auto-fetch SNlM0e/build_label and verify login.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "authuser": { "type": "integer" },
+                    "verify_live": { "type": "boolean" }
                 }
             }
         },
@@ -243,6 +255,7 @@ fn execute_tool(service: &GeminiWebService, raw_name: &str, args: &Value) -> Val
                 .and_then(to_json_val)
         }
         "import_har_session" => execute_import_har_op(service, args).and_then(to_json_val),
+        "bootstrap_session" => execute_bootstrap_session_op(service, args).and_then(to_json_val),
         "list_conversations" => execute_list_conversations_op(service, args),
         "get_conversation" => execute_get_conversation_op(service, args),
         _ => Err(DomainError::Validation(format!(

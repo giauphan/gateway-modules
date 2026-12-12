@@ -1,9 +1,11 @@
 //! Application Layer: `GeminiWebService` Use-Cases & Orchestration.
 
+use crate::bootstrap::{extract_bootstrap_from_app_html, parse_session_input};
 use crate::domain::{
-    extract_candidate_id_from_metadata, merge_candidate_id_into_metadata, ConversationContext,
-    ConversationSummary, ConversationTurn, CreateTaskInput, DomainError, GeminiConfig, GeminiTask,
-    HarImportSummary, TaskStatus, UpdateTaskInput, DEFAULT_MODEL,
+    extract_candidate_id_from_metadata, extract_sapisid_from_cookie,
+    merge_candidate_id_into_metadata, ConversationContext, ConversationSummary, ConversationTurn,
+    CreateTaskInput, DomainError, GeminiConfig, GeminiTask, HarImportSummary,
+    SessionBootstrapResult, TaskStatus, UpdateTaskInput, DEFAULT_MODEL,
 };
 use crate::har::{parse_har_file, parse_har_str};
 use crate::ports::{GeminiClientPort, TaskRepository};
@@ -261,5 +263,96 @@ impl GeminiWebService {
     ) -> Result<Vec<ConversationTurn>, DomainError> {
         let cfg = self.repo.load_config();
         self.client.get_conversation(&cfg, conversation_id, limit)
+    }
+
+    /// 1-step session setup: parses Cookie / Copy-as-cURL / Netscape cookies.txt,
+    /// optionally fetches `/app` live to auto-extract `SNlM0e` (`at_token`), `cfb2h` (`build_label`),
+    /// and verifies login state, then persists config to SQLite.
+    pub fn bootstrap_session(
+        &self,
+        raw_input: Option<&str>,
+        authuser_override: Option<i64>,
+        verify_live: bool,
+    ) -> Result<SessionBootstrapResult, DomainError> {
+        let mut cfg = self.repo.load_config();
+        let mut source = "existing".to_string();
+
+        if let Some(raw) = raw_input.map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed = parse_session_input(raw)?;
+            source = parsed.source;
+            if let Some(cookie) = parsed.cookie {
+                cfg.cookie = cookie;
+                cfg.sapisid = extract_sapisid_from_cookie(&cfg.cookie).unwrap_or_default();
+            }
+            if let Some(u) = parsed.authuser {
+                cfg.authuser = u;
+            }
+            if let Some(at) = parsed.at_token {
+                cfg.at_token = at;
+            }
+            if let Some(key) = parsed.api_key {
+                cfg.api_key = key;
+            }
+            if let Some(bl) = parsed.build_label {
+                cfg.build_label = bl;
+            }
+        }
+        if let Some(u) = authuser_override {
+            cfg.authuser = u;
+        }
+        if cfg.cookie.trim().is_empty() {
+            return Err(DomainError::Validation(
+                "No session cookie configured. Paste a Cookie header, Copy-as-cURL command, or Netscape cookies.txt."
+                    .to_string(),
+            ));
+        }
+
+        let mut authenticated = !cfg.at_token.trim().is_empty();
+        let mut email = None;
+        let message = if verify_live {
+            let html = self.client.fetch_app_page(&cfg)?;
+            let info = extract_bootstrap_from_app_html(&html);
+            if let Some(at) = info.at_token {
+                cfg.at_token = at;
+            }
+            if let Some(bl) = info.build_label {
+                cfg.build_label = bl;
+            }
+            if cfg.api_key.trim().is_empty() {
+                if let Some(key) = info.api_key {
+                    cfg.api_key = key;
+                }
+            }
+            authenticated = info.authenticated;
+            email = info.email;
+            if authenticated {
+                match email.as_deref() {
+                    Some(addr) => format!(
+                        "Authenticated as {addr} (SNlM0e & build label refreshed automatically)"
+                    ),
+                    None => "Authenticated session verified (SNlM0e & build label refreshed)"
+                        .to_string(),
+                }
+            } else {
+                "Cookie saved, but Google returned a logged-out page (no SNlM0e). Please copy a fresh cookie from an active Gemini tab."
+                    .to_string()
+            }
+        } else {
+            "Session input parsed and saved (live verification skipped)".to_string()
+        };
+
+        self.repo.save_config(&cfg)?;
+        Ok(SessionBootstrapResult {
+            ok: true,
+            authenticated,
+            email,
+            authuser: cfg.authuser,
+            cookie_configured: !cfg.cookie.trim().is_empty(),
+            at_token_configured: !cfg.at_token.trim().is_empty(),
+            api_key_configured: !cfg.api_key.trim().is_empty(),
+            build_label: cfg.build_label,
+            source,
+            message,
+        })
     }
 }
