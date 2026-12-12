@@ -138,3 +138,93 @@ fn gw01_encode_prompt_frame_omits_empty_response_and_candidate_ids() {
     assert_eq!(decoded_ctx.response_id, None);
     assert_eq!(decoded_ctx.candidate_id, None);
 }
+
+struct HangAfterCloseReader {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl std::io::Read for HangAfterCloseReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.data.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "would hang waiting for EOF after close",
+            ));
+        }
+        let n = (self.data.len() - self.pos).min(buf.len());
+        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn webchannel_stream_stops_immediately_on_close_without_waiting_for_eof() {
+    let payload = r#"[[1,{"__sm__":{"status":[[{"error":{"code":403,"message":"Permission denied on the service.","status":"PERMISSION_DENIED"}}]]}}],[2,["close"]]]"#;
+    let wire = format!("{}\n{}", payload.len(), payload);
+    let mut reader = std::io::BufReader::new(HangAfterCloseReader {
+        data: wire.into_bytes(),
+        pos: 0,
+    });
+    let body = gemini_web_module::wire::read_webchannel_stream(&mut reader, 1024 * 1024)
+        .expect("must stop on close packet without reading past frame");
+    assert!(gemini_web_module::wire::webchannel_chunk_has_close(&body));
+    let err = gemini_web_module::wire::extract_webchannel_rpc_error(&body)
+        .expect("must extract __sm__ RPC error");
+    assert_eq!(
+        err,
+        "403 PERMISSION_DENIED: Permission denied on the service."
+    );
+}
+
+#[test]
+fn webchannel_stream_handles_multibyte_utf8_char_length_prefix() {
+    let payload = r#"[[1,["Tra Cứu Thông Tin Laptop"]],[2,["close"]]]"#;
+    let char_len = payload.chars().count();
+    assert!(char_len < payload.len());
+    let wire = format!("{char_len}\n{payload}");
+    let mut reader = std::io::BufReader::new(HangAfterCloseReader {
+        data: wire.into_bytes(),
+        pos: 0,
+    });
+    let body = gemini_web_module::wire::read_webchannel_stream(&mut reader, 1024 * 1024)
+        .expect("must read complete UTF-8 JSON array");
+    assert!(body.contains("Tra Cứu Thông Tin Laptop"));
+    assert!(gemini_web_module::wire::webchannel_chunk_has_close(&body));
+}
+
+#[test]
+fn har_detects_authuser_zero_for_root_bard_path_and_clients6_header() {
+    let har = json!({
+        "log": {
+            "entries": [
+                {
+                    "request": {
+                        "url": "https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=MaZiqc&bl=boq_gemini-web-uiserver_20261211.06_p0",
+                        "headers": [],
+                        "postData": { "text": "at=ANboWQ_test_token&f.req=%5B%5D" }
+                    }
+                },
+                {
+                    "request": {
+                        "url": "https://ogads-pa.clients6.google.com/$rpc/test",
+                        "headers": [
+                            { "name": "x-goog-authuser", "value": "0" },
+                            { "name": "x-goog-api-key", "value": "AIzaSy_OTHER_SERVICE_KEY" }
+                        ]
+                    }
+                }
+            ]
+        }
+    })
+    .to_string();
+
+    let (cfg, summary) = parse_har_str(&har, &GeminiConfig::default()).expect("parse har");
+    assert_eq!(summary.authuser, Some(0));
+    assert_eq!(cfg.authuser, 0);
+    assert!(
+        cfg.api_key.is_empty(),
+        "secondary clients6.google.com api key must not clobber geminiweb-pa api_key"
+    );
+}
