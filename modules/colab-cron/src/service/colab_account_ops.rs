@@ -44,6 +44,7 @@ impl ColabCronService {
     /// # Errors
     /// Returns `DomainError::Storage` if state lock is poisoned.
     pub fn list_colab_accounts(&self) -> Result<Vec<ColabAccountSummary>, DomainError> {
+        self.sync_from_storage();
         let guard = self
             .state
             .read()

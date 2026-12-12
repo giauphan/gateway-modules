@@ -1,8 +1,8 @@
 //! Application Layer: Inbound & Outbound Port Traits and DTOs.
 
 use crate::domain::{
-    ColabAccount, ColabTask, ColabWorker, CronJob, DomainError, GitHubRepoLink, GpuType, Pipeline,
-    PipelineRun, PipelineStep, SecretEntry, WorkerHardwareStats, WorkerSelectionStrategy,
+    AccountId, ColabAccount, ColabTask, ColabWorker, CronJob, DomainError, GitHubRepoLink, GpuType,
+    Pipeline, PipelineRun, PipelineStep, SecretEntry, WorkerHardwareStats, WorkerSelectionStrategy,
     DEFAULT_COLAB_MAX_SESSION_SECS, DEFAULT_HEARTBEAT_TIMEOUT_SECS,
 };
 use serde::{Deserialize, Serialize};
@@ -128,6 +128,26 @@ impl Default for ClusterConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingOAuthFlow {
+    pub state: String,
+    pub account_id: AccountId,
+    #[serde(default)]
+    pub auto_derive_id: bool,
+    pub preferred_gpu: GpuType,
+    pub code_verifier: String,
+    pub redirect_uri: String,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletedOAuthFlow {
+    pub state: String,
+    pub account_id: AccountId,
+    pub email: Option<String>,
+    pub expires_at: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ClusterSnapshot {
     pub config: ClusterConfig,
@@ -142,6 +162,10 @@ pub struct ClusterSnapshot {
     pub colab_accounts: Vec<ColabAccount>,
     #[serde(default)]
     pub github_links: Vec<GitHubRepoLink>,
+    #[serde(default)]
+    pub pending_oauth: Vec<PendingOAuthFlow>,
+    #[serde(default)]
+    pub completed_oauth: Vec<CompletedOAuthFlow>,
     pub total_cron_triggers: u64,
     pub total_failovers: u64,
 }
