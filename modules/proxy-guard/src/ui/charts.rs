@@ -117,9 +117,7 @@ fn render_bandwidth_chart(metrics: &FlowMetrics) -> String {
     let cache_saved = metrics.cache_bytes_saved;
     let upstream_tx = metrics.bytes_tx;
     let upstream_rx = metrics.bytes_rx;
-    let upstream_total = metrics
-        .upstream_bytes_used
-        .max(upstream_tx.saturating_add(upstream_rx));
+    let upstream_total = metrics.reconciled_metered_upstream_bytes();
     let unmetered_est = metrics.estimated_unmetered_upstream_bytes;
     let resi_used = metrics.residential_upstream_bytes();
     let max_val = saved

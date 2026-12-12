@@ -10,12 +10,15 @@ use serde_json::{json, Value};
 pub fn handle_get_metrics(service: &ProxyGuardService) -> Value {
     service.reload_live_state();
     let metrics = service.get_metrics();
+    let metered_upstream_bytes = metrics.reconciled_metered_upstream_bytes();
     let resi_upstream_bytes = metrics.residential_upstream_bytes();
     let effective_upstream_bytes = metrics.effective_upstream_bytes_with_estimates();
     let total_bytes = metrics.bytes_saved.saturating_add(effective_upstream_bytes);
     let gb_saved = (metrics.bytes_saved as f64 / 1_073_741_824.0 * 10_000.0).round() / 10_000.0;
     let gb_upstream_used =
-        (metrics.upstream_bytes_used as f64 / 1_073_741_824.0 * 10_000.0).round() / 10_000.0;
+        (metered_upstream_bytes as f64 / 1_073_741_824.0 * 10_000.0).round() / 10_000.0;
+    let gb_upstream_used_decimal =
+        (metered_upstream_bytes as f64 / 1_000_000_000.0 * 10_000.0).round() / 10_000.0;
     let gb_resi_upstream_used =
         (resi_upstream_bytes as f64 / 1_073_741_824.0 * 10_000.0).round() / 10_000.0;
     let gb_estimated_unmetered =
@@ -29,8 +32,16 @@ pub fn handle_get_metrics(service: &ProxyGuardService) -> Value {
     };
     let mut val = json!(metrics);
     if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "metered_upstream_bytes".to_string(),
+            json!(metered_upstream_bytes),
+        );
         obj.insert("gb_saved".to_string(), json!(gb_saved));
         obj.insert("gb_upstream_used".to_string(), json!(gb_upstream_used));
+        obj.insert(
+            "gb_upstream_used_decimal".to_string(),
+            json!(gb_upstream_used_decimal),
+        );
         obj.insert(
             "resi_upstream_bytes".to_string(),
             json!(resi_upstream_bytes),

@@ -328,7 +328,12 @@ pub(super) fn load_metrics_conn(conn: &Connection) -> Option<FlowMetrics> {
         .optional()
         .ok()
         .flatten();
-    json_str.and_then(|s| serde_json::from_str::<FlowMetrics>(&s).ok())
+    json_str
+        .and_then(|s| serde_json::from_str::<FlowMetrics>(&s).ok())
+        .map(|mut m| {
+            m.reconcile_upstream_counters();
+            m
+        })
 }
 
 pub(super) fn save_logs_conn(

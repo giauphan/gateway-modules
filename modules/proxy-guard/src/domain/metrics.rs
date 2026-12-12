@@ -299,10 +299,30 @@ impl FlowMetrics {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// Returns the highest consistent metered upstream byte count across
+    /// `upstream_bytes_used`, `bytes_tx + bytes_rx`, and non-`direct` `pool_stats`.
+    pub fn reconciled_metered_upstream_bytes(&self) -> u64 {
+        let non_direct_pool_bytes = self
+            .pool_stats
+            .iter()
+            .filter(|(pool, _)| !pool.eq_ignore_ascii_case("direct"))
+            .map(|(_, st)| st.bytes_tx.saturating_add(st.bytes_rx))
+            .fold(0u64, u64::saturating_add);
+        self.upstream_bytes_used
+            .max(self.bytes_tx.saturating_add(self.bytes_rx))
+            .max(non_direct_pool_bytes)
+    }
+
+    /// Repairs historical or split-counter desync where `upstream_bytes_used` lags behind
+    /// `bytes_tx + bytes_rx` or non-`direct` `pool_stats`.
+    pub fn reconcile_upstream_counters(&mut self) {
+        self.upstream_bytes_used = self.reconciled_metered_upstream_bytes();
+    }
+
     /// Combines metered upstream bytes with conservative estimates for client-reported
     /// `direct-proxy`/unintercepted requests lacking wire byte counters.
     pub fn effective_upstream_bytes_with_estimates(&self) -> u64 {
-        self.upstream_bytes_used
+        self.reconciled_metered_upstream_bytes()
             .saturating_add(self.estimated_unmetered_upstream_bytes)
     }
 

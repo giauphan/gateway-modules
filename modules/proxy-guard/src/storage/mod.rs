@@ -235,7 +235,7 @@ impl FileStorageAdapter {
             "metrics",
             &self.metrics_cache,
             &self.metrics_corrupted,
-            |_| {},
+            |loaded: &mut FlowMetrics| loaded.reconcile_upstream_counters(),
         );
         load_json_state(
             &self.request_logs_file(),
@@ -412,7 +412,8 @@ impl MetricsStoragePort for FileStorageAdapter {
 
     fn reload_metrics_from_disk(&self) -> Option<FlowMetrics> {
         let data = fs::read_to_string(self.metrics_file()).ok()?;
-        let loaded = serde_json::from_str::<FlowMetrics>(&data).ok()?;
+        let mut loaded = serde_json::from_str::<FlowMetrics>(&data).ok()?;
+        loaded.reconcile_upstream_counters();
         if let Ok(mut lock) = self.metrics_cache.write() {
             *lock = loaded.clone();
         }

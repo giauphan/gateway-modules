@@ -5231,3 +5231,61 @@ fn test_upstream_used_dashboard_and_stats_surface_resi_tx_rx_and_unmetered_repor
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_reconciles_stale_upstream_bytes_used_when_tx_rx_or_resi_pool_is_larger() {
+    use proxy_guard::domain::{FlowMetrics, PoolTrafficStats};
+    use proxy_guard::ports::MetricsStoragePort;
+
+    let temp_dir = std::env::temp_dir().join("proxy_guard_test_reconcile_upstream_used");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+
+    let mut legacy = FlowMetrics::new(3.5);
+    legacy.upstream_bytes_used = 232_894_464; // ~0.2169 GB (222.10 MiB)
+    legacy.bytes_tx = 56_203_673; // ~53.60 MiB
+    legacy.bytes_rx = 949_275_852; // ~905.30 MiB (TX+RX ~958.90 MiB = 0.9364 GiB / 1.0055 GB SI)
+    legacy.cache_hits = 6;
+    legacy.cache_bytes_saved = 1_434;
+    legacy.pool_stats.insert(
+        "residential".to_string(),
+        PoolTrafficStats {
+            requests: 1200,
+            bytes_tx: 50_000_000,
+            bytes_rx: 889_587_384,
+        },
+    );
+    storage.save_metrics(&legacy).expect("save legacy metrics");
+
+    // Reopen storage and instantiate service; load path + UI + /metrics must all reconcile to 1_005_479_525 bytes
+    let reloaded_storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        reloaded_storage.clone(),
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = ProxyGuardService::new(reloaded_storage.clone(), reloaded_storage, pool, 3.5);
+
+    let stats_resp = handle_request(
+        serde_json::json!({ "method": "GET", "path": "/metrics" }),
+        &service,
+    );
+    assert_eq!(stats_resp["status"], 200);
+    let stats_body: serde_json::Value =
+        serde_json::from_str(stats_resp["body"].as_str().unwrap_or("{}")).expect("stats json");
+    assert_eq!(stats_body["metered_upstream_bytes"], 1_005_479_525);
+    assert_eq!(stats_body["upstream_bytes_used"], 1_005_479_525);
+    assert_eq!(stats_body["gb_upstream_used"], 0.9364);
+    assert_eq!(stats_body["gb_upstream_used_decimal"], 1.0055);
+
+    let ui_resp = handle_request(
+        serde_json::json!({ "method": "GET", "path": "/ui" }),
+        &service,
+    );
+    assert_eq!(ui_resp["status"], 200);
+    let html = ui_resp["body"].as_str().unwrap_or("");
+    assert!(html.contains("0.9364 GB"));
+    assert!(html.contains("SI 1.005 GB"));
+    assert!(!html.contains("0.2169 GB"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
