@@ -341,6 +341,15 @@ impl ProxyGuardService {
         Arc::new(AtomicU64::new(RESI_QUOTA_BYTES_PER_WINDOW))
     }
 
+    pub(super) fn clear_report_dedup_state(&self) {
+        if let Ok(mut map) = self.session_report_watermarks.lock() {
+            map.clear();
+        }
+        if let Ok(mut sigs) = self.recent_report_signatures.lock() {
+            sigs.clear();
+        }
+    }
+
     /// Deduplicates cumulative or retried `POST /proxies/report` counters for concrete per-session
     /// leases (or callers passing `cumulative: true`) so `FlowMetrics` records only the net delta,
     /// and suppresses identical cross-session replays for the same proxy family within 60 seconds.

@@ -29,6 +29,7 @@ const NEVER_CACHE_HOSTS: &[&str] = &[
     "m.stripe.com",
     "m.stripe.network",
     "api.stripe.com",
+    "online-metrix.net",
 ];
 
 pub(super) fn is_never_cache_host(host: &str) -> bool {

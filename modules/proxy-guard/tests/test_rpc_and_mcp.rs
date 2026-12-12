@@ -1377,7 +1377,7 @@ fn test_v1_56_1_report_proxy_logs_distinguish_saved_vs_heavy_resi_usage() {
 fn test_v1_57_0_unmetered_heavy_resi_requests_and_session_delta_dedup() {
     use proxy_guard::domain::UpstreamProxy;
     use proxy_guard::storage::GatewaySqliteStorage;
-    use proxy_guard::MetricsPort;
+    use proxy_guard::{MetricsPort, MetricsStoragePort};
 
     let temp_dir = std::env::temp_dir().join("pg_test_v1_57_0_resi_dedup");
     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -1500,6 +1500,43 @@ fn test_v1_57_0_unmetered_heavy_resi_requests_and_session_delta_dedup() {
     assert_eq!(logs[3].action, "Report OK (Heavy RESI)");
     assert!(logs[3].reason.contains("[Heavy RESI Requests]"));
     assert!(logs[3].reason.contains("est. upstream"));
+
+    // 5. SQLite log reload preserves full colon-delimited report IDs (not truncated at first ':')
+    svc.flush_dirty_state().expect("flush logs");
+    let reloaded_logs = sqlite.load_request_logs();
+    let expected_id = format!("report_{lease_id}");
+    assert!(
+        reloaded_logs.iter().any(|l| l.id == expected_id),
+        "SQLite log reload must preserve full report ID '{expected_id}'"
+    );
+
+    // 6. reset_metrics clears dedup watermarks so a fresh report after reset is counted cleanly
+    svc.reset_metrics();
+    let r5 = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/report",
+            "body": {
+                "id": lease_id,
+                "success": true,
+                "bytes_saved": 100_000_000,
+                "blocked_requests": 2_000,
+                "forwarded_requests": 650
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(r5["status"], 200);
+    let b5: Value = serde_json::from_str(r5["body"].as_str().unwrap()).unwrap();
+    assert_eq!(b5["delta_applied"], false);
+    assert_eq!(svc.get_metrics().bytes_saved, 100_000_000);
+
+    // 7. online-metrix.net anti-fraud telemetry is never cached
+    assert!(!svc.http_cache().is_request_cacheable(
+        "GET",
+        "https://h.online-metrix.net/fp/tags.js",
+        b"GET /fp/tags.js HTTP/1.1\r\nHost: h.online-metrix.net\r\n\r\n"
+    ));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

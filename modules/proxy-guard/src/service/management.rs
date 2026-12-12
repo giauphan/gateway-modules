@@ -262,6 +262,7 @@ impl MetricsPort for ProxyGuardService {
 
     fn reset_metrics(&self) {
         self.clear_request_logs();
+        self.clear_report_dedup_state();
         if let Ok(_guard) = self.metrics_lock.lock() {
             if let Ok(mut metrics_lock) = self.cached_metrics.write() {
                 let rate = self.cost_per_gb_usd.read().map(|r| *r).unwrap_or(3.5);

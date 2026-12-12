@@ -389,14 +389,14 @@ pub fn handle_http_request(
                 inject_header_before_end(optimized_headers, &format!("If-None-Match: {etag}\r\n"));
         }
 
+        let pool_low = pool_label.trim().to_ascii_lowercase();
         let is_resi_route = !allow_heavy
             && (proxy_opt
                 .as_ref()
                 .is_some_and(UpstreamProxy::is_residential_product)
-                || matches!(
-                    pool_label.trim().to_ascii_lowercase().as_str(),
-                    "residential" | "resi"
-                ));
+                || pool_low == "residential"
+                || pool_low == "resi"
+                || pool_low.contains("residential"));
         let max_resi_rx = is_resi_route.then_some(DEFAULT_RESI_MAX_PAYLOAD_BYTES);
 
         let mut bytes_tx = optimized_headers.len() as u64;

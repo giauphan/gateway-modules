@@ -390,7 +390,10 @@ pub(super) fn load_logs_conn(conn: &Connection) -> Option<Vec<RequestLogEntry>> 
     let rows = stmt
         .query_map([], |r| {
             let raw_id: String = r.get(0)?;
-            let display_id = raw_id.split(':').next().unwrap_or(&raw_id).to_string();
+            let display_id = raw_id
+                .rsplit_once(':')
+                .map_or(raw_id.as_str(), |(base, _)| base)
+                .to_string();
             let saved_raw: i64 = r.get(8)?;
             Ok(RequestLogEntry {
                 id: display_id,
