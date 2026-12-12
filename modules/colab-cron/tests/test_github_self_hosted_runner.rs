@@ -358,3 +358,75 @@ fn github_runner_batch_launch_creates_unique_named_runners() -> Result<(), Box<d
     assert_eq!(bad_count.get("status").and_then(Value::as_u64), Some(400));
     Ok(())
 }
+
+#[test]
+fn github_runner_multi_repo_bulk_parse_and_launch() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("multi_repo")?;
+    let storage = Arc::new(FileStorageAdapter::try_new(&dir)?);
+    let svc = ColabCronService::new(
+        storage,
+        Arc::new(NoopDispatcher),
+        Arc::new(NoopDispatcher),
+        Arc::new(StaticClock(1_700_000_000)),
+    )?;
+
+    let bulk_text = "
+# Personal repos + org mixed together
+giauphan/my-video-agent = AXXXX_TOK_VIDEO x2
+giauphan-kingking = AYYYY_TOK_ORG
+./config.sh --url https://github.com/giauphan/gateway-modules --token AZZZZ_TOK_GW
+";
+
+    let resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/launch-multi",
+            "body": json!({
+                "bulk_text": bulk_text,
+                "labels": "self-hosted,linux,colab,cpu",
+                "gpu": "CPU",
+                "auto_provision": false
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(resp.get("status").and_then(Value::as_u64), Some(200));
+    let body = parse_body_json(&resp)?;
+    assert_eq!(body["batch"]["count"].as_u64(), Some(4));
+    let launched = body["batch"]["launched"]
+        .as_array()
+        .ok_or("missing launched")?;
+    assert_eq!(launched.len(), 4);
+    assert_eq!(
+        launched[0]["runner_name"].as_str(),
+        Some("my-video-agent-1")
+    );
+    assert_eq!(
+        launched[1]["runner_name"].as_str(),
+        Some("my-video-agent-2")
+    );
+    assert_eq!(
+        launched[2]["runner_name"].as_str(),
+        Some("giauphan-kingking-1")
+    );
+    assert_eq!(
+        launched[3]["runner_name"].as_str(),
+        Some("gateway-modules-1")
+    );
+    assert!(launched[3]["bundle"]["colab_cell_snippet"]
+        .as_str()
+        .is_some_and(|c| c.contains("AZZZZ_TOK_GW")
+            && c.contains("https://github.com/giauphan/gateway-modules")));
+
+    // Invalid line returns 400
+    let bad = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/launch-multi",
+            "body": json!({ "bulk_text": "not-a-valid-line-without-token" }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(bad.get("status").and_then(Value::as_u64), Some(400));
+    Ok(())
+}

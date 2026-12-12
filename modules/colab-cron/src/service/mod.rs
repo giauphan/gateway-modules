@@ -2,6 +2,7 @@
 
 pub mod auth_config_ops;
 pub mod colab_account_ops;
+pub mod gh_runner_multi;
 pub mod gh_runner_ops;
 pub mod github_link_ops;
 pub mod notebook_gen;
