@@ -377,11 +377,20 @@ const ACCOUNTS_AND_GITHUB_HTML: &str = r##"  <div class="tab-section" data-tab="
           <button type="button" class="sec" onclick="pasteGhRunnerToken()">📋 Paste</button>
         </div>
         <div class="row">
-          <button type="button" class="ok" onclick="launchGhRunnerOnColab()">🚀 Launch Runner(s) on Colab</button>
-          <button type="button" class="sec" onclick="downloadGhRunnerNotebook()">⬇ Download Ready .ipynb</button>
-          <button type="button" class="sec" onclick="copyGhRunnerColabCell()">📋 Copy Ready Cell</button>
-          <button type="button" class="sec" onclick="listGhRepoRunners()">↻ List Runners</button>
+          <button type="button" class="ok" onclick="saveGhRunnerTarget()">💾 Save Target</button>
+          <button type="button" class="ok" onclick="launchGhRunnerOnColab()">🚀 Launch Runner(s)</button>
+          <button type="button" class="sec" onclick="downloadGhRunnerNotebook()">⬇ .ipynb</button>
+          <button type="button" class="sec" onclick="copyGhRunnerColabCell()">📋 Copy Cell</button>
+          <button type="button" class="sec" onclick="listGhRepoRunners()">↻ List</button>
         </div>
+        <div class="row" style="margin:6px 0 4px;">
+          <b style="font-size:12px;color:#93c5fd;">💾 Saved Runner Targets (SQLite DB)</b>
+          <button type="button" class="ok" onclick="launchAllSavedGhTargets()">🚀 Launch All Saved</button>
+        </div>
+        <table style="margin-bottom:10px;">
+          <thead><tr><th>Repo / Org</th><th>Workers &amp; GPU</th><th>Actions</th></tr></thead>
+          <tbody id="ghr-saved-tbody"><tr><td colspan="3">No saved targets yet — click 💾 Save Target or 💾 Save List to DB.</td></tr></tbody>
+        </table>
         <div id="ghr-batch-box" style="display:none;margin-bottom:10px;">
           <div class="row" style="margin-bottom:6px;">
             <b style="font-size:12px;color:#34d399;" id="ghr-batch-summary"></b>
@@ -394,13 +403,14 @@ const ACCOUNTS_AND_GITHUB_HTML: &str = r##"  <div class="tab-section" data-tab="
         </div>
         <details class="adv-details" id="ghr-multi-details">
           <summary>📦 Multi-Repo / Personal Repos Bulk Launch (paste 1 repo + token per line)</summary>
-          <textarea id="ghr-multi-text" style="min-height:84px;margin-bottom:8px;" placeholder="Paste 1 personal repo or org per line (supports 'owner/repo = TOKEN [xN]' or GitHub's './config.sh --url ... --token ...'):
+          <textarea id="ghr-multi-text" style="min-height:84px;margin-bottom:8px;" oninput="saveMultiRepoTextLocal()" placeholder="Paste 1 personal repo or org per line (supports 'owner/repo = TOKEN [xN]' or GitHub's './config.sh --url ... --token ...'):
 giauphan/my-video-agent = AXXXX_TOKEN_1 x2
 giauphan/gateway-modules = AYYYY_TOKEN_2
 ./config.sh --url https://github.com/giauphan/other-repo --token AZZZZ_TOKEN_3"></textarea>
           <div class="row" style="margin-bottom:0;">
-            <button type="button" class="ok" onclick="launchMultiRepoGhRunners()">🚀 Launch All Multi-Repo Runners</button>
-            <button type="button" class="sec" onclick="document.getElementById('ghr-multi-text').value=''">Clear</button>
+            <button type="button" class="ok" onclick="saveMultiRepoGhTargets()">💾 Save List to DB</button>
+            <button type="button" class="ok" onclick="launchMultiRepoGhRunners()">🚀 Launch All Multi-Repo</button>
+            <button type="button" class="sec" onclick="document.getElementById('ghr-multi-text').value='';saveMultiRepoTextLocal();">Clear</button>
           </div>
         </details>
         <details class="adv-details">

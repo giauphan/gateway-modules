@@ -3,6 +3,7 @@
 pub const DASHBOARD_GH_RUNNER_JS: &str = r#"
 let LAST_GH_RUNNER_BUNDLE = null;
 let LAST_GH_RUNNER_BATCH = [];
+let LAST_SAVED_GH_TARGETS = [];
 
 const GH_RUNNER_TEMPLATES = {
   org_cpu: { repo: 'giauphan-kingking', gpu: 'CPU', labels: 'self-hosted,linux,colab,cpu', name: 'colab-cpu-worker' },
@@ -49,6 +50,15 @@ function restoreGhRunnerTemplateLocal() {
     if (data.labels && document.getElementById('ghr-labels')) document.getElementById('ghr-labels').value = data.labels;
     if (data.name && document.getElementById('ghr-name')) document.getElementById('ghr-name').value = data.name;
     if (data.count && document.getElementById('ghr-count')) document.getElementById('ghr-count').value = String(data.count);
+    const multiRaw = localStorage.getItem('colab_cron_ghr_multi_text');
+    if (multiRaw && document.getElementById('ghr-multi-text')) document.getElementById('ghr-multi-text').value = multiRaw;
+  } catch (_) {}
+}
+
+function saveMultiRepoTextLocal() {
+  try {
+    const val = (document.getElementById('ghr-multi-text') || {}).value || '';
+    localStorage.setItem('colab_cron_ghr_multi_text', val);
   } catch (_) {}
 }
 
@@ -283,6 +293,96 @@ async function listGhRepoRunners() {
         <td>${(r.labels || []).map(l => `<span class="badge b-muted">${esc(l)}</span>`).join(' ')}</td>
       </tr>`).join('') || '<tr><td colspan="3">No self-hosted runners registered on this target yet.</td></tr>';
     toast(`Found ${runners.length} GitHub self-hosted runner(s)`);
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+function renderSavedGhRunnerTargets(targets) {
+  LAST_SAVED_GH_TARGETS = targets || [];
+  const tbody = document.getElementById('ghr-saved-tbody');
+  if (!tbody) return;
+  tbody.innerHTML = LAST_SAVED_GH_TARGETS.map(t => `
+    <tr>
+      <td><b>${esc(t.repo_full_name)}</b>${t.has_registration_token ? ' <span class="badge b-ok">Token</span>' : ' <span class="badge b-muted">PAT</span>'}<br><small>${esc(t.runner_name)}</small></td>
+      <td><b>x${esc(t.count)}</b> · <span class="badge b-info">${esc(t.gpu)}</span>${t.account_id ? ` · <small>${esc(t.account_id)}</small>` : ''}</td>
+      <td>
+        <button class="ok" onclick="launchSavedGhTarget('${escJs(t.id)}')">🚀 Launch</button>
+        <button class="sec" onclick="loadSavedGhTarget('${escJs(t.id)}')">✏ Load</button>
+        <button class="danger" onclick="deleteSavedGhTarget('${escJs(t.id)}')">Del</button>
+      </td>
+    </tr>`).join('') || '<tr><td colspan="3">No saved targets yet — click 💾 Save Target or 💾 Save List to DB.</td></tr>';
+}
+
+async function saveGhRunnerTarget() {
+  try {
+    const payload = readGhRunnerPayload();
+    if (!payload.repo_full_name) {
+      toast('Enter owner/repo or org first');
+      return;
+    }
+    payload.count = Math.max(1, Math.min(16, Number((document.getElementById('ghr-count') || {}).value || 1) || 1));
+    const res = await postJson('/github-runners/targets/upsert', payload);
+    toast(`Saved ${res.target.repo_full_name} (x${res.target.count} ${res.target.gpu}) to DB`);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function saveMultiRepoGhTargets() {
+  try {
+    const bulk_text = ((document.getElementById('ghr-multi-text') || {}).value || '').trim();
+    if (!bulk_text) {
+      toast('Paste at least 1 line (owner/repo = TOKEN or ./config.sh ...) first');
+      return;
+    }
+    const payload = readGhRunnerPayload();
+    payload.bulk_text = bulk_text;
+    const res = await postJson('/github-runners/targets/bulk-upsert', payload);
+    toast(`Saved ${res.saved} repo/org target(s) to SQLite DB`);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+function loadSavedGhTarget(id) {
+  const t = LAST_SAVED_GH_TARGETS.find(x => x.id === id);
+  if (!t) return;
+  if (document.getElementById('ghr-repo')) document.getElementById('ghr-repo').value = t.repo_full_name || '';
+  if (document.getElementById('ghr-name')) document.getElementById('ghr-name').value = t.runner_name || '';
+  if (document.getElementById('ghr-gpu')) document.getElementById('ghr-gpu').value = t.gpu || 'CPU';
+  if (document.getElementById('ghr-count')) document.getElementById('ghr-count').value = String(t.count || 1);
+  if (document.getElementById('ghr-labels')) document.getElementById('ghr-labels').value = (t.labels || []).join(',');
+  if (document.getElementById('ghr-account')) document.getElementById('ghr-account').value = t.account_id || '';
+  if (document.getElementById('ghr-ephemeral')) document.getElementById('ghr-ephemeral').checked = Boolean(t.ephemeral);
+  saveGhRunnerTemplateLocal();
+  toast(`Loaded ${t.repo_full_name} into form`);
+}
+
+async function launchSavedGhTarget(id) {
+  try {
+    const auto_provision = Boolean((document.getElementById('ghr-autoprov') || {}).checked);
+    const regTok = ((document.getElementById('ghr-runner-token') || {}).value || '').trim();
+    const payload = { id, auto_provision };
+    if (regTok) payload.registration_token = regTok;
+    const res = await postJson('/github-runners/targets/launch', payload);
+    renderGhRunnerBatchResult(res.launched || [], res.message || `Launched ${res.count} runner(s)`);
+    toast(res.message || `Launched ${res.count} runner(s)`);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function launchAllSavedGhTargets() {
+  try {
+    const auto_provision = Boolean((document.getElementById('ghr-autoprov') || {}).checked);
+    const res = await postJson('/github-runners/targets/launch-all', { auto_provision });
+    renderGhRunnerBatchResult(res.launched || [], res.message || `Launched ${res.count} saved runner(s)`);
+    toast(res.message || `Launched ${res.count} saved runner(s)`);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
+async function deleteSavedGhTarget(id) {
+  try {
+    await postJson('/github-runners/targets/delete', { id });
+    toast(`Deleted saved target ${id}`);
+    await refreshAll();
   } catch (e) { toast('Error: ' + e.message); }
 }
 

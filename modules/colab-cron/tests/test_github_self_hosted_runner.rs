@@ -430,3 +430,110 @@ giauphan-kingking = AYYYY_TOK_ORG
     assert_eq!(bad.get("status").and_then(Value::as_u64), Some(400));
     Ok(())
 }
+
+#[test]
+fn saved_runner_targets_persist_in_sqlite_and_launch_all() -> Result<(), Box<dyn std::error::Error>>
+{
+    let tmp = std::env::temp_dir().join(format!(
+        "colab-cron-saved-targets-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp)?;
+    let db_path = tmp.join("gateway.db");
+    let storage: Arc<dyn colab_cron::ports::ClusterStoragePort> = Arc::new(
+        colab_cron::storage::SqliteClusterStorage::open(&db_path, &tmp)?,
+    );
+    let svc = ColabCronService::new(
+        Arc::clone(&storage),
+        Arc::new(NoopDispatcher),
+        Arc::new(NoopDispatcher),
+        Arc::new(StaticClock(1_760_000_000)),
+    )?;
+
+    // 1. Upsert single target with registration token
+    let upsert_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/targets/upsert",
+            "body": json!({
+                "repo_full_name": "giauphan/my-video-agent",
+                "runner_name": "colab-video",
+                "gpu": "CPU",
+                "count": 2,
+                "registration_token": "ASECRET_TOK_1"
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(upsert_resp.get("status").and_then(Value::as_u64), Some(200));
+    let upsert_body = parse_body_json(&upsert_resp)?;
+    assert!(!upsert_resp.to_string().contains("ASECRET_TOK_1"));
+    assert_eq!(
+        upsert_body["target"]["has_registration_token"].as_bool(),
+        Some(true)
+    );
+
+    // 2. Bulk upsert additional repos
+    let bulk_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/targets/bulk-upsert",
+            "body": json!({
+                "gpu": "CPU",
+                "bulk_text": "giauphan-kingking = ASECRET_TOK_ORG\n./config.sh --url https://github.com/giauphan/gateway-modules --token ASECRET_TOK_GW"
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(bulk_resp.get("status").and_then(Value::as_u64), Some(200));
+
+    // 3. Reload from SQLite in a fresh service instance to prove DB persistence
+    let storage2: Arc<dyn colab_cron::ports::ClusterStoragePort> = Arc::new(
+        colab_cron::storage::SqliteClusterStorage::open(&db_path, &tmp)?,
+    );
+    let svc2 = ColabCronService::new(
+        storage2,
+        Arc::new(NoopDispatcher),
+        Arc::new(NoopDispatcher),
+        Arc::new(StaticClock(1_760_000_100)),
+    )?;
+    let list_resp = handle_request(
+        &json!({ "method": "GET", "path": "/github-runners/targets" }),
+        &svc2,
+    );
+    assert_eq!(list_resp.get("status").and_then(Value::as_u64), Some(200));
+    assert!(!list_resp.to_string().contains("ASECRET_TOK_1"));
+    let list_body = parse_body_json(&list_resp)?;
+    let targets = list_body["targets"]
+        .as_array()
+        .ok_or("missing targets array")?;
+    assert_eq!(targets.len(), 3);
+
+    // 4. Launch all saved targets (2 + 1 + 1 = 4 runners)
+    let launch_all = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/targets/launch-all",
+            "body": json!({ "auto_provision": false }).to_string()
+        }),
+        &svc2,
+    );
+    assert_eq!(launch_all.get("status").and_then(Value::as_u64), Some(200));
+    let la_body = parse_body_json(&launch_all)?;
+    assert_eq!(la_body["count"].as_u64(), Some(4));
+
+    // 5. Delete one target and confirm 2 remain
+    let del_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/targets/delete",
+            "body": json!({ "id": "giauphan-kingking" }).to_string()
+        }),
+        &svc2,
+    );
+    assert_eq!(del_resp.get("status").and_then(Value::as_u64), Some(200));
+    assert_eq!(svc2.list_saved_runner_targets()?.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

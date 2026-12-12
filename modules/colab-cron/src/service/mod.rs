@@ -4,6 +4,7 @@ pub mod auth_config_ops;
 pub mod colab_account_ops;
 pub mod gh_runner_multi;
 pub mod gh_runner_ops;
+pub mod gh_runner_targets;
 pub mod github_link_ops;
 pub mod notebook_gen;
 pub mod oauth_ops;
@@ -18,8 +19,8 @@ pub mod worker_reaper;
 
 use crate::domain::{
     sync_tasks_with_runs, ClusterMetrics, ColabAccount, ColabTask, ColabWorker, CronJob,
-    DomainError, GitHubRepoLink, JobStatus, Pipeline, PipelineRun, RunStatus, SecretEntry,
-    SecretMetadata, SecretName, TaskStatus, WorkerStatus,
+    DomainError, GitHubRepoLink, JobStatus, Pipeline, PipelineRun, RunStatus, SavedRunnerTarget,
+    SecretEntry, SecretMetadata, SecretName, TaskStatus, WorkerStatus,
 };
 use crate::ports::{
     ClockPort, ClusterConfig, ClusterSnapshot, ClusterStoragePort, ColabApiPort,
@@ -53,6 +54,7 @@ pub(crate) struct ClusterState {
     pub secrets: Vec<SecretEntry>,
     pub colab_accounts: Vec<ColabAccount>,
     pub github_links: Vec<GitHubRepoLink>,
+    pub saved_runner_targets: Vec<SavedRunnerTarget>,
     pub pending_oauth: Vec<PendingOAuthFlow>,
     pub completed_oauth: Vec<CompletedOAuthFlow>,
     pub pending_push_failures: Vec<PendingPushFailure>,
@@ -73,6 +75,7 @@ impl From<ClusterSnapshot> for ClusterState {
             secrets: snap.secrets,
             colab_accounts: snap.colab_accounts,
             github_links: snap.github_links,
+            saved_runner_targets: snap.saved_runner_targets,
             pending_oauth: snap.pending_oauth,
             completed_oauth: snap.completed_oauth,
             pending_push_failures: Vec::new(),
@@ -95,6 +98,7 @@ impl ClusterState {
             secrets: self.secrets.clone(),
             colab_accounts: self.colab_accounts.clone(),
             github_links: self.github_links.clone(),
+            saved_runner_targets: self.saved_runner_targets.clone(),
             pending_oauth: self.pending_oauth.clone(),
             completed_oauth: self.completed_oauth.clone(),
             total_cron_triggers: self.total_cron_triggers,

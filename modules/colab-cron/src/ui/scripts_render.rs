@@ -164,10 +164,11 @@ async function refreshAll() {
   try {
     const stFilter = (document.getElementById('task-status-filter') || {}).value || '';
     const tasksPath = stFilter ? (`/tasks?limit=40&status=${encodeURIComponent(stFilter)}`) : '/tasks?limit=40';
-    const [cfgRes, mRes, tRes, wRes, pRes, cRes, rRes, sRes, aRes, gRes] = await Promise.all([
+    const [cfgRes, mRes, tRes, wRes, pRes, cRes, rRes, sRes, aRes, gRes, gtRes] = await Promise.all([
       getJson('/config'), getJson('/metrics'), getJson(tasksPath), getJson('/workers/list'),
       getJson('/pipelines/list'), getJson('/cron/list'), getJson('/runs/list?limit=15'),
-      getJson('/secrets/list'), getJson('/accounts/list'), getJson('/github-links/list')
+      getJson('/secrets/list'), getJson('/accounts/list'), getJson('/github-links/list'),
+      getJson('/github-runners/targets')
     ]);
     const authBanner = document.getElementById('auth-banner');
     if (authBanner) authBanner.style.display = 'none';
@@ -233,6 +234,9 @@ async function refreshAll() {
 
     LAST_ACCOUNTS = aRes.accounts || [];
     syncGhRunnerAccountOptions(LAST_ACCOUNTS);
+    if (typeof renderSavedGhRunnerTargets === 'function') {
+      renderSavedGhRunnerTargets((gtRes && gtRes.targets) || []);
+    }
     document.getElementById('accounts-tbody').innerHTML = LAST_ACCOUNTS.map(a => `
       <tr>
         <td><b>${esc(a.id)}</b>${a.has_access_token ? ' <span class="badge b-ok">Token</span>' : ''}<br><small>${esc(a.email || a.colab_profile)}</small></td>
