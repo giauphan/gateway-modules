@@ -206,3 +206,94 @@ exit 0
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }
+
+#[test]
+fn orphan_parser_only_extracts_untracked_sessions_and_unassigns_via_xsrf(
+) -> Result<(), Box<dyn Error>> {
+    use colab_cron::transport::colab_orphan_reclaim::{
+        parse_orphan_endpoints_from_sessions_output, unassign_colab_endpoint_at,
+    };
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let sample = "
+[colab-cpu-worker-1] m-s-use1c1-2ru209uz6pqtk | Hardware: CPU | Shape: Standard | Variant: DEFAULT
+[?] m-s-use4a12-19ae0v31a8z1p | Hardware: CPU | Shape: Standard | Variant: DEFAULT
+[?] m-s-usw1c1-xz1uzohb7lrj | Hardware: CPU | Shape: Standard | Variant: DEFAULT
+[colab-cpu-worker-2] m-s-usc1a12-h1frby22b7sv | Hardware: CPU | Shape: Standard | Variant: DEFAULT
+";
+    let orphans = parse_orphan_endpoints_from_sessions_output(sample);
+    assert_eq!(
+        orphans,
+        vec![
+            "m-s-use4a12-19ae0v31a8z1p".to_string(),
+            "m-s-usw1c1-xz1uzohb7lrj".to_string()
+        ]
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let handle = std::thread::spawn(move || -> Result<Vec<String>, String> {
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().map_err(|e| e.to_string())?;
+            let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).map_err(|e| e.to_string())?;
+            let mut has_xsrf = false;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).map_err(|e| e.to_string())?;
+                if h.trim().is_empty() {
+                    break;
+                }
+                if h.to_ascii_lowercase().starts_with("x-goog-colab-token:")
+                    && h.contains("xsrf-tok-999")
+                {
+                    has_xsrf = true;
+                }
+            }
+            if req_line.starts_with("GET ") {
+                seen.push(req_line.trim().to_string());
+                let body = ")]}'\n{\"token\":\"xsrf-tok-999\"}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream
+                    .write_all(resp.as_bytes())
+                    .map_err(|e| e.to_string())?;
+            } else if req_line.starts_with("POST ") {
+                if !has_xsrf {
+                    return Err("missing X-Goog-Colab-Token on POST".to_string());
+                }
+                seen.push(req_line.trim().to_string());
+                let body = "{}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream
+                    .write_all(resp.as_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(seen)
+    });
+
+    unassign_colab_endpoint_at(
+        &format!("http://127.0.0.1:{port}"),
+        "ya29.mock-bearer",
+        "m-s-use4a12-19ae0v31a8z1p",
+    )?;
+    let seen = handle
+        .join()
+        .map_err(|_| "mock server panicked")?
+        .map_err(|e| format!("mock server error: {e}"))?;
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].contains("GET /tun/m/unassign/m-s-use4a12-19ae0v31a8z1p?authuser=0"));
+    assert!(seen[1].contains("POST /tun/m/unassign/m-s-use4a12-19ae0v31a8z1p?authuser=0"));
+    Ok(())
+}
