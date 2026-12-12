@@ -15,7 +15,8 @@ mod proxy_update;
 pub mod rules;
 
 pub use metrics::{
-    FlowMetrics, FlowOptimizationResult, PoolTrafficStats, ProxyReportMetrics, RequestLogEntry,
+    format_bytes_compact, FlowMetrics, FlowOptimizationResult, PoolTrafficStats,
+    ProxyReportMetrics, RequestLogEntry,
 };
 pub use provider::{
     infer_provider_from_host, is_high_bandwidth_streaming_provider,

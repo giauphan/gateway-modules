@@ -144,7 +144,7 @@ impl ColabCronService {
             .collect();
         let matching_online = online_names
             .iter()
-            .filter(|n| n.starts_with(&target.runner_name))
+            .filter(|n| is_target_slot_name(n, &target.runner_name, desired))
             .count();
 
         if matching_online >= desired {
@@ -162,10 +162,11 @@ impl ColabCronService {
                 break;
             }
             let candidate_name = format!("{}-{}", target.runner_name, slot + 1);
-            if online_names
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(&candidate_name))
-            {
+            let slot_already_online = online_names.iter().any(|n| {
+                n.eq_ignore_ascii_case(&candidate_name)
+                    || (desired == 1 && n.eq_ignore_ascii_case(&target.runner_name))
+            });
+            if slot_already_online {
                 continue;
             }
             let assigned_acct = target.account_id.clone().or_else(|| {
@@ -186,7 +187,8 @@ impl ColabCronService {
                 registration_token: None,
             };
             match self.launch_github_runner_on_colab(&spec, true) {
-                Ok(_) => healed += 1,
+                Ok(res) if res.dispatched_task_id.is_some() => healed += 1,
+                Ok(res) => last_err = Some(res.status_message),
                 Err(e) => last_err = Some(e.to_string()),
             }
         }
@@ -225,5 +227,42 @@ impl ColabCronService {
             }
             Ok(((), false))
         })
+    }
+}
+
+fn is_target_slot_name(online_name: &str, base_name: &str, desired: usize) -> bool {
+    if desired == 1 && online_name.eq_ignore_ascii_case(base_name) {
+        return true;
+    }
+    (1..=desired).any(|slot| {
+        online_name
+            .strip_prefix(base_name)
+            .or_else(|| {
+                (online_name.len() > base_name.len()
+                    && online_name
+                        .as_bytes()
+                        .get(..base_name.len())
+                        .is_some_and(|h| h.eq_ignore_ascii_case(base_name.as_bytes()))
+                    && online_name.is_char_boundary(base_name.len()))
+                .then(|| &online_name[base_name.len()..])
+            })
+            .and_then(|rest| rest.strip_prefix('-'))
+            .and_then(|num| num.parse::<usize>().ok())
+            .is_some_and(|n| n == slot)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_target_slot_name;
+
+    #[test]
+    fn test_is_target_slot_name_avoids_prefix_collision() {
+        assert!(is_target_slot_name("colab-t4-1", "colab-t4", 2));
+        assert!(is_target_slot_name("COLAB-T4-2", "colab-t4", 2));
+        assert!(!is_target_slot_name("colab-t4-10", "colab-t4", 2));
+        assert!(!is_target_slot_name("colab-t4-extra-1", "colab-t4", 2));
+        assert!(is_target_slot_name("colab-t4", "colab-t4", 1));
+        assert!(!is_target_slot_name("colab-t4", "colab-t4", 2));
     }
 }

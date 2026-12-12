@@ -9,6 +9,7 @@ pub mod http;
 mod http_dial;
 mod http_stream;
 pub mod probe;
+mod sni_peek;
 pub mod socks5;
 pub mod socks5_udp;
 mod socks5_udp_codec;

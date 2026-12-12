@@ -247,6 +247,15 @@ impl ProviderDistributionStore {
         }
     }
 
+    pub(super) fn invalidate_leases_for_proxies(&self, proxy_ids: &[String]) {
+        if proxy_ids.is_empty() {
+            return;
+        }
+        if let Ok(mut leases) = self.active_leases.write() {
+            leases.retain(|_, v| !proxy_ids.contains(&v.proxy_id));
+        }
+    }
+
     pub(super) fn clear_cooldowns(&self) {
         let now = now_epoch_secs();
         if let Ok(mut map) = self.stats.write() {

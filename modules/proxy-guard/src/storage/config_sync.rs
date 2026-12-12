@@ -6,6 +6,7 @@ use super::io::atomic_write_file_opts;
 use super::FileStorageAdapter;
 use crate::domain::{FlowMetrics, Rule, RuleCategory, UpstreamProxy};
 use crate::http_cache::HttpCacheConfig;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -138,7 +139,24 @@ pub(super) fn apply_config_json(
 }
 
 impl FileStorageAdapter {
-    pub(super) fn sync_from_config_json(&self, val: &serde_json::Value) {
+    pub(super) fn sync_from_config_json(&self, raw: &str, val: &serde_json::Value) {
+        let digest = Sha256::digest(raw.as_bytes());
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut cfg_hash = String::with_capacity(digest.len() * 2);
+        for &b in digest.as_slice() {
+            cfg_hash.push(HEX[(b >> 4) as usize] as char);
+            cfg_hash.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        let hash_path = self.base_dir.join(".state").join("config_sync_hash.txt");
+        if std::fs::read_to_string(&hash_path)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            == Some(cfg_hash.as_str())
+        {
+            return;
+        }
+
         let mut proxies = self
             .proxies_cache
             .write()
@@ -170,5 +188,6 @@ impl FileStorageAdapter {
                 let _ = atomic_write_file_opts(&self.proxies_file(), &json, true);
             }
         }
+        let _ = atomic_write_file_opts(&hash_path, &cfg_hash, false);
     }
 }

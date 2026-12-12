@@ -630,6 +630,7 @@ pub trait DebugLogArchivePort: Send + Sync {
     fn list_files(&self) -> Vec<DebugLogFileInfo>;
     fn prune_expired(&self) -> usize;
     fn config_summary(&self) -> DebugLogConfigSummary;
+    fn clear_all(&self) {}
 }
 
 /// Default no-op debug log archive used when file logging is disabled (e.g. unit tests).

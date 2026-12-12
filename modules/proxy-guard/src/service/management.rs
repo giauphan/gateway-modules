@@ -326,6 +326,7 @@ impl MetricsPort for ProxyGuardService {
     }
 
     fn clear_request_logs(&self) {
+        self.debug_log_archive.clear_all();
         let _persist_guard = self.logs_persist_lock.lock();
         if let Ok(mut logs) = self.request_logs.write() {
             logs.clear();

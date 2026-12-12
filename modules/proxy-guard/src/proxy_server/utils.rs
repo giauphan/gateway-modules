@@ -604,7 +604,7 @@ pub fn extract_tls_client_hello_sni(buf: &[u8]) -> Option<String> {
             if name_type == 0 && 5 + name_len <= ext_len {
                 let raw_name = std::str::from_utf8(&buf[pos + 5..pos + 5 + name_len]).ok()?;
                 let clean = raw_name.trim().trim_end_matches('.').to_ascii_lowercase();
-                if !clean.is_empty() && !clean.chars().any(char::is_control) {
+                if is_valid_sni_hostname(&clean) {
                     return Some(clean);
                 }
             }
@@ -612,4 +612,36 @@ pub fn extract_tls_client_hello_sni(buf: &[u8]) -> Option<String> {
         pos += ext_len;
     }
     None
+}
+
+/// Validates that a normalized lowercase TLS SNI `server_name` conforms strictly to RFC 6066 §3
+/// public DNS hostname syntax (preventing `:port` / `@` / `/` parser differentials, IP literals,
+/// and `.local` / `localhost` destination-hijack payloads).
+pub fn is_valid_sni_hostname(name: &str) -> bool {
+    if name.is_empty() || name.len() > 253 || !name.contains('.') {
+        return false;
+    }
+    if name == "localhost"
+        || name.ends_with(".localhost")
+        || name.ends_with(".local")
+        || name.ends_with(".internal")
+        || name.parse::<IpAddr>().is_ok()
+    {
+        return false;
+    }
+    let mut last_label = "";
+    for label in name.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return false;
+        }
+        last_label = label;
+    }
+    last_label.bytes().any(|b| b.is_ascii_lowercase())
 }

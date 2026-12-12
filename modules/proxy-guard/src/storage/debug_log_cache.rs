@@ -10,7 +10,7 @@
 use super::zip_writer::{format_utc_filename_stamp, write_single_entry_zip};
 use crate::domain::RequestLogEntry;
 use crate::ports::{DebugLogArchivePort, DebugLogConfigSummary, DebugLogFileInfo};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,13 +31,19 @@ const PRUNE_CHECK_INTERVAL_SECS: u64 = 300;
 const STALE_TEMP_TTL_SECS: u64 = 3_600;
 const MIN_ROTATE_BYTES: u64 = 1024;
 
+struct ActiveLogWriter {
+    file: File,
+    current_len: u64,
+}
+
 /// File-backed rotating & zipping debug log cache.
 pub struct DebugLogFileCache {
     log_dir: PathBuf,
     max_file_bytes: u64,
     retention_secs: u64,
     max_archives: usize,
-    write_lock: Mutex<()>,
+    writer: Mutex<Option<ActiveLogWriter>>,
+    archive_lock: Mutex<()>,
     rotate_seq: AtomicU64,
     last_prune_epoch_secs: AtomicU64,
 }
@@ -70,7 +76,8 @@ impl DebugLogFileCache {
             max_file_bytes: max_file_bytes.max(MIN_ROTATE_BYTES),
             retention_secs: retention_secs.max(60),
             max_archives: max_archives.max(1),
-            write_lock: Mutex::new(()),
+            writer: Mutex::new(None),
+            archive_lock: Mutex::new(()),
             rotate_seq: AtomicU64::new(0),
             last_prune_epoch_secs: AtomicU64::new(0),
         };
@@ -122,9 +129,13 @@ impl DebugLogFileCache {
             .unwrap_or(0)
     }
 
-    /// Atomically renames `active_path` to a PID-scoped staging file BEFORE reading and zipping,
-    /// eliminating read/truncate races and filename collisions across sibling processes.
-    fn rotate_and_zip_locked(&self, active_path: &Path) -> Result<(), String> {
+    /// Atomically renames `active_path` to a PID-scoped staging file while `writer` is held,
+    /// allowing `writer` to be released immediately so concurrent `:3128` loggers keep appending
+    /// while Deflate ZIP compression proceeds under `archive_lock`.
+    fn stage_active_for_rotation(
+        &self,
+        active_path: &Path,
+    ) -> Result<Option<(PathBuf, String, u64, u64)>, String> {
         let now_secs = Self::current_epoch_secs();
         let stamp = format_utc_filename_stamp(now_secs);
         let pid = std::process::id();
@@ -133,27 +144,35 @@ impl DebugLogFileCache {
         let staging_name = format!(".staging-{stamp}-p{pid}-{seq}.jsonl");
         let staging_path = self.log_dir.join(&staging_name);
         match fs::rename(active_path, &staging_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                // Sibling process already rotated active_path cleanly
-                return Ok(());
-            }
-            Err(e) => {
-                return Err(format!(
-                    "Failed to stage active debug log for rotation: {e}"
-                ))
-            }
+            Ok(()) => Ok(Some((staging_path, stamp, now_secs, seq))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!(
+                "Failed to stage active debug log for rotation: {e}"
+            )),
         }
+    }
 
-        let raw_bytes = match fs::read(&staging_path) {
+    fn compress_staged_log(
+        &self,
+        staging_path: &Path,
+        stamp: &str,
+        now_secs: u64,
+        seq: u64,
+    ) -> Result<(), String> {
+        let _archive_guard = self
+            .archive_lock
+            .lock()
+            .map_err(|_| "archive_lock poisoned".to_string())?;
+        let pid = std::process::id();
+        let raw_bytes = match fs::read(staging_path) {
             Ok(b) => b,
             Err(e) => {
-                let _ = fs::remove_file(&staging_path);
+                let _ = fs::remove_file(staging_path);
                 return Err(format!("Failed to read staged debug log: {e}"));
             }
         };
         if raw_bytes.is_empty() {
-            let _ = fs::remove_file(&staging_path);
+            let _ = fs::remove_file(staging_path);
             return Ok(());
         }
 
@@ -165,12 +184,12 @@ impl DebugLogFileCache {
         let zip_bytes = match write_single_entry_zip(&inner_name, &raw_bytes, now_secs) {
             Ok(bytes) => bytes,
             Err(e) => {
-                let _ = fs::remove_file(&staging_path);
+                let _ = fs::remove_file(staging_path);
                 return Err(e);
             }
         };
         if let Err(e) = fs::write(&tmp_path, &zip_bytes) {
-            let _ = fs::remove_file(&staging_path);
+            let _ = fs::remove_file(staging_path);
             return Err(format!(
                 "Failed to write temp zip archive {tmp_path:?}: {e}"
             ));
@@ -179,11 +198,11 @@ impl DebugLogFileCache {
             if let Err(rm_err) = fs::remove_file(&tmp_path) {
                 eprintln!("[proxy-guard] Warning: Failed to clean temp zip {tmp_path:?}: {rm_err}");
             }
-            let _ = fs::remove_file(&staging_path);
+            let _ = fs::remove_file(staging_path);
             return Err(format!("Failed to finalize zip archive {zip_path:?}: {e}"));
         }
 
-        if let Err(e) = fs::remove_file(&staging_path) {
+        if let Err(e) = fs::remove_file(staging_path) {
             eprintln!("[proxy-guard] Warning: Failed to remove staged log {staging_path:?}: {e}");
         }
 
@@ -277,46 +296,80 @@ impl DebugLogArchivePort for DebugLogFileCache {
         };
         line.push('\n');
 
-        let Ok(_guard) = self.write_lock.lock() else {
-            return;
-        };
-        if let Err(e) = fs::create_dir_all(&self.log_dir) {
-            eprintln!("[proxy-guard] Warning: Failed to ensure debug log dir: {e}");
-            return;
-        }
-        let active_path = self.active_log_path();
-        let mut file = match OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&active_path)
-        {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("[proxy-guard] Warning: Failed to open debug log {active_path:?}: {e}");
+        let staged = {
+            let Ok(mut guard) = self.writer.lock() else {
+                return;
+            };
+            let active_path = self.active_log_path();
+            if guard.is_none() || !active_path.exists() {
+                if let Err(e) = fs::create_dir_all(&self.log_dir) {
+                    eprintln!("[proxy-guard] Warning: Failed to ensure debug log dir: {e}");
+                    return;
+                }
+                let file = match OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&active_path)
+                {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!(
+                            "[proxy-guard] Warning: Failed to open debug log {active_path:?}: {e}"
+                        );
+                        return;
+                    }
+                };
+                let initial_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                *guard = Some(ActiveLogWriter {
+                    file,
+                    current_len: initial_len,
+                });
+            }
+
+            let Some(active) = guard.as_mut() else {
+                return;
+            };
+            if let Err(e) = active.file.write_all(line.as_bytes()) {
+                eprintln!("[proxy-guard] Warning: Failed to write debug log entry: {e}");
+                *guard = None;
                 return;
             }
+            active.current_len = active.current_len.saturating_add(line.len() as u64);
+            if active.current_len >= self.max_file_bytes {
+                let _ = active.file.flush();
+                *guard = None;
+                match self.stage_active_for_rotation(&active_path) {
+                    Ok(info) => info,
+                    Err(e) => {
+                        eprintln!("[proxy-guard] Warning: Debug log stage rotation failed: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
+            }
         };
-        if let Err(e) = file.write_all(line.as_bytes()) {
-            eprintln!("[proxy-guard] Warning: Failed to write debug log entry: {e}");
-            return;
-        }
-        let current_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        drop(file);
 
-        if current_len >= self.max_file_bytes {
-            if let Err(e) = self.rotate_and_zip_locked(&active_path) {
-                eprintln!("[proxy-guard] Warning: Debug log zip rotation failed: {e}");
+        if let Some((staging_path, stamp, now_secs, seq)) = staged {
+            if let Err(e) = self.compress_staged_log(&staging_path, &stamp, now_secs, seq) {
+                eprintln!("[proxy-guard] Warning: Debug log zip compression failed: {e}");
             }
         } else {
             let now = Self::current_epoch_secs();
             let last_prune = self.last_prune_epoch_secs.load(Ordering::Relaxed);
             if now.saturating_sub(last_prune) >= PRUNE_CHECK_INTERVAL_SECS {
-                let _pruned = self.prune_expired_locked();
+                let _ = self.prune_expired();
             }
         }
     }
 
     fn list_files(&self) -> Vec<DebugLogFileInfo> {
+        if let Ok(mut guard) = self.writer.lock() {
+            if let Some(active) = guard.as_mut() {
+                let _ = active.file.flush();
+            }
+        }
+        let _archive_guard = self.archive_lock.lock().ok();
         let Ok(entries) = fs::read_dir(&self.log_dir) else {
             return Vec::new();
         };
@@ -361,10 +414,35 @@ impl DebugLogArchivePort for DebugLogFileCache {
     }
 
     fn prune_expired(&self) -> usize {
-        let Ok(_guard) = self.write_lock.lock() else {
+        let Ok(_guard) = self.archive_lock.lock() else {
             return 0;
         };
         self.prune_expired_locked()
+    }
+
+    fn clear_all(&self) {
+        if let Ok(mut guard) = self.writer.lock() {
+            *guard = None;
+        }
+        let _archive_guard = self.archive_lock.lock().ok();
+        let Ok(entries) = fs::read_dir(&self.log_dir) else {
+            return;
+        };
+        for entry_res in entries.flatten() {
+            let path = entry_res.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name == ACTIVE_DEBUG_LOG_FILE
+                || name.starts_with(ARCHIVE_PREFIX)
+                || name.starts_with(".staging-")
+            {
+                let _ = fs::remove_file(&path);
+            }
+        }
     }
 
     fn config_summary(&self) -> DebugLogConfigSummary {

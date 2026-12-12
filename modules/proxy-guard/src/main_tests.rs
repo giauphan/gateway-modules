@@ -131,3 +131,37 @@ fn test_init_proxies_preserves_dashboard_default_route_until_config_changes() {
     );
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_init_proxies_does_not_resurrect_removed_proxies_when_config_unchanged() {
+    use proxy_guard::ports::ProxyPoolManagementPort;
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_cfg_proxy_del_sync_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("mkdir");
+    std::fs::write(
+        temp_dir.join("config.json"),
+        r#"{"upstream_proxies":[{"url":"socks5://resi.eco_4a51f9c944-country-us-session-init-ttl-300:secret@gw-us.bifrostnetwork.cc:9521","pool_name":"residential"}]}"#,
+    )
+    .expect("cfg");
+
+    let svc1 = make_test_service(&temp_dir, ProxyRotationStrategy::LowestFailures);
+    let _ = init_proxies(&svc1, Vec::new(), None, false, None, None, &temp_dir);
+    let list1 = svc1.list_proxies();
+    assert_eq!(list1.len(), 1);
+
+    // User removes the RESI proxy completely
+    svc1.remove_proxy(&list1[0].id).expect("remove proxy");
+    assert!(svc1.list_proxies().is_empty());
+
+    // Restarting with the exact same config.json must NOT resurrect the deleted RESI proxy
+    let svc2 = make_test_service(&temp_dir, ProxyRotationStrategy::LowestFailures);
+    let _ = init_proxies(&svc2, Vec::new(), None, false, None, None, &temp_dir);
+    assert!(
+        svc2.list_proxies().is_empty(),
+        "Deleted proxy must stay deleted across restarts unless config.json changed"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

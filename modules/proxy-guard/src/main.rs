@@ -161,12 +161,13 @@ fn parse_allowlist_tokens<'a>(
     entries
 }
 
-fn config_routing_fingerprint(val: &Value) -> String {
+fn config_section_fingerprint(val: &Value, keys: &[&str]) -> String {
     use sha2::{Digest, Sha256};
-    let payload = json!({
-        "routing_rules": val.get("routing_rules"),
-        "default_route": val.get("default_route"),
-    });
+    let mut map = serde_json::Map::with_capacity(keys.len());
+    for &k in keys {
+        map.insert(k.to_string(), val.get(k).cloned().unwrap_or(Value::Null));
+    }
+    let payload = Value::Object(map);
     let digest = Sha256::digest(payload.to_string().as_bytes());
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(digest.len() * 2);
@@ -175,6 +176,17 @@ fn config_routing_fingerprint(val: &Value) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+fn persist_sync_hash(path: &std::path::Path, hash: &str, label: &str) {
+    if let Some(parent) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            eprintln!("[proxy-guard] Warning: Failed to create state dir for {label} hash: {e}");
+        }
+    }
+    if let Err(e) = std::fs::write(path, hash) {
+        eprintln!("[proxy-guard] Warning: Failed to persist {label} hash: {e}");
+    }
 }
 
 fn init_proxies(
@@ -241,7 +253,20 @@ fn init_proxies(
                             }
                         }
                     }
-                    if !service.has_proxies() {
+                    let proxies_hash_path =
+                        base_dir.join(".state").join("config_proxies_sync_hash.txt");
+                    let proxies_hash = config_section_fingerprint(
+                        &val,
+                        &[
+                            "upstream_proxy_pool",
+                            "upstream_proxy_url",
+                            "upstream_proxies",
+                        ],
+                    );
+                    let proxies_config_changed = std::fs::read_to_string(&proxies_hash_path)
+                        .map(|prev| prev.trim() != proxies_hash)
+                        .unwrap_or(true);
+                    if !service.has_proxies() && proxies_config_changed {
                         if let Some(pool_raw) =
                             val.get("upstream_proxy_pool").and_then(|v| v.as_str())
                         {
@@ -284,7 +309,7 @@ fn init_proxies(
                         }
                     }
                     // Structured upstream_proxies with pool_name & sticky_session support
-                    if !service.has_proxies() {
+                    if !service.has_proxies() && proxies_config_changed {
                         if let Some(arr) = val.get("upstream_proxies").and_then(|v| v.as_array()) {
                             for item in arr {
                                 if let Some(url) = item.get("url").and_then(|v| v.as_str()) {
@@ -323,11 +348,15 @@ fn init_proxies(
                             }
                         }
                     }
+                    if proxies_config_changed {
+                        persist_sync_hash(&proxies_hash_path, &proxies_hash, "config proxies sync");
+                    }
                     // Domain split-routing rules (`pool` / `direct` / `reject`) & `default_route`:
                     // Only apply when config.json routing content changed so runtime/dashboard edits survive restarts.
                     let sync_hash_path =
                         base_dir.join(".state").join("config_routing_sync_hash.txt");
-                    let routing_hash = config_routing_fingerprint(&val);
+                    let routing_hash =
+                        config_section_fingerprint(&val, &["routing_rules", "default_route"]);
                     let routing_changed = std::fs::read_to_string(&sync_hash_path)
                         .map(|prev| prev.trim() != routing_hash)
                         .unwrap_or(true);
@@ -379,14 +408,11 @@ fn init_proxies(
                             }
                         }
                         if applied_ok {
-                            if let Some(parent) = sync_hash_path.parent() {
-                                if let Err(e) = std::fs::create_dir_all(parent) {
-                                    eprintln!("[proxy-guard] Warning: Failed to create state dir for config hash: {e}");
-                                }
-                            }
-                            if let Err(e) = std::fs::write(&sync_hash_path, &routing_hash) {
-                                eprintln!("[proxy-guard] Warning: Failed to persist config routing sync hash: {e}");
-                            }
+                            persist_sync_hash(
+                                &sync_hash_path,
+                                &routing_hash,
+                                "config routing sync",
+                            );
                         }
                     }
                     if let Some(cache_val) = val.get("cache") {

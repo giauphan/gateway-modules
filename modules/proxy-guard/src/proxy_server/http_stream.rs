@@ -51,8 +51,16 @@ impl ResiQuotas {
             deduct_single_quota(q, bytes);
         }
         if let Some(ref q) = self.ip {
-            deduct_single_quota(q, bytes);
+            let aliased = self.session.as_ref().is_some_and(|sq| Arc::ptr_eq(sq, q));
+            if !aliased {
+                deduct_single_quota(q, bytes);
+            }
         }
+    }
+
+    pub(super) fn try_deduct_live(&self, delta: u64) -> bool {
+        super::upstream_stream::deduct_quota_buckets(self.session.as_ref(), self.ip.as_ref(), delta)
+            .is_ok()
     }
 
     pub(super) fn check_pre_forward(
@@ -535,10 +543,19 @@ pub(super) fn needs_first_body_probe(chunk: &[u8], method: &str) -> bool {
     let Some(hdr_end) = find_header_end(chunk) else {
         return false;
     };
-    if hdr_end != chunk.len() {
+    if !matches!(parse_status_token(chunk), Some("200" | "206")) {
         return false;
     }
-    if !matches!(parse_status_token(chunk), Some("200" | "206")) {
+    let raw_body = &chunk[hdr_end..];
+    let effective_body = if is_chunked_transfer_encoding(&chunk[..hdr_end]) {
+        raw_body
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(&[][..], |nl| &raw_body[nl + 1..])
+    } else {
+        raw_body
+    };
+    if !effective_body.is_empty() {
         return false;
     }
     let Ok(hdr_str) = std::str::from_utf8(&chunk[..hdr_end]) else {
@@ -562,6 +579,7 @@ pub(super) fn pipe_response_with_prefix<R: Read>(
     client: &mut TcpStream,
     max_capture_bytes: usize,
     max_rx_bytes: Option<u64>,
+    live_quotas: Option<&ResiQuotas>,
 ) -> (u64, Option<Vec<u8>>, bool, bool) {
     let mut resp_buf = [0u8; HTTP_STREAM_BUF_SIZE];
     let mut total_rx = 0u64;
@@ -578,7 +596,8 @@ pub(super) fn pipe_response_with_prefix<R: Read>(
             saw_407 = true;
         }
         total_rx = initial_chunk.len() as u64;
-        if max_rx_bytes.is_some_and(|cap| total_rx > cap) {
+        let quota_exceeded = live_quotas.is_some_and(|q| !q.try_deduct_live(total_rx));
+        if max_rx_bytes.is_some_and(|cap| total_rx > cap) || quota_exceeded {
             return (total_rx, None, saw_407, true);
         }
         if let Some(ref mut buf) = captured {
@@ -602,7 +621,8 @@ pub(super) fn pipe_response_with_prefix<R: Read>(
                     saw_407 = true;
                 }
                 total_rx = total_rx.saturating_add(n as u64);
-                if max_rx_bytes.is_some_and(|cap| total_rx > cap) {
+                let quota_exceeded = live_quotas.is_some_and(|q| !q.try_deduct_live(n as u64));
+                if max_rx_bytes.is_some_and(|cap| total_rx > cap) || quota_exceeded {
                     captured = None;
                     budget_aborted = true;
                     break;

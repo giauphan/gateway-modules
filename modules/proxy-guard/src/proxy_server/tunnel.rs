@@ -2,11 +2,12 @@
 //!
 //! Clean Architecture: Interface Adapters / Infrastructure Layer.
 
-pub use super::upstream_stream::is_raw_ip_host_port;
+pub use super::upstream_stream::{
+    bidirectional_splice, bidirectional_splice_with_budget, is_raw_ip_host_port,
+};
 use super::upstream_stream::{
-    bidirectional_splice_tls_with_policy, flush_tcp_quiet, peek_tls_client_hello,
-    should_defer_raw_ip_sni_dial, shutdown_tcp_quiet, HelloFeedResult, TlsClientHelloBuffer,
-    TunnelBudgetPolicy, UpstreamStream,
+    bidirectional_splice_tls_with_policy, bidirectional_splice_with_policy, peek_tls_client_hello,
+    should_defer_raw_ip_sni_dial, shutdown_tcp_quiet, TunnelBudgetPolicy, UpstreamStream,
 };
 use super::utils::{
     base64_encode, extract_tls_client_hello_sni, find_header_end, perform_socks5_connect,
@@ -14,17 +15,16 @@ use super::utils::{
 };
 use super::ProxySlotGuard;
 use crate::domain::{
-    is_residential_pool_or_tag, is_shared_captcha_host, resolve_effective_target_provider,
-    CleanProxyTier, ProxyProtocol, ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry,
-    RuleAction, UpstreamProxy,
+    infer_provider_from_host, is_resi_allowed_for_provider, is_residential_pool_or_tag,
+    is_shared_captcha_host, resolve_effective_target_provider, CleanProxyTier, ProxyProtocol,
+    ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, RuleAction, UpstreamProxy,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::service::{current_utc_time_str, ProxyGuardService};
 use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(super) struct EstablishedTunnel<'a> {
     pub upstream: UpstreamStream,
@@ -89,7 +89,28 @@ pub(super) fn open_connect_tunnel<'a>(
     query: &ProxySelectionQuery,
     fallback_upstream: Option<&str>,
 ) -> Result<EstablishedTunnel<'a>, TunnelOpenError> {
-    let fake_url = format!("https://{host_port}/");
+    open_connect_tunnel_with_eval(
+        client_ip,
+        host_port,
+        host_port,
+        false,
+        service,
+        query,
+        fallback_upstream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_connect_tunnel_with_eval<'a>(
+    client_ip: Option<&str>,
+    direct_host_port: &str,
+    eval_host_port: &str,
+    reject_unverified_resi: bool,
+    service: &'a ProxyGuardService,
+    query: &ProxySelectionQuery,
+    fallback_upstream: Option<&str>,
+) -> Result<EstablishedTunnel<'a>, TunnelOpenError> {
+    let fake_url = format!("https://{eval_host_port}/");
     let decision = service.evaluate_url_for_live_proxy(&fake_url, "CONNECT", None, client_ip);
     if decision.is_blocked() {
         return Err(TunnelOpenError::Blocked);
@@ -99,10 +120,14 @@ pub(super) fn open_connect_tunnel<'a>(
     if resolved_query.client_ip.is_none() {
         resolved_query.client_ip = client_ip.map(str::to_string);
     }
+    let allow_heavy = query_allows_heavy_payload(&resolved_query);
+    let forbid_resi = reject_unverified_resi && !allow_heavy;
     let force_round_robin = resolved_query.round_robin
         || resolved_query.strategy == Some(ProxyRotationStrategy::RoundRobin);
     resolved_query.lease_affinity = !force_round_robin;
-    if resolved_query.provider.is_none() && !force_round_robin && is_shared_captcha_host(host_port)
+    if resolved_query.provider.is_none()
+        && !force_round_robin
+        && is_shared_captcha_host(eval_host_port)
     {
         resolved_query.provider = service.resolve_active_lease_provider(
             resolved_query.client_ip.as_deref(),
@@ -111,14 +136,14 @@ pub(super) fn open_connect_tunnel<'a>(
     }
     resolved_query.provider = resolve_effective_target_provider(
         resolved_query.provider.as_deref(),
-        host_port,
+        eval_host_port,
         &service.get_resi_allowed_providers(),
     );
 
     let log_err =
-        |id: String, msg: String| log_connect_error(service, id, host_port, msg, client_ip);
+        |id: String, msg: String| log_connect_error(service, id, eval_host_port, msg, client_ip);
     let (upstream, leftover, pool_label, is_resi, slot_guard) = match &decision.action {
-        RuleAction::BypassDirect => match try_connect_target_socket(host_port) {
+        RuleAction::BypassDirect => match try_connect_target_socket(direct_host_port) {
             Some(s) => (
                 UpstreamStream::Plain(s),
                 Vec::new(),
@@ -128,13 +153,16 @@ pub(super) fn open_connect_tunnel<'a>(
             ),
             None => {
                 log_err(
-                    format!("err_connect_{host_port}"),
-                    format!("Direct CONNECT failed to {host_port}"),
+                    format!("err_connect_{direct_host_port}"),
+                    format!("Direct CONNECT failed to {direct_host_port}"),
                 );
                 return Err(TunnelOpenError::UpstreamFailed);
             }
         },
         RuleAction::RoutePool(pool_name) => {
+            if forbid_resi && is_residential_pool_or_tag(pool_name) {
+                return Err(TunnelOpenError::Blocked);
+            }
             let mut pool_query = resolved_query.clone();
             pool_query.pool = Some(pool_name.clone());
             pool_query.lease_affinity = false;
@@ -154,7 +182,8 @@ pub(super) fn open_connect_tunnel<'a>(
                 );
                 return Err(TunnelOpenError::NoCleanProxy);
             }
-            match dial_named_pool_connect_tunnel(service, &pool_query, host_port) {
+            match dial_named_pool_connect_tunnel(service, &pool_query, eval_host_port, forbid_resi)
+            {
                 Some((s, l, is_r, guard)) => (
                     s,
                     l,
@@ -162,6 +191,7 @@ pub(super) fn open_connect_tunnel<'a>(
                     is_r || is_residential_pool_or_tag(pool_name),
                     Some(guard),
                 ),
+                None if forbid_resi => return Err(TunnelOpenError::Blocked),
                 None => {
                     log_err(
                         format!("err_connect_{pool_name}"),
@@ -176,17 +206,26 @@ pub(super) fn open_connect_tunnel<'a>(
                 .pool
                 .clone()
                 .unwrap_or_else(|| "default".to_string());
+            if forbid_resi && is_residential_pool_or_tag(&label) {
+                return Err(TunnelOpenError::Blocked);
+            }
             if resolved_query.clean_tier() == CleanProxyTier::CleanStrict
                 && service.has_proxies()
                 && service.select_proxy(&resolved_query).is_none()
             {
                 log_err(
-                    format!("err_clean_{host_port}"),
-                    format!("No clean proxy (CleanScore >= 85) available for {host_port}"),
+                    format!("err_clean_{eval_host_port}"),
+                    format!("No clean proxy (CleanScore >= 85) available for {eval_host_port}"),
                 );
                 return Err(TunnelOpenError::NoCleanProxy);
             }
-            match dial_connect_tunnel(service, &resolved_query, fallback_upstream, host_port) {
+            match dial_connect_tunnel(
+                service,
+                &resolved_query,
+                fallback_upstream,
+                eval_host_port,
+                forbid_resi,
+            ) {
                 Some((s, l, is_r, guard)) => (
                     s,
                     l,
@@ -194,10 +233,13 @@ pub(super) fn open_connect_tunnel<'a>(
                     is_r || is_residential_pool_or_tag(&label),
                     guard,
                 ),
+                None if forbid_resi => return Err(TunnelOpenError::Blocked),
                 None => {
                     log_err(
-                        format!("err_connect_{host_port}"),
-                        format!("Upstream CONNECT tunnel failed for {host_port} (pool={label})"),
+                        format!("err_connect_{eval_host_port}"),
+                        format!(
+                            "Upstream CONNECT tunnel failed for {eval_host_port} (pool={label})"
+                        ),
                     );
                     return Err(TunnelOpenError::UpstreamFailed);
                 }
@@ -209,9 +251,9 @@ pub(super) fn open_connect_tunnel<'a>(
         upstream,
         leftover,
         pool_label,
-        host_port: host_port.to_string(),
+        host_port: eval_host_port.to_string(),
         is_residential: is_resi,
-        allow_heavy: query_allows_heavy_payload(&resolved_query),
+        allow_heavy,
         session_id: resolved_query.effective_session_id().map(str::to_string),
         client_ip: resolved_query.client_ip.clone(),
         _slot_guard: slot_guard,
@@ -278,18 +320,16 @@ pub(super) fn splice_established_tunnel(
     // Zero-MITM TLS SNI guard on pipelined/peeked ClientHello (catches mismatched SNI at 0 upstream bytes)
     if !client_prefix.is_empty() {
         if let Some(sni_host) = extract_tls_client_hello_sni(client_prefix) {
-            if !sni_host.eq_ignore_ascii_case(&tunnel_host) {
-                let sni_url = format!("https://{sni_host}/");
-                let sni_dec = service.evaluate_url_for_live_proxy(
-                    &sni_url,
-                    "CONNECT",
-                    None,
-                    tunnel.client_ip.as_deref(),
-                );
-                if sni_dec.is_blocked() {
-                    shutdown_tcp_quiet(client, Shutdown::Both);
-                    return;
-                }
+            if is_mismatched_sni_disallowed(
+                service,
+                &sni_host,
+                &tunnel_host,
+                tunnel.is_residential,
+                tunnel.allow_heavy,
+                tunnel.client_ip.as_deref(),
+            ) {
+                shutdown_tcp_quiet(client, Shutdown::Both);
+                return;
             }
         }
         let prefix_len = client_prefix.len() as u64;
@@ -331,14 +371,17 @@ pub(super) fn splice_established_tunnel(
     tunnel.upstream.set_write_timeout(idle_timeout);
 
     let sni_client_ip = tunnel.client_ip.clone();
+    let is_resi = tunnel.is_residential;
+    let allow_heavy = tunnel.allow_heavy;
     let check_sni_blocked = |sni_host: &str| -> bool {
-        if sni_host.eq_ignore_ascii_case(&tunnel_host) {
-            return false;
-        }
-        let sni_url = format!("https://{sni_host}/");
-        service
-            .evaluate_url_for_live_proxy(&sni_url, "CONNECT", None, sni_client_ip.as_deref())
-            .is_blocked()
+        is_mismatched_sni_disallowed(
+            service,
+            sni_host,
+            &tunnel_host,
+            is_resi,
+            allow_heavy,
+            sni_client_ip.as_deref(),
+        )
     };
     let sni_guard: Option<&(dyn Fn(&str) -> bool + Sync)> = client_prefix
         .is_empty()
@@ -368,6 +411,37 @@ pub(super) fn splice_established_tunnel(
     }
 }
 
+fn is_mismatched_sni_disallowed(
+    service: &ProxyGuardService,
+    sni_host: &str,
+    tunnel_host: &str,
+    is_residential: bool,
+    allow_heavy: bool,
+    client_ip: Option<&str>,
+) -> bool {
+    if sni_host.eq_ignore_ascii_case(tunnel_host) {
+        return false;
+    }
+    let sni_url = format!("https://{sni_host}/");
+    let dec = service.evaluate_url_for_live_proxy(&sni_url, "CONNECT", None, client_ip);
+    if dec.is_blocked() {
+        return true;
+    }
+    if is_residential && !allow_heavy {
+        if dec.action == RuleAction::BypassDirect {
+            return true;
+        }
+        let allowed = service.get_resi_allowed_providers();
+        if !allowed.is_empty() && !is_shared_captcha_host(sni_host) {
+            let inferred = infer_provider_from_host(sni_host);
+            if !is_resi_allowed_for_provider(inferred.as_deref(), &allowed) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Completes a deferred raw-IP TLS tunnel after `200 Connection Established` or SOCKS5
 /// `REP_SUCCEEDED` was sent: peeks & reassembles the TLS `ClientHello` SNI, then evaluates rules
 /// and dials upstream on the real SNI host at 0 upstream bytes before forwarding.
@@ -384,9 +458,17 @@ pub(super) fn complete_deferred_raw_ip_tunnel(
         return;
     };
     let (_, port) = split_host_port(host_port, 443);
-    let target = sni_host.map_or_else(|| host_port.to_string(), |sni| format!("{sni}:{port}"));
-    let Ok(tunnel) = open_connect_tunnel(client_ip, &target, service, query, fallback_upstream)
-    else {
+    let reject_unverified_resi = sni_host.is_none();
+    let eval_target = sni_host.map_or_else(|| host_port.to_string(), |sni| format!("{sni}:{port}"));
+    let Ok(tunnel) = open_connect_tunnel_with_eval(
+        client_ip,
+        host_port,
+        &eval_target,
+        reject_unverified_resi,
+        service,
+        query,
+        fallback_upstream,
+    ) else {
         shutdown_tcp_quiet(client, Shutdown::Both);
         return;
     };
@@ -591,11 +673,17 @@ fn dial_named_pool_connect_tunnel<'a>(
     service: &'a ProxyGuardService,
     query: &ProxySelectionQuery,
     host_port: &str,
+    forbid_resi: bool,
 ) -> Option<(UpstreamStream, Vec<u8>, bool, ProxySlotGuard<'a>)> {
     let mut attempt_query = query.clone();
     let mut current = service.select_proxy(&attempt_query)?;
 
     for _ in 0..MAX_CONNECT_FAILOVER_ATTEMPTS {
+        if forbid_resi && current.is_residential_product() {
+            attempt_query.exclude_ids.push(current.id.clone());
+            current = service.select_fallback(&current.id, &attempt_query)?;
+            continue;
+        }
         let Some(slot_guard) = ProxySlotGuard::try_acquire(service, &current.id) else {
             attempt_query.exclude_ids.push(current.id.clone());
             current = service.select_fallback(&current.id, &attempt_query)?;
@@ -630,10 +718,11 @@ fn dial_connect_tunnel<'a>(
     query: &ProxySelectionQuery,
     fallback_url: Option<&str>,
     host_port: &str,
+    forbid_resi: bool,
 ) -> Option<(UpstreamStream, Vec<u8>, bool, Option<ProxySlotGuard<'a>>)> {
     // 1. Try pool proxy selection with multi-hop failover across all remaining healthy proxies
     if let Some((stream, leftover, is_resi, guard)) =
-        dial_named_pool_connect_tunnel(service, query, host_port)
+        dial_named_pool_connect_tunnel(service, query, host_port, forbid_resi)
     {
         return Some((stream, leftover, is_resi, Some(guard)));
     }
@@ -642,6 +731,9 @@ fn dial_connect_tunnel<'a>(
     if !service.has_proxies() {
         if let Some(up) = fallback_url {
             if let Ok(parsed) = UpstreamProxy::parse(up, None, None, None) {
+                if forbid_resi && parsed.is_residential_product() {
+                    return None;
+                }
                 if let Ok((s, leftover)) = try_dial_connect_proxy(&parsed, host_port) {
                     return Some((s, leftover, parsed.is_residential_product(), None));
                 }
@@ -652,144 +744,4 @@ fn dial_connect_tunnel<'a>(
             .map(|s| (UpstreamStream::Plain(s), Vec::new(), false, None));
     }
     None
-}
-
-const SPLICE_BUF_SIZE: usize = 32 * 1024;
-
-/// Splices two TCP streams bidirectionally without TLS termination, returning `(bytes_a_to_b, bytes_b_to_a)`.
-pub fn bidirectional_splice(stream_a: &mut TcpStream, stream_b: &mut TcpStream) -> (u64, u64) {
-    let (tx, rx, _) = bidirectional_splice_with_budget(stream_a, stream_b, None);
-    (tx, rx)
-}
-
-pub fn bidirectional_splice_with_budget(
-    stream_a: &mut TcpStream,
-    stream_b: &mut TcpStream,
-    budget: Option<&TunnelBudgetPolicy>,
-) -> (u64, u64, Option<&'static str>) {
-    bidirectional_splice_with_policy(stream_a, stream_b, budget, None)
-}
-
-fn splice_tx_half(
-    mut a_reader: TcpStream,
-    mut b_writer: TcpStream,
-    budget: Option<&TunnelBudgetPolicy>,
-    sni_blocker: Option<&(dyn Fn(&str) -> bool + Sync)>,
-) -> (u64, Option<&'static str>) {
-    let mut buf = [0u8; SPLICE_BUF_SIZE];
-    let mut tx_bytes = 0u64;
-    let mut hello_buf = TlsClientHelloBuffer::new();
-    let mut send = |data: &[u8], tx: &mut u64| -> Result<(), Option<&'static str>> {
-        let next = tx.saturating_add(data.len() as u64);
-        if let Some(pol) = budget {
-            pol.account_tx(data.len() as u64, next).map_err(Some)?;
-        }
-        b_writer.write_all(data).map_err(|_| None)?;
-        *tx = next;
-        Ok(())
-    };
-    loop {
-        match a_reader.read(&mut buf) {
-            Ok(0) => {
-                if let HelloFeedResult::Forward(tail) = hello_buf.finish_and_check(sni_blocker) {
-                    if let Err(Some(reason)) = send(&tail, &mut tx_bytes) {
-                        shutdown_tcp_quiet(&a_reader, Shutdown::Both);
-                        shutdown_tcp_quiet(&b_writer, Shutdown::Both);
-                        return (tx_bytes, Some(reason));
-                    }
-                }
-                shutdown_tcp_quiet(&b_writer, Shutdown::Write);
-                return (tx_bytes, None);
-            }
-            Err(_) => {
-                shutdown_tcp_quiet(&b_writer, Shutdown::Both);
-                return (tx_bytes, None);
-            }
-            Ok(n) => match hello_buf.feed(&buf[..n], sni_blocker) {
-                HelloFeedResult::Buffering => {}
-                HelloFeedResult::Blocked => {
-                    shutdown_tcp_quiet(&a_reader, Shutdown::Both);
-                    shutdown_tcp_quiet(&b_writer, Shutdown::Both);
-                    return (tx_bytes, None);
-                }
-                HelloFeedResult::Forward(data) => {
-                    if let Err(reason) = send(&data, &mut tx_bytes) {
-                        shutdown_tcp_quiet(&a_reader, Shutdown::Both);
-                        if reason.is_some() {
-                            shutdown_tcp_quiet(&b_writer, Shutdown::Both);
-                        }
-                        return (tx_bytes, reason);
-                    }
-                }
-            },
-        }
-    }
-}
-
-pub(super) fn bidirectional_splice_with_policy(
-    stream_a: &mut TcpStream,
-    stream_b: &mut TcpStream,
-    budget: Option<&TunnelBudgetPolicy>,
-    sni_blocker: Option<&(dyn Fn(&str) -> bool + Sync)>,
-) -> (u64, u64, Option<&'static str>) {
-    let (Ok(a_reader), Ok(b_writer), Ok(mut a_writer), Ok(mut b_reader)) = (
-        stream_a.try_clone(),
-        stream_b.try_clone(),
-        stream_a.try_clone(),
-        stream_b.try_clone(),
-    ) else {
-        return (0, 0, None);
-    };
-
-    let mut rx_bytes = 0u64;
-    let mut abort_reason: Option<&'static str> = None;
-
-    let (tx_bytes, tx_abort) = thread::scope(|scope| {
-        let t1 = scope.spawn(move || splice_tx_half(a_reader, b_writer, budget, sni_blocker));
-
-        let mut buf = [0u8; SPLICE_BUF_SIZE];
-        let mut win_started = Instant::now();
-        let mut win_rx = 0u64;
-        let mut streak = 0u8;
-
-        loop {
-            match b_reader.read(&mut buf) {
-                Ok(0) => {
-                    flush_tcp_quiet(&mut a_writer);
-                    shutdown_tcp_quiet(&a_writer, Shutdown::Write);
-                    break;
-                }
-                Err(_) => {
-                    shutdown_tcp_quiet(&a_writer, Shutdown::Both);
-                    break;
-                }
-                Ok(n) => {
-                    rx_bytes = rx_bytes.saturating_add(n as u64);
-                    if let Some(pol) = budget {
-                        if let Err(reason) = pol.account_rx(
-                            n as u64,
-                            rx_bytes,
-                            &mut win_started,
-                            &mut win_rx,
-                            &mut streak,
-                        ) {
-                            abort_reason = Some(reason);
-                            shutdown_tcp_quiet(&a_writer, Shutdown::Both);
-                            shutdown_tcp_quiet(&b_reader, Shutdown::Both);
-                            break;
-                        }
-                    }
-                    if a_writer.write_all(&buf[..n]).is_err() {
-                        shutdown_tcp_quiet(&b_reader, Shutdown::Both);
-                        break;
-                    }
-                }
-            }
-        }
-
-        shutdown_tcp_quiet(stream_a, Shutdown::Both);
-        shutdown_tcp_quiet(stream_b, Shutdown::Both);
-        t1.join().unwrap_or((0, None))
-    });
-    (tx_bytes, rx_bytes, abort_reason.or(tx_abort))
 }

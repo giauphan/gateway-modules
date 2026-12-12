@@ -256,7 +256,7 @@ impl FileStorageAdapter {
         if cfg_path.is_file() {
             if let Ok(data) = fs::read_to_string(&cfg_path) {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&data) {
-                    self.sync_from_config_json(&val);
+                    self.sync_from_config_json(&data, &val);
                 }
             }
         }

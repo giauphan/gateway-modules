@@ -559,15 +559,16 @@ pub fn handle_http_request(
                         );
                         return;
                     }
+                    resi_quotas.deduct(bytes_tx);
                     let (bytes_rx, _, _, aborted) = pipe_response_with_prefix(
                         &prefix_bytes,
                         &mut upstream,
                         client,
                         0,
                         pipe_cap,
+                        is_resi_route.then_some(&resi_quotas),
                     );
                     service.record_upstream_transfer(&pool_label, bytes_tx, bytes_rx);
-                    resi_quotas.deduct(bytes_tx.saturating_add(bytes_rx));
                     if aborted {
                         service.record_aborted_heavy_stream(5_000_000);
                     }
@@ -662,10 +663,16 @@ pub fn handle_http_request(
             );
             return;
         }
-        let (bytes_rx, captured_opt, saw_407, aborted) =
-            pipe_response_with_prefix(prefix, &mut upstream, client, max_capture, pipe_cap);
+        resi_quotas.deduct(bytes_tx);
+        let (bytes_rx, captured_opt, saw_407, aborted) = pipe_response_with_prefix(
+            prefix,
+            &mut upstream,
+            client,
+            max_capture,
+            pipe_cap,
+            is_resi_route.then_some(&resi_quotas),
+        );
         service.record_upstream_transfer(&pool_label, bytes_tx, bytes_rx);
-        resi_quotas.deduct(bytes_tx.saturating_add(bytes_rx));
         if aborted {
             service.record_aborted_heavy_stream(5_000_000);
         } else if !saw_407 {

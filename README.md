@@ -56,9 +56,9 @@ gateway-modules/
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`daily-news`** | **Daily News & Content Discovery Service** | `1.22.7` | `/custom/daily-news` | `news`, `content_discovery`, `chat_completions`, `models`, `redis`, `mcp` | [`modules/daily-news`](modules/daily-news) |
 | **`facebook-suite`** | **Meta Business Suite / Facebook Creator Studio Adapter** | `1.2.0` | `/custom/facebook` | `studio`, `composer`, `upload`, `publish`, `reels`, `stories`, `auto_translate`, `mcp` | [`modules/facebook-suite`](modules/facebook-suite) |
-| **`proxy-guard`** | **Proxy Guard & Traffic Optimizer** | `1.59.1` | `/custom/proxy-guard` | `traffic_optimization`, `adblock`, `proxy_interception`, `analytics_filtering`, `bandwidth_saving`, `mcp` | [`modules/proxy-guard`](modules/proxy-guard) |
+| **`proxy-guard`** | **Proxy Guard & Traffic Optimizer** | `1.59.2` | `/custom/proxy-guard` | `traffic_optimization`, `adblock`, `proxy_interception`, `analytics_filtering`, `bandwidth_saving`, `mcp` | [`modules/proxy-guard`](modules/proxy-guard) |
 | **`gemini-web-module`** | **Gemini Web Module** | `0.3.7` | `/custom/gemini-web` | `chat_completions`, `models`, `tasks`, `conversations`, `mcp` | [`modules/gemini-web-module`](modules/gemini-web-module) |
-| **`colab-cron`** | **Colab CI/CD & Cron Orchestrator** | `1.12.3` | `/custom/colab-cron` | `cron`, `cicd`, `colab_cluster`, `tasks`, `mcp`, `persistent_stdio`, `models`, `chat_completions` | [`modules/colab-cron`](modules/colab-cron) |
+| **`colab-cron`** | **Colab CI/CD & Cron Orchestrator** | `1.13.2` | `/custom/colab-cron` | `cron`, `cicd`, `colab_cluster`, `tasks`, `mcp`, `persistent_stdio`, `models`, `chat_completions` | [`modules/colab-cron`](modules/colab-cron) |
 
 ### Module Highlights: `colab-cron`
 - **Native Rust Cronjob & CI/CD Engine**: Full 5/6-field cron & `@every`/`@daily` UTC scheduler with overlap policies (`skip_if_running`, `allow`, `cancel_previous`, `queue`), acyclic DAG dependency resolution, and Cartesian matrix builds.

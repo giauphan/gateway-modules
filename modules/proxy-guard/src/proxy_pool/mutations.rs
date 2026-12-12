@@ -2,9 +2,11 @@
 //!
 //! Clean Architecture: Application Layer (Submodule of `proxy_pool`).
 
-use super::identity::now_epoch_secs;
+use super::identity::{now_epoch_secs, same_proxy_identity};
 use super::ProxyPool;
-use crate::domain::{UpstreamProxy, UpstreamProxyUpdate};
+use crate::domain::{
+    countries_match, extract_country_from_username, UpstreamProxy, UpstreamProxyUpdate,
+};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
@@ -243,7 +245,7 @@ impl ProxyPool {
     }
 
     pub(super) fn remove_proxies_batch_impl(&self, ids: &[String]) -> Result<Vec<String>, String> {
-        let targets: HashSet<&str> = ids
+        let targets: Vec<&str> = ids
             .iter()
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
@@ -253,10 +255,46 @@ impl ProxyPool {
         }
         let _guard = self.mutation_lock.lock().map_err(|e| e.to_string())?;
         let mut list = self.storage.load_proxies();
-        let mut removed = Vec::with_capacity(targets.len());
+        let mut resolved_ids: HashSet<String> = HashSet::with_capacity(targets.len());
 
+        for target in &targets {
+            if let Some(exact) = list.iter().find(|p| p.id == *target) {
+                resolved_ids.insert(exact.id.clone());
+                continue;
+            }
+            let target_cc = target
+                .splitn(3, ':')
+                .nth(2)
+                .and_then(extract_country_from_username);
+            let mut identity_matches = list
+                .iter()
+                .filter(|p| same_proxy_identity(p, target))
+                .collect::<Vec<_>>();
+            if identity_matches.is_empty() {
+                continue;
+            }
+            if let Some(ref cc) = target_cc {
+                let cc_exact: Vec<_> = identity_matches
+                    .iter()
+                    .copied()
+                    .filter(|p| {
+                        p.country
+                            .as_deref()
+                            .is_some_and(|pc| countries_match(pc, cc))
+                    })
+                    .collect();
+                if !cc_exact.is_empty() {
+                    identity_matches = cc_exact;
+                }
+            }
+            if let Some(chosen) = identity_matches.first() {
+                resolved_ids.insert(chosen.id.clone());
+            }
+        }
+
+        let mut removed = Vec::with_capacity(resolved_ids.len());
         list.retain(|p| {
-            if targets.contains(p.id.as_str()) {
+            if resolved_ids.contains(&p.id) {
                 removed.push(p.id.clone());
                 false
             } else {
@@ -279,9 +317,11 @@ impl ProxyPool {
         if let Ok(mut write_lock) = self.proxies.write() {
             *write_lock = list;
         }
+        self.dirty_health_count.store(0, Ordering::Relaxed);
         if let Ok(mut sessions) = self.sticky_sessions.write() {
             sessions.retain(|_, v| !removed.contains(&v.proxy_id));
         }
+        self.provider_dist.invalidate_leases_for_proxies(&removed);
         if let Ok(mut counters) = self.group_rr_counters.lock() {
             for r in &removed {
                 counters.remove(r);

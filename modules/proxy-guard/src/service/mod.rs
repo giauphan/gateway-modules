@@ -5,6 +5,7 @@
 
 mod management;
 mod pool_delegate;
+mod report_dedup;
 mod telemetry;
 
 use crate::domain::{
@@ -37,33 +38,6 @@ fn current_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-const SESSION_TOKEN_MARKERS: &[&str] = &[
-    "-session-",
-    "_session_",
-    "~session-",
-    "-sess-",
-    "-sessid-",
-    "_sid.",
-];
-
-/// Strips rotating sticky-session tokens (`-session-`, `_session_`, `~session-`, `-sess-`,
-/// `-sessid-`, `_sid.`) so cross-session duplicate reports for the same proxy family map to one key.
-fn canonical_proxy_family(proxy_id_lower: &str) -> String {
-    for marker in SESSION_TOKEN_MARKERS {
-        if let Some(pos) = proxy_id_lower.find(marker) {
-            let after_marker = &proxy_id_lower[pos + marker.len()..];
-            let token_end = after_marker
-                .find(['-', '_', '~', ':', '/'])
-                .unwrap_or(after_marker.len());
-            let mut out = String::with_capacity(proxy_id_lower.len());
-            out.push_str(&proxy_id_lower[..pos]);
-            out.push_str(&after_marker[token_end..]);
-            return out;
-        }
-    }
-    proxy_id_lower.to_string()
-}
-
 pub struct ProxyGuardService {
     pub(super) rule_repo: Arc<dyn RuleRepositoryPort>,
     pub(super) metrics_repo: Arc<dyn MetricsStoragePort>,
@@ -92,6 +66,8 @@ pub struct ProxyGuardService {
     resi_session_quotas: Mutex<std::collections::HashMap<String, (u64, Arc<AtomicU64>)>>,
     resi_ip_quotas: Mutex<std::collections::HashMap<String, (u64, Arc<AtomicU64>)>>,
     session_report_watermarks: Mutex<std::collections::HashMap<String, (u64, ProxyReportMetrics)>>,
+    family_report_watermarks:
+        Mutex<std::collections::HashMap<String, Vec<(u64, ProxyReportMetrics)>>>,
     recent_report_signatures: Mutex<std::collections::HashMap<String, u64>>,
 }
 
@@ -173,6 +149,7 @@ impl ProxyGuardService {
             resi_session_quotas: Mutex::new(std::collections::HashMap::new()),
             resi_ip_quotas: Mutex::new(std::collections::HashMap::new()),
             session_report_watermarks: Mutex::new(std::collections::HashMap::new()),
+            family_report_watermarks: Mutex::new(std::collections::HashMap::new()),
             recent_report_signatures: Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -405,102 +382,6 @@ impl ProxyGuardService {
         self.debug_log_archive.prune_expired()
     }
 
-    pub(super) fn clear_report_dedup_state(&self) {
-        if let Ok(mut map) = self.session_report_watermarks.lock() {
-            map.clear();
-        }
-        if let Ok(mut sigs) = self.recent_report_signatures.lock() {
-            sigs.clear();
-        }
-    }
-
-    /// Deduplicates cumulative or retried `POST /proxies/report` counters for concrete per-session
-    /// leases (or callers passing `cumulative: true`) so `FlowMetrics` records only the net delta,
-    /// and suppresses identical cross-session replays for the same proxy family within 60 seconds.
-    pub fn normalize_report_metrics_for_lease(
-        &self,
-        proxy_id: &str,
-        session_id: Option<&str>,
-        explicit_cumulative: bool,
-        report: ProxyReportMetrics,
-    ) -> (ProxyReportMetrics, bool) {
-        const REPORT_WATERMARK_TTL_SECS: u64 = 3_600;
-        const CROSS_SESSION_REPLAY_WINDOW_SECS: u64 = 60;
-        const MAX_WATERMARK_ENTRIES: usize = 512;
-
-        let id_low = proxy_id.to_ascii_lowercase();
-        let has_session_token = SESSION_TOKEN_MARKERS.iter().any(|m| id_low.contains(m));
-        if !(explicit_cumulative || session_id.is_some() || has_session_token) {
-            return (report, false);
-        }
-
-        let now = current_epoch_secs();
-        let significant_for_cross_session = report.bytes_saved >= 1024 * 1024
-            || report.blocked_requests >= 50
-            || report.forwarded_requests >= 50
-            || report.effective_upstream_bytes() >= 1024 * 1024;
-        if report.has_any_counters() && significant_for_cross_session {
-            let family = canonical_proxy_family(&id_low);
-            let sig = format!(
-                "{family}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-                report.bytes_saved,
-                report.blocked_requests,
-                report.forwarded_requests,
-                report.direct_bypassed_requests,
-                report.upstream_bytes_used,
-                report.bytes_tx,
-                report.bytes_rx,
-                report.cache_hits,
-                report.cache_bytes_saved,
-            );
-            if let Ok(mut sigs) = self.recent_report_signatures.lock() {
-                if sigs.len() >= MAX_WATERMARK_ENTRIES {
-                    sigs.retain(|_, ts| now.saturating_sub(*ts) < CROSS_SESSION_REPLAY_WINDOW_SECS);
-                    if sigs.len() >= MAX_WATERMARK_ENTRIES {
-                        sigs.clear();
-                    }
-                }
-                if let Some(&prev_ts) = sigs.get(&sig) {
-                    if now.saturating_sub(prev_ts) < CROSS_SESSION_REPLAY_WINDOW_SECS {
-                        return (
-                            ProxyReportMetrics {
-                                pool_key: report.pool_key,
-                                ..Default::default()
-                            },
-                            true,
-                        );
-                    }
-                }
-                sigs.insert(sig, now);
-            }
-        }
-
-        let key = format!("{proxy_id}|{}", session_id.unwrap_or(""));
-        if let Ok(mut map) = self.session_report_watermarks.lock() {
-            if map.len() >= MAX_WATERMARK_ENTRIES {
-                map.retain(|_, (ts, _)| now.saturating_sub(*ts) < REPORT_WATERMARK_TTL_SECS);
-                if map.len() >= MAX_WATERMARK_ENTRIES {
-                    map.clear();
-                }
-            }
-            if let Some((prev_ts, prev_metrics)) = map.get(&key) {
-                if now.saturating_sub(*prev_ts) < REPORT_WATERMARK_TTL_SECS
-                    && (explicit_cumulative || report.is_monotonic_superset_of(prev_metrics))
-                {
-                    let delta = report.delta_since(prev_metrics);
-                    if report.has_any_counters() {
-                        map.insert(key, (now, report));
-                    }
-                    return (delta, true);
-                }
-            }
-            if report.has_any_counters() {
-                map.insert(key, (now, report.clone()));
-            }
-        }
-        (report, false)
-    }
-
     /// Evaluates a live socket request (`:3128` HTTP / CONNECT / SOCKS5) where actual wire bytes
     /// will be metered via `record_upstream_transfer`, avoiding synthetic 10 KB placeholder estimates
     /// or double-counted `BypassDirect` savings.
@@ -697,22 +578,5 @@ impl Drop for ProxyGuardService {
                 eprintln!("[proxy-guard] Warning: Failed to flush request logs on shutdown: {e}");
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_canonical_proxy_family_strips_sessid_and_sid_markers() {
-        assert_eq!(
-            canonical_proxy_family("gw.example.com:8000:user-sessid-abc123-country-us"),
-            "gw.example.com:8000:user-country-us"
-        );
-        assert_eq!(
-            canonical_proxy_family("gw.dataimpulse.com:823:di_user_cr.us_sid.deadbeef_ttl.10m"),
-            "gw.dataimpulse.com:823:di_user_cr.us_ttl.10m"
-        );
     }
 }

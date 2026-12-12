@@ -120,15 +120,33 @@ fn render_bandwidth_chart(metrics: &FlowMetrics) -> String {
     let upstream_total = metrics
         .upstream_bytes_used
         .max(upstream_tx.saturating_add(upstream_rx));
-    let max_val = saved.max(upstream_total).max(cache_saved).max(1);
+    let unmetered_est = metrics.estimated_unmetered_upstream_bytes;
+    let resi_used = metrics.residential_upstream_bytes();
+    let max_val = saved
+        .max(upstream_total)
+        .max(unmetered_est)
+        .max(cache_saved)
+        .max(1);
 
-    let rows = [
+    let mut rows = vec![
         ("Bytes Saved (Blocked + Optimized)", saved, "#3fb950"),
-        ("Paid Upstream Used (Total)", upstream_total, "#58a6ff"),
+        (
+            "Metered Upstream Used (:3128 + Reports)",
+            upstream_total,
+            "#58a6ff",
+        ),
+        ("RESI Pool Used (Metered)", resi_used, "#f0883e"),
         ("Upstream TX (Sent)", upstream_tx, "#a371f7"),
         ("Upstream RX (Received)", upstream_rx, "#d29922"),
         ("HTTP Cache Saved", cache_saved, "#39c5cf"),
     ];
+    if unmetered_est > 0 {
+        rows.push((
+            "Unmetered Client Reports (Est. Bypassed :3128)",
+            unmetered_est,
+            "#f85149",
+        ));
+    }
 
     let mut bars = String::with_capacity(768);
     for &(label, val, color) in &rows {

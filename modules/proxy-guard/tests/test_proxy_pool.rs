@@ -5080,3 +5080,154 @@ fn test_single_resi_gateway_lowest_failures_exclude_ids_socks5_bridge_and_id_cou
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_remove_proxy_matches_leased_country_session_id_without_clobbering_sibling_countries() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pg_v1592_remove_leased_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let service = make_service_with_pool(&temp_dir);
+
+    // 1. Add Bifrost US template gateway, lease with country=JP, then delete using the leased concrete ID!
+    let bifrost = UpstreamProxy::parse(
+        "socks5://resi.eco_4a51f9c944-country-us-session-init0001-ttl-300:secret@gw-us.bifrostnetwork.cc:9521",
+        Some("bifrost-gw"),
+        Some("US"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse bifrost")
+    .with_pool_and_sticky(
+        Some("residential".to_string()),
+        Some(proxy_guard::domain::StickySessionConfig {
+            enabled: true,
+            ttl_secs: 300,
+            username_template: Some(
+                "resi.eco_4a51f9c944-country-{country}-session-{session_id}-ttl-{ttl_secs}"
+                    .to_string(),
+            ),
+        }),
+    );
+    service.add_proxy(bifrost).expect("add bifrost");
+
+    let lease_resp = handle_request(
+        serde_json::json!({
+            "method": "GET",
+            "path": "/proxies/next?pool=residential&country=JP"
+        }),
+        &service,
+    );
+    assert_eq!(lease_resp["status"], 200);
+    let lease_body: serde_json::Value =
+        serde_json::from_str(lease_resp["body"].as_str().unwrap_or("{}")).expect("json");
+    let leased_id = lease_body["proxy"]["id"].as_str().expect("leased_id");
+    assert!(leased_id.contains("-country-jp-session-"));
+
+    let remove_leased_resp = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/remove",
+            "body": { "id": leased_id }
+        }),
+        &service,
+    );
+    assert_eq!(
+        remove_leased_resp["status"], 200,
+        "Removing via concrete leased session ID should remove the underlying gateway: {remove_leased_resp}"
+    );
+    assert!(service.list_proxies().is_empty());
+
+    // 2. Two distinct country entries sharing base host/account: removing -cc-vn must NOT clobber -cc-us!
+    let oxy_vn = UpstreamProxy::parse(
+        "http://customer-resi_u1-cc-vn:pass@pr.oxylabs.io:7777",
+        None,
+        None,
+        None,
+    )
+    .expect("oxy vn");
+    let oxy_us = UpstreamProxy::parse(
+        "http://customer-resi_u1-cc-us:pass@pr.oxylabs.io:7777",
+        None,
+        None,
+        None,
+    )
+    .expect("oxy us");
+    let id_vn = service.add_proxy(oxy_vn).expect("add vn");
+    let id_us = service.add_proxy(oxy_us).expect("add us");
+
+    let remove_vn_resp = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/remove",
+            "body": { "id": format!("{id_vn}-sessid-abc123") }
+        }),
+        &service,
+    );
+    assert_eq!(remove_vn_resp["status"], 200);
+    let remaining = service.list_proxies();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, id_us);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_upstream_used_dashboard_and_stats_surface_resi_tx_rx_and_unmetered_reports() {
+    use proxy_guard::ports::MetricsPort;
+
+    let temp_dir = std::env::temp_dir().join("proxy_guard_test_upstream_display_accuracy");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
+    let pool = Arc::new(ProxyPool::new(
+        storage.clone(),
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let service = ProxyGuardService::new(storage.clone(), storage, pool, 3.5);
+
+    service.record_upstream_transfer("residential", 10 * 1024 * 1024, 190 * 1024 * 1024);
+    service.record_upstream_transfer("surfshark", 2 * 1024 * 1024, 20 * 1024 * 1024);
+
+    service.record_proxy_report_metrics(&proxy_guard::domain::ProxyReportMetrics {
+        pool_key: "residential".to_string(),
+        bytes_saved: 134 * 1024 * 1024,
+        blocked_requests: 3093,
+        forwarded_requests: 1223,
+        cache_hits: 6,
+        cache_bytes_saved: 4 * 1024,
+        ..Default::default()
+    });
+
+    let stats_resp = handle_request(
+        serde_json::json!({ "method": "GET", "path": "/metrics" }),
+        &service,
+    );
+    assert_eq!(stats_resp["status"], 200);
+    let stats_body: serde_json::Value =
+        serde_json::from_str(stats_resp["body"].as_str().unwrap_or("{}")).expect("stats json");
+    assert_eq!(stats_body["resi_upstream_bytes"], 200 * 1024 * 1024);
+    assert_eq!(stats_body["unmetered_forwarded_requests"], 1223);
+    assert_eq!(
+        stats_body["estimated_unmetered_upstream_bytes"],
+        1223 * 25 * 1024
+    );
+
+    let ui_resp = handle_request(
+        serde_json::json!({ "method": "GET", "path": "/ui" }),
+        &service,
+    );
+    assert_eq!(ui_resp["status"], 200);
+    let html = ui_resp["body"].as_str().unwrap_or("");
+    assert!(html.contains("RESI 200.00 MB"));
+    assert!(html.contains("TX 12.00 MB / RX 210.00 MB"));
+    assert!(html.contains("+1223 unmetered fwd"));
+    assert!(html.contains("6 cache hits (4.0 KB)"));
+    assert!(!html.contains("6 cache hits (0.00 MB)"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

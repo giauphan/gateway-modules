@@ -123,15 +123,7 @@ impl UpstreamProxy {
                 )
             }
         } else {
-            let host_lower = self.host.to_ascii_lowercase();
-            let user_lower = a.username.to_ascii_lowercase();
-            let is_residential = host_lower.starts_with("pr.")
-                || is_rayobyte_password_routed_host(&host_lower)
-                || user_lower.starts_with("customer-")
-                || user_lower.contains("resi")
-                || user_lower.contains("-sessid-")
-                || user_lower.contains("-session-");
-            if !is_residential {
+            if !self.is_residential_product() {
                 return self.clone();
             }
             if rayobyte_password_mode {
@@ -141,6 +133,7 @@ impl UpstreamProxy {
             } else if let Some(replaced) = replace_inline_session_segment(&a.username, token) {
                 (replaced, a.password.clone())
             } else {
+                let user_lower = a.username.to_ascii_lowercase();
                 let base_username = if let Some(idx) = user_lower.find("-sessid-") {
                     &a.username[..idx]
                 } else {

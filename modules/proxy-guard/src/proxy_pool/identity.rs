@@ -61,6 +61,10 @@ fn strip_dynamic_username_suffixes(username: &str) -> &str {
         "-country-",
         "_country-",
         "-zone-",
+        "_cr.",
+        "_sid.",
+        "-sid-",
+        "_ttl.",
     ] {
         if let Some(pos) = lower.find(marker) {
             if pos < cut {
@@ -91,6 +95,18 @@ mod tests {
         assert!(!same_proxy_identity(
             &template,
             "gw-us.bifrostnetwork.cc:9521:other_account-session-37c046540ec6-ttl-300"
+        ));
+
+        let di = UpstreamProxy::parse(
+            "http://di_user:secret@gw.dataimpulse.com:823",
+            Some("DataImpulse"),
+            Some("US"),
+            None,
+        )
+        .expect("parse dataimpulse");
+        assert!(same_proxy_identity(
+            &di,
+            "gw.dataimpulse.com:823:di_user_cr.us_sid.deadbeef_ttl.10m"
         ));
     }
 }

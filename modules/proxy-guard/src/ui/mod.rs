@@ -114,13 +114,14 @@ pub fn render_dashboard_html_with_context(
         0.0
     };
 
+    let resi_upstream_bytes = metrics.residential_upstream_bytes();
+    let est_unmetered_bytes = metrics.estimated_unmetered_upstream_bytes;
+    let effective_upstream_bytes = metrics.effective_upstream_bytes_with_estimates();
     let mb_saved = (metrics.bytes_saved as f64) / 1_048_576.0;
-    let mb_upstream = (metrics.upstream_bytes_used as f64) / 1_048_576.0;
     let gb_saved = (metrics.bytes_saved as f64) / 1_073_741_824.0;
     let gb_upstream = (metrics.upstream_bytes_used as f64) / 1_073_741_824.0;
-    let total_data_bytes = metrics
-        .bytes_saved
-        .saturating_add(metrics.upstream_bytes_used);
+    let gb_upstream_decimal = (metrics.upstream_bytes_used as f64) / 1_000_000_000.0;
+    let total_data_bytes = metrics.bytes_saved.saturating_add(effective_upstream_bytes);
     let gb_total = (total_data_bytes as f64) / 1_073_741_824.0;
     let data_opt_pct = if total_data_bytes > 0 {
         (metrics.bytes_saved as f64 / total_data_bytes as f64) * 100.0
@@ -203,7 +204,27 @@ pub fn render_dashboard_html_with_context(
         };
         country_options.push_str(&format!("<option value=\"{ec}\">{label}</option>"));
     }
-    let mb_cache_saved = (metrics.cache_bytes_saved as f64) / 1_048_576.0;
+    let cache_saved_compact = crate::domain::format_bytes_compact(metrics.cache_bytes_saved);
+    let resi_compact = crate::domain::format_bytes_compact(resi_upstream_bytes);
+    let tx_compact = crate::domain::format_bytes_compact(metrics.bytes_tx);
+    let rx_compact = crate::domain::format_bytes_compact(metrics.bytes_rx);
+    let upstream_metric_headline = if metrics.upstream_bytes_used == 0 && est_unmetered_bytes > 0 {
+        format!(
+            "~{:.4} GB est.",
+            (est_unmetered_bytes as f64) / 1_073_741_824.0
+        )
+    } else {
+        format!("{gb_upstream:.4} GB")
+    };
+    let unmetered_note = if est_unmetered_bytes > 0 {
+        format!(
+            " &middot; +{} unmetered fwd (~{} est.)",
+            metrics.unmetered_forwarded_requests,
+            crate::domain::format_bytes_compact(est_unmetered_bytes)
+        )
+    } else {
+        String::new()
+    };
 
     let version = env!("CARGO_PKG_VERSION");
     let storage_label = html_escape(service.storage_backend_label());
@@ -293,8 +314,8 @@ pub fn render_dashboard_html_with_context(
     </div>
     <div class="card">
       <div class="card-sub" style="margin-top:0;">Upstream Used (GB)</div>
-      <div class="metric" style="color:#79c0ff;">{gb_upstream:.4} GB</div>
-      <div class="card-sub">{mb_upstream:.2} MB forwarded &middot; {cache_hits} cache hits ({mb_cache_saved:.2} MB)</div>
+      <div class="metric" style="color:#79c0ff;" title="Decimal SI: {gb_upstream_decimal:.4} GB">{upstream_metric_headline}</div>
+      <div class="card-sub">RESI {resi_compact} &middot; TX {tx_compact} / RX {rx_compact}{unmetered_note} &middot; {cache_hits} cache hits ({cache_saved_compact})</div>
     </div>
     <div class="card card-green">
       <div class="card-sub" style="margin-top:0;">Cost Saved (USD)</div>

@@ -61,6 +61,7 @@ pub fn handle_restore_all_proxies(service: &ProxyGuardService) -> Value {
 /// POST /proxies/report
 /// Records proxy health feedback (success or failure/block) to guide `lowest_failures` routing.
 pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
+    service.reload_live_state();
     let id = match body.get("id").and_then(|v| v.as_str()) {
         Some(i) if !i.trim().is_empty() => i.trim(),
         _ => return make_error_resp(400, "Missing required 'id' field"),
@@ -267,13 +268,14 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             .get("metrics_mode")
             .and_then(|v| v.as_str())
             .is_some_and(|m| m.trim().eq_ignore_ascii_case("cumulative"));
-    let (effective_report, delta_applied) = service.normalize_report_metrics_for_lease(
+    let (effective_report, delta_applied, skip_record) = service.prepare_report_metrics(
+        body,
         id,
         session_id.as_deref(),
         explicit_cumulative,
         report_metrics,
     );
-    if !(delta_applied && !effective_report.has_any_counters()) {
+    if !skip_record {
         service.record_proxy_report_metrics(&effective_report);
     }
     let upstream_used_bytes = effective_report.effective_upstream_bytes();

@@ -82,6 +82,10 @@ impl ProxyPool {
     ) -> Option<String> {
         let now = Instant::now();
         let sticky_cfg = selected.sticky_session.as_ref().filter(|c| c.enabled);
+        let excluded_same_family = query
+            .exclude_ids
+            .iter()
+            .any(|ex| super::identity::same_proxy_identity(selected, ex));
 
         if query.round_robin {
             if sticky_cfg.is_some() {
@@ -103,10 +107,12 @@ impl ProxyPool {
                     query.country.as_deref().unwrap_or("*").to_ascii_uppercase(),
                     trimmed
                 );
-                if let Ok(sessions) = self.sticky_sessions.read() {
-                    if let Some(existing) = sessions.get(&key) {
-                        if now < existing.expires_at {
-                            return Some(existing.session_token.clone());
+                if !excluded_same_family {
+                    if let Ok(sessions) = self.sticky_sessions.read() {
+                        if let Some(existing) = sessions.get(&key) {
+                            if now < existing.expires_at {
+                                return Some(existing.session_token.clone());
+                            }
                         }
                     }
                 }
@@ -140,10 +146,12 @@ impl ProxyPool {
                     .unwrap_or("local")
                     .to_ascii_lowercase()
             );
-            if let Ok(sessions) = self.sticky_sessions.read() {
-                if let Some(existing) = sessions.get(&auto_key) {
-                    if now < existing.expires_at {
-                        return Some(existing.session_token.clone());
+            if !excluded_same_family {
+                if let Ok(sessions) = self.sticky_sessions.read() {
+                    if let Some(existing) = sessions.get(&auto_key) {
+                        if now < existing.expires_at {
+                            return Some(existing.session_token.clone());
+                        }
                     }
                 }
             }
