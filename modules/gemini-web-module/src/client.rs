@@ -10,8 +10,8 @@ use crate::har::parse_hnvqhb_turns;
 use crate::ports::GeminiClientPort;
 pub use crate::wire::{decode_process_session_response, decode_prompt_frame, encode_prompt_frame};
 use crate::wire::{
-    extract_webchannel_rpc_error, extract_wrb_json, parse_webchannel_sid, percent_decode,
-    read_webchannel_stream, url_encode,
+    decode_stream_generate_response, extract_webchannel_rpc_error, extract_wrb_json,
+    parse_webchannel_sid, percent_decode, read_webchannel_stream, url_encode,
 };
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -309,13 +309,15 @@ impl LiveGeminiClient {
         headers
     }
 
-    fn call_batchexecute_once(
+    fn post_bard_form(
         &self,
         cfg: &GeminiConfig,
         origin: &str,
-        rpcid: &str,
-        payload_json: &str,
-    ) -> Result<Option<Value>, DomainError> {
+        endpoint_suffix: &str,
+        extra_query: &str,
+        freq: &str,
+        op_label: &str,
+    ) -> Result<RawHttpResponse, DomainError> {
         let reqid = self.next_req_id();
         let path_prefix = if cfg.authuser > 0 {
             format!("/u/{}", cfg.authuser)
@@ -323,31 +325,57 @@ impl LiveGeminiClient {
             String::new()
         };
         let url = format!(
-            "{origin}{path_prefix}/_/BardChatUi/data/batchexecute?rpcids={rpcid}&bl={}&hl=en&_reqid={reqid}&rt=c",
+            "{origin}{path_prefix}/_/BardChatUi/data/{endpoint_suffix}?{extra_query}bl={}&hl=en&_reqid={reqid}&rt=c",
             url_encode(&cfg.build_label)
         );
-        let freq = json!([[[rpcid, payload_json, Value::Null, "generic"]]]).to_string();
-        let mut form = format!("f.req={}", url_encode(&freq));
+        let mut form = format!("f.req={}", url_encode(freq));
         if !cfg.at_token.trim().is_empty() {
             form.push_str("&at=");
             form.push_str(&url_encode(cfg.at_token.trim()));
         }
         form.push('&');
-
         let headers = Self::build_headers(
             cfg,
             origin,
             Some("application/x-www-form-urlencoded;charset=UTF-8"),
             false,
         );
-        let resp = self
-            .transport
+        self.transport
             .post(&url, &headers, form.as_bytes(), cfg.timeout_secs)
             .map_err(|e| {
                 let safe = redact_upstream_error(&e.to_string());
-                DomainError::Upstream(format!("batchexecute '{rpcid}' failed: {safe}"))
-            })?;
+                DomainError::Upstream(format!("{op_label} failed: {safe}"))
+            })
+    }
 
+    fn refresh_xsrf_config(&self, cfg: &GeminiConfig) -> Option<GeminiConfig> {
+        let html = self.fetch_app_page(cfg).ok()?;
+        let info = extract_bootstrap_from_app_html(&html);
+        let fresh_at = info.at_token.filter(|t| t != cfg.at_token.trim())?;
+        let mut refreshed = cfg.clone();
+        refreshed.at_token = fresh_at;
+        if let Some(bl) = info.build_label {
+            refreshed.build_label = bl;
+        }
+        Some(refreshed)
+    }
+
+    fn call_batchexecute_once(
+        &self,
+        cfg: &GeminiConfig,
+        origin: &str,
+        rpcid: &str,
+        payload_json: &str,
+    ) -> Result<Option<Value>, DomainError> {
+        let freq = json!([[[rpcid, payload_json, Value::Null, "generic"]]]).to_string();
+        let resp = self.post_bard_form(
+            cfg,
+            origin,
+            "batchexecute",
+            &format!("rpcids={rpcid}&"),
+            &freq,
+            &format!("batchexecute '{rpcid}'"),
+        )?;
         Ok(extract_wrb_json(&resp.body, rpcid))
     }
 
@@ -361,25 +389,82 @@ impl LiveGeminiClient {
         if let Some(val) = self.call_batchexecute_once(cfg, &origin, rpcid, payload_json)? {
             return Ok(val);
         }
-        // Auto-refresh XSRF (`SNlM0e`) once from `/app` if batchexecute returned an empty/expired payload.
-        if let Ok(html) = self.fetch_app_page(cfg) {
-            let info = extract_bootstrap_from_app_html(&html);
-            if let Some(fresh_at) = info.at_token.filter(|t| t != cfg.at_token.trim()) {
-                let mut refreshed = cfg.clone();
-                refreshed.at_token = fresh_at;
-                if let Some(bl) = info.build_label {
-                    refreshed.build_label = bl;
-                }
-                if let Some(val) =
-                    self.call_batchexecute_once(&refreshed, &origin, rpcid, payload_json)?
-                {
-                    return Ok(val);
-                }
+        if let Some(refreshed) = self.refresh_xsrf_config(cfg) {
+            if let Some(val) =
+                self.call_batchexecute_once(&refreshed, &origin, rpcid, payload_json)?
+            {
+                return Ok(val);
             }
         }
         Err(DomainError::Upstream(format!(
             "No valid wrb.fr payload returned for rpcid '{rpcid}' (session may be expired)"
         )))
+    }
+
+    fn send_prompt_via_stream_generate_once(
+        &self,
+        cfg: &GeminiConfig,
+        origin: &str,
+        prompt: &str,
+        model: &str,
+        continuation: Option<&ConversationContext>,
+    ) -> Result<ChatReply, DomainError> {
+        let (cid, rid, rcid) = match continuation {
+            Some(ctx) => (
+                ctx.conversation_id.trim(),
+                ctx.response_id.as_deref().map(str::trim).unwrap_or(""),
+                ctx.candidate_id.as_deref().map(str::trim).unwrap_or(""),
+            ),
+            None => ("", "", ""),
+        };
+        let inner = json!([[prompt], Value::Null, [cid, rid, rcid]]).to_string();
+        let freq = json!([Value::Null, inner]).to_string();
+        let resp = self.post_bard_form(
+            cfg,
+            origin,
+            "assistant.lamda.BardFrontendService/StreamGenerate",
+            "",
+            &freq,
+            "StreamGenerate",
+        )?;
+        let mut decoded = decode_stream_generate_response(&resp.body, model);
+        if decoded.conversation_id.is_none() {
+            if let Some(ctx) = continuation.filter(|c| !c.conversation_id.trim().is_empty()) {
+                decoded.conversation_id = Some(ctx.conversation_id.trim().to_string());
+            }
+        }
+        Ok(decoded)
+    }
+
+    fn send_prompt_via_stream_generate(
+        &self,
+        cfg: &GeminiConfig,
+        origin: &str,
+        prompt: &str,
+        model: &str,
+        continuation: Option<&ConversationContext>,
+    ) -> Result<ChatReply, DomainError> {
+        let reply =
+            self.send_prompt_via_stream_generate_once(cfg, origin, prompt, model, continuation)?;
+        if !reply.text.is_empty() {
+            return Ok(reply);
+        }
+        if let Some(refreshed) = self.refresh_xsrf_config(cfg) {
+            let retry = self.send_prompt_via_stream_generate_once(
+                &refreshed,
+                origin,
+                prompt,
+                model,
+                continuation,
+            )?;
+            if !retry.text.is_empty() {
+                return Ok(retry);
+            }
+        }
+        Err(DomainError::Upstream(
+            "Gemini Web StreamGenerate completed without a text response (session may be expired)"
+                .to_string(),
+        ))
     }
 }
 
@@ -398,6 +483,15 @@ impl GeminiClientPort for LiveGeminiClient {
             ));
         }
         let (origin, ps_url) = Self::validate_ready_config(cfg)?;
+        if !cfg.at_token.trim().is_empty() {
+            return self.send_prompt_via_stream_generate(
+                cfg,
+                &origin,
+                trimmed,
+                model,
+                continuation,
+            );
+        }
         let rid = self.next_webchannel_rid();
 
         // Step 1: WebChannel handshake (count=0)
