@@ -25,7 +25,8 @@ pub struct AppHtmlSessionInfo {
     pub api_key: Option<String>,
 }
 
-/// Parses raw Cookie text, Copy-as-cURL (bash or cmd), or Netscape cookies.txt into session fields.
+/// Parses raw Cookie text, DevTools Request Headers, Copy-as-cURL (bash or cmd),
+/// or Netscape cookies.txt into session fields.
 pub fn parse_session_input(raw: &str) -> Result<ParsedSessionInput, DomainError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -38,6 +39,9 @@ pub fn parse_session_input(raw: &str) -> Result<ParsedSessionInput, DomainError>
     }
     if looks_like_netscape_cookies(trimmed) {
         return parse_netscape_cookies(trimmed);
+    }
+    if looks_like_devtools_headers(trimmed) {
+        return parse_devtools_headers(trimmed);
     }
     parse_raw_cookie_header(trimmed)
 }
@@ -55,6 +59,127 @@ fn looks_like_netscape_cookies(s: &str) -> bool {
         let l = line.trim();
         !l.is_empty() && !l.starts_with('#') && l.split('\t').count() >= 7
     })
+}
+
+fn is_header_name_token(s: &str) -> bool {
+    let body = s.strip_prefix(':').unwrap_or(s);
+    !body.is_empty()
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn split_header_colon_line(line: &str) -> Option<(&str, &str)> {
+    let search_offset = usize::from(line.starts_with(':'));
+    let rel_colon = line.get(search_offset..)?.find(':')?;
+    let colon_idx = search_offset + rel_colon;
+    let name = line[..colon_idx].trim();
+    let val = line[colon_idx + 1..].trim();
+    if is_header_name_token(name) && !val.is_empty() {
+        Some((name, val))
+    } else {
+        None
+    }
+}
+
+fn looks_like_devtools_headers(s: &str) -> bool {
+    let lines: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.len() < 2 {
+        return false;
+    }
+    // Alternating DevTools copy (`name\nvalue` pairs, e.g. `:authority\ngemini.google.com\ncookie\nSID=...`)
+    let has_standalone_cookie_key = lines.windows(2).any(|w| {
+        w[0].eq_ignore_ascii_case("cookie")
+            && w[1].contains('=')
+            && !w[1].eq_ignore_ascii_case("cookie")
+    });
+    if has_standalone_cookie_key {
+        return true;
+    }
+    // Raw multi-line HTTP header block (`Header: value` per line)
+    let mut header_like_lines = 0usize;
+    let mut has_session_header = false;
+    for line in &lines {
+        if let Some((name, _)) = split_header_colon_line(line) {
+            header_like_lines += 1;
+            if name.eq_ignore_ascii_case("cookie")
+                || name.eq_ignore_ascii_case("x-goog-api-key")
+                || name.eq_ignore_ascii_case(":path")
+            {
+                has_session_header = true;
+            }
+        }
+    }
+    header_like_lines >= 2 && has_session_header
+}
+
+fn parse_devtools_headers(raw: &str) -> Result<ParsedSessionInput, DomainError> {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut out = ParsedSessionInput {
+        source: "headers".to_string(),
+        ..Default::default()
+    };
+    let mut cookie_parts: Vec<String> = Vec::new();
+    let mut saw_root_gemini = false;
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let (name, val, step) = if let Some((n, v)) = split_header_colon_line(line) {
+            (n, v, 1usize)
+        } else if is_header_name_token(line) && i + 1 < lines.len() {
+            (line, lines[i + 1], 2usize)
+        } else {
+            i += 1;
+            continue;
+        };
+        i += step;
+
+        let clean_val = sanitize_single_line(val);
+        if clean_val.is_empty() {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("cookie") {
+            let cleaned = clean_val.trim_end_matches(';').trim();
+            if !cleaned.is_empty() {
+                cookie_parts.push(cleaned.to_string());
+            }
+        } else if name.eq_ignore_ascii_case("x-goog-api-key") {
+            out.api_key = Some(clean_val);
+        } else if name.eq_ignore_ascii_case("x-goog-authuser") {
+            if let Ok(u) = clean_val.parse::<i64>() {
+                out.authuser = Some(u);
+            }
+        } else if name.eq_ignore_ascii_case(":path") {
+            let full_url = if clean_val.starts_with("https://") {
+                clean_val
+            } else if clean_val.starts_with('/') {
+                format!("https://gemini.google.com{clean_val}")
+            } else {
+                format!("https://gemini.google.com/{clean_val}")
+            };
+            ingest_curl_url(&full_url, &mut out, &mut saw_root_gemini);
+        } else if name.eq_ignore_ascii_case("referer") && out.authuser.is_none() {
+            ingest_curl_url(&clean_val, &mut out, &mut saw_root_gemini);
+        }
+    }
+
+    if !cookie_parts.is_empty() {
+        out.cookie = Some(cookie_parts.join("; "));
+    }
+    if out.authuser.is_none() && saw_root_gemini {
+        out.authuser = Some(0);
+    }
+    if out.cookie.is_none() && out.at_token.is_none() && out.api_key.is_none() {
+        return Err(DomainError::Validation(
+            "No Cookie, X-Goog-Api-Key, or at token found in Request Headers input".to_string(),
+        ));
+    }
+    Ok(out)
 }
 
 fn parse_raw_cookie_header(raw: &str) -> Result<ParsedSessionInput, DomainError> {

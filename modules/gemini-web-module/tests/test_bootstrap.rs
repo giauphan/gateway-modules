@@ -410,3 +410,87 @@ fn send_prompt_with_cookie_only_auto_bootstraps_snlm0e_instead_of_hitting_proces
     assert_eq!(reply.text, "Auto-bootstrapped OK");
     assert_eq!(reply.conversation_id.as_deref(), Some("c_auto_1"));
 }
+
+struct AuthuserFallbackClient;
+
+impl GeminiClientPort for AuthuserFallbackClient {
+    fn send_prompt(
+        &self,
+        _cfg: &GeminiConfig,
+        _prompt: &str,
+        _model: &str,
+        _continuation: Option<&ConversationContext>,
+    ) -> Result<ChatReply, DomainError> {
+        Err(DomainError::Upstream("unused".to_string()))
+    }
+
+    fn list_conversations(
+        &self,
+        _cfg: &GeminiConfig,
+        _limit: usize,
+    ) -> Result<Vec<ConversationSummary>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    fn get_conversation(
+        &self,
+        _cfg: &GeminiConfig,
+        _conversation_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<ConversationTurn>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    fn fetch_app_page(&self, cfg: &GeminiConfig) -> Result<String, DomainError> {
+        if cfg.authuser == 2 {
+            // Simulate empty 302 redirect body for /u/2/app on single-account cookie
+            return Ok(String::new());
+        }
+        assert_eq!(cfg.authuser, 0);
+        Ok(r#"<script>WIZ_global_data={"SNlM0e":"ANboWQ_root:123","cfb2h":"boq_root_bl","oPEP7c":"single@gmail.com","d2zJAe":"AIzaSyAPW83vB9zFQqfpMup_cMJdELqDQkWvTho"};</script>"#.to_string())
+    }
+}
+
+#[test]
+fn bootstrap_session_auto_falls_back_from_default_authuser_2_to_0_on_empty_302() {
+    let repo = Arc::new(InMemoryTaskRepository::new());
+    let service = GeminiWebService::new(repo, Arc::new(AuthuserFallbackClient));
+    let res = service
+        .bootstrap_session(Some("__Secure-1PSID=abc; SAPISID=sapi"), None, true)
+        .expect("bootstrap must succeed via authuser=0 fallback");
+    assert!(res.authenticated);
+    assert_eq!(res.authuser, 0);
+    assert_eq!(res.email.as_deref(), Some("single@gmail.com"));
+    assert!(res.at_token_configured);
+    assert!(res.api_key_configured);
+}
+
+#[test]
+fn parses_devtools_request_headers_alternating_and_colon_formats() {
+    let alternating = ":authority\ngemini.google.com\n:method\nPOST\n:path\n/_/BardChatUi/data/batchexecute?rpcids=aPya6c&bl=boq_gemini-web-uiserver_20261211.12_p0&hl=en-GB\n:scheme\nhttps\ncookie\n__Secure-1PSID=alt_psid; SAPISID=alt_sapi\norigin\nhttps://gemini.google.com\nuser-agent\nMozilla/5.0\n";
+    let parsed_alt = parse_session_input(alternating).expect("alternating DevTools headers");
+    assert_eq!(parsed_alt.source, "headers");
+    assert_eq!(
+        parsed_alt.cookie.as_deref(),
+        Some("__Secure-1PSID=alt_psid; SAPISID=alt_sapi")
+    );
+    assert_eq!(parsed_alt.authuser, Some(0));
+    assert_eq!(
+        parsed_alt.build_label.as_deref(),
+        Some("boq_gemini-web-uiserver_20261211.12_p0")
+    );
+
+    let colon = ":authority: gemini.google.com\n:path: /u/1/_/BardChatUi/data/batchexecute?bl=boq_u1\ncookie: __Secure-1PSID=col_psid; SAPISID=col_sapi\nx-goog-api-key: AIzaSyAPW83vB9zFQqfpMup_cMJdELqDQkWvTho\n";
+    let parsed_col = parse_session_input(colon).expect("colon DevTools headers");
+    assert_eq!(parsed_col.source, "headers");
+    assert_eq!(
+        parsed_col.cookie.as_deref(),
+        Some("__Secure-1PSID=col_psid; SAPISID=col_sapi")
+    );
+    assert_eq!(parsed_col.authuser, Some(1));
+    assert_eq!(parsed_col.build_label.as_deref(), Some("boq_u1"));
+    assert_eq!(
+        parsed_col.api_key.as_deref(),
+        Some("AIzaSyAPW83vB9zFQqfpMup_cMJdELqDQkWvTho")
+    );
+}

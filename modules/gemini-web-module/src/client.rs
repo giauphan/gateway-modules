@@ -349,15 +349,26 @@ impl LiveGeminiClient {
     }
 
     fn refresh_xsrf_config(&self, cfg: &GeminiConfig) -> Option<GeminiConfig> {
-        let html = self.fetch_app_page(cfg).ok()?;
-        let info = extract_bootstrap_from_app_html(&html);
-        let fresh_at = info.at_token.filter(|t| t != cfg.at_token.trim())?;
-        let mut refreshed = cfg.clone();
-        refreshed.at_token = fresh_at;
-        if let Some(bl) = info.build_label {
-            refreshed.build_label = bl;
+        let mut candidates = vec![cfg.clone()];
+        if cfg.authuser != 0 {
+            let mut root_cfg = cfg.clone();
+            root_cfg.authuser = 0;
+            candidates.push(root_cfg);
         }
-        Some(refreshed)
+        for mut candidate in candidates {
+            let Ok(html) = self.fetch_app_page(&candidate) else {
+                continue;
+            };
+            let info = extract_bootstrap_from_app_html(&html);
+            if let Some(fresh_at) = info.at_token.filter(|t| t != cfg.at_token.trim()) {
+                candidate.at_token = fresh_at;
+                if let Some(bl) = info.build_label {
+                    candidate.build_label = bl;
+                }
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     fn call_batchexecute_once(
