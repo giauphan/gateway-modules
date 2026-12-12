@@ -18,6 +18,7 @@ pub struct GitHubRunnerSpec {
     pub gpu: GpuType,
     pub account_id: Option<String>,
     pub github_secret_name: String,
+    pub registration_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,10 +106,22 @@ impl ColabCronService {
         let labels = sanitize_labels(&spec.labels, &spec.gpu)?;
         let labels_csv = labels.join(",");
         let ephem_flag = if spec.ephemeral { " --ephemeral" } else { "" };
+        let clean_reg_tok = spec
+            .registration_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(validate_registration_token)
+            .transpose()?;
 
         let runner_script = build_runner_bash_script(&repo, &runner_name, &labels_csv, ephem_flag);
-        let colab_cell_snippet =
-            build_colab_cell_snippet(&repo, &runner_name, &labels_csv, ephem_flag);
+        let colab_cell_snippet = build_colab_cell_snippet(
+            &repo,
+            &runner_name,
+            &labels_csv,
+            ephem_flag,
+            clean_reg_tok.as_deref(),
+        );
         let workflow_yaml_example = "jobs:\n  build:\n    runs-on: [self-hosted, colab]\n    steps:\n      - uses: actions/checkout@v4\n      - run: uname -a && nvidia-smi || true".to_string();
         let notebook = build_runner_notebook(&repo, &runner_name, &labels_csv, &colab_cell_snippet);
 
@@ -135,9 +148,23 @@ impl ColabCronService {
         spec: &GitHubRunnerSpec,
         auto_provision: bool,
     ) -> Result<GitHubRunnerLaunchResult, DomainError> {
-        let bundle = self.generate_github_runner_bundle(spec)?;
-        let reg =
-            self.create_github_runner_token(&bundle.repo_full_name, &spec.github_secret_name)?;
+        let reg = if let Some(raw_tok) = spec
+            .registration_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            GitHubRegistrationToken {
+                token: validate_registration_token(raw_tok)?,
+                expires_at: "direct-token".to_string(),
+            }
+        } else {
+            let repo = validate_owner_repo(&spec.repo_full_name)?;
+            self.create_github_runner_token(&repo, &spec.github_secret_name)?
+        };
+        let mut effective_spec = spec.clone();
+        effective_spec.registration_token = Some(reg.token.clone());
+        let bundle = self.generate_github_runner_bundle(&effective_spec)?;
 
         let mut provisioned_runtime = None;
         let mut provision_note = String::new();
@@ -219,6 +246,22 @@ impl ColabCronService {
             bundle,
         })
     }
+}
+
+fn validate_registration_token(raw: &str) -> Result<String, DomainError> {
+    let clean = raw.trim();
+    if clean.is_empty()
+        || clean.len() > 256
+        || clean
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\'' | '"' | '\\'))
+    {
+        return Err(DomainError::Validation(
+            "registration_token must be 1..=256 non-whitespace printable characters without quotes"
+                .to_string(),
+        ));
+    }
+    Ok(clean.to_string())
 }
 
 fn sanitize_runner_token(raw: &str, fallback: &str) -> Result<String, DomainError> {
@@ -312,11 +355,12 @@ fn build_colab_cell_snippet(
     runner_name: &str,
     labels_csv: &str,
     ephem_flag: &str,
+    reg_token: Option<&str>,
 ) -> String {
+    let token_val = reg_token.unwrap_or("<PASTE_REGISTRATION_TOKEN>");
     format!(
         r#"import os, subprocess
-# Paste your short-lived registration token (or set GITHUB_RUNNER_TOKEN in Colab Secrets)
-os.environ.setdefault("GITHUB_RUNNER_TOKEN", "<PASTE_REGISTRATION_TOKEN>")
+os.environ.setdefault("GITHUB_RUNNER_TOKEN", "{token_val}")
 script = r'''
 {script}'''
 subprocess.run(["bash", "-lc", script], check=True)"#,

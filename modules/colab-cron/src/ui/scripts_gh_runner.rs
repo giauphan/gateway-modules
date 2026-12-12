@@ -3,6 +3,71 @@
 pub const DASHBOARD_GH_RUNNER_JS: &str = r#"
 let LAST_GH_RUNNER_BUNDLE = null;
 
+const GH_RUNNER_TEMPLATES = {
+  org_cpu: { repo: 'giauphan-kingking', gpu: 'CPU', labels: 'self-hosted,linux,colab,cpu', name: 'colab-cpu-worker' },
+  rust_cpu: { repo: '', gpu: 'CPU', labels: 'self-hosted,linux,colab,rust', name: 'colab-rust-ci' },
+  android_cpu: { repo: 'giauphan-kingking', gpu: 'CPU', labels: 'self-hosted,linux,colab,android', name: 'colab-android-ci' },
+  gpu_t4: { repo: '', gpu: 'T4', labels: 'self-hosted,linux,colab,gpu,t4', name: 'colab-gpu-t4' }
+};
+
+function applyGhRunnerTemplate(key) {
+  const t = GH_RUNNER_TEMPLATES[key];
+  if (!t) return;
+  const repoEl = document.getElementById('ghr-repo');
+  const gpuEl = document.getElementById('ghr-gpu');
+  const labelsEl = document.getElementById('ghr-labels');
+  const nameEl = document.getElementById('ghr-name');
+  if (repoEl && t.repo) repoEl.value = t.repo;
+  if (gpuEl) gpuEl.value = t.gpu;
+  if (labelsEl) labelsEl.value = t.labels;
+  if (nameEl) nameEl.value = t.name;
+  saveGhRunnerTemplateLocal();
+  toast(`Applied template: ${t.name} (${t.gpu}) — paste your GitHub Runner Token`);
+}
+
+function saveGhRunnerTemplateLocal() {
+  try {
+    const data = {
+      repo: (document.getElementById('ghr-repo') || {}).value || '',
+      gpu: (document.getElementById('ghr-gpu') || {}).value || 'CPU',
+      labels: (document.getElementById('ghr-labels') || {}).value || 'self-hosted,linux,colab,cpu',
+      name: (document.getElementById('ghr-name') || {}).value || ''
+    };
+    localStorage.setItem('colab_cron_ghr_template', JSON.stringify(data));
+  } catch (_) {}
+}
+
+function restoreGhRunnerTemplateLocal() {
+  try {
+    const raw = localStorage.getItem('colab_cron_ghr_template');
+    if (!raw) return;
+    const data = JSON.parse(raw);
+    if (data.repo && document.getElementById('ghr-repo')) document.getElementById('ghr-repo').value = data.repo;
+    if (data.gpu && document.getElementById('ghr-gpu')) document.getElementById('ghr-gpu').value = data.gpu;
+    if (data.labels && document.getElementById('ghr-labels')) document.getElementById('ghr-labels').value = data.labels;
+    if (data.name && document.getElementById('ghr-name')) document.getElementById('ghr-name').value = data.name;
+  } catch (_) {}
+}
+
+async function pasteGhRunnerToken() {
+  try {
+    if (!navigator.clipboard || !navigator.clipboard.readText) {
+      toast('Press Ctrl+V in the GitHub Runner Token box');
+      return;
+    }
+    const text = (await navigator.clipboard.readText() || '').trim();
+    const el = document.getElementById('ghr-runner-token');
+    if (el && text) {
+      el.value = text;
+      toast('Pasted GitHub Runner Token — click Launch or Download .ipynb');
+    } else {
+      toast('Clipboard is empty');
+    }
+  } catch (_) {
+    toast('Clipboard blocked — press Ctrl+V in the token box');
+  }
+}
+
 function syncGhRunnerAccountOptions(accounts) {
   const sel = document.getElementById('ghr-account');
   if (!sel || document.activeElement === sel) return;
@@ -21,16 +86,19 @@ function syncGhRunnerAccountOptions(accounts) {
 }
 
 function readGhRunnerPayload() {
-  return {
+  const regTok = ((document.getElementById('ghr-runner-token') || {}).value || '').trim();
+  const payload = {
     repo_full_name: (document.getElementById('ghr-repo').value || '').trim(),
     runner_name: (document.getElementById('ghr-name').value || '').trim(),
-    labels: (document.getElementById('ghr-labels').value || 'self-hosted,linux,colab').trim(),
+    labels: (document.getElementById('ghr-labels').value || 'self-hosted,linux,colab,cpu').trim(),
     account_id: (document.getElementById('ghr-account').value || '').trim() || null,
-    gpu: (document.getElementById('ghr-gpu').value || 'T4'),
+    gpu: (document.getElementById('ghr-gpu').value || 'CPU'),
     github_secret_name: (document.getElementById('ghr-secret-name').value || 'GITHUB_TOKEN').trim(),
     ephemeral: Boolean((document.getElementById('ghr-ephemeral') || {}).checked),
     auto_provision: Boolean((document.getElementById('ghr-autoprov') || {}).checked)
   };
+  if (regTok) payload.registration_token = regTok;
+  return payload;
 }
 
 async function saveGhRunnerPatQuick() {
@@ -39,7 +107,7 @@ async function saveGhRunnerPatQuick() {
     const valEl = document.getElementById('ghr-pat-val');
     const val = (valEl ? valEl.value : '').trim();
     if (!val) {
-      toast('Paste a GitHub PAT (repo / administration scope) first');
+      toast('Paste a GitHub PAT (repo / admin:org scope) first');
       return;
     }
     await postJson('/secrets/set', { name, value: val });
@@ -53,7 +121,7 @@ async function launchGhRunnerOnColab() {
   try {
     const payload = readGhRunnerPayload();
     if (!payload.repo_full_name) {
-      toast('Enter owner/repo first (e.g. giauphan/gateway-modules)');
+      toast('Pick a template or enter owner/repo / org first');
       return;
     }
     const res = await postJson('/github-runners/launch', payload);
@@ -73,7 +141,7 @@ async function downloadGhRunnerNotebook() {
   try {
     const payload = readGhRunnerPayload();
     if (!payload.repo_full_name) {
-      toast('Enter owner/repo first');
+      toast('Pick a template or enter owner/repo / org first');
       return;
     }
     const res = await postJson('/github-runners/generate', payload);
@@ -86,7 +154,7 @@ async function downloadGhRunnerNotebook() {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    toast(`Downloaded GitHub_Runner_${b.runner_name}.ipynb`);
+    toast(payload.registration_token ? `Downloaded ready-to-run GitHub_Runner_${b.runner_name}.ipynb` : `Downloaded GitHub_Runner_${b.runner_name}.ipynb`);
   } catch (e) { toast('Error: ' + e.message); }
 }
 
@@ -94,12 +162,16 @@ async function copyGhRunnerColabCell() {
   try {
     const payload = readGhRunnerPayload();
     if (!payload.repo_full_name) {
-      toast('Enter owner/repo first');
+      toast('Pick a template or enter owner/repo / org first');
       return;
     }
     const res = await postJson('/github-runners/generate', payload);
     LAST_GH_RUNNER_BUNDLE = res.bundle;
-    await copyTextWithToast(res.bundle.colab_cell_snippet, 'Copied Colab runner cell snippet');
+    await copyTextWithToast(
+      res.bundle.colab_cell_snippet,
+      payload.registration_token ? 'Copied ready-to-run Colab cell (token embedded)' : 'Copied Colab runner cell snippet',
+      Boolean(payload.registration_token)
+    );
   } catch (e) { toast('Error: ' + e.message); }
 }
 
@@ -107,7 +179,7 @@ async function listGhRepoRunners() {
   try {
     const payload = readGhRunnerPayload();
     if (!payload.repo_full_name) {
-      toast('Enter owner/repo first');
+      toast('Enter owner/repo or org first');
       return;
     }
     const res = await postJson('/github-runners/list', payload);
@@ -119,8 +191,10 @@ async function listGhRepoRunners() {
         <td><b>${esc(r.name)}</b> <small>(#${esc(r.id)})</small></td>
         <td><span class="badge ${badgeClass(r.status)}">${esc(r.status)}</span>${r.busy ? ' <span class="badge b-warn">busy</span>' : ''}</td>
         <td>${(r.labels || []).map(l => `<span class="badge b-muted">${esc(l)}</span>`).join(' ')}</td>
-      </tr>`).join('') || '<tr><td colspan="3">No self-hosted runners registered on this repo yet.</td></tr>';
+      </tr>`).join('') || '<tr><td colspan="3">No self-hosted runners registered on this target yet.</td></tr>';
     toast(`Found ${runners.length} GitHub self-hosted runner(s)`);
   } catch (e) { toast('Error: ' + e.message); }
 }
+
+restoreGhRunnerTemplateLocal();
 "#;
