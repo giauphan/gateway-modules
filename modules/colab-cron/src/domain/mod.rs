@@ -8,6 +8,7 @@ pub mod error;
 pub mod ids;
 pub mod pipeline;
 pub mod run;
+pub mod runner_target;
 pub mod task;
 pub mod url_guard;
 pub mod worker;
@@ -28,6 +29,9 @@ pub use pipeline::{
 pub use run::{
     redact_secrets, ArtifactRef, ClusterMetrics, CronJob, JobExecution, JobStatus, LogLine,
     PipelineRun, RunStatus, SecretEntry, SecretMetadata, TriggerSource,
+};
+pub use runner_target::{
+    SavedRunnerTarget, SavedRunnerTargetSummary, MAX_SAVED_RUNNER_TARGETS, MAX_TARGET_RUNNERS,
 };
 pub use task::{
     sync_tasks_with_runs, validate_task_metadata_json, ColabTask, CreateTaskInput, TaskStatus,

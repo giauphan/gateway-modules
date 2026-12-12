@@ -7,7 +7,7 @@ use crate::service::gh_runner_ops::GitHubRunnerSpec;
 use crate::service::ColabCronService;
 use serde_json::{json, Value};
 
-fn parse_runner_spec(body: &Value) -> GitHubRunnerSpec {
+pub(crate) fn parse_runner_spec(body: &Value) -> GitHubRunnerSpec {
     let repo_full_name = body
         .get("repo_full_name")
         .or_else(|| body.get("repo"))

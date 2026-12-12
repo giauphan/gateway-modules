@@ -2,6 +2,7 @@
 
 pub mod chat;
 pub mod colab_accounts;
+pub mod gh_runner_targets;
 pub mod gh_runners;
 pub mod oauth;
 pub mod pipelines;
@@ -94,7 +95,7 @@ pub fn handle_request_with_origin(
     make_error_resp(404, &format!("Not Found: {method} {raw_path}"))
 }
 
-fn require_methods(method: &str, allowed: &[&str], clean_path: &str) -> Option<Value> {
+pub(crate) fn require_methods(method: &str, allowed: &[&str], clean_path: &str) -> Option<Value> {
     if allowed.contains(&method) {
         None
     } else {
@@ -462,6 +463,9 @@ fn handle_github_link_routes(
             require_methods(method, &["POST", "DELETE"], clean_path)
                 .unwrap_or_else(|| colab_accounts::handle_delete_github_link(req, service)),
         );
+    }
+    if let Some(resp) = gh_runner_targets::route(req, clean_path, method, service) {
+        return Some(resp);
     }
     if clean_path.ends_with("/github-runners/token") {
         return Some(

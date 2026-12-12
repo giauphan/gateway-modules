@@ -2,8 +2,8 @@
 
 use crate::domain::{
     AccountId, ColabAccount, ColabTask, ColabWorker, CronJob, DomainError, GitHubRepoLink, GpuType,
-    Pipeline, PipelineRun, PipelineStep, SecretEntry, WorkerHardwareStats, WorkerSelectionStrategy,
-    DEFAULT_COLAB_MAX_SESSION_SECS, DEFAULT_HEARTBEAT_TIMEOUT_SECS,
+    Pipeline, PipelineRun, PipelineStep, SavedRunnerTarget, SecretEntry, WorkerHardwareStats,
+    WorkerSelectionStrategy, DEFAULT_COLAB_MAX_SESSION_SECS, DEFAULT_HEARTBEAT_TIMEOUT_SECS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -162,6 +162,8 @@ pub struct ClusterSnapshot {
     pub colab_accounts: Vec<ColabAccount>,
     #[serde(default)]
     pub github_links: Vec<GitHubRepoLink>,
+    #[serde(default)]
+    pub saved_runner_targets: Vec<SavedRunnerTarget>,
     #[serde(default)]
     pub pending_oauth: Vec<PendingOAuthFlow>,
     #[serde(default)]
