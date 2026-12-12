@@ -59,7 +59,7 @@ jobs:
 
       - name: Run Playwright UI E2E tests (all 3 dashboard tabs)
         run: |
-          python3 -m pip install --quiet --only-binary :all: playwright==1.52.0
+          python3 -m pip install --quiet --only-binary :all: playwright==1.61.0
           python3 -m playwright install chromium --with-deps
           python3 tests/test_ui_e2e.py
 
