@@ -252,18 +252,42 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             .and_then(|v| v.as_u64())
             .unwrap_or(0),
     };
-    service.record_proxy_report_metrics(&report_metrics);
-    let upstream_used_bytes = report_metrics.effective_upstream_bytes();
-    let is_heavy_resi_usage = report_metrics.is_heavy_residential_usage();
+    let explicit_cumulative = body
+        .get("cumulative")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || body
+            .get("metrics_mode")
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("cumulative"));
+    let (effective_report, delta_applied) = service.normalize_report_metrics_for_lease(
+        id,
+        session_id.as_deref(),
+        explicit_cumulative,
+        report_metrics,
+    );
+    if !(delta_applied && !effective_report.has_any_counters()) {
+        service.record_proxy_report_metrics(&effective_report);
+    }
+    let upstream_used_bytes = effective_report.effective_upstream_bytes();
+    let estimated_upstream_bytes = effective_report.estimated_upstream_bytes();
+    let upstream_unmetered = effective_report.is_upstream_unmetered();
+    let heavy_resi_reason = effective_report.heavy_residential_reason();
+    let is_heavy_resi_usage = heavy_resi_reason.is_some();
     let final_report_action = if success && is_heavy_resi_usage {
         "Report OK (Heavy RESI)".to_string()
     } else {
         report_action
     };
-    let final_report_reason = match report_metrics.format_telemetry_summary() {
+    let final_report_reason = match effective_report.format_telemetry_summary() {
+        Some(summary) if delta_applied => format!("{report_reason} · delta {summary}"),
         Some(summary) => format!("{report_reason} · {summary}"),
+        None if delta_applied => format!("{report_reason} · duplicate report (delta 0)"),
         None => report_reason,
     };
+    let recommendation = is_heavy_resi_usage.then_some(
+        "Route residential browser traffic via mode=intercept (:3128) or CDP Media Guard; avoid global context.route('**/*') which disables Chromium HTTP disk cache",
+    );
     service.log_request(RequestLogEntry {
         id: format!("report_{id}"),
         timestamp: current_utc_time_str(),
@@ -273,7 +297,7 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         action: final_report_action,
         category: "ProxyHealth".to_string(),
         reason: final_report_reason,
-        bytes_saved: report_metrics.bytes_saved,
+        bytes_saved: effective_report.bytes_saved,
         client_ip,
         upstream_proxy: Some(id.to_string()),
     });
@@ -289,7 +313,12 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             "client_scoped": is_client_scoped_failure,
             "provider": provider,
             "upstream_bytes_used": upstream_used_bytes,
+            "estimated_upstream_bytes": estimated_upstream_bytes,
+            "upstream_unmetered": upstream_unmetered,
             "heavy_resi_usage": is_heavy_resi_usage,
+            "heavy_resi_reason": heavy_resi_reason,
+            "delta_applied": delta_applied,
+            "recommendation": recommendation,
             "metrics_recorded": true,
             "message": "Proxy health result recorded"
         }),

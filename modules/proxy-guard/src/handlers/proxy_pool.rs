@@ -396,7 +396,9 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                         "--disable-background-networking",
                         "--disable-component-update",
                         "--disable-default-apps",
-                        "--no-default-browser-check"
+                        "--no-default-browser-check",
+                        "--disable-sync",
+                        "--autoplay-policy=document-user-activation-required"
                     ],
                     "puppeteer_args": [
                         format!("--proxy-server={}", playwright_cfg.server)

@@ -90,6 +90,7 @@ jobs:
           cargo test --locked --test test_v2_stream_guard_and_clean_score
           cargo test --locked --lib domain::metrics::tests
           cargo test --locked --test test_rpc_and_mcp test_v1_56_1_report_proxy_logs_distinguish_saved_vs_heavy_resi_usage
+          cargo test --locked --test test_rpc_and_mcp test_v1_57_0_unmetered_heavy_resi_requests_and_session_delta_dedup
 
       - name: Build release binary (locked)
         run: cargo build --release --locked
@@ -301,8 +302,41 @@ jobs:
                           "forwarded_requests": 12,
                       },
                   },
+                  {
+                      "method": "POST",
+                      "path": "/custom/proxy-guard/proxies/add",
+                      "body": {
+                          "url": "socks5://resi.eco_ci-country-jp-session-abc123-ttl-300:secret@gw-us.example.com:9521",
+                          "pool_name": "residential",
+                          "country": "JP",
+                          "tags": ["residential"],
+                      },
+                  },
+                  {
+                      "method": "POST",
+                      "path": "/custom/proxy-guard/proxies/report",
+                      "body": {
+                          "id": "gw-us.example.com:9521:resi.eco_ci-country-jp-session-abc123-ttl-300",
+                          "success": True,
+                          "bytes_saved": 84_745_912,
+                          "blocked_requests": 1_856,
+                          "forwarded_requests": 598,
+                      },
+                  },
+                  {
+                      "method": "POST",
+                      "path": "/custom/proxy-guard/proxies/report",
+                      "body": {
+                          "id": "gw-us.example.com:9521:resi.eco_ci-country-jp-session-abc123-ttl-300",
+                          "success": True,
+                          "bytes_saved": 100_000_000,
+                          "blocked_requests": 2_000,
+                          "forwarded_requests": 650,
+                      },
+                  },
                   {"method": "GET", "path": "/custom/proxy-guard/logs"},
                   {"method": "GET", "path": "/custom/proxy-guard/ui"},
+                  {"method": "GET", "path": "/custom/proxy-guard/metrics"},
               ]
               payload = "\n".join(json.dumps(r) for r in reqs) + "\n"
               env = dict(os.environ, PROXY_GUARD_BASE_DIR=tmp)
@@ -315,7 +349,7 @@ jobs:
                   check=True,
               )
               lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
-              assert len(lines) == 5, f"Expected 5 responses, got {len(lines)}: {proc.stdout}"
+              assert len(lines) == 9, f"Expected 9 responses, got {len(lines)}: {proc.stdout}"
               assert lines[0]["status"] == 200, lines[0]
 
               saved_body = json.loads(lines[1]["body"])
@@ -326,19 +360,34 @@ jobs:
               assert heavy_body["upstream_bytes_used"] == 15_728_640, heavy_body
               assert heavy_body["heavy_resi_usage"] is True, heavy_body
 
-              logs_body = json.loads(lines[3]["body"])
-              logs = logs_body["logs"]
-              assert logs[0]["action"] == "Report OK (Heavy RESI)", logs[0]
-              assert "[Heavy RESI Usage]" in logs[0]["reason"], logs[0]
-              assert "upstream 15.00 MB" in logs[0]["reason"], logs[0]
-              assert logs[1]["action"] == "Report OK", logs[1]
-              assert "saved 50.97 MB" in logs[1]["reason"], logs[1]
-              assert "upstream 512.0 KB" in logs[1]["reason"], logs[1]
+              unmetered_heavy = json.loads(lines[4]["body"])
+              assert unmetered_heavy["heavy_resi_usage"] is True, unmetered_heavy
+              assert unmetered_heavy["heavy_resi_reason"] == "high_forwarded_requests", unmetered_heavy
+              assert unmetered_heavy["upstream_unmetered"] is True, unmetered_heavy
 
-              ui_html = lines[4]["body"]
+              dedup_body = json.loads(lines[5]["body"])
+              assert dedup_body["delta_applied"] is True, dedup_body
+
+              logs_body = json.loads(lines[6]["body"])
+              logs = logs_body["logs"]
+              assert "delta saved" in logs[0]["reason"], logs[0]
+              assert logs[1]["action"] == "Report OK (Heavy RESI)", logs[1]
+              assert "[Heavy RESI Requests]" in logs[1]["reason"], logs[1]
+              assert logs[2]["action"] == "Report OK (Heavy RESI)", logs[2]
+              assert "[Heavy RESI Usage]" in logs[2]["reason"], logs[2]
+              assert "upstream 15.00 MB" in logs[2]["reason"], logs[2]
+              assert logs[3]["action"] == "Report OK", logs[3]
+              assert "saved 50.97 MB" in logs[3]["reason"], logs[3]
+              assert "upstream 512.0 KB" in logs[3]["reason"], logs[3]
+
+              ui_html = lines[7]["body"]
               assert "Report OK (Heavy RESI)" in ui_html
               assert "Bandwidth saved (blocked/cached/direct), not upstream traffic used" in ui_html
-              print("Stdio-stream E2E report telemetry & heavy RESI check OK")
+
+              metrics_body = json.loads(lines[8]["body"])
+              # Deduped session total (100_000_000) + earlier reports (53_445_918 + 1_048_576)
+              assert metrics_body["bytes_saved"] == 154_494_494, metrics_body
+              print("Stdio-stream E2E report telemetry, heavy RESI & dedup check OK")
           finally:
               shutil.rmtree(tmp, ignore_errors=True)
           PY

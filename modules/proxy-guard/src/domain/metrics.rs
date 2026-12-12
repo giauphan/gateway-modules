@@ -19,6 +19,12 @@ pub struct PoolTrafficStats {
 
 /// Threshold above which a residential pool health report is flagged as heavy upstream usage (`10 MiB`).
 pub const HEAVY_RESI_UPSTREAM_REPORT_BYTES: u64 = 10 * 1024 * 1024;
+/// Threshold above which a residential pool health report is flagged for excessive forwarded requests
+/// (e.g., browser HTTP disk cache disabled by `context.route('**/*')` or unblocked polling/asset storm).
+pub const HEAVY_RESI_FORWARDED_REQUESTS: u64 = 250;
+/// Conservative per-request byte estimate (`25 KiB`) used only when a client reports `forwarded_requests`
+/// without `upstream_bytes_used` / `bytes_tx` / `bytes_rx`.
+pub const ESTIMATED_BYTES_PER_UNMETERED_FORWARDED_REQ: u64 = 25 * 1024;
 
 fn format_bytes_compact(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
@@ -46,7 +52,13 @@ pub struct ProxyReportMetrics {
 }
 
 impl ProxyReportMetrics {
-    /// Returns the effective upstream bytes consumed (explicit `upstream_bytes_used` or `bytes_tx + bytes_rx`).
+    /// Returns `true` when this report targets a pay-per-GB residential pool.
+    pub fn is_residential_pool(&self) -> bool {
+        let low = self.pool_key.trim().to_ascii_lowercase();
+        low == "residential" || low == "resi" || low.contains("residential")
+    }
+
+    /// Returns the effective metered upstream bytes consumed (explicit `upstream_bytes_used` or `bytes_tx + bytes_rx`).
     pub fn effective_upstream_bytes(&self) -> u64 {
         if self.upstream_bytes_used > 0 {
             self.upstream_bytes_used
@@ -55,14 +67,94 @@ impl ProxyReportMetrics {
         }
     }
 
-    /// Returns `true` when this report belongs to a residential pool and consumed at least 10 MiB upstream.
-    pub fn is_heavy_residential_usage(&self) -> bool {
-        let low = self.pool_key.trim().to_ascii_lowercase();
-        let is_resi = low == "residential" || low == "resi" || low.contains("residential");
-        is_resi && self.effective_upstream_bytes() >= HEAVY_RESI_UPSTREAM_REPORT_BYTES
+    /// Returns metered upstream bytes when provided, or a conservative estimate when a client
+    /// reported `forwarded_requests` without byte counters.
+    pub fn estimated_upstream_bytes(&self) -> u64 {
+        let metered = self.effective_upstream_bytes();
+        if metered > 0 {
+            metered
+        } else {
+            self.forwarded_requests
+                .saturating_mul(ESTIMATED_BYTES_PER_UNMETERED_FORWARDED_REQ)
+        }
     }
 
-    /// Formats a concise telemetry breakdown distinguishing saved bytes from actual upstream usage.
+    /// Returns `true` when forwarded requests were reported without metered upstream byte counters.
+    pub fn is_upstream_unmetered(&self) -> bool {
+        self.effective_upstream_bytes() == 0 && self.forwarded_requests > 0
+    }
+
+    /// Returns the reason code if this residential report exhibits heavy upstream bytes or excessive forwarded requests.
+    pub fn heavy_residential_reason(&self) -> Option<&'static str> {
+        if !self.is_residential_pool() {
+            return None;
+        }
+        if self.effective_upstream_bytes() >= HEAVY_RESI_UPSTREAM_REPORT_BYTES {
+            return Some("upstream_bytes_exceeded");
+        }
+        if self.forwarded_requests >= HEAVY_RESI_FORWARDED_REQUESTS {
+            return Some("high_forwarded_requests");
+        }
+        None
+    }
+
+    /// Returns `true` when this report belongs to a residential pool and exceeds byte or forwarded-request thresholds.
+    pub fn is_heavy_residential_usage(&self) -> bool {
+        self.heavy_residential_reason().is_some()
+    }
+
+    /// Returns `true` if any numeric telemetry counter is non-zero.
+    pub fn has_any_counters(&self) -> bool {
+        self.blocked_requests > 0
+            || self.forwarded_requests > 0
+            || self.direct_bypassed_requests > 0
+            || self.bytes_saved > 0
+            || self.upstream_bytes_used > 0
+            || self.bytes_tx > 0
+            || self.bytes_rx > 0
+            || self.cache_hits > 0
+            || self.cache_bytes_saved > 0
+    }
+
+    /// Returns `true` when `self` looks like a cumulative continuation (or exact replay) of `prev`.
+    pub fn is_monotonic_superset_of(&self, prev: &Self) -> bool {
+        prev.has_any_counters()
+            && self.blocked_requests >= prev.blocked_requests
+            && self.forwarded_requests >= prev.forwarded_requests
+            && self.direct_bypassed_requests >= prev.direct_bypassed_requests
+            && self.bytes_saved >= prev.bytes_saved
+            && self.upstream_bytes_used >= prev.upstream_bytes_used
+            && self.bytes_tx >= prev.bytes_tx
+            && self.bytes_rx >= prev.bytes_rx
+            && self.cache_hits >= prev.cache_hits
+            && self.cache_bytes_saved >= prev.cache_bytes_saved
+    }
+
+    /// Computes the non-negative delta from a prior cumulative watermark `prev`.
+    pub fn delta_since(&self, prev: &Self) -> Self {
+        Self {
+            pool_key: self.pool_key.clone(),
+            blocked_requests: self.blocked_requests.saturating_sub(prev.blocked_requests),
+            forwarded_requests: self
+                .forwarded_requests
+                .saturating_sub(prev.forwarded_requests),
+            direct_bypassed_requests: self
+                .direct_bypassed_requests
+                .saturating_sub(prev.direct_bypassed_requests),
+            bytes_saved: self.bytes_saved.saturating_sub(prev.bytes_saved),
+            upstream_bytes_used: self
+                .upstream_bytes_used
+                .saturating_sub(prev.upstream_bytes_used),
+            bytes_tx: self.bytes_tx.saturating_sub(prev.bytes_tx),
+            bytes_rx: self.bytes_rx.saturating_sub(prev.bytes_rx),
+            cache_hits: self.cache_hits.saturating_sub(prev.cache_hits),
+            cache_bytes_saved: self
+                .cache_bytes_saved
+                .saturating_sub(prev.cache_bytes_saved),
+        }
+    }
+
+    /// Formats a concise telemetry breakdown distinguishing saved bytes from actual (or estimated) upstream usage.
     pub fn format_telemetry_summary(&self) -> Option<String> {
         let upstream_used = self.effective_upstream_bytes();
         let mut parts = Vec::with_capacity(6);
@@ -71,6 +163,11 @@ impl ProxyReportMetrics {
         }
         if upstream_used > 0 {
             parts.push(format!("upstream {}", format_bytes_compact(upstream_used)));
+        } else if self.forwarded_requests > 0 {
+            parts.push(format!(
+                "~{} est. upstream",
+                format_bytes_compact(self.estimated_upstream_bytes())
+            ));
         }
         if self.blocked_requests > 0 {
             parts.push(format!("{} blocked", self.blocked_requests));
@@ -88,8 +185,10 @@ impl ProxyReportMetrics {
             return None;
         }
         let mut summary = parts.join(", ");
-        if self.is_heavy_residential_usage() {
-            summary.push_str(" [Heavy RESI Usage]");
+        match self.heavy_residential_reason() {
+            Some("upstream_bytes_exceeded") => summary.push_str(" [Heavy RESI Usage]"),
+            Some("high_forwarded_requests") => summary.push_str(" [Heavy RESI Requests]"),
+            _ => {}
         }
         Some(summary)
     }
@@ -345,5 +444,43 @@ mod tests {
             report.format_telemetry_summary().as_deref(),
             Some("saved 50.97 MB, upstream 512.0 KB, 42 blocked, 8 fwd, 3 direct, 5 cache")
         );
+    }
+
+    #[test]
+    fn test_report_metrics_flags_unmetered_high_forwarded_requests_and_computes_delta() {
+        let unmetered = ProxyReportMetrics {
+            pool_key: "residential".to_string(),
+            bytes_saved: 84_745_912,
+            blocked_requests: 1_856,
+            forwarded_requests: 598,
+            ..Default::default()
+        };
+        assert!(unmetered.is_upstream_unmetered());
+        assert_eq!(
+            unmetered.estimated_upstream_bytes(),
+            598 * ESTIMATED_BYTES_PER_UNMETERED_FORWARDED_REQ
+        );
+        assert_eq!(
+            unmetered.heavy_residential_reason(),
+            Some("high_forwarded_requests")
+        );
+        let summary = unmetered
+            .format_telemetry_summary()
+            .expect("summary present");
+        assert!(summary.contains("est. upstream"));
+        assert!(summary.contains("[Heavy RESI Requests]"));
+
+        let next = ProxyReportMetrics {
+            pool_key: "residential".to_string(),
+            bytes_saved: 100_000_000,
+            blocked_requests: 2_000,
+            forwarded_requests: 650,
+            ..Default::default()
+        };
+        assert!(next.is_monotonic_superset_of(&unmetered));
+        let delta = next.delta_since(&unmetered);
+        assert_eq!(delta.bytes_saved, 15_254_088);
+        assert_eq!(delta.blocked_requests, 144);
+        assert_eq!(delta.forwarded_requests, 52);
     }
 }

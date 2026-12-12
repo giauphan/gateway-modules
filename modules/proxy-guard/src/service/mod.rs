@@ -9,7 +9,7 @@ mod telemetry;
 
 use crate::domain::{
     DefaultRoute, FilterDecision, FlowMetrics, FlowOptimizationResult, FlowRequestDto,
-    RequestLogEntry, RuleAction,
+    ProxyReportMetrics, RequestLogEntry, RuleAction,
 };
 use crate::http_cache::{HttpCacheConfig, HttpResponseCache};
 use crate::ports::{
@@ -61,6 +61,7 @@ pub struct ProxyGuardService {
     last_daemon_rules_sync_secs: AtomicU64,
     next_req_seq: AtomicU64,
     resi_session_quotas: Mutex<std::collections::HashMap<String, (u64, Arc<AtomicU64>)>>,
+    session_report_watermarks: Mutex<std::collections::HashMap<String, (u64, ProxyReportMetrics)>>,
 }
 
 impl ProxyGuardService {
@@ -138,6 +139,7 @@ impl ProxyGuardService {
             last_daemon_rules_sync_secs: AtomicU64::new(current_epoch_secs()),
             next_req_seq: AtomicU64::new(initial_req_seq),
             resi_session_quotas: Mutex::new(std::collections::HashMap::new()),
+            session_report_watermarks: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -317,6 +319,54 @@ impl ProxyGuardService {
             return Arc::clone(&entry.1);
         }
         Arc::new(AtomicU64::new(RESI_QUOTA_BYTES_PER_WINDOW))
+    }
+
+    /// Deduplicates cumulative or retried `POST /proxies/report` counters for concrete per-session
+    /// leases (or callers passing `cumulative: true`) so `FlowMetrics` records only the net delta.
+    pub fn normalize_report_metrics_for_lease(
+        &self,
+        proxy_id: &str,
+        session_id: Option<&str>,
+        explicit_cumulative: bool,
+        report: ProxyReportMetrics,
+    ) -> (ProxyReportMetrics, bool) {
+        const REPORT_WATERMARK_TTL_SECS: u64 = 3_600;
+        const MAX_WATERMARK_ENTRIES: usize = 512;
+
+        let id_low = proxy_id.to_ascii_lowercase();
+        let has_session_token = id_low.contains("-session-")
+            || id_low.contains("_session_")
+            || id_low.contains("~session-")
+            || id_low.contains("-sess-");
+        if !(explicit_cumulative || session_id.is_some() || has_session_token) {
+            return (report, false);
+        }
+
+        let key = format!("{proxy_id}|{}", session_id.unwrap_or(""));
+        let now = current_epoch_secs();
+        if let Ok(mut map) = self.session_report_watermarks.lock() {
+            if map.len() >= MAX_WATERMARK_ENTRIES {
+                map.retain(|_, (ts, _)| now.saturating_sub(*ts) < REPORT_WATERMARK_TTL_SECS);
+                if map.len() >= MAX_WATERMARK_ENTRIES {
+                    map.clear();
+                }
+            }
+            if let Some((prev_ts, prev_metrics)) = map.get(&key) {
+                if now.saturating_sub(*prev_ts) < REPORT_WATERMARK_TTL_SECS
+                    && (explicit_cumulative || report.is_monotonic_superset_of(prev_metrics))
+                {
+                    let delta = report.delta_since(prev_metrics);
+                    if report.has_any_counters() {
+                        map.insert(key, (now, report));
+                    }
+                    return (delta, true);
+                }
+            }
+            if report.has_any_counters() {
+                map.insert(key, (now, report.clone()));
+            }
+        }
+        (report, false)
     }
 
     /// Evaluates a live socket request (`:3128` HTTP / CONNECT / SOCKS5) where actual wire bytes

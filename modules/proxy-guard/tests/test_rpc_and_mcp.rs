@@ -1372,3 +1372,114 @@ fn test_v1_56_1_report_proxy_logs_distinguish_saved_vs_heavy_resi_usage() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_v1_57_0_unmetered_heavy_resi_requests_and_session_delta_dedup() {
+    use proxy_guard::domain::UpstreamProxy;
+    use proxy_guard::storage::GatewaySqliteStorage;
+    use proxy_guard::MetricsPort;
+
+    let temp_dir = std::env::temp_dir().join("pg_test_v1_57_0_resi_dedup");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("mkdir");
+    let db_path = temp_dir.join("gateway.db");
+
+    let sqlite = Arc::new(GatewaySqliteStorage::open(&db_path, &temp_dir).expect("open sqlite"));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&sqlite) as Arc<_>,
+        ProxyRotationStrategy::LowestFailures,
+    ));
+    let svc = ProxyGuardService::new(
+        Arc::clone(&sqlite) as Arc<_>,
+        Arc::clone(&sqlite) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    let mut proxy = UpstreamProxy::parse(
+        "socks5://resi.eco_4a51f9c944-country-jp-session-38ebb6935a04-ttl-300:secret@gw-us.bifrostnetwork.cc:9521",
+        Some("Bifrost RESI"),
+        Some("JP"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse residential proxy");
+    proxy.pool_name = Some("residential".to_string());
+    let lease_id = svc.add_proxy(proxy).expect("add proxy");
+
+    // 1. High unmetered forwarded_requests (598 fwd) on residential pool triggers Heavy RESI Requests
+    let r1 = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/report",
+            "body": {
+                "id": lease_id,
+                "success": true,
+                "bytes_saved": 84_745_912,
+                "blocked_requests": 1_856,
+                "forwarded_requests": 598
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(r1["status"], 200);
+    let b1: Value = serde_json::from_str(r1["body"].as_str().unwrap()).unwrap();
+    assert_eq!(b1["heavy_resi_usage"], true);
+    assert_eq!(b1["heavy_resi_reason"], "high_forwarded_requests");
+    assert_eq!(b1["upstream_unmetered"], true);
+    assert_eq!(b1["delta_applied"], false);
+    assert!(b1["estimated_upstream_bytes"].as_u64().unwrap_or(0) > 10 * 1024 * 1024);
+    assert!(b1["recommendation"].as_str().is_some());
+
+    // 2. Cumulative follow-up on the SAME concrete session ID records only the net delta
+    let r2 = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/report",
+            "body": {
+                "id": lease_id,
+                "success": true,
+                "bytes_saved": 100_000_000,
+                "blocked_requests": 2_000,
+                "forwarded_requests": 650
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(r2["status"], 200);
+    let b2: Value = serde_json::from_str(r2["body"].as_str().unwrap()).unwrap();
+    assert_eq!(b2["delta_applied"], true);
+    assert_eq!(b2["heavy_resi_usage"], false); // delta is only 52 fwd (< 250)
+
+    // 3. Exact duplicate replay on the same session ID records zero delta
+    let r3 = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/report",
+            "body": {
+                "id": lease_id,
+                "success": true,
+                "bytes_saved": 100_000_000,
+                "blocked_requests": 2_000,
+                "forwarded_requests": 650
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(r3["status"], 200);
+    let b3: Value = serde_json::from_str(r3["body"].as_str().unwrap()).unwrap();
+    assert_eq!(b3["delta_applied"], true);
+
+    let metrics = svc.get_metrics();
+    assert_eq!(metrics.bytes_saved, 100_000_000);
+    assert_eq!(metrics.blocked_requests, 2_000);
+    assert_eq!(metrics.forwarded_requests, 650);
+
+    let logs = svc.get_request_logs(10);
+    assert!(logs[0].reason.contains("duplicate report (delta 0)"));
+    assert!(logs[1].reason.contains("delta saved"));
+    assert_eq!(logs[2].action, "Report OK (Heavy RESI)");
+    assert!(logs[2].reason.contains("[Heavy RESI Requests]"));
+    assert!(logs[2].reason.contains("est. upstream"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
