@@ -2,7 +2,8 @@
 //! and Shared Action Dispatchers for HTTP and MCP Transports.
 
 use crate::domain::{
-    CreateTaskInput, DomainError, GeminiTask, HarImportSummary, UpdateTaskInput, MODULE_ID,
+    CreateTaskInput, DomainError, GeminiTask, HarImportSummary, SessionBootstrapResult,
+    UpdateTaskInput, MODULE_ID,
 };
 use crate::service::GeminiWebService;
 use crate::wire::percent_decode;
@@ -305,4 +306,18 @@ pub fn execute_get_conversation_op(
     let limit = extract_usize_param(args, "limit", 10);
     let turns = service.get_conversation(cid, limit)?;
     Ok(json!({ "conversation_id": cid, "turns": turns, "count": turns.len() }))
+}
+
+pub fn execute_bootstrap_session_op(
+    service: &GeminiWebService,
+    args: &Value,
+) -> Result<SessionBootstrapResult, DomainError> {
+    let raw_input = args
+        .get("input")
+        .or_else(|| args.get("curl"))
+        .or_else(|| args.get("cookie"))
+        .and_then(Value::as_str);
+    let authuser = extract_i64_param(args, "authuser");
+    let verify_live = extract_bool_param(args, "verify_live", true);
+    service.bootstrap_session(raw_input, authuser, verify_live)
 }

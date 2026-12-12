@@ -6,10 +6,11 @@ use crate::domain::{
 };
 use crate::mcp::{get_mcp_tools_list, handle_mcp_tool_request};
 use crate::rpc::{
-    execute_create_task_op, execute_delete_task_op, execute_get_conversation_op,
-    execute_import_har_op, execute_list_conversations_op, execute_list_tasks_op,
-    execute_update_task_op, extract_header, extract_i64_param, extract_u64_param, make_html_resp,
-    make_json_resp, make_method_not_allowed_resp, to_json_val, try_parse_request_body, wants_html,
+    execute_bootstrap_session_op, execute_create_task_op, execute_delete_task_op,
+    execute_get_conversation_op, execute_import_har_op, execute_list_conversations_op,
+    execute_list_tasks_op, execute_update_task_op, extract_header, extract_i64_param,
+    extract_u64_param, make_html_resp, make_json_resp, make_method_not_allowed_resp, to_json_val,
+    try_parse_request_body, wants_html,
 };
 use crate::service::GeminiWebService;
 use crate::ui::render_dashboard_html_with_tab;
@@ -105,6 +106,12 @@ pub fn handle_request(req: &Value, service: &GeminiWebService) -> Value {
                 return make_method_not_allowed_resp("POST");
             }
             respond_serializable(execute_import_har_op(service, &body))
+        }
+        "/session/bootstrap" | "/session/test" | "/config/bootstrap" => {
+            if !is_post {
+                return make_method_not_allowed_resp("POST");
+            }
+            respond_serializable(execute_bootstrap_session_op(service, &body))
         }
         "/conversations" | "/conversations/list" => {
             respond_result(execute_list_conversations_op(service, &body))

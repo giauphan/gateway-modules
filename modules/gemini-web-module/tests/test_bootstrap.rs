@@ -1,0 +1,238 @@
+use gemini_web_module::bootstrap::{extract_bootstrap_from_app_html, parse_session_input};
+use gemini_web_module::client::{HttpTransport, LiveGeminiClient, RawHttpResponse};
+use gemini_web_module::domain::{
+    ChatReply, ConversationContext, ConversationSummary, ConversationTurn, DomainError,
+    GeminiConfig,
+};
+use gemini_web_module::handlers::handle_request;
+use gemini_web_module::ports::GeminiClientPort;
+use gemini_web_module::service::GeminiWebService;
+use gemini_web_module::storage::InMemoryTaskRepository;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+#[test]
+fn parses_raw_cookie_curl_and_netscape_formats() {
+    let raw = parse_session_input("Cookie: __Secure-1PSID=abc; SAPISID=sapi_123")
+        .expect("parse raw cookie");
+    assert_eq!(raw.source, "cookie");
+    assert_eq!(
+        raw.cookie.as_deref(),
+        Some("__Secure-1PSID=abc; SAPISID=sapi_123")
+    );
+
+    let curl = r#"curl 'https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=MaZiqc&bl=boq_gemini-web-uiserver_20261211.06_p0' \
+  -H 'x-goog-api-key: AIzaSyTestKey12345678901234567890123456' \
+  -b '__Secure-1PSID=psid_curl; SAPISID=sapi_curl' \
+  --data-raw 'f.req=%5B%5D&at=ANboWQ_curl_token%3A1797000000&'"#;
+    let parsed_curl = parse_session_input(curl).expect("parse curl");
+    assert_eq!(parsed_curl.source, "curl");
+    assert_eq!(parsed_curl.authuser, Some(0));
+    assert_eq!(
+        parsed_curl.cookie.as_deref(),
+        Some("__Secure-1PSID=psid_curl; SAPISID=sapi_curl")
+    );
+    assert_eq!(
+        parsed_curl.at_token.as_deref(),
+        Some("ANboWQ_curl_token:1797000000")
+    );
+    assert_eq!(
+        parsed_curl.api_key.as_deref(),
+        Some("AIzaSyTestKey12345678901234567890123456")
+    );
+    assert_eq!(
+        parsed_curl.build_label.as_deref(),
+        Some("boq_gemini-web-uiserver_20261211.06_p0")
+    );
+
+    let netscape = "\
+# Netscape HTTP Cookie File
+.example.com\tTRUE\t/\tTRUE\t0\tignored\tbad
+.google.com\tTRUE\t/\tTRUE\t0\t__Secure-1PSID\tns_psid
+gemini.google.com\tFALSE\t/\tTRUE\t0\tSAPISID\tns_sapi
+";
+    let parsed_ns = parse_session_input(netscape).expect("parse netscape");
+    assert_eq!(parsed_ns.source, "netscape");
+    assert_eq!(
+        parsed_ns.cookie.as_deref(),
+        Some("__Secure-1PSID=ns_psid; SAPISID=ns_sapi")
+    );
+
+    assert!(parse_session_input("   ").is_err());
+    assert!(parse_session_input("not a cookie or curl").is_err());
+}
+
+#[test]
+fn extracts_wiz_tokens_and_auth_state_from_app_html() {
+    let logged_in_html = r#"<html><script>WIZ_global_data = {"SNlM0e":"ANboWQ_live:1797050000","cfb2h":"boq_gemini-web-uiserver_20261212.01_p0","oPEP7c":"tester@gmail.com"};</script><div>Tiếng Việt geminiweb-pa key AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz0123456</div></html>"#;
+    let info = extract_bootstrap_from_app_html(logged_in_html);
+    assert!(info.authenticated);
+    assert_eq!(info.at_token.as_deref(), Some("ANboWQ_live:1797050000"));
+    assert_eq!(
+        info.build_label.as_deref(),
+        Some("boq_gemini-web-uiserver_20261212.01_p0")
+    );
+    assert_eq!(info.email.as_deref(), Some("tester@gmail.com"));
+    assert_eq!(
+        info.api_key.as_deref(),
+        Some("AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz0123456")
+    );
+
+    let logged_out_html = r#"<html><script>WIZ_global_data = {"cfb2h":"boq_gemini-web-uiserver_20261212.01_p0","S06Grb":""};</script><a href="https://accounts.google.com/ServiceLogin">Sign in</a></html>"#;
+    let out_info = extract_bootstrap_from_app_html(logged_out_html);
+    assert!(!out_info.authenticated);
+    assert_eq!(out_info.at_token, None);
+}
+
+struct MockBootstrapClient {
+    html: String,
+}
+
+impl GeminiClientPort for MockBootstrapClient {
+    fn send_prompt(
+        &self,
+        _cfg: &GeminiConfig,
+        _prompt: &str,
+        _model: &str,
+        _continuation: Option<&ConversationContext>,
+    ) -> Result<ChatReply, DomainError> {
+        Err(DomainError::Upstream("unused".to_string()))
+    }
+
+    fn list_conversations(
+        &self,
+        _cfg: &GeminiConfig,
+        _limit: usize,
+    ) -> Result<Vec<ConversationSummary>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    fn get_conversation(
+        &self,
+        _cfg: &GeminiConfig,
+        _conversation_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<ConversationTurn>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    fn fetch_app_page(&self, _cfg: &GeminiConfig) -> Result<String, DomainError> {
+        Ok(self.html.clone())
+    }
+}
+
+#[test]
+fn http_and_mcp_bootstrap_session_auto_extracts_tokens_and_persists_config() {
+    let repo = Arc::new(InMemoryTaskRepository::new());
+    let client = Arc::new(MockBootstrapClient {
+        html: r#"<script>WIZ_global_data={"SNlM0e":"ANboWQ_fresh:999","cfb2h":"boq_fresh_bl","oPEP7c":"user@example.com"};</script>"#.to_string(),
+    });
+    let service = GeminiWebService::new(repo, client);
+
+    let req = json!({
+        "method": "POST",
+        "path": "/custom/gemini-web/session/bootstrap",
+        "body": json!({
+            "input": "__Secure-1PSID=abc; SAPISID=sapi_ok",
+            "authuser": 0,
+            "verify_live": true
+        }).to_string()
+    });
+    let resp = handle_request(&req, &service);
+    assert_eq!(resp["status"], 200);
+    let body: Value = serde_json::from_str(resp["body"].as_str().expect("body")).expect("json");
+    assert_eq!(body["authenticated"], true);
+    assert_eq!(body["email"], "user@example.com");
+    assert_eq!(body["at_token_configured"], true);
+    assert_eq!(body["authuser"], 0);
+    assert_eq!(body["build_label"], "boq_fresh_bl");
+
+    let saved = service.load_config();
+    assert_eq!(saved.at_token, "ANboWQ_fresh:999");
+    assert_eq!(saved.sapisid, "sapi_ok");
+
+    // Verify MCP tool bootstrap_session works without re-sending cookie (tests current session)
+    let mcp_req = json!({
+        "method": "POST",
+        "path": "/custom/gemini-web/tools/call",
+        "body": json!({
+            "name": "bootstrap_session",
+            "arguments": { "verify_live": true }
+        }).to_string()
+    });
+    let mcp_resp = handle_request(&mcp_req, &service);
+    assert_eq!(mcp_resp["status"], 200);
+    assert!(mcp_resp["body"]
+        .as_str()
+        .expect("mcp body")
+        .contains("user@example.com"));
+}
+
+struct AutoRefreshTransport {
+    post_count: Mutex<usize>,
+}
+
+impl HttpTransport for AutoRefreshTransport {
+    fn post(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+        body: &[u8],
+        _timeout_secs: u64,
+    ) -> Result<RawHttpResponse, DomainError> {
+        let mut count = self.post_count.lock().expect("lock");
+        *count += 1;
+        let body_str = String::from_utf8_lossy(body);
+        if *count == 1 {
+            // Simulate expired XSRF token [7] error
+            return Ok(RawHttpResponse {
+                headers: HashMap::new(),
+                body: ")]}'\n\n90\n[[\"wrb.fr\",\"MaZiqc\",null,null,null,[7],\"generic\"]]\n"
+                    .to_string(),
+            });
+        }
+        assert!(
+            body_str.contains("SNlM0e_refreshed"),
+            "retry must use refreshed SNlM0e token: {body_str}"
+        );
+        Ok(RawHttpResponse {
+            headers: HashMap::new(),
+            body: ")]}'\n\n120\n[[\"wrb.fr\",\"MaZiqc\",\"[null,null,[[\\\"c_111\\\",\\\"Refreshed Chat\\\"]]]\",null,null,null,\"generic\"]]\n"
+                .to_string(),
+        })
+    }
+
+    fn get(
+        &self,
+        url: &str,
+        _headers: &[(String, String)],
+        _timeout_secs: u64,
+    ) -> Result<RawHttpResponse, DomainError> {
+        assert!(url.ends_with("/app"), "expected /app fetch, got {url}");
+        Ok(RawHttpResponse {
+            headers: HashMap::new(),
+            body: r#"<script>WIZ_global_data={"SNlM0e":"SNlM0e_refreshed","cfb2h":"boq_new"};</script>"#.to_string(),
+        })
+    }
+}
+
+#[test]
+fn batchexecute_auto_refreshes_snlm0e_once_on_xsrf_failure() {
+    let transport = Arc::new(AutoRefreshTransport {
+        post_count: Mutex::new(0),
+    });
+    let client = LiveGeminiClient::with_transport(transport);
+    let cfg = GeminiConfig {
+        authuser: 0,
+        cookie: "__Secure-1PSID=abc; SAPISID=sapi".to_string(),
+        at_token: "stale_token".to_string(),
+        ..GeminiConfig::default()
+    };
+    let convs = client
+        .list_conversations(&cfg, 5)
+        .expect("must succeed after auto-refreshing SNlM0e");
+    assert_eq!(convs.len(), 1);
+    assert_eq!(convs[0].conversation_id, "c_111");
+    assert_eq!(convs[0].title, "Refreshed Chat");
+}

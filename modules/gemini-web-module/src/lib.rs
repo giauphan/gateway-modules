@@ -1,5 +1,6 @@
 //! `gemini-web-module` — Native Rust Clean Architecture & DDD Facade.
 
+pub mod bootstrap;
 pub mod client;
 pub mod domain;
 pub mod handlers;

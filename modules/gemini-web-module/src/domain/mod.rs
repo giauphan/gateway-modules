@@ -393,3 +393,18 @@ pub struct HarImportSummary {
     pub captured_turns: Vec<ConversationTurn>,
     pub seeded_task_ids: Vec<String>,
 }
+
+/// Result of 1-step session bootstrap (Cookie / Copy-as-cURL / Netscape cookies.txt + live `/app` check).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionBootstrapResult {
+    pub ok: bool,
+    pub authenticated: bool,
+    pub email: Option<String>,
+    pub authuser: i64,
+    pub cookie_configured: bool,
+    pub at_token_configured: bool,
+    pub api_key_configured: bool,
+    pub build_label: String,
+    pub source: String,
+    pub message: String,
+}
