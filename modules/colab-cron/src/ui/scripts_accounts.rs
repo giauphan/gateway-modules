@@ -6,6 +6,8 @@ let OAUTH_CONFIGURED = false;
 let ACCOUNT_MODE_USER_SELECTED = false;
 let PENDING_OAUTH_STATE = '';
 let PENDING_OAUTH_URL = '';
+let PENDING_OAUTH_FLOW_MODE = '';
+let OAUTH_START_SEQ = 0;
 
 function switchAccountLoginMode(mode, userInitiated) {
   if (userInitiated) ACCOUNT_MODE_USER_SELECTED = true;
@@ -28,7 +30,7 @@ function syncOAuthRedirectUri() {
   if (el) el.textContent = getOAuthRedirectUri();
 }
 
-async function copyTextWithToast(text, label) {
+async function copyTextWithToast(text, label, isSensitive) {
   if (!text) {
     toast('Nothing to copy');
     return;
@@ -40,7 +42,7 @@ async function copyTextWithToast(text, label) {
       return;
     }
   } catch (_) {}
-  toast(text);
+  toast(isSensitive ? 'Clipboard unavailable — copy failed (token hidden)' : text);
 }
 
 function copyOAuthRedirectUri() {
@@ -98,7 +100,7 @@ async function pasteColabToken() {
         const parsed = JSON.parse(text);
         const email = parsed.email || parsed.account || '';
         const emailEl = document.getElementById('acc-email');
-        if (email && emailEl && !emailEl.value.trim()) emailEl.value = email;
+        if (email && emailEl) emailEl.value = email;
         toast('Pasted JSON credentials — click Save & Verify');
         return;
       } catch (_) {}
@@ -173,7 +175,8 @@ async function saveColabAccount(autoVerify) {
     if (tierVal) payload.subscription_tier = tierVal;
     const saved = await postJson('/accounts/upsert', payload);
     const savedId = saved.account ? saved.account.id : rawId;
-    document.getElementById('acc-token').value = '';
+    const tokEl = document.getElementById('acc-token');
+    if (tokEl && tokEl.value.trim() === rawTok) tokEl.value = '';
     if (autoVerify && savedId && authMode === 'oauth_token' && (rawTok || (saved.account && saved.account.has_access_token))) {
       try {
         const vRes = await postJson('/accounts/verify', { account_id: savedId });
@@ -234,20 +237,21 @@ async function saveOAuthConfig() {
 }
 
 async function startGoogleOAuthLogin() {
+  const mySeq = ++OAUTH_START_SEQ;
   try {
     const oauthAccEl = document.getElementById('oauth-acc-id');
-    const accEl = document.getElementById('acc-id');
-    const accId = (oauthAccEl && oauthAccEl.value.trim()) || (accEl && accEl.value.trim()) || '';
+    const accId = (oauthAccEl && oauthAccEl.value.trim()) || '';
     const oauthGpuEl = document.getElementById('oauth-gpu');
-    const accGpuEl = document.getElementById('acc-gpu');
-    const gpu = (oauthGpuEl && oauthGpuEl.value) || (accGpuEl && accGpuEl.value) || 'T4';
+    const gpu = (oauthGpuEl && oauthGpuEl.value) || 'T4';
     const redirectUri = getOAuthRedirectUri();
     const payload = { redirect_uri: redirectUri, preferred_gpu: gpu };
     if (accId) payload.account_id = accId;
     const res = await postJson('/oauth/start', payload);
+    if (mySeq !== OAUTH_START_SEQ) return;
     const oauth = res.oauth || {};
     PENDING_OAUTH_STATE = oauth.state || '';
     PENDING_OAUTH_URL = oauth.auth_url || '';
+    PENDING_OAUTH_FLOW_MODE = oauth.flow_mode || 'remote';
 
     const box = document.getElementById('oauth-link-box');
     const link = document.getElementById('oauth-auth-link');
@@ -267,6 +271,7 @@ async function startGoogleOAuthLogin() {
       toast('Login link ready! Open it, sign in, then paste the code below');
     }
   } catch (e) {
+    if (mySeq !== OAUTH_START_SEQ) return;
     if (String(e.message || '').includes('oauth_client_id')) {
       const setup = document.getElementById('oauth-setup-details');
       if (setup) setup.open = true;
@@ -303,6 +308,7 @@ async function pasteOAuthCode() {
 }
 
 async function completeOAuthCodeLogin() {
+  const attemptState = PENDING_OAUTH_STATE;
   try {
     const codeEl = document.getElementById('oauth-code-input');
     const code = codeEl ? codeEl.value.trim() : '';
@@ -311,17 +317,20 @@ async function completeOAuthCodeLogin() {
       return;
     }
     const res = await postJson('/oauth/exchange', {
-      state: PENDING_OAUTH_STATE,
+      state: attemptState,
       code
     });
     const acc = res.account || {};
-    if (codeEl) codeEl.value = '';
-    const box = document.getElementById('oauth-link-box');
-    if (box) box.style.display = 'none';
-    const oauthAccEl = document.getElementById('oauth-acc-id');
-    if (oauthAccEl) oauthAccEl.value = '';
-    PENDING_OAUTH_STATE = '';
-    PENDING_OAUTH_URL = '';
+    if (PENDING_OAUTH_STATE === attemptState) {
+      if (codeEl) codeEl.value = '';
+      const box = document.getElementById('oauth-link-box');
+      if (box) box.style.display = 'none';
+      const oauthAccEl = document.getElementById('oauth-acc-id');
+      if (oauthAccEl) oauthAccEl.value = '';
+      PENDING_OAUTH_STATE = '';
+      PENDING_OAUTH_URL = '';
+      PENDING_OAUTH_FLOW_MODE = '';
+    }
     toast(`Connected Google account ${acc.id || ''}${acc.email ? ' (' + acc.email + ')' : ''}`);
     await refreshAll();
   } catch (e) { toast('Error: ' + e.message); }
@@ -342,10 +351,12 @@ async function importCliProfiles() {
 async function copyAccountToken(id) {
   try {
     const res = await postJson('/accounts/token', { account_id: id });
+    const hasTok = Boolean(res.bundle.access_token);
     const tok = res.bundle.access_token || res.bundle.cli_login_cmd;
     await copyTextWithToast(
       tok,
-      res.bundle.access_token ? `Copied access token for ${id}` : 'No OAuth token; copied CLI login cmd'
+      hasTok ? `Copied access token for ${id}` : 'No OAuth token; copied CLI login cmd',
+      hasTok
     );
   } catch (e) { toast('Error: ' + e.message); }
 }

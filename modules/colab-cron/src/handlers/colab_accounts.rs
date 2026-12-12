@@ -82,7 +82,10 @@ fn parse_token_or_credentials(raw: &str) -> ParsedTokenInput {
     }
 }
 
-fn derive_account_id(email: Option<&str>, colab_profile: Option<&str>) -> Result<AccountId, DomainError> {
+fn derive_account_id(
+    email: Option<&str>,
+    colab_profile: Option<&str>,
+) -> Result<AccountId, DomainError> {
     let seed = email
         .and_then(|e| e.split('@').next())
         .or(colab_profile)

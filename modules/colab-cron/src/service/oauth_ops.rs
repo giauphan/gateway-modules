@@ -53,12 +53,14 @@ impl ColabCronService {
     #[must_use]
     pub fn oauth_readiness(&self) -> (bool, &'static str) {
         match self.resolve_oauth_client() {
-            Ok((_, _, source)) => (true, source),
+            Ok((_, _, source, _)) => (true, source),
             Err(_) => (false, "none"),
         }
     }
 
-    fn resolve_oauth_client(&self) -> Result<(String, Option<String>, &'static str), DomainError> {
+    fn resolve_oauth_client(
+        &self,
+    ) -> Result<(String, Option<String>, &'static str, bool), DomainError> {
         let cfg = self.get_config()?;
         let custom_id = cfg
             .oauth_client_id
@@ -71,10 +73,15 @@ impl ColabCronService {
                 .or_else(|| std::env::var("COLAB_OAUTH_CLIENT_SECRET").ok())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            return Ok((client_id, client_secret, "custom"));
+            return Ok((client_id, client_secret, "custom", false));
         }
-        if let Some((cli_id, cli_secret)) = discover_colab_cli_oauth_client() {
-            return Ok((cli_id, cli_secret, "colab_cli"));
+        if let Some(cli) = discover_colab_cli_oauth_client() {
+            return Ok((
+                cli.client_id,
+                cli.client_secret,
+                "colab_cli",
+                cli.supports_remote_redirect,
+            ));
         }
         Err(DomainError::Validation(
             "oauth_client_id is not configured (set in Config, COLAB_OAUTH_CLIENT_ID, or install google-colab-cli)"
@@ -92,7 +99,13 @@ impl ColabCronService {
         redirect_uri: &str,
         preferred_gpu: GpuType,
     ) -> Result<OAuthStartResult, DomainError> {
-        self.start_oauth_login_with_options(raw_account_id, redirect_uri, preferred_gpu, false, None)
+        self.start_oauth_login_with_options(
+            raw_account_id,
+            redirect_uri,
+            preferred_gpu,
+            false,
+            None,
+        )
     }
 
     /// Starts a Google `OAuth2` PKCE login flow with explicit `auto_derive_id` and `force_remote` options.
@@ -112,8 +125,8 @@ impl ColabCronService {
         force_remote: Option<bool>,
     ) -> Result<OAuthStartResult, DomainError> {
         let account_id = AccountId::parse(raw_account_id)?;
-        let (client_id, _, oauth_source) = self.resolve_oauth_client()?;
-        let use_remote = force_remote.unwrap_or(oauth_source == "colab_cli");
+        let (client_id, _, oauth_source, supports_remote_redirect) = self.resolve_oauth_client()?;
+        let use_remote = force_remote.unwrap_or(supports_remote_redirect);
 
         let effective_redirect = if use_remote {
             REMOTE_REDIRECT_URI
@@ -215,7 +228,7 @@ impl ColabCronService {
             guard.pending_oauth.remove(idx)
         };
 
-        let (client_id, client_secret, _) = self.resolve_oauth_client()?;
+        let (client_id, client_secret, _, _) = self.resolve_oauth_client()?;
         let tok = self.oauth.exchange_code(
             &client_id,
             client_secret.as_deref(),
@@ -289,7 +302,7 @@ impl ColabCronService {
                 })?
         };
 
-        let (client_id, client_secret, _) = self.resolve_oauth_client()?;
+        let (client_id, client_secret, _, _) = self.resolve_oauth_client()?;
         let refreshed =
             self.oauth
                 .refresh_access_token(&client_id, client_secret.as_deref(), &refresh_tok)?;

@@ -453,10 +453,13 @@ fn easy_login_cli_hint_and_dashboard_ui_markers() -> Result<(), Box<dyn Error>> 
     assert_eq!(import_body["count"].as_u64(), Some(0));
     assert!(import_body["hint"]
         .as_str()
-        .is_some_and(|h| h.contains("COLAB_PROFILE=")));
+        .is_some_and(|h| h.contains("colab-cli")));
 
     // Dashboard HTML renders the simplified 3-mode login switcher and keeps core input IDs
-    let ui_resp = handle_request(&json!({ "method": "GET", "path": "/ui?tab=accounts" }), &svc);
+    let ui_resp = handle_request(
+        &json!({ "method": "GET", "path": "/ui?tab=accounts" }),
+        &svc,
+    );
     assert_eq!(ui_resp.get("status").and_then(Value::as_u64), Some(200));
     let html = ui_resp["body"].as_str().ok_or("missing ui html")?;
     for expected in [

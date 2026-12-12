@@ -32,14 +32,13 @@ pub fn handle_oauth_start(req: &Value, service: &ColabCronService) -> Value {
         .get("preferred_gpu")
         .and_then(Value::as_str)
         .map_or(GpuType::T4, GpuType::parse_lossy);
-    let force_remote = body
-        .get("flow_mode")
-        .and_then(Value::as_str)
-        .and_then(|m| match m.trim().to_ascii_lowercase().as_str() {
+    let force_remote = body.get("flow_mode").and_then(Value::as_str).and_then(|m| {
+        match m.trim().to_ascii_lowercase().as_str() {
             "remote" => Some(true),
             "popup" => Some(false),
             _ => None,
-        });
+        }
+    });
 
     let default_redirect = infer_callback_url(req, service);
     let redirect_uri = body
@@ -166,7 +165,7 @@ pub fn handle_import_cli_profiles(service: &ColabCronService) -> Value {
     match service.import_colab_cli_profiles() {
         Ok(imported) => {
             let hint = if imported.is_empty() {
-                Some("No colab-cli profiles found in ~/.config/colab-cli. Run: COLAB_PROFILE=acct-1 colab auth login")
+                Some("No colab-cli profiles found in ~/.config/colab-cli. Use 'Login with Google (Link)' above or authenticate google-colab-cli first.")
             } else {
                 None
             };
