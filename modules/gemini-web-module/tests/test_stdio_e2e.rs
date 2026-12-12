@@ -74,8 +74,8 @@ fn stdio_binary_e2e_har_import_task_crud_mcp_and_bounded_stdin() {
         for req in &requests {
             writeln!(stdin, "{req}").expect("write request");
         }
-        // Oversized (> 4 MiB) line must return 413 without OOM or crashing subsequent lines
-        let oversized = vec![b'x'; 4 * 1024 * 1024 + 128];
+        // Oversized (> 32 MiB) line must return 413 without OOM or crashing subsequent lines
+        let oversized = vec![b'x'; 32 * 1024 * 1024 + 128];
         stdin.write_all(&oversized).expect("write oversized");
         stdin.write_all(b"\n").expect("write newline");
         writeln!(
@@ -147,6 +147,86 @@ fn stdio_binary_e2e_har_import_task_crud_mcp_and_bounded_stdin() {
     // 8. Oversized line -> 413, followed by healthy 200
     assert_eq!(lines[7]["status"], 413);
     assert_eq!(lines[8]["status"], 200);
+
+    let _ = std::fs::remove_file(&tmp_db);
+}
+
+#[test]
+fn stdio_binary_accepts_large_raw_har_over_8mib_without_413() {
+    let bin = env!("CARGO_BIN_EXE_gemini-web-module");
+    let tmp_db = std::env::temp_dir().join(format!(
+        "gemini_web_large_har_{}.db",
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    // Simulate a real ~9 MiB Chrome DevTools HAR upload via Gateway dropzone
+    let filler_blob = "A".repeat(8 * 1024 * 1024 + 512 * 1024);
+    let large_har = json!({
+        "log": {
+            "entries": [
+                {
+                    "request": {
+                        "url": "https://www.gstatic.com/large_bundle.js",
+                        "headers": []
+                    },
+                    "response": {
+                        "status": 200,
+                        "content": { "text": filler_blob }
+                    }
+                },
+                {
+                    "request": {
+                        "url": "https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=MaZiqc&bl=boq_gemini-web-uiserver_20261212.01_p0",
+                        "headers": [
+                            { "name": "cookie", "value": "__Secure-1PSID=large_psid; SAPISID=large_sapi" }
+                        ],
+                        "postData": {
+                            "text": "f.req=%5B%5D&at=ANboWQ_large_har%3A1797050000&"
+                        }
+                    },
+                    "response": { "status": 200, "content": { "text": "" } }
+                }
+            ]
+        },
+        "seed_tasks": true
+    });
+    let req = json!({
+        "method": "POST",
+        "path": "/custom/gemini-web/har/import",
+        "body": large_har.to_string()
+    });
+    let req_line = req.to_string();
+    assert!(
+        req_line.len() > 8 * 1024 * 1024,
+        "test payload must exceed 8 MiB"
+    );
+
+    let mut child = Command::new(bin)
+        .env("GEMINI_WEB_DB_PATH", &tmp_db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gemini-web-module");
+
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, "{req_line}").expect("write large HAR request");
+    }
+
+    let output = child.wait_with_output().expect("wait child");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let resp: Value = serde_json::from_str(stdout.trim()).expect("valid JSON response");
+    assert_eq!(resp["status"], 200, "large HAR must not fail with 413");
+    let body: Value = serde_json::from_str(resp["body"].as_str().expect("body")).expect("json");
+    assert_eq!(body["authuser"], 0);
+    assert_eq!(body["cookie_present"], true);
+    assert_eq!(body["at_token_present"], true);
+    assert_eq!(
+        body["build_label"],
+        "boq_gemini-web-uiserver_20261212.01_p0"
+    );
 
     let _ = std::fs::remove_file(&tmp_db);
 }

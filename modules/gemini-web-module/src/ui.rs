@@ -481,19 +481,39 @@ async function uploadHarFile() {{
   const input = document.getElementById('harFile');
   if (!input.files || !input.files.length) {{ showErr('Select a .har or .json file first'); return; }}
   try {{
+    document.getElementById('harOut').textContent = 'Parsing & compacting HAR file...';
     const raw = await input.files[0].text();
     const parsed = JSON.parse(raw);
     const entries = (parsed.log && Array.isArray(parsed.log.entries)) ? parsed.log.entries : [];
-    const slimEntries = entries.filter(e => {{
-      const u = (e && e.request && e.request.url) || '';
-      return u.includes('gemini.google.com') || u.includes('.google.com') || u.includes('.googleapis.com');
-    }});
-    const slimHar = JSON.stringify({{ log: {{ entries: slimEntries }} }});
+    const keepHeaders = new Set(['cookie', 'x-goog-authuser', 'x-goog-api-key']);
+    const slimEntries = [];
+    for (const e of entries) {{
+      const req = (e && e.request) || {{}};
+      const u = req.url || '';
+      if (!u.includes('gemini.google.com') && !u.includes('.clients6.google.com')) continue;
+      const resContent = (e && e.response && e.response.content) || {{}};
+      const resText = typeof resContent.text === 'string' ? resContent.text : '';
+      const keepResp = u.includes('rpcids=hNvQHb') || u.includes('rpcids=mXV10b') || (u.includes('gemini.google.com') && resText.includes('WIZ_global_data'));
+      const item = {{
+        request: {{
+          url: u,
+          headers: (Array.isArray(req.headers) ? req.headers : []).filter(h => h && h.name && keepHeaders.has(String(h.name).toLowerCase())),
+          cookies: Array.isArray(req.cookies) ? req.cookies : []
+        }}
+      }};
+      if (req.postData && typeof req.postData.text === 'string') {{
+        item.request.postData = {{ text: req.postData.text }};
+      }}
+      if (keepResp) {{
+        item.response = {{ content: {{ text: resText, encoding: resContent.encoding || '' }} }};
+      }}
+      slimEntries.push(item);
+    }}
     const summary = await apiJson('/har/import', {{
-      method: 'POST', headers: {{ 'content-type': 'application/json' }}, body: JSON.stringify({{ har_content: slimHar, seed_tasks: true }})
+      method: 'POST', headers: {{ 'content-type': 'application/json' }}, body: JSON.stringify({{ log: {{ entries: slimEntries }}, seed_tasks: true }})
     }});
     document.getElementById('harOut').textContent = JSON.stringify(summary, null, 2);
-    toast(`Uploaded HAR: seeded ${{(summary.seeded_task_ids || []).length}} task(s)`);
+    toast(`Uploaded HAR: authuser=${{summary.authuser ?? '-'}}, seeded ${{(summary.seeded_task_ids || []).length}} task(s)`);
     await refreshTasks();
   }} catch (e) {{ showErr('HAR upload error: ' + e.message); }}
 }}
