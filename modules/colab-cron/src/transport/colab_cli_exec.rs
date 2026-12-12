@@ -152,6 +152,108 @@ fn write_account_token_json(
 /// Provisions a Google Colab session via `colab new` and executes `python_script` via `colab exec`.
 ///
 /// # Errors
+fn session_exists_in_config(sessions_file: &Path, sess_slug: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(sessions_file) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    val.get("sessions")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|map| map.contains_key(sess_slug))
+        || val
+            .as_object()
+            .is_some_and(|map| map.contains_key(sess_slug))
+}
+
+fn run_colab_new(
+    bin: &Path,
+    home_dir: &Path,
+    sessions_arg: &str,
+    sess_slug: &str,
+    gpu: &GpuType,
+) -> Result<(), DomainError> {
+    let mut new_cmd = Command::new(bin);
+    new_cmd.env("HOME", home_dir).args([
+        "--auth=oauth2",
+        "--config",
+        sessions_arg,
+        "new",
+        "-s",
+        sess_slug,
+    ]);
+    if let Some(gpu_flag) = gpu_to_colab_new_flag(gpu) {
+        if matches!(gpu, GpuType::TpuV2) {
+            new_cmd.args(["--tpu", gpu_flag]);
+        } else {
+            new_cmd.args(["--gpu", gpu_flag]);
+        }
+    }
+    let new_out = new_cmd
+        .output()
+        .map_err(|e| DomainError::Dispatch(format!("spawn colab new failed: {e}")))?;
+    if !new_out.status.success() {
+        let stderr = String::from_utf8_lossy(&new_out.stderr);
+        let stdout = String::from_utf8_lossy(&new_out.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        if !detail.to_ascii_lowercase().contains("already exists") {
+            return Err(DomainError::Dispatch(format!(
+                "colab new -s {sess_slug} failed: {detail}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn run_colab_exec(
+    bin: &Path,
+    home_dir: &Path,
+    sessions_arg: &str,
+    sess_slug: &str,
+    boot_arg: &str,
+) -> Result<String, DomainError> {
+    let exec_out = Command::new(bin)
+        .env("HOME", home_dir)
+        .args([
+            "--auth=oauth2",
+            "--config",
+            sessions_arg,
+            "exec",
+            "-s",
+            sess_slug,
+            "-f",
+            boot_arg,
+        ])
+        .output()
+        .map_err(|e| DomainError::Dispatch(format!("spawn colab exec failed: {e}")))?;
+    if !exec_out.status.success() {
+        let stderr = String::from_utf8_lossy(&exec_out.stderr);
+        let stdout = String::from_utf8_lossy(&exec_out.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return Err(DomainError::Dispatch(format!(
+            "colab exec -s {sess_slug} failed: {detail}"
+        )));
+    }
+    let out_text = String::from_utf8_lossy(&exec_out.stdout).trim().to_string();
+    Ok(if out_text.is_empty() {
+        format!("session:{sess_slug}")
+    } else {
+        out_text
+    })
+}
+
+/// Provisions (or reuses an existing live) Google Colab session via `colab new` / `colab exec`.
+///
+/// # Errors
 /// Returns `DomainError` if `colab` CLI is missing, credentials are absent, or session boot fails.
 pub fn execute_script_via_colab_cli(
     account: &ColabAccount,
@@ -176,43 +278,6 @@ pub fn execute_script_via_colab_cli(
     let sessions_file = home_dir.join("sessions.json");
     let sessions_arg = sessions_file.to_string_lossy().to_string();
 
-    // 1. Provision a live Google Colab VM session (CPU omits --gpu; GPU passes --gpu T4/L4/A100)
-    let mut new_cmd = Command::new(&bin);
-    new_cmd.env("HOME", &home_dir).args([
-        "--auth=oauth2",
-        "--config",
-        &sessions_arg,
-        "new",
-        "-s",
-        &sess_slug,
-    ]);
-    if let Some(gpu_flag) = gpu_to_colab_new_flag(gpu) {
-        if matches!(gpu, GpuType::TpuV2) {
-            new_cmd.args(["--tpu", gpu_flag]);
-        } else {
-            new_cmd.args(["--gpu", gpu_flag]);
-        }
-    }
-    let new_out = new_cmd
-        .output()
-        .map_err(|e| DomainError::Dispatch(format!("spawn colab new failed: {e}")))?;
-    if !new_out.status.success() {
-        let stderr = String::from_utf8_lossy(&new_out.stderr);
-        let stdout = String::from_utf8_lossy(&new_out.stdout);
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        // Ignore "already exists" if re-attaching to an existing live session
-        if !detail.to_ascii_lowercase().contains("already exists") {
-            return Err(DomainError::Dispatch(format!(
-                "colab new -s {sess_slug} failed: {detail}"
-            )));
-        }
-    }
-
-    // 2. Write temporary bootstrap script and execute it in the Colab kernel
     let boot_path = home_dir.join(format!(
         "boot_{}_{}.py",
         sess_slug,
@@ -223,19 +288,20 @@ pub fn execute_script_via_colab_cli(
     restrict_mode(&boot_path, 0o600);
     let boot_arg = boot_path.to_string_lossy().to_string();
 
-    let exec_res = Command::new(&bin)
-        .env("HOME", &home_dir)
-        .args([
-            "--auth=oauth2",
-            "--config",
-            &sessions_arg,
-            "exec",
-            "-s",
-            &sess_slug,
-            "-f",
-            &boot_arg,
-        ])
-        .output();
+    let result = if session_exists_in_config(&sessions_file, &sess_slug) {
+        // Reuse existing live Colab session directly (avoids HTTP 412 TooManyAssignmentsError)
+        if let Ok(out) = run_colab_exec(&bin, &home_dir, &sessions_arg, &sess_slug, &boot_arg) {
+            Ok(format!("reused:{out}"))
+        } else {
+            // Stale/pruned session: allocate a fresh VM and execute
+            run_colab_new(&bin, &home_dir, &sessions_arg, &sess_slug, gpu).and_then(|()| {
+                run_colab_exec(&bin, &home_dir, &sessions_arg, &sess_slug, &boot_arg)
+            })
+        }
+    } else {
+        run_colab_new(&bin, &home_dir, &sessions_arg, &sess_slug, gpu)
+            .and_then(|()| run_colab_exec(&bin, &home_dir, &sessions_arg, &sess_slug, &boot_arg))
+    };
 
     // Always delete the temp boot script containing the registration token
     if let Err(e) = fs::remove_file(&boot_path) {
@@ -244,25 +310,5 @@ pub fn execute_script_via_colab_cli(
             boot_path.display()
         );
     }
-
-    let exec_out =
-        exec_res.map_err(|e| DomainError::Dispatch(format!("spawn colab exec failed: {e}")))?;
-    if !exec_out.status.success() {
-        let stderr = String::from_utf8_lossy(&exec_out.stderr);
-        let stdout = String::from_utf8_lossy(&exec_out.stdout);
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        return Err(DomainError::Dispatch(format!(
-            "colab exec -s {sess_slug} failed: {detail}"
-        )));
-    }
-    let out_text = String::from_utf8_lossy(&exec_out.stdout).trim().to_string();
-    Ok(if out_text.is_empty() {
-        format!("session:{sess_slug}")
-    } else {
-        out_text
-    })
+    result
 }
