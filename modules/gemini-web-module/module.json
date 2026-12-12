@@ -2,7 +2,7 @@
   "id": "gemini-web-module",
   "name": "Gemini Web Module",
   "short_name": "Gemini Web",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "namespace": "/custom/gemini-web",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -109,6 +109,8 @@
           "prompt": { "type": "string", "description": "Prompt to send to Gemini Web" },
           "model": { "type": "string", "description": "Model ID (default: gemini-4-carbon)" },
           "conversation_id": { "type": "string", "description": "Optional existing conversation ID (e.g. c_5cfcad310dd46012)" },
+          "thread_mode": { "type": "string", "enum": ["auto", "new", "continue"], "description": "Thread routing: auto (continue old or create new if deleted), new (always new thread), continue (strict old thread)" },
+          "new_thread": { "type": "boolean", "description": "Shortcut boolean: true forces thread_mode='new'" },
           "authuser": { "type": "integer", "description": "Google authuser index (default: 2)" },
           "run_immediately": { "type": "boolean", "description": "Execute the task immediately after creation" }
         },
@@ -186,7 +188,9 @@
         "properties": {
           "prompt": { "type": "string", "description": "User prompt text" },
           "model": { "type": "string", "description": "Model ID (default: gemini-4-carbon)" },
-          "conversation_id": { "type": "string", "description": "Optional conversation ID to continue" }
+          "conversation_id": { "type": "string", "description": "Optional conversation ID to continue" },
+          "thread_mode": { "type": "string", "enum": ["auto", "new", "continue"], "description": "Thread routing: auto (continue old or create new if deleted), new (always new thread), continue (strict old thread)" },
+          "new_thread": { "type": "boolean", "description": "Shortcut boolean: true forces thread_mode='new'" }
         },
         "required": ["prompt"]
       }

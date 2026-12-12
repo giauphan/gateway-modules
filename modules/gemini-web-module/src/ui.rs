@@ -119,7 +119,12 @@ pre{{background:var(--panel2);border:1px solid var(--border);border-radius:6px;p
       <div class="row">
         <input id="taskTitle" placeholder="Task title (optional, auto-derived from prompt)" />
         <input id="taskModel" value="{model_esc}" placeholder="Model (e.g. gemini-4-carbon)" />
-        <input id="taskConvId" placeholder="Continue Conversation ID (optional, e.g. c_...)" />
+        <select id="taskThreadMode" style="max-width:210px" title="Thread routing mode">
+          <option value="auto">Thread: Auto (Continue / New)</option>
+          <option value="new">Thread: New Thread</option>
+          <option value="continue">Thread: Continue Old Only</option>
+        </select>
+        <input id="taskConvId" placeholder="Old Thread Conversation ID (optional, e.g. c_...)" />
         <input id="taskAuthuser" type="number" value="{authuser}" style="max-width:110px" title="Google authuser slot" />
       </div>
       <textarea id="taskPrompt" rows="3" placeholder="Prompt for Gemini Web..."></textarea>
@@ -453,10 +458,11 @@ async function createTask(runImmediately) {{
   try {{
     btn.disabled = true;
     document.getElementById('taskStatusMsg').textContent = runImmediately ? 'Dispatching to Gemini Web...' : 'Creating task...';
-    const payload = {{ prompt, authuser, run_immediately: !!runImmediately }};
+    const thread_mode = (document.getElementById('taskThreadMode') && document.getElementById('taskThreadMode').value) || 'auto';
+    const payload = {{ prompt, authuser, thread_mode, run_immediately: !!runImmediately }};
     if (title) payload.title = title;
     if (model) payload.model = model;
-    if (conversation_id) payload.conversation_id = conversation_id;
+    if (conversation_id && thread_mode !== 'new') payload.conversation_id = conversation_id;
     const task = await apiJson('/tasks/create', {{
       method: 'POST', headers: {{ 'content-type': 'application/json' }}, body: JSON.stringify(payload)
     }});

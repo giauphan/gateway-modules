@@ -503,16 +503,18 @@ impl GeminiClientPort for LiveGeminiClient {
                 continuation,
             );
         }
+        // Always try bootstrapping SNlM0e to use StreamGenerate first, even if api_key is set,
+        // because Google's legacy processSession WebChannel endpoint now rejects protobuf frames with 400/403.
+        if let Some(refreshed) = self.refresh_xsrf_config(cfg) {
+            return self.send_prompt_via_stream_generate(
+                &refreshed,
+                &origin,
+                trimmed,
+                model,
+                continuation,
+            );
+        }
         if cfg.api_key.trim().is_empty() {
-            if let Some(refreshed) = self.refresh_xsrf_config(cfg) {
-                return self.send_prompt_via_stream_generate(
-                    &refreshed,
-                    &origin,
-                    trimmed,
-                    model,
-                    continuation,
-                );
-            }
             return Err(DomainError::Upstream(
                 "Gemini Web session cookie is expired or missing SNlM0e XSRF token. Paste a fresh Cookie or Copy-as-cURL in Session & HAR Import.".to_string(),
             ));

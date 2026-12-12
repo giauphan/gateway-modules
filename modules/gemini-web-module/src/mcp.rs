@@ -4,7 +4,8 @@ use crate::domain::{DomainError, MODULE_ID};
 use crate::rpc::{
     execute_bootstrap_session_op, execute_create_task_op, execute_delete_task_op,
     execute_get_conversation_op, execute_import_har_op, execute_list_conversations_op,
-    execute_list_tasks_op, execute_update_task_op, make_empty_resp, make_json_resp, to_json_val,
+    execute_list_tasks_op, execute_update_task_op, extract_thread_mode_param, make_empty_resp,
+    make_json_resp, to_json_val,
 };
 use crate::service::GeminiWebService;
 use serde_json::{json, Value};
@@ -21,6 +22,8 @@ pub fn get_mcp_tools_list() -> Value {
                     "prompt": { "type": "string" },
                     "model": { "type": "string" },
                     "conversation_id": { "type": "string" },
+                    "thread_mode": { "type": "string", "enum": ["auto", "new", "continue"] },
+                    "new_thread": { "type": "boolean" },
                     "authuser": { "type": "integer" },
                     "run_immediately": { "type": "boolean" }
                 },
@@ -92,7 +95,9 @@ pub fn get_mcp_tools_list() -> Value {
                 "properties": {
                     "prompt": { "type": "string" },
                     "model": { "type": "string" },
-                    "conversation_id": { "type": "string" }
+                    "conversation_id": { "type": "string" },
+                    "thread_mode": { "type": "string", "enum": ["auto", "new", "continue"] },
+                    "new_thread": { "type": "boolean" }
                 },
                 "required": ["prompt"]
             }
@@ -250,8 +255,8 @@ fn execute_tool(service: &GeminiWebService, raw_name: &str, args: &Value) -> Val
                 .get("conversation_id")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty());
-            service
-                .send_prompt(prompt, model, conv_id)
+            extract_thread_mode_param(args)
+                .and_then(|mode| service.send_prompt_with_mode(prompt, model, conv_id, mode))
                 .and_then(to_json_val)
         }
         "import_har_session" => execute_import_har_op(service, args).and_then(to_json_val),
