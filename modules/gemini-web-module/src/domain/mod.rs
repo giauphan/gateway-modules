@@ -7,8 +7,9 @@ mod validation;
 pub use validation::{
     compute_sapisidhash, compute_turn_fingerprint, derive_title_from_prompt,
     extract_candidate_id_from_metadata, extract_https_origin, extract_sapisid_from_cookie,
-    merge_candidate_id_into_metadata, normalize_opt_str, now_iso_or_epoch, truncate_chars,
-    validate_base_origin, validate_header_safe, validate_metadata_json, validate_upstream_url,
+    mask_secret_preview, merge_candidate_id_into_metadata, normalize_opt_str, now_iso_or_epoch,
+    summarize_cookie_preview, truncate_chars, validate_base_origin, validate_header_safe,
+    validate_metadata_json, validate_upstream_url,
 };
 
 use serde::{Deserialize, Serialize};

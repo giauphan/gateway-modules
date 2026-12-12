@@ -1,8 +1,9 @@
 //! Interface Adapters: HTTP / JSON-RPC Route Dispatcher.
 
 use crate::domain::{
-    extract_sapisid_from_cookie, validate_base_origin, DomainError, GeminiConfig, DEFAULT_MODEL,
-    GATEWAY_MOUNT_PREFIX, MODULE_ID, MOUNT_PREFIX, PHYSICAL_TABLE_TASK,
+    extract_sapisid_from_cookie, mask_secret_preview, summarize_cookie_preview,
+    validate_base_origin, DomainError, GeminiConfig, DEFAULT_MODEL, GATEWAY_MOUNT_PREFIX,
+    MODULE_ID, MOUNT_PREFIX, PHYSICAL_TABLE_TASK,
 };
 use crate::mcp::{get_mcp_tools_list, handle_mcp_tool_request};
 use crate::rpc::{
@@ -426,7 +427,8 @@ fn handle_config(
         return make_method_not_allowed_resp("GET, POST, PUT");
     }
     let cfg = service.load_config();
-    make_json_resp(200, redacted_config_json(&cfg))
+    let task_count = service.count_tasks().unwrap_or(0);
+    make_json_resp(200, redacted_config_json(&cfg, task_count))
 }
 
 fn apply_config_patch(cfg: &mut GeminiConfig, body: &Value) {
@@ -462,7 +464,8 @@ fn set_non_empty_str(body: &Value, key: &str, target: &mut String) -> bool {
     false
 }
 
-fn redacted_config_json(cfg: &GeminiConfig) -> Value {
+fn redacted_config_json(cfg: &GeminiConfig, task_count: usize) -> Value {
+    let (cookie_count, cookie_preview) = summarize_cookie_preview(&cfg.cookie);
     json!({
         "status": "ok",
         "authuser": cfg.authuser,
@@ -471,9 +474,14 @@ fn redacted_config_json(cfg: &GeminiConfig) -> Value {
         "process_session_url": cfg.process_session_url,
         "build_label": cfg.build_label,
         "at_token_configured": !cfg.at_token.is_empty(),
+        "at_token_preview": mask_secret_preview(&cfg.at_token),
         "cookie_configured": !cfg.cookie.is_empty(),
+        "cookie_count": cookie_count,
+        "cookie_preview": cookie_preview,
         "sapisid_configured": !cfg.sapisid.is_empty(),
         "api_key_configured": !cfg.api_key.is_empty(),
+        "api_key_preview": mask_secret_preview(&cfg.api_key),
+        "task_count": task_count,
         "timeout_secs": cfg.timeout_secs
     })
 }
