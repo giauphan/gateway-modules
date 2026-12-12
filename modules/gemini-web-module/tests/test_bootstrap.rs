@@ -356,3 +356,57 @@ fn config_and_ui_show_masked_saved_session_preview_without_leaking_raw_secrets()
     assert!(html.contains("ANboWQ6V...0000"));
     assert!(!html.contains(secret_psid), "HTML must not leak raw PSID");
 }
+
+struct CookieOnlyAutoBootstrapTransport;
+
+impl HttpTransport for CookieOnlyAutoBootstrapTransport {
+    fn post(
+        &self,
+        url: &str,
+        _headers: &[(String, String)],
+        body: &[u8],
+        _timeout_secs: u64,
+    ) -> Result<RawHttpResponse, DomainError> {
+        assert!(
+            url.contains("BardFrontendService/StreamGenerate"),
+            "cookie-only config must auto-bootstrap into StreamGenerate, got {url}"
+        );
+        let body_str = String::from_utf8_lossy(body);
+        assert!(body_str.contains("at=SNlM0e_auto_boot"));
+        let chunk = r#"[["wrb.fr",null,"[null,[\"c_auto_1\",\"r_auto_1\"],null,null,[[\"rc_auto_1\",[\"Auto-bootstrapped OK\"]]]]",null,null,null,"generic"]]"#;
+        Ok(RawHttpResponse {
+            headers: HashMap::new(),
+            body: format!(")]}}'\n\n{}\n{}\n", chunk.len(), chunk),
+        })
+    }
+
+    fn get(
+        &self,
+        url: &str,
+        _headers: &[(String, String)],
+        _timeout_secs: u64,
+    ) -> Result<RawHttpResponse, DomainError> {
+        assert!(url.ends_with("/app"), "expected /app bootstrap, got {url}");
+        Ok(RawHttpResponse {
+            headers: HashMap::new(),
+            body: r#"<script>WIZ_global_data={"SNlM0e":"SNlM0e_auto_boot","cfb2h":"boq_auto"};</script>"#.to_string(),
+        })
+    }
+}
+
+#[test]
+fn send_prompt_with_cookie_only_auto_bootstraps_snlm0e_instead_of_hitting_process_session_403() {
+    let client = LiveGeminiClient::with_transport(Arc::new(CookieOnlyAutoBootstrapTransport));
+    let cfg = GeminiConfig {
+        authuser: 0,
+        cookie: "__Secure-1PSID=abc; SAPISID=sapi".to_string(),
+        at_token: String::new(),
+        api_key: String::new(),
+        ..GeminiConfig::default()
+    };
+    let reply = client
+        .send_prompt(&cfg, "Hello", "gemini-4-carbon", None)
+        .expect("must auto-bootstrap SNlM0e and succeed via StreamGenerate");
+    assert_eq!(reply.text, "Auto-bootstrapped OK");
+    assert_eq!(reply.conversation_id.as_deref(), Some("c_auto_1"));
+}
