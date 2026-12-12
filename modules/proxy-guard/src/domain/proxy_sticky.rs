@@ -44,15 +44,45 @@ impl UpstreamProxy {
             token.push(HEX[(b & 0x0f) as usize] as char);
         }
 
+        if let Some(ref cfg) = self.sticky_session {
+            if !cfg.enabled {
+                return self.clone();
+            }
+        }
+        self.apply_session_token_for(a, &token, country_override)
+    }
+
+    /// Pins an already-minted session token (e.g. extracted from `id-<host>:<port>:<username>`
+    /// returned by `/proxies/next`) verbatim onto this proxy's auth username/password & URL.
+    pub fn with_pinned_session_token(&self, token: &str, country_override: Option<&str>) -> Self {
+        let trimmed = token.trim();
+        let Some(a) = self.auth.as_ref() else {
+            return self.clone();
+        };
+        if trimmed.is_empty() {
+            return self.clone();
+        }
+        self.apply_session_token_for(a, trimmed, country_override)
+    }
+
+    fn apply_session_token_for(
+        &self,
+        a: &ProxyAuth,
+        token: &str,
+        country_override: Option<&str>,
+    ) -> Self {
         let rayobyte_password_mode = is_rayobyte_password_routed_host(&self.host)
             || (extract_country_from_username(&a.password).is_some()
                 && extract_country_from_username(&a.username).is_none());
 
         let (new_username, new_password) = if let Some(ref cfg) = self.sticky_session {
             if !cfg.enabled {
-                return self.clone();
-            }
-            if let Some(ref tmpl) = cfg.username_template {
+                if let Some(replaced) = replace_inline_session_segment(&a.username, token) {
+                    (replaced, a.password.clone())
+                } else {
+                    return self.clone();
+                }
+            } else if let Some(ref tmpl) = cfg.username_template {
                 let country_lower = country_override
                     .or(self.country.as_deref())
                     .unwrap_or("us")
@@ -64,7 +94,7 @@ impl UpstreamProxy {
                 let base_user = strip_dynamic_username_suffix(&a.username, tmpl);
                 let rendered = tmpl
                     .replace("{base_user}", base_user)
-                    .replace("{session_id}", &token)
+                    .replace("{session_id}", token)
                     .replace("{country}", &country_lower)
                     .replace("{COUNTRY}", &country_upper)
                     .replace("{ttl_mins}", &ttl_mins.to_string())
@@ -74,10 +104,10 @@ impl UpstreamProxy {
                 }
                 (rendered, a.password.clone())
             } else if rayobyte_password_mode {
-                let updated_pw = replace_inline_session_segment(&a.password, &token)
+                let updated_pw = replace_inline_session_segment(&a.password, token)
                     .unwrap_or_else(|| format!("{}-session-{token}", a.password));
                 (a.username.clone(), updated_pw)
-            } else if let Some(replaced) = replace_inline_session_segment(&a.username, &token) {
+            } else if let Some(replaced) = replace_inline_session_segment(&a.username, token) {
                 (replaced, a.password.clone())
             } else {
                 let user_lower = a.username.to_ascii_lowercase();
@@ -105,10 +135,10 @@ impl UpstreamProxy {
                 return self.clone();
             }
             if rayobyte_password_mode {
-                let updated_pw = replace_inline_session_segment(&a.password, &token)
+                let updated_pw = replace_inline_session_segment(&a.password, token)
                     .unwrap_or_else(|| format!("{}-session-{token}", a.password));
                 (a.username.clone(), updated_pw)
-            } else if let Some(replaced) = replace_inline_session_segment(&a.username, &token) {
+            } else if let Some(replaced) = replace_inline_session_segment(&a.username, token) {
                 (replaced, a.password.clone())
             } else {
                 let base_username = if let Some(idx) = user_lower.find("-sessid-") {
@@ -211,11 +241,32 @@ impl UpstreamProxy {
     }
 }
 
-/// Replaces an inline `-session-<id>` or `_session_<id>` segment in place while preserving
-/// any trailing parameters such as `-ttl-300` (e.g. Bifrost residential proxies).
+/// Extracts an explicit inline sticky-session token from a proxy username or concrete proxy ID
+/// (`host:port:username`), ignoring unrendered template placeholders like `{session}`.
+pub fn extract_inline_session_token_from_id(id_or_user: &str) -> Option<&str> {
+    let username = id_or_user
+        .rsplit_once(':')
+        .map_or(id_or_user, |(_, u)| u)
+        .trim();
+    let lower = username.to_ascii_lowercase();
+    for marker in ["-session-", "_session_", "-sessid-", "_sid."] {
+        if let Some(pos) = lower.find(marker) {
+            let after = &username[pos + marker.len()..];
+            let end = after.find(['-', '_']).unwrap_or(after.len());
+            let tok = after[..end].trim();
+            if !tok.is_empty() && !tok.contains(['{', '}']) {
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
+/// Replaces an inline `-session-<id>`, `_session_<id>`, `-sessid-<id>`, or `_sid.<id>` segment
+/// in place while preserving trailing parameters such as `-ttl-300` (e.g. Bifrost residential).
 fn replace_inline_session_segment(username: &str, token: &str) -> Option<String> {
     let lower = username.to_ascii_lowercase();
-    for marker in ["-session-", "_session_"] {
+    for marker in ["-session-", "_session_", "-sessid-", "_sid."] {
         if let Some(pos) = lower.find(marker) {
             let prefix = &username[..pos + marker.len()];
             let after = &username[pos + marker.len()..];

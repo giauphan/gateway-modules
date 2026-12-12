@@ -212,7 +212,7 @@ pub(super) fn open_connect_tunnel<'a>(
         host_port: host_port.to_string(),
         is_residential: is_resi,
         allow_heavy: query_allows_heavy_payload(&resolved_query),
-        session_id: resolved_query.session_id.clone(),
+        session_id: resolved_query.effective_session_id().map(str::to_string),
         client_ip: resolved_query.client_ip.clone(),
         _slot_guard: slot_guard,
     })

@@ -20,9 +20,10 @@ use client_blocks::{is_proxy_blocked_for_client_ids, ClientIpBlockStore};
 use provider_distribution::{effective_client_key, ProviderDistributionStore};
 
 use crate::domain::{
-    countries_match, is_proxy_allowed_for_resi_policy, normalize_resi_allowed_providers,
-    PlaywrightProxyConfig, ProxyFeedbackSignal, ProxyRotationStrategy, ProxySelectionQuery,
-    UpstreamProxy, UpstreamProxyUpdate,
+    countries_match, extract_country_from_username, extract_inline_session_token_from_id,
+    is_proxy_allowed_for_resi_policy, normalize_resi_allowed_providers, PlaywrightProxyConfig,
+    ProxyFeedbackSignal, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
+    UpstreamProxyUpdate,
 };
 use crate::ports::{ProxyPoolManagementPort, ProxyPoolStoragePort};
 use identity::{
@@ -342,7 +343,16 @@ impl ProxyPoolManagementPort for ProxyPool {
                     if !eligible {
                         return None;
                     }
-                    match query.country.as_deref() {
+                    let pref_cc = if query.country.is_none() {
+                        pref_id
+                            .splitn(3, ':')
+                            .nth(2)
+                            .and_then(extract_country_from_username)
+                    } else {
+                        None
+                    };
+                    let eff_cc = query.country.as_deref().or(pref_cc.as_deref());
+                    match eff_cc {
                         None => Some(p.clone()),
                         Some(c)
                             if p.country
@@ -351,7 +361,9 @@ impl ProxyPoolManagementPort for ProxyPool {
                         {
                             Some(p.clone())
                         }
-                        Some(c) => p.adapt_country(c),
+                        Some(c) => p
+                            .adapt_country(c)
+                            .or_else(|| query.country.is_none().then(|| p.clone())),
                     }
                 })
             });
@@ -383,6 +395,20 @@ impl ProxyPoolManagementPort for ProxyPool {
         self.provider_dist
             .record_lease(&materialized.id, query.provider.as_deref());
         self.record_active_lease_for_proxy(&caller_key, query, &materialized);
+        let pref_pinned_tok = (!query.round_robin
+            && strategy != ProxyRotationStrategy::RoundRobin
+            && query.session_id.is_none())
+        .then(|| {
+            query
+                .preferred_id
+                .as_deref()
+                .and_then(extract_inline_session_token_from_id)
+        })
+        .flatten();
+        if let Some(pin_tok) = pref_pinned_tok {
+            let pref_cc = query.country.as_deref().or(materialized.country.as_deref());
+            return Some(materialized.with_pinned_session_token(pin_tok, pref_cc));
+        }
         let effective_session =
             self.resolve_effective_session_token(&materialized, query, strategy);
         if let Some(token) = effective_session {

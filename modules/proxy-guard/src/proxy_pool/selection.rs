@@ -86,19 +86,14 @@ pub(super) fn filter_candidates<'a>(
             }
         }
     }
-    if !strict_matches.is_empty()
-        || query.exclude_ids.is_empty()
-        || !matches!(
-            ctx.strategy,
-            ProxyRotationStrategy::RoundRobin | ProxyRotationStrategy::DynamicClean
-        )
-    {
+    if !strict_matches.is_empty() || query.exclude_ids.is_empty() {
         return strict_matches;
     }
 
-    // Single-IP / 1-proxy Round-Robin allowance: only when the entire enabled pool matching
-    // this query consists of 1 healthy, non-quarantined, non-cooldown, non-saturated proxy
-    // (still honoring per-(client_ip, provider) failure isolation and provider cooldowns).
+    // Single-proxy / single-gateway allowance: when `exclude_ids` eliminated the ONLY proxy
+    // matching `(pool, country, tag)` (and it is not 407-quarantined, cooled-down, blocked,
+    // saturated, or barred by RESI provider policy), reuse it so retries in RoundRobin,
+    // DynamicClean, LowestFailures, Random, or sticky/dynamic-session gateways do not false-404.
     let single_pool_base: Vec<Cow<'a, UpstreamProxy>> = all_proxies
         .iter()
         .filter(|p| {
@@ -119,7 +114,17 @@ pub(super) fn filter_candidates<'a>(
         && !eligible[0].is_auth_quarantined(now_secs)
         && !eligible[0].is_in_cooldown(now_secs)
         && !is_proxy_saturated(&eligible[0].id, ctx.active_slots, ctx.max_concurrent)
-        && eligible[0].failure_count < UNHEALTHY_FAILURE_THRESHOLD
+        && (eligible[0]
+            .sticky_session
+            .as_ref()
+            .is_some_and(|s| s.enabled)
+            || matches!(
+                ctx.strategy,
+                ProxyRotationStrategy::RoundRobin
+                    | ProxyRotationStrategy::DynamicClean
+                    | ProxyRotationStrategy::LowestFailures
+                    | ProxyRotationStrategy::Random
+            ))
     {
         return eligible;
     }

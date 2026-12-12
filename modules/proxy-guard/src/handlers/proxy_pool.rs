@@ -318,18 +318,21 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 && proxy.auth.is_some()
                 && interceptor_reachable;
 
-            if use_interceptor {
-                playwright_cfg.server.clone_from(&interceptor_server);
+            let explicit_socks5_client = query_val
+                .get("protocol")
+                .and_then(|v| v.as_str())
+                .is_some_and(|p| {
+                    let t = p.trim();
+                    t.eq_ignore_ascii_case("socks5") || t.eq_ignore_ascii_case("socks5h")
+                });
+            if use_interceptor || auto_socks5_http_bridge {
+                playwright_cfg.server = if use_interceptor && explicit_socks5_client {
+                    interceptor_server.clone()
+                } else {
+                    force_http_bridge_scheme(&interceptor_server)
+                };
                 playwright_cfg.username = Some(module_username.clone());
                 playwright_cfg.password = Some(module_password.to_string());
-            } else if auto_socks5_http_bridge {
-                playwright_cfg.server = force_http_bridge_scheme(&interceptor_server);
-                playwright_cfg.username = Some(module_username.clone());
-                playwright_cfg.password = Some(if mask_credentials && password_required {
-                    "***".to_string()
-                } else {
-                    auth_password.as_deref().unwrap_or("x").to_string()
-                });
             }
             let playwright_socks5_bridged = auto_socks5_http_bridge
                 || (use_interceptor

@@ -4940,3 +4940,143 @@ fn test_resi_allowed_providers_enforced_across_selection_fallback_lease_rest_mcp
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_single_resi_gateway_lowest_failures_exclude_ids_socks5_bridge_and_id_country_session() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "pg_v1591_bifrost_fix_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let service = make_service_with_pool(&temp_dir);
+
+    let bifrost = UpstreamProxy::parse(
+        "socks5://resi.eco_4a51f9c944-country-us-session-init0001-ttl-300:secret@gw-us.bifrostnetwork.cc:9521",
+        Some("bifrost-us-gw"),
+        Some("US"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse bifrost")
+    .with_pool_and_sticky(
+        Some("residential".to_string()),
+        Some(proxy_guard::domain::StickySessionConfig {
+            enabled: true,
+            ttl_secs: 300,
+            username_template: Some(
+                "resi.eco_4a51f9c944-country-{country}-session-{session_id}-ttl-{ttl_secs}"
+                    .to_string(),
+            ),
+        }),
+    );
+    service.add_proxy(bifrost).expect("add bifrost");
+    service
+        .set_strategy(ProxyRotationStrategy::LowestFailures)
+        .expect("set lowest_failures");
+
+    // 1. Simulate 4 consecutive generic client failures (`failure_count == 4 >= UNHEALTHY_FAILURE_THRESHOLD`)
+    for _ in 0..4 {
+        let rep = handle_request(
+            serde_json::json!({
+                "method": "POST",
+                "path": "/proxies/report",
+                "body": {
+                    "id": "gw-us.bifrostnetwork.cc:9521:resi.eco_4a51f9c944-country-jp-session-deadbeef0001-ttl-300",
+                    "success": false
+                }
+            }),
+            &service,
+        );
+        assert_eq!(rep["status"], 200);
+    }
+
+    // 2. Retrying GET /proxies/next with exclude_ids + LowestFailures MUST NOT 404,
+    //    and default interceptor returns http:// HTTP->SOCKS5 bridge for playwright_config.
+    let next_resp = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/next",
+            "body": {
+                "pool": "residential",
+                "country": "JP",
+                "exclude_ids": [
+                    "gw-us.bifrostnetwork.cc:9521:resi.eco_4a51f9c944-country-jp-session-deadbeef0001-ttl-300"
+                ]
+            }
+        }),
+        &service,
+    );
+    assert_eq!(
+        next_resp["status"], 200,
+        "single RESI gateway retry with exclude_ids under LowestFailures must not 404: {next_resp}"
+    );
+    let body: serde_json::Value =
+        serde_json::from_str(next_resp["body"].as_str().unwrap_or("{}")).expect("json");
+    assert_eq!(body["strategy_applied"], "lowest_failures");
+    assert_eq!(body["playwright_socks5_bridged"], true);
+    assert!(
+        body["playwright_config"]["server"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("http://"),
+        "playwright_config.server must use http:// bridge scheme: {}",
+        body["playwright_config"]["server"]
+    );
+
+    // Even when protocol=socks5 is explicitly requested, module_proxy.http_proxy/https_proxy stay http://
+    let socks_resp = handle_request(
+        serde_json::json!({
+            "method": "POST",
+            "path": "/proxies/next",
+            "body": {
+                "pool": "residential",
+                "country": "JP",
+                "protocol": "socks5"
+            }
+        }),
+        &service,
+    );
+    assert_eq!(socks_resp["status"], 200);
+    let socks_body: serde_json::Value =
+        serde_json::from_str(socks_resp["body"].as_str().unwrap_or("{}")).expect("json");
+    assert!(
+        socks_body["module_proxy"]["http_proxy"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("http://"),
+        "module_proxy.http_proxy must stay http:// even when protocol=socks5: {}",
+        socks_body["module_proxy"]["http_proxy"]
+    );
+    assert!(socks_body["module_proxy"]["socks5_proxy"]
+        .as_str()
+        .unwrap_or("")
+        .starts_with("socks5://"));
+
+    // 3. Reusing the returned `id-<proxy_id>` credential via :3128 MUST preserve country JP and the leased session token!
+    let leased_id = body["proxy"]["id"].as_str().expect("leased proxy id");
+    assert!(
+        leased_id.contains("-country-jp-session-"),
+        "expected JP session id, got {leased_id}"
+    );
+    let expected_user = leased_id
+        .rsplit_once(':')
+        .map(|(_, u)| u)
+        .expect("username");
+    let data_plane_sel = service
+        .select_proxy(&ProxySelectionQuery {
+            preferred_id: Some(leased_id.to_string()),
+            ..Default::default()
+        })
+        .expect("select via preferred_id");
+    assert_eq!(data_plane_sel.country.as_deref(), Some("JP"));
+    assert_eq!(
+        data_plane_sel.auth.as_ref().map(|a| a.username.as_str()),
+        Some(expected_user)
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

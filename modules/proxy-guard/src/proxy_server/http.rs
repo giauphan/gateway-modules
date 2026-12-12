@@ -360,7 +360,7 @@ pub fn handle_http_request(
         let resi_quotas = ResiQuotas::new(
             is_resi_route.then(|| {
                 service.resi_session_quota_bucket(
-                    attempt_query.session_id.as_deref(),
+                    attempt_query.effective_session_id(),
                     attempt_query.client_ip.as_deref(),
                 )
             }),

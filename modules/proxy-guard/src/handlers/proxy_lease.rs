@@ -628,7 +628,13 @@ pub fn build_module_proxy_json(
     let (host, port) = parse_server_host_port(server, fallback_port);
     let is_socks5 = server.starts_with("socks5://") || server.starts_with("socks5h://");
     let protocol = if is_socks5 { "socks5" } else { "http" };
-    let authed_url = build_authenticated_proxy_url(server, account, password);
+    let http_server = force_http_bridge_scheme(server);
+    let http_authed_url = build_authenticated_proxy_url(&http_server, account, password);
+    let authed_url = if is_socks5 {
+        build_authenticated_proxy_url(server, account, password)
+    } else {
+        http_authed_url.clone()
+    };
     let local_url =
         build_authenticated_proxy_url(&format!("{protocol}://127.0.0.1:{port}"), account, password);
     let socks5_url =
@@ -645,8 +651,8 @@ pub fn build_module_proxy_json(
         "password": password,
         "password_required": password_required,
         "server": server,
-        "http_proxy": authed_url,
-        "https_proxy": authed_url,
+        "http_proxy": http_authed_url,
+        "https_proxy": http_authed_url,
         "socks5_proxy": socks5_url,
         "url": authed_url,
         "local_url": local_url,

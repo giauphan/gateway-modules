@@ -253,6 +253,20 @@ impl ProxySelectionQuery {
             CleanProxyTier::Standard => {}
         }
     }
+
+    /// Returns explicit `session_id` if provided, else any inline session token embedded in
+    /// `preferred_id` (`id-<host>:<port>:<username>`).
+    pub fn effective_session_id(&self) -> Option<&str> {
+        self.session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.preferred_id
+                    .as_deref()
+                    .and_then(super::extract_inline_session_token_from_id)
+            })
+    }
 }
 
 /// Product tier used by the `DynamicClean` load balancer:
