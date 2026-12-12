@@ -232,6 +232,7 @@ async function refreshAll() {
     document.getElementById('secrets-list').textContent = sRes.secrets.map(s => `${s.name} (len=${s.value_length})`).join(', ') || '(none)';
 
     LAST_ACCOUNTS = aRes.accounts || [];
+    syncGhRunnerAccountOptions(LAST_ACCOUNTS);
     document.getElementById('accounts-tbody').innerHTML = LAST_ACCOUNTS.map(a => `
       <tr>
         <td><b>${esc(a.id)}</b>${a.has_access_token ? ' <span class="badge b-ok">Token</span>' : ''}<br><small>${esc(a.email || a.colab_profile)}</small></td>

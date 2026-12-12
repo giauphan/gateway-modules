@@ -2,6 +2,7 @@
 
 mod scripts;
 mod scripts_accounts;
+mod scripts_gh_runner;
 mod scripts_render;
 mod styles;
 
@@ -10,6 +11,7 @@ use crate::rpc::html_escape;
 use crate::service::ColabCronService;
 use scripts::DASHBOARD_ACTIONS_JS;
 use scripts_accounts::DASHBOARD_ACCOUNTS_JS;
+use scripts_gh_runner::DASHBOARD_GH_RUNNER_JS;
 use scripts_render::DASHBOARD_RENDER_JS;
 use styles::DASHBOARD_CSS;
 
@@ -42,7 +44,7 @@ pub fn render_dashboard_html_opts(
     let body_sections = render_body_sections(&orch_placeholder);
     let account_sections = ACCOUNTS_AND_GITHUB_HTML;
     format!(
-        "{head}\n{tasks_section}\n{body_sections}\n{account_sections}\n</div>\n<div class=\"toast\" id=\"toast\"></div>\n<script>const INITIAL_TAB = \"{safe_tab}\";\n{DASHBOARD_ACTIONS_JS}\n{DASHBOARD_ACCOUNTS_JS}\n{DASHBOARD_RENDER_JS}</script>\n</body>\n</html>\n"
+        "{head}\n{tasks_section}\n{body_sections}\n{account_sections}\n</div>\n<div class=\"toast\" id=\"toast\"></div>\n<script>const INITIAL_TAB = \"{safe_tab}\";\n{DASHBOARD_ACTIONS_JS}\n{DASHBOARD_ACCOUNTS_JS}\n{DASHBOARD_GH_RUNNER_JS}\n{DASHBOARD_RENDER_JS}</script>\n</body>\n</html>\n"
     )
 }
 
@@ -356,23 +358,57 @@ const ACCOUNTS_AND_GITHUB_HTML: &str = r##"  <div class="tab-section" data-tab="
       </div>
 
       <div class="card">
-        <h2>7. GitHub Self-Hosted Repo ↔ Colab Account Links</h2>
-        <div class="row">
-          <input id="gh-link-id" placeholder="Link ID (e.g. gw-ci)">
-          <input id="gh-repo" placeholder="owner/repo">
-          <input id="gh-pipeline" placeholder="Pipeline ID">
+        <h2>🚀 7. GitHub Actions Self-Hosted Runner (<code>runs-on: self-hosted</code>)</h2>
+        <div class="helper-box">
+          <span>Use your logged-in Google Colab account as a native GitHub Actions runner: <code>runs-on: [self-hosted, colab]</code></span>
         </div>
         <div class="row">
-          <input id="gh-accounts" placeholder="Account IDs (comma-sep, e.g. acct-1,acct-2)">
-          <input id="gh-branch" value="*" placeholder="Branch filter (*, main, feat/*)">
-          <input id="gh-secret" placeholder="Webhook Secret Name">
-          <label style="font-size:12px;"><input type="checkbox" id="gh-autoprov"> Auto-Provision</label>
-          <button onclick="saveGithubLink()">Save Link</button>
+          <input id="ghr-repo" style="flex:2;min-width:190px" placeholder="GitHub Repo (owner/repo) or Org (e.g. giauphan-kingking)">
+          <select id="ghr-account" style="flex:1;min-width:160px"><option value="">(Any / No Auto-Provision)</option></select>
+          <select id="ghr-gpu"><option>T4</option><option>CPU</option><option>L4</option><option>A100</option><option>V100</option></select>
         </div>
+        <div class="row">
+          <input id="ghr-name" placeholder="Runner Name (optional)">
+          <input id="ghr-labels" value="self-hosted,linux,colab" placeholder="Labels (comma-sep)">
+          <label style="font-size:12px;"><input type="checkbox" id="ghr-autoprov" checked> Auto-Provision Colab</label>
+          <label style="font-size:12px;"><input type="checkbox" id="ghr-ephemeral"> Ephemeral (1 job)</label>
+        </div>
+        <div class="row">
+          <input id="ghr-secret-name" value="GITHUB_TOKEN" style="max-width:150px" placeholder="PAT Secret Name">
+          <input id="ghr-pat-val" type="password" style="flex:1;min-width:180px" placeholder="Paste GitHub PAT once (repo scope, write-only)">
+          <button type="button" class="sec" onclick="saveGhRunnerPatQuick()">💾 Save PAT</button>
+        </div>
+        <div class="row">
+          <button type="button" class="ok" onclick="launchGhRunnerOnColab()">🚀 Launch Runner on Colab</button>
+          <button type="button" class="sec" onclick="downloadGhRunnerNotebook()">⬇ Download Runner .ipynb</button>
+          <button type="button" class="sec" onclick="copyGhRunnerColabCell()">📋 Copy Colab Cell</button>
+          <button type="button" class="sec" onclick="listGhRepoRunners()">↻ List GitHub Runners</button>
+        </div>
+        <pre id="ghr-output" style="display:none;"></pre>
         <table>
-          <thead><tr><th>Link / Repo</th><th>Pipeline &amp; Branch</th><th>Colab Accounts</th><th>Actions</th></tr></thead>
-          <tbody id="gh-links-tbody"></tbody>
+          <thead><tr><th>GitHub Runner</th><th>Status</th><th>Labels</th></tr></thead>
+          <tbody id="ghr-runners-tbody"><tr><td colspan="3">Enter owner/repo and click "List GitHub Runners" or "Launch Runner on Colab".</td></tr></tbody>
         </table>
       </div>
+    </div>
+
+    <div class="card">
+      <h2>8. GitHub Webhook ↔ CI/CD Pipeline Links</h2>
+      <div class="row">
+        <input id="gh-link-id" placeholder="Link ID (e.g. gw-ci)">
+        <input id="gh-repo" placeholder="owner/repo">
+        <input id="gh-pipeline" placeholder="Pipeline ID">
+      </div>
+      <div class="row">
+        <input id="gh-accounts" placeholder="Account IDs (comma-sep, e.g. acct-1,acct-2)">
+        <input id="gh-branch" value="*" placeholder="Branch filter (*, main, feat/*)">
+        <input id="gh-secret" placeholder="Webhook Secret Name">
+        <label style="font-size:12px;"><input type="checkbox" id="gh-autoprov"> Auto-Provision</label>
+        <button onclick="saveGithubLink()">Save Link</button>
+      </div>
+      <table>
+        <thead><tr><th>Link / Repo</th><th>Pipeline &amp; Branch</th><th>Colab Accounts</th><th>Actions</th></tr></thead>
+        <tbody id="gh-links-tbody"></tbody>
+      </table>
     </div>
   </div>"##;

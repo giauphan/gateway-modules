@@ -462,3 +462,67 @@ impl OAuthPort for NoopOAuthAdapter {
         Ok(Vec::new())
     }
 }
+
+/// Live GitHub Actions self-hosted runner metadata returned by GitHub REST API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubActionsRunnerInfo {
+    pub id: u64,
+    pub name: String,
+    pub os: String,
+    pub status: String,
+    pub busy: bool,
+    pub labels: Vec<String>,
+}
+
+/// Short-lived GitHub Actions runner registration token (valid ~1 hour, single-use).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubRegistrationToken {
+    pub token: String,
+    pub expires_at: String,
+}
+
+/// Outbound port for managing GitHub Actions self-hosted runners (`api.github.com`).
+pub trait GitHubActionsPort: Send + Sync {
+    /// Requests a short-lived registration token for `owner/repo` using a GitHub PAT.
+    ///
+    /// # Errors
+    /// Returns `DomainError` if validation, authentication, or the GitHub API call fails.
+    fn create_registration_token(
+        &self,
+        repo_full_name: &str,
+        github_pat: &str,
+    ) -> Result<GitHubRegistrationToken, DomainError>;
+
+    /// Lists registered GitHub Actions self-hosted runners on `owner/repo`.
+    ///
+    /// # Errors
+    /// Returns `DomainError` if validation, authentication, or the GitHub API call fails.
+    fn list_repo_runners(
+        &self,
+        repo_full_name: &str,
+        github_pat: &str,
+    ) -> Result<Vec<GitHubActionsRunnerInfo>, DomainError>;
+}
+
+#[derive(Debug, Default)]
+pub struct NoopGitHubActionsAdapter;
+
+impl GitHubActionsPort for NoopGitHubActionsAdapter {
+    fn create_registration_token(
+        &self,
+        _repo_full_name: &str,
+        _github_pat: &str,
+    ) -> Result<GitHubRegistrationToken, DomainError> {
+        Err(DomainError::Dispatch(
+            "GitHub Actions adapter is disabled".to_string(),
+        ))
+    }
+
+    fn list_repo_runners(
+        &self,
+        _repo_full_name: &str,
+        _github_pat: &str,
+    ) -> Result<Vec<GitHubActionsRunnerInfo>, DomainError> {
+        Ok(Vec::new())
+    }
+}
