@@ -297,3 +297,47 @@ fn orphan_parser_only_extracts_untracked_sessions_and_unassigns_via_xsrf(
     assert!(seen[1].contains("POST /tun/m/unassign/m-s-use4a12-19ae0v31a8z1p?authuser=0"));
     Ok(())
 }
+
+#[test]
+fn orphan_reclaimer_refreshes_expired_oauth_token() -> Result<(), Box<dyn Error>> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let tok_listener = TcpListener::bind("127.0.0.1:0")?;
+    let tok_port = tok_listener.local_addr()?.port();
+    let tok_handle = std::thread::spawn(move || -> Result<(), String> {
+        let (mut stream, _) = tok_listener.accept().map_err(|e| e.to_string())?;
+        let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+        let mut line = String::new();
+        reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        loop {
+            let mut h = String::new();
+            reader.read_line(&mut h).map_err(|e| e.to_string())?;
+            if h.trim().is_empty() {
+                break;
+            }
+        }
+        let body = r#"{"access_token":"ya29.fresh-refreshed-token","expires_in":3600}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream
+            .write_all(resp.as_bytes())
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    });
+    let fresh = colab_cron::transport::colab_orphan_reclaim::refresh_oauth_token_at(
+        &format!("http://127.0.0.1:{tok_port}/token"),
+        "cid-1",
+        "csec-1",
+        "1//refresh-1",
+    )?;
+    assert_eq!(fresh, "ya29.fresh-refreshed-token");
+    tok_handle
+        .join()
+        .map_err(|_| "token mock panicked")?
+        .map_err(|e| format!("token mock error: {e}"))?;
+    Ok(())
+}

@@ -5,6 +5,7 @@
 //! (`GET` XSRF token -> `POST` unassign) using the account's logged-in OAuth bearer token.
 
 use crate::domain::{ColabAccount, DomainError};
+use crate::transport::oauth::url_encode_component;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -91,6 +92,95 @@ pub fn unassign_colab_endpoint_at(
     Ok(())
 }
 
+/// Exchanges `refresh_token` for a fresh `OAuth2` `access_token` at `token_uri`.
+///
+/// # Errors
+/// Returns `DomainError::Dispatch` if the token refresh request fails or returns no `access_token`.
+pub fn refresh_oauth_token_at(
+    token_uri: &str,
+    client_id: &str,
+    client_secret: &str,
+    refresh_token: &str,
+) -> Result<String, DomainError> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let mut form = format!(
+        "grant_type=refresh_token&refresh_token={}&client_id={}",
+        url_encode_component(refresh_token),
+        url_encode_component(client_id)
+    );
+    if !client_secret.trim().is_empty() {
+        form.push_str("&client_secret=");
+        form.push_str(&url_encode_component(client_secret));
+    }
+    let mut resp = agent
+        .post(token_uri)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .send(form.as_bytes())
+        .map_err(|e| DomainError::Dispatch(format!("OAuth token refresh failed: {e}")))?;
+    let body: serde_json::Value = resp
+        .body_mut()
+        .read_json()
+        .map_err(|e| DomainError::Dispatch(format!("invalid OAuth refresh JSON: {e}")))?;
+    body.get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| DomainError::Dispatch("OAuth refresh response missing access_token".into()))
+}
+
+fn try_refresh_token_json(home_dir: &Path) -> Option<String> {
+    let token_path = home_dir
+        .join(".config")
+        .join("colab-cli")
+        .join("token.json");
+    let raw = fs::read_to_string(&token_path).ok()?;
+    let mut val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let refresh_token = val
+        .get("refresh_token")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let client_id = val
+        .get("client_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let client_secret = val
+        .get("client_secret")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let token_uri = val
+        .get("token_uri")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://oauth2.googleapis.com/token")
+        .to_string();
+    let fresh = refresh_oauth_token_at(&token_uri, &client_id, &client_secret, &refresh_token)
+        .map_err(|e| eprintln!("colab-cron: warning: orphan reclaimer token refresh failed: {e}"))
+        .ok()?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "token".to_string(),
+            serde_json::Value::String(fresh.clone()),
+        );
+        if let Ok(bytes) = serde_json::to_vec_pretty(&val) {
+            if let Err(e) = fs::write(&token_path, bytes) {
+                eprintln!("colab-cron: warning: failed to update token.json after refresh: {e}");
+            }
+        }
+    }
+    Some(fresh)
+}
+
 fn read_fresh_access_token(home_dir: &Path, account: &ColabAccount) -> Option<String> {
     let token_path = home_dir
         .join(".config")
@@ -149,13 +239,28 @@ pub(crate) fn reclaim_orphan_sessions(
     if orphans.is_empty() {
         return 0;
     }
-    let Some(token) = read_fresh_access_token(home_dir, account) else {
+    let Some(mut token) = read_fresh_access_token(home_dir, account) else {
         return 0;
     };
+    let mut refreshed_once = false;
     let mut reclaimed = 0usize;
     for ep in orphans {
         match unassign_colab_endpoint_at(COLAB_WEB_DOMAIN, &token, &ep) {
             Ok(()) => reclaimed += 1,
+            Err(e) if !refreshed_once && e.to_string().contains("401") => {
+                refreshed_once = true;
+                if let Some(new_tok) = try_refresh_token_json(home_dir) {
+                    token = new_tok;
+                    match unassign_colab_endpoint_at(COLAB_WEB_DOMAIN, &token, &ep) {
+                        Ok(()) => reclaimed += 1,
+                        Err(e2) => eprintln!(
+                            "colab-cron: warning: failed to reclaim orphan '{ep}' after token refresh: {e2}"
+                        ),
+                    }
+                } else {
+                    eprintln!("colab-cron: warning: failed to reclaim orphan '{ep}': {e}");
+                }
+            }
             Err(e) => eprintln!("colab-cron: warning: failed to reclaim orphan '{ep}': {e}"),
         }
     }
