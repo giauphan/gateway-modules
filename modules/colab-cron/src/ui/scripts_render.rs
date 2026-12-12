@@ -75,12 +75,14 @@ function badgeClass(st) {
   return 'b-muted';
 }
 
-function syncOAuthConfigInputs(cfg) {
-  if (!cfg) return;
+function syncOAuthConfigInputs(cfgRes) {
+  if (!cfgRes) return;
+  const cfg = cfgRes.config || cfgRes;
   const cidEl = document.getElementById('oauth-cid');
   const csecEl = document.getElementById('oauth-csec');
-  const configured = Boolean(cfg.oauth_client_id && String(cfg.oauth_client_id).trim());
-  OAUTH_CONFIGURED = configured;
+  const oauthReady = Boolean(cfgRes.oauth_ready) || Boolean(cfg.oauth_client_id && String(cfg.oauth_client_id).trim());
+  const oauthSource = cfgRes.oauth_source || (cfg.oauth_client_id ? 'custom' : 'none');
+  OAUTH_CONFIGURED = oauthReady;
   if (cidEl && document.activeElement !== cidEl && !cidEl.dataset.dirty) {
     cidEl.value = cfg.oauth_client_id || '';
   }
@@ -91,15 +93,23 @@ function syncOAuthConfigInputs(cfg) {
   }
   const badge = document.getElementById('oauth-status-badge');
   if (badge) {
-    badge.textContent = configured ? '✓ OAuth Ready' : 'Quick Token Mode';
-    badge.className = configured ? 'badge b-ok' : 'badge b-info';
+    if (oauthSource === 'colab_cli') {
+      badge.textContent = '✓ Ready (colab-cli OAuth)';
+      badge.className = 'badge b-ok';
+    } else if (oauthReady) {
+      badge.textContent = '✓ Ready (Custom OAuth)';
+      badge.className = 'badge b-ok';
+    } else {
+      badge.textContent = 'Quick Token Mode';
+      badge.className = 'badge b-info';
+    }
   }
   const setupDetails = document.getElementById('oauth-setup-details');
   if (setupDetails && !setupDetails.dataset.userToggled) {
-    setupDetails.open = !configured;
+    setupDetails.open = !oauthReady;
   }
-  if (!ACCOUNT_MODE_USER_SELECTED && configured) {
-    switchAccountLoginMode('oauth', false);
+  if (!ACCOUNT_MODE_USER_SELECTED) {
+    switchAccountLoginMode(oauthReady ? 'oauth' : 'token', false);
   }
   syncOAuthRedirectUri();
 }
@@ -158,7 +168,7 @@ async function refreshAll() {
     ]);
     const authBanner = document.getElementById('auth-banner');
     if (authBanner) authBanner.style.display = 'none';
-    syncOAuthConfigInputs(cfgRes.config);
+    syncOAuthConfigInputs(cfgRes);
     syncTaskPipelineOptions(pRes.pipelines);
     renderTasksTable(tRes.tasks);
 

@@ -266,10 +266,18 @@ fn handle_core_route(
                 Err(e) => return Some(make_error_resp(400, &e)),
             };
             return Some(match service.update_config(&body) {
-                Ok(cfg) => make_json_resp(
-                    200,
-                    &json!({ "status": "ok", "config": cfg.to_public_view() }),
-                ),
+                Ok(cfg) => {
+                    let (oauth_ready, oauth_source) = service.oauth_readiness();
+                    make_json_resp(
+                        200,
+                        &json!({
+                            "status": "ok",
+                            "config": cfg.to_public_view(),
+                            "oauth_ready": oauth_ready,
+                            "oauth_source": oauth_source
+                        }),
+                    )
+                }
                 Err(e) => domain_error_resp(&e),
             });
         }
@@ -279,10 +287,18 @@ fn handle_core_route(
                 return Some(render_dashboard_for_origin(req, origin, tab, service));
             }
             return Some(match service.get_config() {
-                Ok(cfg) => make_json_resp(
-                    200,
-                    &json!({ "status": "ok", "config": cfg.to_public_view() }),
-                ),
+                Ok(cfg) => {
+                    let (oauth_ready, oauth_source) = service.oauth_readiness();
+                    make_json_resp(
+                        200,
+                        &json!({
+                            "status": "ok",
+                            "config": cfg.to_public_view(),
+                            "oauth_ready": oauth_ready,
+                            "oauth_source": oauth_source
+                        }),
+                    )
+                }
                 Err(e) => domain_error_resp(&e),
             });
         }
@@ -350,6 +366,12 @@ fn handle_account_routes(
         return Some(
             require_methods(method, &["GET"], clean_path)
                 .unwrap_or_else(|| oauth::handle_oauth_callback(query_str, service)),
+        );
+    }
+    if clean_path.ends_with("/oauth/exchange") {
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| oauth::handle_oauth_exchange(req, service)),
         );
     }
     if clean_path.ends_with("/accounts/refresh") {

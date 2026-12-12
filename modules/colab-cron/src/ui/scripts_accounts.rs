@@ -4,6 +4,8 @@ pub const DASHBOARD_ACCOUNTS_JS: &str = r#"
 let LAST_ACCOUNTS = [];
 let OAUTH_CONFIGURED = false;
 let ACCOUNT_MODE_USER_SELECTED = false;
+let PENDING_OAUTH_STATE = '';
+let PENDING_OAUTH_URL = '';
 
 function switchAccountLoginMode(mode, userInitiated) {
   if (userInitiated) ACCOUNT_MODE_USER_SELECTED = true;
@@ -235,22 +237,34 @@ async function startGoogleOAuthLogin() {
   try {
     const oauthAccEl = document.getElementById('oauth-acc-id');
     const accEl = document.getElementById('acc-id');
-    const accId = (oauthAccEl && oauthAccEl.value.trim()) || (accEl && accEl.value.trim()) || `acct-${Date.now()}`;
+    const accId = (oauthAccEl && oauthAccEl.value.trim()) || (accEl && accEl.value.trim()) || '';
     const oauthGpuEl = document.getElementById('oauth-gpu');
     const accGpuEl = document.getElementById('acc-gpu');
     const gpu = (oauthGpuEl && oauthGpuEl.value) || (accGpuEl && accGpuEl.value) || 'T4';
     const redirectUri = getOAuthRedirectUri();
-    const res = await postJson('/oauth/start', { account_id: accId, redirect_uri: redirectUri, preferred_gpu: gpu });
-    const fb = document.getElementById('oauth-fallback-box');
-    const link = document.getElementById('oauth-fallback-link');
-    if (link) link.href = res.oauth.auth_url;
-    const popup = window.open(res.oauth.auth_url, 'colab_oauth', 'width=540,height=680');
-    if (!popup) {
-      if (fb) fb.style.display = 'flex';
-      toast('Popup blocked — click "Open Google Login ↗" below');
+    const payload = { redirect_uri: redirectUri, preferred_gpu: gpu };
+    if (accId) payload.account_id = accId;
+    const res = await postJson('/oauth/start', payload);
+    const oauth = res.oauth || {};
+    PENDING_OAUTH_STATE = oauth.state || '';
+    PENDING_OAUTH_URL = oauth.auth_url || '';
+
+    const box = document.getElementById('oauth-link-box');
+    const link = document.getElementById('oauth-auth-link');
+    const preview = document.getElementById('oauth-auth-url-preview');
+    const codeStep = document.getElementById('oauth-code-step');
+    const codeInput = document.getElementById('oauth-code-input');
+    if (link) link.href = PENDING_OAUTH_URL;
+    if (preview) preview.textContent = PENDING_OAUTH_URL;
+    if (codeInput) codeInput.value = '';
+    if (codeStep) codeStep.style.display = 'flex';
+    if (box) box.style.display = 'block';
+
+    if (oauth.flow_mode === 'popup') {
+      const popup = window.open(PENDING_OAUTH_URL, 'colab_oauth', 'width=540,height=680');
+      toast(popup ? 'Opened Google login popup (link also shown below)' : 'Click "Open Google Login Link ↗" below');
     } else {
-      if (fb) fb.style.display = 'none';
-      toast('Opened Google login popup...');
+      toast('Login link ready! Open it, sign in, then paste the code below');
     }
   } catch (e) {
     if (String(e.message || '').includes('oauth_client_id')) {
@@ -258,11 +272,59 @@ async function startGoogleOAuthLogin() {
       if (setup) setup.open = true;
       const cidEl = document.getElementById('oauth-cid');
       if (cidEl) cidEl.focus();
-      toast('Paste your Google OAuth Client ID below first, or use Quick Token mode');
+      toast('Configure OAuth Client ID below or switch to Quick Token mode');
     } else {
       toast('Error: ' + e.message);
     }
   }
+}
+
+function copyCurrentOAuthLink() {
+  copyTextWithToast(PENDING_OAUTH_URL, 'Copied Google login link');
+}
+
+async function pasteOAuthCode() {
+  try {
+    if (!navigator.clipboard || !navigator.clipboard.readText) {
+      toast('Press Ctrl+V in the code box');
+      return;
+    }
+    const text = (await navigator.clipboard.readText() || '').trim();
+    const el = document.getElementById('oauth-code-input');
+    if (el && text) {
+      el.value = text;
+      toast('Pasted code — click Complete Login');
+    } else {
+      toast('Clipboard is empty');
+    }
+  } catch (_) {
+    toast('Clipboard blocked — press Ctrl+V in the code box');
+  }
+}
+
+async function completeOAuthCodeLogin() {
+  try {
+    const codeEl = document.getElementById('oauth-code-input');
+    const code = codeEl ? codeEl.value.trim() : '';
+    if (!code) {
+      toast('Paste the authorization code from Google first');
+      return;
+    }
+    const res = await postJson('/oauth/exchange', {
+      state: PENDING_OAUTH_STATE,
+      code
+    });
+    const acc = res.account || {};
+    if (codeEl) codeEl.value = '';
+    const box = document.getElementById('oauth-link-box');
+    if (box) box.style.display = 'none';
+    const oauthAccEl = document.getElementById('oauth-acc-id');
+    if (oauthAccEl) oauthAccEl.value = '';
+    PENDING_OAUTH_STATE = '';
+    PENDING_OAUTH_URL = '';
+    toast(`Connected Google account ${acc.id || ''}${acc.email ? ' (' + acc.email + ')' : ''}`);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
 }
 
 async function importCliProfiles() {

@@ -4,18 +4,23 @@ use crate::domain::{
     AccountId, ColabAccount, ColabAccountSummary, ColabAuthMode, DomainError, GpuType,
 };
 use crate::service::ColabCronService;
-use crate::transport::oauth::{generate_pkce_and_state, url_encode_component};
+use crate::transport::oauth::{
+    discover_colab_cli_oauth_client, generate_pkce_and_state, url_encode_component,
+};
 use serde::Serialize;
 
 const OAUTH_FLOW_TTL_SECS: u64 = 600;
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const REMOTE_REDIRECT_URI: &str = "https://sdk.cloud.google.com/applicationdefaultauthcode.html";
 const COLAB_SCOPES: &str =
     "https://www.googleapis.com/auth/colaboratory https://www.googleapis.com/auth/userinfo.email";
+const COLAB_REMOTE_SCOPES: &str = "openid https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/colaboratory https://www.googleapis.com/auth/drive.file";
 
 #[derive(Debug, Clone)]
 pub struct PendingOAuthFlow {
     pub state: String,
     pub account_id: AccountId,
+    pub auto_derive_id: bool,
     pub preferred_gpu: GpuType,
     pub code_verifier: String,
     pub redirect_uri: String,
@@ -28,6 +33,8 @@ pub struct OAuthStartResult {
     pub state: String,
     pub auth_url: String,
     pub redirect_uri: String,
+    pub flow_mode: String,
+    pub oauth_source: String,
     pub expires_at: u64,
 }
 
@@ -42,25 +49,37 @@ pub struct AccountTokenBundle {
 }
 
 impl ColabCronService {
-    fn resolve_oauth_client(&self) -> Result<(String, Option<String>), DomainError> {
+    /// Returns `(ready, source)` where `source` is `"custom"`, `"colab_cli"`, or `"none"`.
+    #[must_use]
+    pub fn oauth_readiness(&self) -> (bool, &'static str) {
+        match self.resolve_oauth_client() {
+            Ok((_, _, source)) => (true, source),
+            Err(_) => (false, "none"),
+        }
+    }
+
+    fn resolve_oauth_client(&self) -> Result<(String, Option<String>, &'static str), DomainError> {
         let cfg = self.get_config()?;
-        let client_id = cfg
+        let custom_id = cfg
             .oauth_client_id
             .or_else(|| std::env::var("COLAB_OAUTH_CLIENT_ID").ok())
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                DomainError::Validation(
-                    "oauth_client_id is not configured (set in Config or COLAB_OAUTH_CLIENT_ID)"
-                        .to_string(),
-                )
-            })?;
-        let client_secret = cfg
-            .oauth_client_secret
-            .or_else(|| std::env::var("COLAB_OAUTH_CLIENT_SECRET").ok())
-            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        Ok((client_id, client_secret))
+        if let Some(client_id) = custom_id {
+            let client_secret = cfg
+                .oauth_client_secret
+                .or_else(|| std::env::var("COLAB_OAUTH_CLIENT_SECRET").ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            return Ok((client_id, client_secret, "custom"));
+        }
+        if let Some((cli_id, cli_secret)) = discover_colab_cli_oauth_client() {
+            return Ok((cli_id, cli_secret, "colab_cli"));
+        }
+        Err(DomainError::Validation(
+            "oauth_client_id is not configured (set in Config, COLAB_OAUTH_CLIENT_ID, or install google-colab-cli)"
+                .to_string(),
+        ))
     }
 
     /// Starts a Google `OAuth2` PKCE login flow for `raw_account_id` (`prompt=consent select_account`).
@@ -73,12 +92,38 @@ impl ColabCronService {
         redirect_uri: &str,
         preferred_gpu: GpuType,
     ) -> Result<OAuthStartResult, DomainError> {
+        self.start_oauth_login_with_options(raw_account_id, redirect_uri, preferred_gpu, false, None)
+    }
+
+    /// Starts a Google `OAuth2` PKCE login flow with explicit `auto_derive_id` and `force_remote` options.
+    ///
+    /// When using the auto-discovered `colab-cli` client (or when `force_remote == Some(true)`),
+    /// generates a remote copy-paste login link (`sdk.cloud.google.com/applicationdefaultauthcode.html`)
+    /// so users can click the link in any browser and paste back the code with zero OAuth setup.
+    ///
+    /// # Errors
+    /// Returns `DomainError::Validation` if no OAuth client is available or inputs are invalid.
+    pub fn start_oauth_login_with_options(
+        &self,
+        raw_account_id: &str,
+        redirect_uri: &str,
+        preferred_gpu: GpuType,
+        auto_derive_id: bool,
+        force_remote: Option<bool>,
+    ) -> Result<OAuthStartResult, DomainError> {
         let account_id = AccountId::parse(raw_account_id)?;
-        let (client_id, _) = self.resolve_oauth_client()?;
-        let clean_redirect = redirect_uri.trim();
-        if clean_redirect.is_empty()
-            || (!clean_redirect.starts_with("http://") && !clean_redirect.starts_with("https://"))
-            || clean_redirect
+        let (client_id, _, oauth_source) = self.resolve_oauth_client()?;
+        let use_remote = force_remote.unwrap_or(oauth_source == "colab_cli");
+
+        let effective_redirect = if use_remote {
+            REMOTE_REDIRECT_URI
+        } else {
+            redirect_uri.trim()
+        };
+        if effective_redirect.is_empty()
+            || (!effective_redirect.starts_with("http://")
+                && !effective_redirect.starts_with("https://"))
+            || effective_redirect
                 .chars()
                 .any(|c| c.is_control() || c.is_whitespace())
         {
@@ -100,18 +145,29 @@ impl ColabCronService {
             guard.pending_oauth.push(PendingOAuthFlow {
                 state: state.clone(),
                 account_id: account_id.clone(),
+                auto_derive_id,
                 preferred_gpu,
                 code_verifier,
-                redirect_uri: clean_redirect.to_string(),
+                redirect_uri: effective_redirect.to_string(),
                 expires_at,
             });
         }
 
+        let scopes = if use_remote {
+            COLAB_REMOTE_SCOPES
+        } else {
+            COLAB_SCOPES
+        };
+        let extra = if use_remote {
+            "&token_usage=remote"
+        } else {
+            ""
+        };
         let auth_url = format!(
-            "{GOOGLE_AUTH_URL}?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt={}&code_challenge={}&code_challenge_method=S256&state={}",
+            "{GOOGLE_AUTH_URL}?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt={}{extra}&code_challenge={}&code_challenge_method=S256&state={}",
             url_encode_component(&client_id),
-            url_encode_component(clean_redirect),
-            url_encode_component(COLAB_SCOPES),
+            url_encode_component(effective_redirect),
+            url_encode_component(scopes),
             url_encode_component("consent select_account"),
             url_encode_component(&code_challenge),
             url_encode_component(&state),
@@ -121,7 +177,9 @@ impl ColabCronService {
             account_id,
             state,
             auth_url,
-            redirect_uri: clean_redirect.to_string(),
+            redirect_uri: effective_redirect.to_string(),
+            flow_mode: if use_remote { "remote" } else { "popup" }.to_string(),
+            oauth_source: oauth_source.to_string(),
             expires_at,
         })
     }
@@ -157,7 +215,7 @@ impl ColabCronService {
             guard.pending_oauth.remove(idx)
         };
 
-        let (client_id, client_secret) = self.resolve_oauth_client()?;
+        let (client_id, client_secret, _) = self.resolve_oauth_client()?;
         let tok = self.oauth.exchange_code(
             &client_id,
             client_secret.as_deref(),
@@ -166,12 +224,17 @@ impl ColabCronService {
             &flow.redirect_uri,
         )?;
 
+        let final_id = if flow.auto_derive_id {
+            derive_email_account_id(tok.email.as_deref()).unwrap_or(flow.account_id)
+        } else {
+            flow.account_id
+        };
         let profile = tok
             .email
             .clone()
-            .unwrap_or_else(|| flow.account_id.as_str().to_string());
+            .unwrap_or_else(|| final_id.as_str().to_string());
         self.upsert_colab_account(ColabAccount {
-            id: flow.account_id,
+            id: final_id,
             email: tok.email,
             colab_profile: profile,
             auth_mode: ColabAuthMode::OAuthToken,
@@ -226,7 +289,7 @@ impl ColabCronService {
                 })?
         };
 
-        let (client_id, client_secret) = self.resolve_oauth_client()?;
+        let (client_id, client_secret, _) = self.resolve_oauth_client()?;
         let refreshed =
             self.oauth
                 .refresh_access_token(&client_id, client_secret.as_deref(), &refresh_tok)?;
@@ -346,4 +409,27 @@ fn shell_single_quote(raw: &str) -> String {
         return raw.to_string();
     }
     format!("'{}'", raw.replace('\'', "'\"'\"'"))
+}
+
+fn derive_email_account_id(email: Option<&str>) -> Option<AccountId> {
+    let local = email?.split('@').next()?.trim();
+    let mut slug: String = local
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while slug.contains("..") {
+        slug = slug.replace("..", ".");
+    }
+    let clean = slug.trim_matches(|c| c == '.' || c == '-');
+    if clean.is_empty() {
+        return None;
+    }
+    let bounded: String = clean.chars().take(64).collect();
+    AccountId::parse(bounded).ok()
 }

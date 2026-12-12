@@ -309,3 +309,69 @@ fn read_profile_dir(dir: &Path, profile_name: &str) -> Option<DiscoveredCliProfi
     }
     None
 }
+
+/// Auto-discovers a public `google-colab-cli` `oauth_config.json` on the host so users can
+/// click "Login with Google" with zero manual Google Cloud OAuth setup.
+#[must_use]
+pub fn discover_colab_cli_oauth_client() -> Option<(String, Option<String>)> {
+    if let Ok(env_path) = std::env::var("COLAB_CLI_OAUTH_CONFIG") {
+        let p = PathBuf::from(env_path.trim());
+        if let Some(found) = parse_oauth_client_config_file(&p) {
+            return Some(found);
+        }
+    }
+    let home = PathBuf::from(std::env::var("HOME").ok()?);
+    let direct_candidates = [
+        home.join(".colab-cli-oauth-config.json"),
+        home.join(".config").join("colab-cli").join("oauth_config.json"),
+    ];
+    for candidate in &direct_candidates {
+        if let Some(found) = parse_oauth_client_config_file(candidate) {
+            return Some(found);
+        }
+    }
+    let lib_roots = [
+        home.join(".local/share/uv/tools/google-colab-cli/lib"),
+        home.join(".local/lib"),
+    ];
+    for lib_root in &lib_roots {
+        if let Ok(entries) = std::fs::read_dir(lib_root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_str().is_some_and(|n| n.starts_with("python")) {
+                    let cfg_path = entry
+                        .path()
+                        .join("site-packages")
+                        .join("colab_cli")
+                        .join("oauth_config.json");
+                    if let Some(found) = parse_oauth_client_config_file(&cfg_path) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_oauth_client_config_file(path: &Path) -> Option<(String, Option<String>)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let section = val
+        .get("installed")
+        .or_else(|| val.get("web"))
+        .unwrap_or(&val);
+    let client_id = section
+        .get("client_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let client_secret = section
+        .get("client_secret")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((client_id, client_secret))
+}

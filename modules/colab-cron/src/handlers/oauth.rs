@@ -13,24 +13,33 @@ pub fn handle_oauth_start(req: &Value, service: &ColabCronService) -> Value {
         Ok(b) => b,
         Err(e) => return make_error_resp(400, &e),
     };
-    let account_id = body
+    let explicit_id = body
         .get("account_id")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or_else(
-            || {
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                format!("acct-oauth-{ts}")
-            },
-            str::to_string,
-        );
+        .filter(|s| !s.is_empty());
+    let auto_derive_id = explicit_id.is_none();
+    let account_id = explicit_id.map_or_else(
+        || {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            format!("acct-oauth-{ts}")
+        },
+        str::to_string,
+    );
     let preferred_gpu = body
         .get("preferred_gpu")
         .and_then(Value::as_str)
         .map_or(GpuType::T4, GpuType::parse_lossy);
+    let force_remote = body
+        .get("flow_mode")
+        .and_then(Value::as_str)
+        .and_then(|m| match m.trim().to_ascii_lowercase().as_str() {
+            "remote" => Some(true),
+            "popup" => Some(false),
+            _ => None,
+        });
 
     let default_redirect = infer_callback_url(req, service);
     let redirect_uri = body
@@ -40,7 +49,13 @@ pub fn handle_oauth_start(req: &Value, service: &ColabCronService) -> Value {
         .filter(|s| !s.is_empty())
         .unwrap_or(&default_redirect);
 
-    match service.start_oauth_login(&account_id, redirect_uri, preferred_gpu) {
+    match service.start_oauth_login_with_options(
+        &account_id,
+        redirect_uri,
+        preferred_gpu,
+        auto_derive_id,
+        force_remote,
+    ) {
         Ok(res) => make_json_resp(200, &json!({ "status": "ok", "oauth": res })),
         Err(e) => domain_error_resp(&e),
     }
@@ -84,6 +99,55 @@ setTimeout(() => window.close(), 1200);
         }
         Err(e) => domain_error_resp(&e),
     }
+}
+
+pub fn handle_oauth_exchange(req: &Value, service: &ColabCronService) -> Value {
+    let body = match extract_request_body(req) {
+        Ok(b) => b,
+        Err(e) => return make_error_resp(400, &e),
+    };
+    let raw_state = body
+        .get("state")
+        .and_then(Value::as_str)
+        .map_or("", str::trim);
+    let raw_code = body
+        .get("code")
+        .and_then(Value::as_str)
+        .map_or("", str::trim);
+    let (state, code) = extract_oauth_state_and_code(raw_state, raw_code);
+    if state.is_empty() || code.is_empty() {
+        return make_error_resp(
+            400,
+            "missing authorization 'code' or OAuth 'state' — click Get Google Login Link first",
+        );
+    }
+    match service.complete_oauth_callback(&state, &code) {
+        Ok(acc) => make_json_resp(200, &json!({ "status": "ok", "account": acc })),
+        Err(e) => domain_error_resp(&e),
+    }
+}
+
+fn extract_oauth_state_and_code(raw_state: &str, raw_code: &str) -> (String, String) {
+    let clean_code = raw_code.trim().trim_matches('"').trim_matches('\'').trim();
+    if let Some((_, query)) = clean_code.split_once('?') {
+        let q = parse_query_params(query);
+        let parsed_code = q
+            .get("code")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| clean_code.to_string(), str::to_string);
+        let parsed_state = if raw_state.is_empty() {
+            q.get("state")
+                .and_then(Value::as_str)
+                .map_or("", str::trim)
+                .to_string()
+        } else {
+            raw_state.to_string()
+        };
+        return (parsed_state, parsed_code);
+    }
+    (raw_state.to_string(), clean_code.to_string())
 }
 
 pub fn handle_refresh_account(req: &Value, service: &ColabCronService) -> Value {

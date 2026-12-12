@@ -464,6 +464,10 @@ fn easy_login_cli_hint_and_dashboard_ui_markers() -> Result<(), Box<dyn Error>> 
         "login-mode-btn-oauth",
         "login-mode-btn-cli",
         "pasteColabToken()",
+        "oauth-link-box",
+        "oauth-auth-link",
+        "oauth-code-input",
+        "completeOAuthCodeLogin()",
         "oauth-redirect-uri-preview",
         "acc-advanced-details",
         "acc-id",
@@ -473,5 +477,68 @@ fn easy_login_cli_hint_and_dashboard_ui_markers() -> Result<(), Box<dyn Error>> 
         assert!(html.contains(expected), "missing UI marker: {expected}");
     }
 
+    Ok(())
+}
+
+#[test]
+fn oauth_remote_link_and_code_exchange_auto_derives_email_id() -> Result<(), Box<dyn Error>> {
+    let cli_dir = temp_dir("remote_oauth_cli")?;
+    let (mock_base, _) = spawn_mock_oauth_server()?;
+    let svc = build_oauth_service("remote_oauth_data", Some(&mock_base), cli_dir)?;
+    svc.update_config(&json!({
+        "oauth_client_id": "mock-remote-cid.apps.googleusercontent.com",
+        "oauth_client_secret": "mock-remote-secret"
+    }))?;
+
+    let start_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/oauth/start",
+            "body": json!({
+                "flow_mode": "remote",
+                "preferred_gpu": "T4"
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(start_resp.get("status").and_then(Value::as_u64), Some(200));
+    let start_body = parse_body_json(&start_resp)?;
+    assert_eq!(start_body["oauth"]["flow_mode"].as_str(), Some("remote"));
+    let auth_url = start_body["oauth"]["auth_url"]
+        .as_str()
+        .ok_or("missing auth_url")?;
+    let state = start_body["oauth"]["state"]
+        .as_str()
+        .ok_or("missing state")?;
+    assert!(auth_url.contains("token_usage=remote"));
+    assert!(auth_url.contains("applicationdefaultauthcode.html"));
+
+    // Simulate pasting the full redirect URL into /oauth/exchange
+    let exchange_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/oauth/exchange",
+            "body": json!({
+                "state": state,
+                "code": format!("https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=mock-remote-code-99&state={state}")
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(
+        exchange_resp.get("status").and_then(Value::as_u64),
+        Some(200)
+    );
+    let ex_body = parse_body_json(&exchange_resp)?;
+    assert_eq!(ex_body["account"]["id"].as_str(), Some("oauth.user"));
+    assert_eq!(
+        ex_body["account"]["email"].as_str(),
+        Some("oauth.user@example.com")
+    );
+    assert_eq!(ex_body["account"]["has_access_token"].as_bool(), Some(true));
+    assert_eq!(
+        ex_body["account"]["has_refresh_token"].as_bool(),
+        Some(true)
+    );
     Ok(())
 }
