@@ -10,8 +10,8 @@ use crate::rpc::{
     execute_bootstrap_session_op, execute_create_task_op, execute_delete_task_op,
     execute_get_conversation_op, execute_import_har_op, execute_list_conversations_op,
     execute_list_tasks_op, execute_update_task_op, extract_header, extract_i64_param,
-    extract_u64_param, make_html_resp, make_json_resp, make_method_not_allowed_resp, to_json_val,
-    try_parse_request_body, wants_html,
+    extract_thread_mode_param, extract_u64_param, make_html_resp, make_json_resp,
+    make_method_not_allowed_resp, to_json_val, try_parse_request_body, wants_html,
 };
 use crate::service::GeminiWebService;
 use crate::ui::render_dashboard_html_with_tab;
@@ -356,13 +356,17 @@ fn handle_chat_completions(service: &GeminiWebService, body: &Value) -> Value {
         .get("conversation_id")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty());
+    let thread_mode = match extract_thread_mode_param(body) {
+        Ok(m) => m,
+        Err(e) => return domain_err_resp(e),
+    };
     let prompt = extract_chat_prompt(body);
 
     if prompt.trim().is_empty() {
         return make_json_resp(400, json!({ "error": "Missing user message or prompt" }));
     }
 
-    match service.send_prompt(&prompt, model, conv_id) {
+    match service.send_prompt_with_mode(&prompt, model, conv_id, thread_mode) {
         Ok(task) => {
             if let Some(err) = task.error_message.as_deref().filter(|s| !s.is_empty()) {
                 return make_json_resp(502, json!({ "error": err, "task": task }));

@@ -3,9 +3,10 @@
 use crate::bootstrap::{extract_bootstrap_from_app_html, parse_session_input};
 use crate::domain::{
     extract_candidate_id_from_metadata, extract_sapisid_from_cookie,
-    merge_candidate_id_into_metadata, ConversationContext, ConversationSummary, ConversationTurn,
+    extract_thread_mode_from_metadata, merge_candidate_id_into_metadata,
+    merge_thread_mode_into_metadata, ConversationContext, ConversationSummary, ConversationTurn,
     CreateTaskInput, DomainError, GeminiConfig, GeminiTask, HarImportSummary,
-    SessionBootstrapResult, TaskStatus, UpdateTaskInput, DEFAULT_MODEL,
+    SessionBootstrapResult, TaskStatus, ThreadMode, UpdateTaskInput, DEFAULT_MODEL,
 };
 use crate::har::{parse_har_file, parse_har_str};
 use crate::ports::{GeminiClientPort, TaskRepository};
@@ -109,7 +110,20 @@ impl GeminiWebService {
     /// Executes an existing task by ID against `GeminiClientPort` and updates its row in `task`.
     pub fn run_task(&self, id: &str) -> Result<GeminiTask, DomainError> {
         let task = self.repo.get_task(id)?;
-        let continuation = self.resolve_continuation(&task)?;
+        let thread_mode = extract_thread_mode_from_metadata(&task.metadata_json);
+        let continuation = match thread_mode {
+            ThreadMode::New => None,
+            ThreadMode::Continue => {
+                let ctx = self.resolve_continuation(&task)?;
+                if ctx.is_none() {
+                    return Err(DomainError::Validation(
+                        "thread_mode 'continue' requires a non-empty conversation_id".to_string(),
+                    ));
+                }
+                ctx
+            }
+            ThreadMode::Auto => self.resolve_continuation(&task)?,
+        };
         self.repo.update_task(
             &task.id,
             &UpdateTaskInput {
@@ -122,20 +136,40 @@ impl GeminiWebService {
 
         let mut cfg = self.repo.load_config();
         cfg.authuser = task.authuser;
-        match self
-            .client
-            .send_prompt(&cfg, &task.prompt, &task.model, continuation.as_ref())
-        {
+        let mut fell_back_to_new_thread = false;
+        let outcome =
+            match self
+                .client
+                .send_prompt(&cfg, &task.prompt, &task.model, continuation.as_ref())
+            {
+                Ok(reply) => Ok(reply),
+                Err(DomainError::Upstream(_))
+                    if continuation.is_some() && thread_mode == ThreadMode::Auto =>
+                {
+                    // Old thread may have been deleted on Gemini Web; automatically retry as a new thread.
+                    fell_back_to_new_thread = true;
+                    self.client
+                        .send_prompt(&cfg, &task.prompt, &task.model, None)
+                }
+                Err(err) => Err(err),
+            };
+        match outcome {
             Ok(reply) => {
                 let metadata_json = merge_candidate_id_into_metadata(
                     &task.metadata_json,
                     reply.candidate_id.as_deref(),
                 );
+                let next_conversation_id =
+                    if fell_back_to_new_thread || thread_mode == ThreadMode::New {
+                        reply.conversation_id
+                    } else {
+                        reply.conversation_id.or(task.conversation_id)
+                    };
                 self.repo.update_task(
                     &task.id,
                     &UpdateTaskInput {
                         status: Some(TaskStatus::Completed.as_str().to_string()),
-                        conversation_id: reply.conversation_id.or(task.conversation_id),
+                        conversation_id: next_conversation_id,
                         response_id: reply.response_id,
                         result_text: Some(reply.text),
                         error_message: Some(String::new()),
@@ -163,13 +197,41 @@ impl GeminiWebService {
         model: Option<&str>,
         conversation_id: Option<&str>,
     ) -> Result<GeminiTask, DomainError> {
+        self.send_prompt_with_mode(prompt, model, conversation_id, ThreadMode::Auto)
+    }
+
+    /// Creates a task with explicit `ThreadMode` (`auto` | `new` | `continue`) and executes it.
+    pub fn send_prompt_with_mode(
+        &self,
+        prompt: &str,
+        model: Option<&str>,
+        conversation_id: Option<&str>,
+        thread_mode: ThreadMode,
+    ) -> Result<GeminiTask, DomainError> {
+        let effective_conv_id = match thread_mode {
+            ThreadMode::New => None,
+            ThreadMode::Auto | ThreadMode::Continue => conversation_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        };
+        if thread_mode == ThreadMode::Continue && effective_conv_id.is_none() {
+            return Err(DomainError::Validation(
+                "thread_mode 'continue' requires a non-empty conversation_id".to_string(),
+            ));
+        }
+        let metadata_json = if thread_mode == ThreadMode::Auto {
+            None
+        } else {
+            Some(merge_thread_mode_into_metadata("{}", thread_mode))
+        };
         let created = self.create_task(&CreateTaskInput {
             title: None,
             prompt: prompt.to_string(),
             model: model.map(str::to_string),
-            conversation_id: conversation_id.map(str::to_string),
+            conversation_id: effective_conv_id,
             authuser: None,
-            metadata_json: None,
+            metadata_json,
         })?;
         self.run_task(&created.id)
     }

@@ -1,6 +1,6 @@
 //! Pure Domain Validation, Hashing, Cookie Parsing, and Trusted Google Domain SSRF Rules.
 
-use super::DomainError;
+use super::{DomainError, ThreadMode};
 use serde_json::Value;
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
@@ -48,6 +48,33 @@ pub fn merge_candidate_id_into_metadata(metadata_json: &str, candidate_id: Optio
         })
         .unwrap_or_default();
     map.insert("candidate_id".to_string(), Value::String(cid));
+    serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".to_string())
+}
+
+pub fn extract_thread_mode_from_metadata(metadata_json: &str) -> ThreadMode {
+    serde_json::from_str::<Value>(metadata_json)
+        .ok()
+        .and_then(|v| {
+            v.get("thread_mode")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .and_then(|s| ThreadMode::parse(&s).ok())
+        .unwrap_or(ThreadMode::Auto)
+}
+
+pub fn merge_thread_mode_into_metadata(metadata_json: &str, mode: ThreadMode) -> String {
+    let mut map = serde_json::from_str::<Value>(metadata_json)
+        .ok()
+        .and_then(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        })
+        .unwrap_or_default();
+    map.insert(
+        "thread_mode".to_string(),
+        Value::String(mode.as_str().to_string()),
+    );
     serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".to_string())
 }
 

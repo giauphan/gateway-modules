@@ -284,6 +284,12 @@ impl HttpTransport for RecordingTransport {
         headers: &[(String, String)],
         _timeout_secs: u64,
     ) -> Result<RawHttpResponse, DomainError> {
+        if url.ends_with("/app") {
+            return Ok(RawHttpResponse {
+                headers: HashMap::new(),
+                body: String::new(),
+            });
+        }
         self.posted_urls.lock().expect("lock").push(url.to_string());
         self.recorded_headers
             .lock()

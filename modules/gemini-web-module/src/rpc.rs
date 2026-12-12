@@ -2,8 +2,8 @@
 //! and Shared Action Dispatchers for HTTP and MCP Transports.
 
 use crate::domain::{
-    CreateTaskInput, DomainError, GeminiTask, HarImportSummary, SessionBootstrapResult,
-    UpdateTaskInput, MODULE_ID,
+    merge_thread_mode_into_metadata, CreateTaskInput, DomainError, GeminiTask, HarImportSummary,
+    SessionBootstrapResult, ThreadMode, UpdateTaskInput, MODULE_ID,
 };
 use crate::service::GeminiWebService;
 use crate::wire::percent_decode;
@@ -189,6 +189,16 @@ pub fn to_json_val<T: Serialize>(item: T) -> Result<Value, DomainError> {
     serde_json::to_value(item).map_err(|e| DomainError::Storage(format!("Serialize error: {e}")))
 }
 
+pub fn extract_thread_mode_param(body: &Value) -> Result<ThreadMode, DomainError> {
+    if extract_bool_param(body, "new_thread", false) {
+        return Ok(ThreadMode::New);
+    }
+    match body.get("thread_mode").and_then(Value::as_str) {
+        Some(raw) => ThreadMode::parse(raw),
+        None => Ok(ThreadMode::Auto),
+    }
+}
+
 pub fn execute_create_task_op(
     service: &GeminiWebService,
     args: &Value,
@@ -196,13 +206,31 @@ pub fn execute_create_task_op(
     let prompt = opt_str_field(args, "prompt")
         .or_else(|| opt_str_field(args, "command"))
         .unwrap_or_default();
+    let thread_mode = extract_thread_mode_param(args)?;
+    let conv_id = match thread_mode {
+        ThreadMode::New => None,
+        ThreadMode::Auto | ThreadMode::Continue => opt_str_field(args, "conversation_id"),
+    };
+    if thread_mode == ThreadMode::Continue
+        && conv_id.as_deref().map(str::trim).unwrap_or("").is_empty()
+    {
+        return Err(DomainError::Validation(
+            "thread_mode 'continue' requires a non-empty conversation_id".to_string(),
+        ));
+    }
+    let metadata_json = match (opt_str_field(args, "metadata_json"), thread_mode) {
+        (Some(raw), ThreadMode::Auto) => Some(raw),
+        (Some(raw), mode) => Some(merge_thread_mode_into_metadata(&raw, mode)),
+        (None, ThreadMode::Auto) => None,
+        (None, mode) => Some(merge_thread_mode_into_metadata("{}", mode)),
+    };
     let input = CreateTaskInput {
         title: opt_str_field(args, "title"),
         prompt,
         model: opt_str_field(args, "model"),
-        conversation_id: opt_str_field(args, "conversation_id"),
+        conversation_id: conv_id,
         authuser: extract_i64_param(args, "authuser"),
-        metadata_json: opt_str_field(args, "metadata_json"),
+        metadata_json,
     };
     let run_now = extract_bool_param(args, "run_immediately", false);
     let created = service.create_task(&input)?;

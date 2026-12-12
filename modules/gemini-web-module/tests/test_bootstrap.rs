@@ -494,3 +494,146 @@ fn parses_devtools_request_headers_alternating_and_colon_formats() {
         Some("AIzaSyAPW83vB9zFQqfpMup_cMJdELqDQkWvTho")
     );
 }
+
+#[test]
+fn send_prompt_with_api_key_and_empty_at_token_prefers_stream_generate_over_process_session() {
+    let client = LiveGeminiClient::with_transport(Arc::new(CookieOnlyAutoBootstrapTransport));
+    let cfg = GeminiConfig {
+        authuser: 0,
+        cookie: "__Secure-1PSID=abc; SAPISID=sapi".to_string(),
+        at_token: String::new(),
+        api_key: "AIzaSyAPW83vB9zFQqfpMup_cMJdELqDQkWvTho".to_string(),
+        ..GeminiConfig::default()
+    };
+    let reply = client
+        .send_prompt(&cfg, "Hello", "gemini-4-carbon", None)
+        .expect("must bootstrap SNlM0e and use StreamGenerate instead of legacy processSession");
+    assert_eq!(reply.text, "Auto-bootstrapped OK");
+    assert_eq!(reply.conversation_id.as_deref(), Some("c_auto_1"));
+}
+
+struct DeletedThreadClient;
+
+impl GeminiClientPort for DeletedThreadClient {
+    fn send_prompt(
+        &self,
+        _cfg: &GeminiConfig,
+        prompt: &str,
+        model: &str,
+        continuation: Option<&ConversationContext>,
+    ) -> Result<ChatReply, DomainError> {
+        if let Some(ctx) = continuation {
+            if ctx.conversation_id == "c_deleted_old" {
+                return Err(DomainError::Upstream(
+                    "Gemini Web processSession error: 400 INVALID_ARGUMENT: deleted thread"
+                        .to_string(),
+                ));
+            }
+            return Ok(ChatReply {
+                text: format!("Continued {}: {prompt}", ctx.conversation_id),
+                conversation_id: Some(ctx.conversation_id.clone()),
+                response_id: Some("r_cont_2".to_string()),
+                candidate_id: Some("rc_cont_2".to_string()),
+                model: model.to_string(),
+            });
+        }
+        Ok(ChatReply {
+            text: format!("New thread reply: {prompt}"),
+            conversation_id: Some("c_fresh_new".to_string()),
+            response_id: Some("r_new_1".to_string()),
+            candidate_id: Some("rc_new_1".to_string()),
+            model: model.to_string(),
+        })
+    }
+
+    fn list_conversations(
+        &self,
+        _cfg: &GeminiConfig,
+        _limit: usize,
+    ) -> Result<Vec<ConversationSummary>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    fn get_conversation(
+        &self,
+        _cfg: &GeminiConfig,
+        _conversation_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<ConversationTurn>, DomainError> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn thread_mode_auto_recovers_deleted_old_thread_while_new_and_continue_behave_strictly() {
+    let repo = Arc::new(InMemoryTaskRepository::new());
+    let service = GeminiWebService::new(repo, Arc::new(DeletedThreadClient));
+
+    // 1. Auto mode (default): deleted old thread falls back to a brand-new thread automatically.
+    let auto_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/custom/gemini-web/v1/chat/completions",
+            "body": json!({
+                "prompt": "Resume after deletion",
+                "conversation_id": "c_deleted_old",
+                "thread_mode": "auto"
+            }).to_string()
+        }),
+        &service,
+    );
+    assert_eq!(auto_resp["status"], 200);
+    let auto_body: serde_json::Value =
+        serde_json::from_str(auto_resp["body"].as_str().unwrap_or("{}")).expect("json");
+    assert_eq!(auto_body["conversation_id"], "c_fresh_new");
+    assert_eq!(
+        auto_body["choices"][0]["message"]["content"],
+        "New thread reply: Resume after deletion"
+    );
+
+    // 2. Explicit new_thread / thread_mode=new ignores provided conversation_id.
+    let new_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/custom/gemini-web/v1/chat/completions",
+            "body": json!({
+                "prompt": "Force fresh",
+                "conversation_id": "c_alive_123",
+                "new_thread": true
+            }).to_string()
+        }),
+        &service,
+    );
+    assert_eq!(new_resp["status"], 200);
+    let new_body: serde_json::Value =
+        serde_json::from_str(new_resp["body"].as_str().unwrap_or("{}")).expect("json");
+    assert_eq!(new_body["conversation_id"], "c_fresh_new");
+
+    // 3. Strict continue mode rejects missing conversation_id (400) and does NOT fall back when deleted.
+    let missing_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/custom/gemini-web/v1/chat/completions",
+            "body": json!({
+                "prompt": "Need old id",
+                "thread_mode": "continue"
+            }).to_string()
+        }),
+        &service,
+    );
+    assert_eq!(missing_resp["status"], 400);
+
+    let strict_deleted_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/custom/gemini-web/v1/chat/completions",
+            "body": json!({
+                "prompt": "Must stay in old thread",
+                "conversation_id": "c_deleted_old",
+                "thread_mode": "continue"
+            }).to_string()
+        }),
+        &service,
+    );
+    assert_eq!(strict_deleted_resp["status"], 502);
+}

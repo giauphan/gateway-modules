@@ -7,9 +7,10 @@ mod validation;
 pub use validation::{
     compute_sapisidhash, compute_turn_fingerprint, derive_title_from_prompt,
     extract_candidate_id_from_metadata, extract_https_origin, extract_sapisid_from_cookie,
-    mask_secret_preview, merge_candidate_id_into_metadata, normalize_opt_str, now_iso_or_epoch,
-    summarize_cookie_preview, truncate_chars, validate_base_origin, validate_header_safe,
-    validate_metadata_json, validate_upstream_url,
+    extract_thread_mode_from_metadata, mask_secret_preview, merge_candidate_id_into_metadata,
+    merge_thread_mode_into_metadata, normalize_opt_str, now_iso_or_epoch, summarize_cookie_preview,
+    truncate_chars, validate_base_origin, validate_header_safe, validate_metadata_json,
+    validate_upstream_url,
 };
 
 use serde::{Deserialize, Serialize};
@@ -109,6 +110,42 @@ impl TaskStatus {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Controls whether a prompt starts a new Gemini thread, strictly continues an existing
+/// `conversation_id`, or automatically falls back to a new thread if the old thread was deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThreadMode {
+    /// Continue `conversation_id` if provided, and automatically fall back to a new thread
+    /// if the old thread was deleted or rejected upstream.
+    #[default]
+    Auto,
+    /// Always start a brand-new Gemini thread (ignores any `conversation_id`).
+    New,
+    /// Strictly continue the provided `conversation_id` (fails if missing or deleted).
+    Continue,
+}
+
+impl ThreadMode {
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "new" | "fresh" => Ok(Self::New),
+            "continue" | "old" | "existing" => Ok(Self::Continue),
+            other => Err(DomainError::Validation(format!(
+                "Invalid thread_mode '{other}': expected auto, new, or continue"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::New => "new",
+            Self::Continue => "continue",
         }
     }
 }
