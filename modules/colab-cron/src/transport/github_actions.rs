@@ -177,12 +177,11 @@ impl GitHubActionsPort for LiveGitHubActionsAdapter {
             let labels = item
                 .get("labels")
                 .and_then(Value::as_array)
-                .map(|arr| {
+                .map_or_default(|arr| {
                     arr.iter()
                         .filter_map(|l| l.get("name").and_then(Value::as_str).map(str::to_string))
                         .collect()
-                })
-                .unwrap_or_default();
+                });
             out.push(GitHubActionsRunnerInfo {
                 id: item.get("id").and_then(Value::as_u64).unwrap_or(0),
                 name: item
