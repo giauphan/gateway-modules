@@ -185,10 +185,9 @@ fn live_colab_api_adapter_oauth_lifecycle_against_mock_v1beta() -> Result<(), Bo
     let dir = temp_dir("live_api")?;
     let storage = Arc::new(FileStorageAdapter::try_new(&dir)?);
     let noop = Arc::new(NoopDispatcher);
-    let api = Arc::new(LiveColabApiAdapter::new(
-        Some(format!("http://127.0.0.1:{port}/v1beta")),
-        None,
-    ));
+    let api = Arc::new(LiveColabApiAdapter::new(Some(format!(
+        "http://127.0.0.1:{port}/v1beta"
+    ))));
     let svc = ColabCronService::new(
         storage,
         Arc::clone(&noop) as _,

@@ -176,15 +176,6 @@ fn apply_scalar_config_patch(cfg: &mut ClusterConfig, patch: &Value) -> Result<(
         }
         cfg.public_orchestrator_url = clean.to_string();
     }
-    if let Some(proxy) = patch.get("proxy_url").and_then(Value::as_str) {
-        let clean = proxy.trim();
-        if !clean.is_empty() && clean.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return Err(DomainError::Validation(
-                "proxy_url cannot contain whitespace or control characters".to_string(),
-            ));
-        }
-        cfg.proxy_url = clean.to_string();
-    }
     if let Some(allow_priv) = patch
         .get("allow_private_endpoints")
         .and_then(Value::as_bool)

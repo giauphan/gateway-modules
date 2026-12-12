@@ -386,6 +386,7 @@ const ACCOUNTS_AND_GITHUB_HTML: &str = r##"  <div class="tab-section" data-tab="
         <div class="row" style="margin:6px 0 4px;">
           <b style="font-size:12px;color:#93c5fd;">💾 Saved Runner Targets (SQLite DB)</b>
           <button type="button" class="ok" onclick="launchAllSavedGhTargets()">🚀 Launch All Saved</button>
+          <button type="button" class="sec" onclick="healSavedGhTargetsNow()" title="Check GitHub online runners via PAT and auto-boot any offline Colab workers">♻ Check &amp; Heal Now</button>
         </div>
         <table style="margin-bottom:10px;">
           <thead><tr><th>Repo / Org</th><th>Workers &amp; GPU</th><th>Actions</th></tr></thead>
@@ -419,6 +420,7 @@ giauphan/gateway-modules = AYYYY_TOKEN_2
             <input id="ghr-name" placeholder="Runner Name (optional)" oninput="saveGhRunnerTemplateLocal()">
             <input id="ghr-labels" value="self-hosted,linux,colab,cpu" placeholder="Labels (comma-sep)" oninput="saveGhRunnerTemplateLocal()">
             <label style="font-size:12px;"><input type="checkbox" id="ghr-autoprov" checked> Auto-Provision Colab</label>
+            <label style="font-size:12px;"><input type="checkbox" id="ghr-keepalive"> ♻ Keep Alive 24/7 (PAT)</label>
             <label style="font-size:12px;"><input type="checkbox" id="ghr-ephemeral"> Ephemeral (1 job)</label>
           </div>
           <div class="row" style="margin-bottom:0;">

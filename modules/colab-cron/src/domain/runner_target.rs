@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_SAVED_RUNNER_TARGETS: usize = 64;
 pub const MAX_TARGET_RUNNERS: usize = 16;
+pub const DEFAULT_KEEP_ALIVE_INTERVAL_SECS: u64 = 300;
+pub const MIN_KEEP_ALIVE_INTERVAL_SECS: u64 = 60;
+pub const MAX_KEEP_ALIVE_INTERVAL_SECS: u64 = 3600;
 
 /// Persisted GitHub Repo/Org runner configuration stored in SQLite (`ClusterSnapshot`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +30,18 @@ pub struct SavedRunnerTarget {
     /// Optional write-only GitHub registration token (expires after 1h per GitHub policy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_token: Option<String>,
+    /// Enables 24/7 background watchdog reconciliation via saved GitHub PAT.
+    #[serde(default)]
+    pub keep_alive: bool,
+    /// Watchdog check interval in seconds (clamped 60..=3600, default 300).
+    #[serde(default = "default_keep_alive_interval_secs")]
+    pub check_interval_secs: u64,
+    #[serde(default)]
+    pub last_checked_at: Option<u64>,
+    #[serde(default)]
+    pub last_online_count: Option<usize>,
+    #[serde(default)]
+    pub last_heal_message: Option<String>,
     pub updated_at: u64,
 }
 
@@ -43,6 +58,11 @@ pub struct SavedRunnerTargetSummary {
     pub ephemeral: bool,
     pub github_secret_name: String,
     pub has_registration_token: bool,
+    pub keep_alive: bool,
+    pub check_interval_secs: u64,
+    pub last_checked_at: Option<u64>,
+    pub last_online_count: Option<usize>,
+    pub last_heal_message: Option<String>,
     pub updated_at: u64,
 }
 
@@ -63,6 +83,11 @@ impl SavedRunnerTarget {
                 .registration_token
                 .as_deref()
                 .is_some_and(|t| !t.trim().is_empty()),
+            keep_alive: self.keep_alive,
+            check_interval_secs: self.check_interval_secs,
+            last_checked_at: self.last_checked_at,
+            last_online_count: self.last_online_count,
+            last_heal_message: self.last_heal_message.clone(),
             updated_at: self.updated_at,
         }
     }
@@ -104,4 +129,8 @@ const fn default_runner_count() -> usize {
 
 fn default_github_secret_name() -> String {
     "GITHUB_TOKEN".to_string()
+}
+
+const fn default_keep_alive_interval_secs() -> u64 {
+    DEFAULT_KEEP_ALIVE_INTERVAL_SECS
 }

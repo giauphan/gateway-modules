@@ -191,6 +191,10 @@ impl ColabCronService {
 
         let (push_dispatched, push_failed_over) = self.dispatch_push_tunnel_jobs(now)?;
 
+        if let Err(e) = self.reconcile_saved_runner_targets(false) {
+            eprintln!("[colab-cron] Warning: runner keep-alive reconcile failed: {e}");
+        }
+
         Ok(TickReport {
             tick_at: now,
             cron_triggered,
