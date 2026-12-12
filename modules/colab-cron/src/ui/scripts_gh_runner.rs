@@ -362,7 +362,9 @@ async function launchSavedGhTarget(id) {
     const payload = { id, auto_provision };
     if (regTok) payload.registration_token = regTok;
     const res = await postJson('/github-runners/targets/launch', payload);
-    renderGhRunnerBatchResult(res.launched || [], res.message || `Launched ${res.count} runner(s)`);
+    const launched = res.launched || [];
+    renderGhRunnerBatchList({ launched, summary_message: res.message || `Launched ${res.count} runner(s)` });
+    if (launched[0] && launched[0].bundle) LAST_GH_RUNNER_BUNDLE = launched[0].bundle;
     toast(res.message || `Launched ${res.count} runner(s)`);
     await refreshAll();
   } catch (e) { toast('Error: ' + e.message); }
@@ -372,7 +374,9 @@ async function launchAllSavedGhTargets() {
   try {
     const auto_provision = Boolean((document.getElementById('ghr-autoprov') || {}).checked);
     const res = await postJson('/github-runners/targets/launch-all', { auto_provision });
-    renderGhRunnerBatchResult(res.launched || [], res.message || `Launched ${res.count} saved runner(s)`);
+    const launched = res.launched || [];
+    renderGhRunnerBatchList({ launched, summary_message: res.message || `Launched ${res.count} saved runner(s)` });
+    if (launched[0] && launched[0].bundle) LAST_GH_RUNNER_BUNDLE = launched[0].bundle;
     toast(res.message || `Launched ${res.count} saved runner(s)`);
     await refreshAll();
   } catch (e) { toast('Error: ' + e.message); }

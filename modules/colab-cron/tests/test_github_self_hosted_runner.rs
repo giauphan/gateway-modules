@@ -534,6 +534,11 @@ fn saved_runner_targets_persist_in_sqlite_and_launch_all() -> Result<(), Box<dyn
     assert_eq!(del_resp.get("status").and_then(Value::as_u64), Some(200));
     assert_eq!(svc2.list_saved_runner_targets()?.len(), 2);
 
+    // 6. UI JS regression check: saved target launch calls renderGhRunnerBatchList (never undefined)
+    let html = colab_cron::ui::render_dashboard_html(&svc2);
+    assert!(html.contains("function renderGhRunnerBatchList("));
+    assert!(!html.contains("renderGhRunnerBatchResult"));
+
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
