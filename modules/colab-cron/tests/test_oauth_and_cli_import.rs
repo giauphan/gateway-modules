@@ -674,3 +674,80 @@ fn oauth_start_works_out_of_the_box_with_bundled_colab_cli_client() -> Result<()
         .is_some_and(|u| u.contains("token_usage=remote")));
     Ok(())
 }
+
+#[test]
+fn oauth_flow_succeeds_across_separate_service_instances_sharing_storage(
+) -> Result<(), Box<dyn Error>> {
+    let shared_data_dir = temp_dir("cross_worker_oauth_data")?;
+    let cli_dir = temp_dir("cross_worker_oauth_cli")?;
+    let (mock_base, _) = spawn_mock_oauth_server()?;
+
+    let make_worker = || -> Result<ColabCronService, Box<dyn Error>> {
+        let storage = Arc::new(FileStorageAdapter::try_new(&shared_data_dir)?);
+        let oauth = Arc::new(LiveOAuthAdapter::new(
+            Some(format!("{mock_base}/token")),
+            Some(format!("{mock_base}/userinfo")),
+            Some(cli_dir.clone()),
+            None,
+        ));
+        Ok(ColabCronService::new(
+            storage,
+            Arc::new(NoopDispatcher),
+            Arc::new(NoopDispatcher),
+            Arc::new(StaticClock(1_700_000_000)),
+        )?
+        .with_oauth(oauth))
+    };
+
+    // Simulate 3 separate warm stdio-stream worker processes sharing the same storage
+    let worker_a = make_worker()?;
+    let worker_b = make_worker()?;
+    let worker_c = make_worker()?;
+
+    // Worker A starts OAuth flow
+    let start_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/oauth/start",
+            "body": json!({
+                "redirect_uri": "http://localhost:20129/custom/colab-cron/oauth/callback",
+                "preferred_gpu": "T4"
+            }).to_string()
+        }),
+        &worker_a,
+    );
+    assert_eq!(start_resp.get("status").and_then(Value::as_u64), Some(200));
+    let state = parse_body_json(&start_resp)?["oauth"]["state"]
+        .as_str()
+        .ok_or("missing state")?
+        .to_string();
+
+    // Worker B (already booted before Worker A's start!) handles Google's /oauth/callback
+    let cb_resp = handle_request(
+        &json!({
+            "method": "GET",
+            "path": format!("/oauth/callback?state={state}&code=mock-cross-worker-code")
+        }),
+        &worker_b,
+    );
+    assert_eq!(cb_resp.get("status").and_then(Value::as_u64), Some(200));
+
+    // Worker C (also booted earlier) sees completed status & the saved account immediately
+    let st_resp = handle_request(
+        &json!({ "method": "GET", "path": format!("/oauth/status?state={state}") }),
+        &worker_c,
+    );
+    let st_body = parse_body_json(&st_resp)?;
+    assert_eq!(st_body["status"].as_str(), Some("completed"));
+    assert_eq!(st_body["account_id"].as_str(), Some("oauth.user"));
+    assert_eq!(st_body["email"].as_str(), Some("oauth.user@example.com"));
+
+    let list_resp = handle_request(
+        &json!({ "method": "GET", "path": "/accounts/list" }),
+        &worker_c,
+    );
+    let list_body = parse_body_json(&list_resp)?;
+    assert_eq!(list_body["count"].as_u64(), Some(1));
+    assert_eq!(list_body["accounts"][0]["id"].as_str(), Some("oauth.user"));
+    Ok(())
+}

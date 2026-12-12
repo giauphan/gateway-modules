@@ -3,6 +3,7 @@
 use crate::domain::{
     AccountId, ColabAccount, ColabAccountSummary, ColabAuthMode, DomainError, GpuType,
 };
+pub use crate::ports::{CompletedOAuthFlow, PendingOAuthFlow};
 use crate::service::ColabCronService;
 use crate::transport::oauth::{
     discover_colab_cli_oauth_client, generate_pkce_and_state, url_encode_component,
@@ -17,25 +18,6 @@ const REMOTE_REDIRECT_URI: &str = "https://sdk.cloud.google.com/applicationdefau
 const COLAB_SCOPES: &str =
     "https://www.googleapis.com/auth/colaboratory https://www.googleapis.com/auth/userinfo.email";
 const COLAB_REMOTE_SCOPES: &str = "openid https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/colaboratory https://www.googleapis.com/auth/drive.file";
-
-#[derive(Debug, Clone)]
-pub struct PendingOAuthFlow {
-    pub state: String,
-    pub account_id: AccountId,
-    pub auto_derive_id: bool,
-    pub preferred_gpu: GpuType,
-    pub code_verifier: String,
-    pub redirect_uri: String,
-    pub expires_at: u64,
-}
-
-#[derive(Debug, Clone)]
-pub struct CompletedOAuthFlow {
-    pub state: String,
-    pub account_id: AccountId,
-    pub email: Option<String>,
-    pub expires_at: u64,
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OAuthFlowStatus {
@@ -167,11 +149,8 @@ impl ColabCronService {
         let now = self.now();
         let expires_at = now.saturating_add(OAUTH_FLOW_TTL_SECS);
 
-        {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.sync_from_storage();
+        self.mutate_and_persist(|guard| {
             guard.pending_oauth.retain(|f| f.expires_at > now);
             guard.pending_oauth.push(PendingOAuthFlow {
                 state: state.clone(),
@@ -182,7 +161,8 @@ impl ColabCronService {
                 redirect_uri: effective_redirect.to_string(),
                 expires_at,
             });
-        }
+            Ok(((), true))
+        })?;
 
         let scopes = if use_remote || oauth_source == "colab_cli" {
             COLAB_REMOTE_SCOPES
@@ -225,11 +205,8 @@ impl ColabCronService {
         code: &str,
     ) -> Result<ColabAccountSummary, DomainError> {
         let now = self.now();
-        let flow = {
-            let mut guard = self
-                .state
-                .write()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        self.sync_from_storage();
+        let flow = self.mutate_and_persist(|guard| {
             guard.pending_oauth.retain(|f| f.expires_at > now);
             let idx = guard
                 .pending_oauth
@@ -243,8 +220,8 @@ impl ColabCronService {
                 .ok_or_else(|| {
                     DomainError::Unauthorized("invalid or expired OAuth state".to_string())
                 })?;
-            guard.pending_oauth.remove(idx)
-        };
+            Ok((guard.pending_oauth.remove(idx), true))
+        })?;
 
         let (client_id, client_secret, _, _) = self.resolve_oauth_client()?;
         let tok = self.oauth.exchange_code(
@@ -264,6 +241,7 @@ impl ColabCronService {
             .email
             .clone()
             .unwrap_or_else(|| final_id.as_str().to_string());
+        self.sync_from_storage();
         let summary = self.upsert_colab_account(ColabAccount {
             id: final_id,
             email: tok.email,
@@ -286,17 +264,20 @@ impl ColabCronService {
             updated_at: now,
         })?;
 
-        if let Ok(mut guard) = self.state.write() {
+        if let Err(err) = self.mutate_and_persist(|guard| {
             guard.completed_oauth.retain(|c| c.expires_at > now);
             if guard.completed_oauth.len() >= MAX_COMPLETED_OAUTH_ENTRIES {
                 guard.completed_oauth.remove(0);
             }
             guard.completed_oauth.push(CompletedOAuthFlow {
-                state: flow.state,
+                state: flow.state.clone(),
                 account_id: summary.id.clone(),
                 email: summary.email.clone(),
                 expires_at: now.saturating_add(OAUTH_COMPLETED_TTL_SECS),
             });
+            Ok(((), true))
+        }) {
+            eprintln!("[colab-cron] warn: failed to persist completed OAuth status: {err}");
         }
 
         Ok(summary)
@@ -307,6 +288,7 @@ impl ColabCronService {
     /// # Errors
     /// Returns `DomainError::Storage` if state lock is poisoned.
     pub fn get_oauth_flow_status(&self, state_param: &str) -> Result<OAuthFlowStatus, DomainError> {
+        self.sync_from_storage();
         let now = self.now();
         let guard = self
             .state

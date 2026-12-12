@@ -21,9 +21,9 @@ use crate::domain::{
 };
 use crate::ports::{
     ClockPort, ClusterConfig, ClusterSnapshot, ClusterStoragePort, ColabApiPort,
-    NoopColabApiAdapter, NoopOAuthAdapter, NotificationPort, OAuthPort, WorkerPushDispatchPort,
+    CompletedOAuthFlow, NoopColabApiAdapter, NoopOAuthAdapter, NotificationPort, OAuthPort,
+    PendingOAuthFlow, WorkerPushDispatchPort,
 };
-use oauth_ops::{CompletedOAuthFlow, PendingOAuthFlow};
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
@@ -71,8 +71,8 @@ impl From<ClusterSnapshot> for ClusterState {
             secrets: snap.secrets,
             colab_accounts: snap.colab_accounts,
             github_links: snap.github_links,
-            pending_oauth: Vec::new(),
-            completed_oauth: Vec::new(),
+            pending_oauth: snap.pending_oauth,
+            completed_oauth: snap.completed_oauth,
             pending_push_failures: Vec::new(),
             total_cron_triggers: snap.total_cron_triggers,
             total_failovers: snap.total_failovers,
@@ -93,6 +93,8 @@ impl ClusterState {
             secrets: self.secrets.clone(),
             colab_accounts: self.colab_accounts.clone(),
             github_links: self.github_links.clone(),
+            pending_oauth: self.pending_oauth.clone(),
+            completed_oauth: self.completed_oauth.clone(),
             total_cron_triggers: self.total_cron_triggers,
             total_failovers: self.total_failovers,
         }
@@ -191,15 +193,21 @@ impl ColabCronService {
         Ok(out)
     }
 
+    /// Refreshes in-memory `ClusterState` from persistent storage so multi-process
+    /// `stdio-stream` worker pools observe OAuth flows and accounts written by sibling workers.
+    pub(crate) fn sync_from_storage(&self) {
+        if let Ok(snap) = self.storage.load_snapshot() {
+            if let Ok(mut guard) = self.state.write() {
+                Self::restore_state(&mut guard, snap);
+            }
+        }
+    }
+
     /// Replaces in-memory state with `backup` while preserving ephemeral, non-persisted fields.
     fn restore_state(guard: &mut ClusterState, backup: ClusterSnapshot) {
-        let pending_oauth = std::mem::take(&mut guard.pending_oauth);
-        let completed_oauth = std::mem::take(&mut guard.completed_oauth);
         let pending_push_failures = std::mem::take(&mut guard.pending_push_failures);
         let rr_cursor = guard.rr_cursor;
         *guard = ClusterState::from(backup);
-        guard.pending_oauth = pending_oauth;
-        guard.completed_oauth = completed_oauth;
         guard.pending_push_failures = pending_push_failures;
         guard.rr_cursor = rr_cursor;
     }
