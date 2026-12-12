@@ -331,6 +331,16 @@ async function healSavedGhTargetsNow() {
   } catch (e) { toast('Error: ' + e.message); }
 }
 
+async function cleanColabSessionsNow() {
+  try {
+    toast('Scanning all Colab accounts & cleaning trash/expired sessions...');
+    const res = await postJson('/github-runners/sessions/cleanup', { prune_offline_named: true });
+    const r = res.report || {};
+    toast(`Scanned ${r.accounts_scanned || 0} account(s): cleaned ${r.orphans_reclaimed || 0} Colab orphan(s), ${r.offline_named_reclaimed || 0} offline Colab session(s), ${r.github_offline_removed || 0} offline GitHub runner(s)`);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
 async function saveGhRunnerTarget() {
   try {
     const payload = readGhRunnerPayload();

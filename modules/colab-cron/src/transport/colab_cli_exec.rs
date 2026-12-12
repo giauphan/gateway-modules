@@ -303,6 +303,20 @@ pub fn execute_script_via_colab_cli(
     )
 }
 
+pub(crate) fn prepare_account_cli_home(
+    base_dir: &Path,
+    account: &ColabAccount,
+    oauth_client: Option<(&str, &str)>,
+) -> Result<PathBuf, DomainError> {
+    let acct_slug = sanitize_slug(account.id.as_str(), "default");
+    let home_dir = base_dir.join(&acct_slug);
+    fs::create_dir_all(&home_dir)
+        .map_err(|e| DomainError::Storage(format!("create colab-cli home failed: {e}")))?;
+    restrict_mode(&home_dir, 0o700);
+    write_account_token_json(&home_dir, account, oauth_client)?;
+    Ok(home_dir)
+}
+
 /// Testable / DI-friendly entrypoint for headless Colab session execution using an explicit
 /// `colab` binary path and state base directory.
 ///
@@ -317,13 +331,8 @@ pub fn execute_script_via_colab_cli_with_bin(
     python_script: &str,
     oauth_client: Option<(&str, &str)>,
 ) -> Result<String, DomainError> {
-    let acct_slug = sanitize_slug(account.id.as_str(), "default");
     let sess_slug = sanitize_slug(session_name, "gh-runner");
-    let home_dir = base_dir.join(&acct_slug);
-    fs::create_dir_all(&home_dir)
-        .map_err(|e| DomainError::Storage(format!("create colab-cli home failed: {e}")))?;
-    restrict_mode(&home_dir, 0o700);
-    write_account_token_json(&home_dir, account, oauth_client)?;
+    let home_dir = prepare_account_cli_home(base_dir, account, oauth_client)?;
 
     let sessions_file = home_dir.join("sessions.json");
     let sessions_arg = sessions_file.to_string_lossy().to_string();

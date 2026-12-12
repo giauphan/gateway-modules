@@ -61,6 +61,12 @@ pub fn route(
                 .unwrap_or_else(|| handle_heal_targets(req, service)),
         );
     }
+    if clean_path.ends_with("/github-runners/sessions/cleanup") {
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| handle_cleanup_sessions(req, service)),
+        );
+    }
     None
 }
 
@@ -233,6 +239,18 @@ fn handle_heal_targets(req: &Value, service: &ColabCronService) -> Value {
     let body = extract_request_body(req).unwrap_or_else(|_| json!({}));
     let force = body.get("force").and_then(Value::as_bool).unwrap_or(true);
     match service.reconcile_saved_runner_targets(force) {
+        Ok(report) => make_json_resp(200, &json!({ "status": "ok", "report": report })),
+        Err(e) => domain_error_resp(&e),
+    }
+}
+
+fn handle_cleanup_sessions(req: &Value, service: &ColabCronService) -> Value {
+    let body = extract_request_body(req).unwrap_or_else(|_| json!({}));
+    let prune_offline = body
+        .get("prune_offline_named")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    match service.cleanup_all_colab_sessions(prune_offline) {
         Ok(report) => make_json_resp(200, &json!({ "status": "ok", "report": report })),
         Err(e) => domain_error_resp(&e),
     }

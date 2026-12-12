@@ -141,7 +141,7 @@ impl GitHubActionsPort for LiveGitHubActionsAdapter {
                     .to_string(),
             ));
         }
-        let url = runners_api_prefix(&self.api_base, &repo);
+        let url = format!("{}?per_page=100", runners_api_prefix(&self.api_base, &repo));
         let agent = Self::build_agent();
         let mut resp = agent
             .get(&url)
@@ -196,5 +196,44 @@ impl GitHubActionsPort for LiveGitHubActionsAdapter {
             });
         }
         Ok(out)
+    }
+
+    fn delete_repo_runner(
+        &self,
+        repo_full_name: &str,
+        runner_id: u64,
+        github_pat: &str,
+    ) -> Result<(), DomainError> {
+        let repo = validate_owner_repo(repo_full_name)?;
+        let pat = github_pat.trim();
+        if pat.is_empty() {
+            return Err(DomainError::Validation(
+                "GitHub PAT secret is empty (save GITHUB_TOKEN with repo/administration scope)"
+                    .to_string(),
+            ));
+        }
+        if runner_id == 0 {
+            return Err(DomainError::Validation(
+                "runner_id must be a positive integer".to_string(),
+            ));
+        }
+        let url = format!("{}/{runner_id}", runners_api_prefix(&self.api_base, &repo));
+        let agent = Self::build_agent();
+        agent
+            .delete(&url)
+            .header("Authorization", &format!("Bearer {pat}"))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header(
+                "User-Agent",
+                concat!("colab-cron/", env!("CARGO_PKG_VERSION")),
+            )
+            .call()
+            .map_err(|e| {
+                DomainError::Dispatch(format!(
+                    "GitHub delete runner #{runner_id} failed for {repo}: {e}"
+                ))
+            })?;
+        Ok(())
     }
 }

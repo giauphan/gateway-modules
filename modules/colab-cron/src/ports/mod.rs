@@ -252,6 +252,22 @@ pub trait ColabApiPort: Send + Sync {
             "headless Colab session execution is not configured for this adapter".to_string(),
         ))
     }
+
+    /// Reclaims untracked `[?]` orphan Colab sessions and (when `prune_offline_named` is true)
+    /// named sessions not present in `protected_online_names`, returning
+    /// `(orphans_reclaimed, offline_named_reclaimed, endpoint_errors)`.
+    ///
+    /// # Errors
+    /// Returns `DomainError::Dispatch` if cleanup fails.
+    fn cleanup_trash_sessions(
+        &self,
+        _account: &ColabAccount,
+        _protected_online_names: &[String],
+        _prune_offline_named: bool,
+        _oauth_client: Option<(&str, &str)>,
+    ) -> Result<(usize, usize, Vec<String>), DomainError> {
+        Ok((0, 0, Vec::new()))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -517,6 +533,19 @@ pub trait GitHubActionsPort: Send + Sync {
         repo_full_name: &str,
         github_pat: &str,
     ) -> Result<Vec<GitHubActionsRunnerInfo>, DomainError>;
+
+    /// Removes an offline self-hosted runner by numeric `runner_id` from `owner/repo` or `org`.
+    ///
+    /// # Errors
+    /// Returns `DomainError` if validation, authentication, or the GitHub API call fails.
+    fn delete_repo_runner(
+        &self,
+        _repo_full_name: &str,
+        _runner_id: u64,
+        _github_pat: &str,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]

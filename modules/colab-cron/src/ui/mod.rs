@@ -387,6 +387,7 @@ const ACCOUNTS_AND_GITHUB_HTML: &str = r##"  <div class="tab-section" data-tab="
           <b style="font-size:12px;color:#93c5fd;">💾 Saved Runner Targets (SQLite DB)</b>
           <button type="button" class="ok" onclick="launchAllSavedGhTargets()">🚀 Launch All Saved</button>
           <button type="button" class="sec" onclick="healSavedGhTargetsNow()" title="Check GitHub online runners via PAT and auto-boot any offline Colab workers">♻ Check &amp; Heal Now</button>
+          <button type="button" class="sec" onclick="cleanColabSessionsNow()" title="Reclaim orphan [?] and offline/expired Colab sessions without touching online GitHub runners">🧹 Clean Sessions</button>
         </div>
         <table style="margin-bottom:10px;">
           <thead><tr><th>Repo / Org</th><th>Workers &amp; GPU</th><th>Actions</th></tr></thead>
