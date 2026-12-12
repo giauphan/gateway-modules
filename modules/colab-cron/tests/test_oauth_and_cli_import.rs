@@ -621,3 +621,56 @@ fn oauth_status_polling_tracks_pending_to_completed_for_oneclick_login(
     );
     Ok(())
 }
+
+#[test]
+fn oauth_start_works_out_of_the_box_with_bundled_colab_cli_client() -> Result<(), Box<dyn Error>> {
+    let cli_dir = temp_dir("bundled_oauth_cli")?;
+    let svc = build_oauth_service("bundled_oauth_data", None, cli_dir)?;
+
+    // No custom oauth_client_id configured: bundled public colab-cli client works immediately
+    let cfg_resp = handle_request(&json!({ "method": "GET", "path": "/config" }), &svc);
+    assert_eq!(cfg_resp.get("status").and_then(Value::as_u64), Some(200));
+    let cfg_body = parse_body_json(&cfg_resp)?;
+    assert_eq!(cfg_body["oauth_ready"].as_bool(), Some(true));
+    assert_eq!(cfg_body["oauth_source"].as_str(), Some("colab_cli"));
+
+    // Loopback dashboard URL -> 1-click popup mode (zero copy-paste)
+    let start_loopback = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/oauth/start",
+            "body": json!({ "redirect_uri": "http://localhost:8080/custom/colab-cron/oauth/callback" }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(
+        start_loopback.get("status").and_then(Value::as_u64),
+        Some(200)
+    );
+    let lb_body = parse_body_json(&start_loopback)?;
+    assert_eq!(lb_body["oauth"]["flow_mode"].as_str(), Some("popup"));
+    assert_eq!(lb_body["oauth"]["oauth_source"].as_str(), Some("colab_cli"));
+    assert!(lb_body["oauth"]["auth_url"]
+        .as_str()
+        .is_some_and(|u| u.starts_with("https://accounts.google.com/o/oauth2/v2/auth?")));
+
+    // Remote HTTPS dashboard URL -> remote link fallback
+    let start_remote = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/oauth/start",
+            "body": json!({ "redirect_uri": "https://example.trycloudflare.com/custom/colab-cron/oauth/callback" }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(
+        start_remote.get("status").and_then(Value::as_u64),
+        Some(200)
+    );
+    let rem_body = parse_body_json(&start_remote)?;
+    assert_eq!(rem_body["oauth"]["flow_mode"].as_str(), Some("remote"));
+    assert!(rem_body["oauth"]["auth_url"]
+        .as_str()
+        .is_some_and(|u| u.contains("token_usage=remote")));
+    Ok(())
+}

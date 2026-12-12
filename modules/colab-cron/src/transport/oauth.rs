@@ -318,8 +318,11 @@ pub struct DiscoveredOAuthClient {
     pub supports_remote_redirect: bool,
 }
 
-/// Auto-discovers a public `google-colab-cli` `oauth_config.json` on the host so users can
-/// click "Login with Google" with zero manual Google Cloud OAuth setup.
+const BUNDLED_COLAB_OAUTH_CONFIG: &str = include_str!("../../oauth_config.json");
+
+/// Auto-discovers a local `google-colab-cli` `oauth_config.json` on the host, falling back
+/// to the bundled public `google-colab-cli` desktop OAuth client so 1-click Google login
+/// works out of the box even on hosts/containers without `google-colab-cli` installed.
 #[must_use]
 pub fn discover_colab_cli_oauth_client() -> Option<DiscoveredOAuthClient> {
     if let Ok(env_path) = std::env::var("COLAB_CLI_OAUTH_CONFIG") {
@@ -328,23 +331,31 @@ pub fn discover_colab_cli_oauth_client() -> Option<DiscoveredOAuthClient> {
             return Some(found);
         }
     }
-    let home = PathBuf::from(std::env::var("HOME").ok()?);
-    let direct_candidates = [
-        home.join(".colab-cli-oauth-config.json"),
-        home.join(".config")
-            .join("colab-cli")
-            .join("oauth_config.json"),
-    ];
-    for candidate in &direct_candidates {
-        if let Some(found) = parse_oauth_client_config_file(candidate) {
-            return Some(found);
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            if let Some(found) = parse_oauth_client_config_file(&exe_dir.join("oauth_config.json"))
+            {
+                return Some(found);
+            }
         }
     }
-    let mut lib_roots = vec![
-        home.join(".local/share/uv/tools/google-colab-cli/lib"),
-        home.join(".local/lib"),
-        PathBuf::from("/usr/local/lib"),
-    ];
+    let mut lib_roots = vec![PathBuf::from("/usr/local/lib")];
+    if let Ok(home_str) = std::env::var("HOME") {
+        let home = PathBuf::from(home_str);
+        let direct_candidates = [
+            home.join(".colab-cli-oauth-config.json"),
+            home.join(".config")
+                .join("colab-cli")
+                .join("oauth_config.json"),
+        ];
+        for candidate in &direct_candidates {
+            if let Some(found) = parse_oauth_client_config_file(candidate) {
+                return Some(found);
+            }
+        }
+        lib_roots.insert(0, home.join(".local/lib"));
+        lib_roots.insert(0, home.join(".local/share/uv/tools/google-colab-cli/lib"));
+    }
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let bin = dir.join("colab");
@@ -378,12 +389,16 @@ pub fn discover_colab_cli_oauth_client() -> Option<DiscoveredOAuthClient> {
             }
         }
     }
-    None
+    parse_oauth_client_config_str(BUNDLED_COLAB_OAUTH_CONFIG)
 }
 
 fn parse_oauth_client_config_file(path: &Path) -> Option<DiscoveredOAuthClient> {
     let raw = std::fs::read_to_string(path).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
+    parse_oauth_client_config_str(&raw)
+}
+
+fn parse_oauth_client_config_str(raw: &str) -> Option<DiscoveredOAuthClient> {
+    let val: Value = serde_json::from_str(raw).ok()?;
     let section = val
         .get("installed")
         .or_else(|| val.get("web"))
