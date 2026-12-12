@@ -328,10 +328,52 @@ def run_ui_e2e() -> None:
                     "() => !document.getElementById('tasksTbody').textContent.includes('UI E2E Updated Task')"
                 )
 
-                # 4b. Test Create & Run Now UI flow (stubbing live Gemini call while persisting response display)
+                # 4a. Test Thread Mode selector (#taskThreadMode): default auto, new strips old conv_id, continue validates missing conv_id
+                assert page.locator("#taskThreadMode").is_visible()
+                assert page.locator("#taskThreadMode").input_value() == "auto"
+
+                # Mode 'new' with an old conversation_id still filled -> backend must create a fresh thread (empty conversation_id)
+                page.select_option("#taskThreadMode", "new")
+                page.fill("#taskTitle", "UI E2E New Thread Task")
+                page.fill("#taskPrompt", "Start fresh thread")
+                page.click("#btnCreateQueue")
+                page.wait_for_selector("#tasksTbody:has-text('UI E2E New Thread Task')")
+                new_thread_row = page.locator("#tasksTbody tr", has_text="UI E2E New Thread Task")
+                new_thread_row.locator("button:has-text('View')").click()
+                page.wait_for_selector("#taskDetailCard:visible")
+                assert page.locator("#editConvId").input_value() == ""
+                new_thread_row.locator("button:has-text('Delete')").click()
+                page.wait_for_function(
+                    "() => !document.getElementById('tasksTbody').textContent.includes('UI E2E New Thread Task')"
+                )
+
+                # Mode 'continue' with empty conversation_id -> backend returns 400 and UI surfaces the validation error
+                console_count_before_400 = len(console_errors)
+                page.select_option("#taskThreadMode", "continue")
+                page.fill("#taskConvId", "")
+                page.fill("#taskPrompt", "Must require old thread")
+                page.click("#btnCreateQueue")
+                page.wait_for_function(
+                    "() => document.getElementById('taskStatusMsg').textContent.includes('requires a non-empty conversation_id')"
+                )
+                # Drop only the expected HTTP 400 network log from the intentional validation test above.
+                console_errors[:] = [
+                    err
+                    for idx, err in enumerate(console_errors)
+                    if idx < console_count_before_400 or "400 (Bad Request)" not in err
+                ]
+
+                # Restore mode 'auto' and old conversation_id for Create & Run Now check
+                page.select_option("#taskThreadMode", "auto")
+                page.fill("#taskConvId", "c_38c2e7c76c1bb3b3")
+
+                # 4b. Test Create & Run Now UI flow (stubbing live Gemini call while asserting thread_mode & conversation_id payload)
+                captured_run_payloads = []
+
                 def handle_create_and_run(route):
                     post = route.request.post_data_json or {}
                     if post.get("run_immediately"):
+                        captured_run_payloads.append(post)
                         route.fulfill(
                             status=200,
                             content_type="application/json",
@@ -381,6 +423,9 @@ def run_ui_e2e() -> None:
                     "() => document.getElementById('inspectorOutput').textContent.includes('OK_UI_E2E')"
                 )
                 assert page.locator("#taskDetailCard").is_visible()
+                assert len(captured_run_payloads) == 1
+                assert captured_run_payloads[0].get("thread_mode") == "auto"
+                assert captured_run_payloads[0].get("conversation_id") == "c_38c2e7c76c1bb3b3"
 
                 browser.close()
 
