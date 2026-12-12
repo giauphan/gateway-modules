@@ -276,6 +276,7 @@ impl GeminiWebService {
     ) -> Result<SessionBootstrapResult, DomainError> {
         let mut cfg = self.repo.load_config();
         let mut source = "existing".to_string();
+        let mut explicit_authuser = authuser_override.is_some();
 
         if let Some(raw) = raw_input.map(str::trim).filter(|s| !s.is_empty()) {
             let parsed = parse_session_input(raw)?;
@@ -286,6 +287,7 @@ impl GeminiWebService {
             }
             if let Some(u) = parsed.authuser {
                 cfg.authuser = u;
+                explicit_authuser = true;
             }
             if let Some(at) = parsed.at_token {
                 cfg.at_token = at;
@@ -311,7 +313,20 @@ impl GeminiWebService {
         let mut email = None;
         let message = if verify_live {
             let html = self.client.fetch_app_page(&cfg)?;
-            let info = extract_bootstrap_from_app_html(&html);
+            let mut info = extract_bootstrap_from_app_html(&html);
+            // Single-account Google sessions 302-redirect /u/2/app to /app (empty body under max_redirects=0).
+            // When no explicit authuser was supplied, automatically fall back to authuser=0 (/app).
+            if !info.authenticated && !explicit_authuser && cfg.authuser != 0 {
+                let mut root_cfg = cfg.clone();
+                root_cfg.authuser = 0;
+                if let Ok(root_html) = self.client.fetch_app_page(&root_cfg) {
+                    let root_info = extract_bootstrap_from_app_html(&root_html);
+                    if root_info.authenticated || root_info.build_label.is_some() {
+                        cfg.authuser = 0;
+                        info = root_info;
+                    }
+                }
+            }
             if let Some(at) = info.at_token {
                 cfg.at_token = at;
             }
