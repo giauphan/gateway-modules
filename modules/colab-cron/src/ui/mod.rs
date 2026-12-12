@@ -392,6 +392,17 @@ const ACCOUNTS_AND_GITHUB_HTML: &str = r##"  <div class="tab-section" data-tab="
             <tbody id="ghr-batch-tbody"></tbody>
           </table>
         </div>
+        <details class="adv-details" id="ghr-multi-details">
+          <summary>📦 Multi-Repo / Personal Repos Bulk Launch (paste 1 repo + token per line)</summary>
+          <textarea id="ghr-multi-text" style="min-height:84px;margin-bottom:8px;" placeholder="Paste 1 personal repo or org per line (supports 'owner/repo = TOKEN [xN]' or GitHub's './config.sh --url ... --token ...'):
+giauphan/my-video-agent = AXXXX_TOKEN_1 x2
+giauphan/gateway-modules = AYYYY_TOKEN_2
+./config.sh --url https://github.com/giauphan/other-repo --token AZZZZ_TOKEN_3"></textarea>
+          <div class="row" style="margin-bottom:0;">
+            <button type="button" class="ok" onclick="launchMultiRepoGhRunners()">🚀 Launch All Multi-Repo Runners</button>
+            <button type="button" class="sec" onclick="document.getElementById('ghr-multi-text').value=''">Clear</button>
+          </div>
+        </details>
         <details class="adv-details">
           <summary>⚙ Runner Options &amp; Optional GitHub PAT (auto-fetch token)</summary>
           <div class="row">
@@ -414,9 +425,9 @@ const ACCOUNTS_AND_GITHUB_HTML: &str = r##"  <div class="tab-section" data-tab="
       </div>
     </div>
 
-    <div class="card">
-      <h2>8. GitHub Webhook ↔ CI/CD Pipeline Links</h2>
-      <div class="row">
+    <details class="adv-details" style="margin-bottom:16px;">
+      <summary>🔗 Optional: Custom GitHub Webhook ↔ Built-in DAG Pipeline Links (not needed for GitHub Actions)</summary>
+      <div class="row" style="margin-top:8px;">
         <input id="gh-link-id" placeholder="Link ID (e.g. gw-ci)">
         <input id="gh-repo" placeholder="owner/repo">
         <input id="gh-pipeline" placeholder="Pipeline ID">
@@ -432,5 +443,5 @@ const ACCOUNTS_AND_GITHUB_HTML: &str = r##"  <div class="tab-section" data-tab="
         <thead><tr><th>Link / Repo</th><th>Pipeline &amp; Branch</th><th>Colab Accounts</th><th>Actions</th></tr></thead>
         <tbody id="gh-links-tbody"></tbody>
       </table>
-    </div>
+    </details>
   </div>"##;

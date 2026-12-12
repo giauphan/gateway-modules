@@ -2,6 +2,7 @@
 
 use crate::domain::GpuType;
 use crate::rpc::{domain_error_resp, extract_request_body, make_error_resp, make_json_resp};
+use crate::service::gh_runner_multi::{parse_multi_repo_bulk_text, MultiRepoRunnerEntry};
 use crate::service::gh_runner_ops::GitHubRunnerSpec;
 use crate::service::ColabCronService;
 use serde_json::{json, Value};
@@ -156,6 +157,59 @@ pub fn handle_gh_runner_launch_batch(req: &Value, service: &ColabCronService) ->
         .and_then(Value::as_bool)
         .unwrap_or(true);
     match service.launch_github_runner_batch(&spec, count, auto_provision) {
+        Ok(res) => make_json_resp(200, &json!({ "status": "ok", "batch": res })),
+        Err(e) => domain_error_resp(&e),
+    }
+}
+
+pub fn handle_gh_runner_launch_multi(req: &Value, service: &ColabCronService) -> Value {
+    let body = match extract_request_body(req) {
+        Ok(b) => b,
+        Err(e) => return make_error_resp(400, &e),
+    };
+    let base_spec = parse_runner_spec(&body);
+    let auto_provision = body
+        .get("auto_provision")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let entries: Vec<MultiRepoRunnerEntry> =
+        if let Some(arr) = body.get("entries").and_then(Value::as_array) {
+            arr.iter()
+                .map(|item| MultiRepoRunnerEntry {
+                    repo_full_name: item
+                        .get("repo_full_name")
+                        .or_else(|| item.get("repo"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    registration_token: item
+                        .get("registration_token")
+                        .or_else(|| item.get("token"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    count: item
+                        .get("count")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or(1),
+                    runner_name: item
+                        .get("runner_name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                })
+                .collect()
+        } else {
+            let bulk = body.get("bulk_text").and_then(Value::as_str).unwrap_or("");
+            match parse_multi_repo_bulk_text(bulk) {
+                Ok(list) => list,
+                Err(e) => return domain_error_resp(&e),
+            }
+        };
+
+    match service.launch_github_runner_multi(&entries, &base_spec, auto_provision) {
         Ok(res) => make_json_resp(200, &json!({ "status": "ok", "batch": res })),
         Err(e) => domain_error_resp(&e),
     }

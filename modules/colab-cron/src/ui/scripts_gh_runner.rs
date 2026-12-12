@@ -201,6 +201,32 @@ async function launchGhRunnerOnColab() {
   } catch (e) { toast('Error: ' + e.message); }
 }
 
+async function launchMultiRepoGhRunners() {
+  try {
+    const bulkEl = document.getElementById('ghr-multi-text');
+    const bulkText = (bulkEl ? bulkEl.value : '').trim();
+    if (!bulkText) {
+      toast('Paste at least one "owner/repo = TOKEN" or "./config.sh --url ... --token ..." line');
+      return;
+    }
+    const base = readGhRunnerPayload();
+    const res = await postJson('/github-runners/launch-multi', {
+      bulk_text: bulkText,
+      labels: base.labels,
+      gpu: base.gpu,
+      account_id: base.account_id,
+      github_secret_name: base.github_secret_name,
+      ephemeral: base.ephemeral,
+      auto_provision: base.auto_provision
+    });
+    const batch = res.batch || {};
+    renderGhRunnerBatchList(batch);
+    if (bulkEl && bulkEl.value.trim() === bulkText) bulkEl.value = '';
+    toast(batch.summary_message || `Prepared ${batch.count || 0} multi-repo runner(s)`);
+    await refreshAll();
+  } catch (e) { toast('Error: ' + e.message); }
+}
+
 async function downloadGhRunnerNotebook() {
   try {
     const payload = readGhRunnerPayload();

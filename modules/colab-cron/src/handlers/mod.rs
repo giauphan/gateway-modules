@@ -493,6 +493,12 @@ fn handle_github_link_routes(
                 .unwrap_or_else(|| gh_runners::handle_gh_runner_launch_batch(req, service)),
         );
     }
+    if clean_path.ends_with("/github-runners/launch-multi") {
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| gh_runners::handle_gh_runner_launch_multi(req, service)),
+        );
+    }
     None
 }
 
