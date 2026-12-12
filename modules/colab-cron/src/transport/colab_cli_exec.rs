@@ -267,9 +267,35 @@ pub fn execute_script_via_colab_cli(
             "google-colab-cli ('colab') not found in PATH or ~/.local/bin/colab".to_string(),
         )
     })?;
+    let base_dir = std::env::temp_dir().join("colab-cron-cli");
+    execute_script_via_colab_cli_with_bin(
+        &bin,
+        &base_dir,
+        account,
+        session_name,
+        gpu,
+        python_script,
+        oauth_client,
+    )
+}
+
+/// Testable / DI-friendly entrypoint for headless Colab session execution using an explicit
+/// `colab` binary path and state base directory.
+///
+/// # Errors
+/// Returns `DomainError` if credentials are absent or `colab new` / `colab exec` fails.
+pub fn execute_script_via_colab_cli_with_bin(
+    bin: &Path,
+    base_dir: &Path,
+    account: &ColabAccount,
+    session_name: &str,
+    gpu: &GpuType,
+    python_script: &str,
+    oauth_client: Option<(&str, &str)>,
+) -> Result<String, DomainError> {
     let acct_slug = sanitize_slug(account.id.as_str(), "default");
     let sess_slug = sanitize_slug(session_name, "gh-runner");
-    let home_dir = std::env::temp_dir().join("colab-cron-cli").join(&acct_slug);
+    let home_dir = base_dir.join(&acct_slug);
     fs::create_dir_all(&home_dir)
         .map_err(|e| DomainError::Storage(format!("create colab-cli home failed: {e}")))?;
     restrict_mode(&home_dir, 0o700);
@@ -290,17 +316,16 @@ pub fn execute_script_via_colab_cli(
 
     let result = if session_exists_in_config(&sessions_file, &sess_slug) {
         // Reuse existing live Colab session directly (avoids HTTP 412 TooManyAssignmentsError)
-        if let Ok(out) = run_colab_exec(&bin, &home_dir, &sessions_arg, &sess_slug, &boot_arg) {
+        if let Ok(out) = run_colab_exec(bin, &home_dir, &sessions_arg, &sess_slug, &boot_arg) {
             Ok(format!("reused:{out}"))
         } else {
             // Stale/pruned session: allocate a fresh VM and execute
-            run_colab_new(&bin, &home_dir, &sessions_arg, &sess_slug, gpu).and_then(|()| {
-                run_colab_exec(&bin, &home_dir, &sessions_arg, &sess_slug, &boot_arg)
-            })
+            run_colab_new(bin, &home_dir, &sessions_arg, &sess_slug, gpu)
+                .and_then(|()| run_colab_exec(bin, &home_dir, &sessions_arg, &sess_slug, &boot_arg))
         }
     } else {
-        run_colab_new(&bin, &home_dir, &sessions_arg, &sess_slug, gpu)
-            .and_then(|()| run_colab_exec(&bin, &home_dir, &sessions_arg, &sess_slug, &boot_arg))
+        run_colab_new(bin, &home_dir, &sessions_arg, &sess_slug, gpu)
+            .and_then(|()| run_colab_exec(bin, &home_dir, &sessions_arg, &sess_slug, &boot_arg))
     };
 
     // Always delete the temp boot script containing the registration token
