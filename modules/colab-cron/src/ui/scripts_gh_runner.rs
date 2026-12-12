@@ -323,10 +323,11 @@ async function toggleSavedGhKeepAlive(id, enable) {
 
 async function healSavedGhTargetsNow() {
   try {
-    toast('Checking GitHub runners & healing offline Colab workers...');
+    toast('Auto-cleaning expired sessions & replenishing missing Colab runners...');
     const res = await postJson('/github-runners/targets/heal', { force: true });
     const r = res.report || {};
-    toast(`Checked ${r.checked_targets || 0} target(s), auto-healed ${r.healed_runners || 0} runner(s)`);
+    const cleanedColab = (r.orphans_reclaimed || 0) + (r.offline_named_reclaimed || 0);
+    toast(`Cleaned ${cleanedColab} Colab / ${r.github_offline_removed || 0} GitHub offline · Checked ${r.checked_targets || 0} target(s), auto-healed ${r.healed_runners || 0} runner(s)`);
     await refreshAll();
   } catch (e) { toast('Error: ' + e.message); }
 }

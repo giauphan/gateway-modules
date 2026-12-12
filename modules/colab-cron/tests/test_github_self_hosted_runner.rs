@@ -987,3 +987,194 @@ fn cleanup_sessions_prunes_colab_trash_and_offline_github_runners_only(
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+struct MockFailoverColabApi {
+    events: std::sync::Mutex<Vec<String>>,
+    booted: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl colab_cron::ports::ColabApiPort for MockFailoverColabApi {
+    fn list_runtimes(
+        &self,
+        _account: &colab_cron::domain::ColabAccount,
+    ) -> Result<Vec<colab_cron::ports::ColabRuntimeInfo>, colab_cron::domain::DomainError> {
+        Ok(Vec::new())
+    }
+    fn create_runtime(
+        &self,
+        _account: &colab_cron::domain::ColabAccount,
+        _gpu: &colab_cron::domain::GpuType,
+        request_id: &str,
+    ) -> Result<colab_cron::ports::ColabRuntimeInfo, colab_cron::domain::DomainError> {
+        Ok(colab_cron::ports::ColabRuntimeInfo {
+            name: request_id.to_string(),
+            state: "RUNNING".to_string(),
+            machine_type: "CPU".to_string(),
+            accelerator: None,
+            proxy_url: None,
+            proxy_token: None,
+        })
+    }
+    fn delete_runtime(
+        &self,
+        _account: &colab_cron::domain::ColabAccount,
+        _runtime_name: &str,
+    ) -> Result<(), colab_cron::domain::DomainError> {
+        Ok(())
+    }
+    fn check_auth_status(
+        &self,
+        _account: &colab_cron::domain::ColabAccount,
+    ) -> Result<String, colab_cron::domain::DomainError> {
+        Ok("ok".to_string())
+    }
+    fn execute_script_on_session(
+        &self,
+        account: &colab_cron::domain::ColabAccount,
+        session_name: &str,
+        _gpu: &colab_cron::domain::GpuType,
+        _python_code: &str,
+        _oauth_client: Option<(&str, &str)>,
+    ) -> Result<String, colab_cron::domain::DomainError> {
+        if let Ok(mut ev) = self.events.lock() {
+            ev.push(format!("boot:{}:{session_name}", account.id));
+        }
+        if account.id.as_str() == "acct-full" {
+            return Err(colab_cron::domain::DomainError::Dispatch(
+                "[colab] Allocation refused (precondition failed). Too many active sessions (412)."
+                    .to_string(),
+            ));
+        }
+        if let Ok(mut b) = self.booted.lock() {
+            b.push((account.id.as_str().to_string(), session_name.to_string()));
+        }
+        Ok(format!("booted {session_name} on {}", account.id))
+    }
+    fn cleanup_trash_sessions(
+        &self,
+        account: &colab_cron::domain::ColabAccount,
+        _protected_online: &[String],
+        _prune_offline_named: bool,
+        _oauth_client: Option<(&str, &str)>,
+    ) -> Result<(usize, usize, Vec<String>), colab_cron::domain::DomainError> {
+        if let Ok(mut ev) = self.events.lock() {
+            ev.push(format!("clean:{}", account.id));
+        }
+        if account.id.as_str() == "acct-full" {
+            return Ok((1, 1, Vec::new()));
+        }
+        Ok((0, 0, Vec::new()))
+    }
+}
+
+#[test]
+fn keep_alive_auto_cleans_and_fails_over_across_accounts_until_enough() -> Result<(), Box<dyn Error>>
+{
+    let dir = temp_dir("auto_clean_failover")?;
+    let storage = Arc::new(FileStorageAdapter::try_new(&dir)?);
+    let mock_colab = Arc::new(MockFailoverColabApi {
+        events: std::sync::Mutex::new(Vec::new()),
+        booted: std::sync::Mutex::new(Vec::new()),
+    });
+    let mock_gh = Arc::new(MockCleanupGitHubApi {
+        deleted: std::sync::Mutex::new(Vec::new()),
+    });
+    let svc = ColabCronService::new(
+        storage,
+        Arc::new(NoopDispatcher),
+        Arc::new(NoopDispatcher),
+        Arc::new(StaticClock(1_760_000_000)),
+    )?
+    .with_colab_api(Arc::clone(&mock_colab) as Arc<dyn colab_cron::ports::ColabApiPort>)
+    .with_github_actions(Arc::clone(&mock_gh) as Arc<dyn colab_cron::ports::GitHubActionsPort>);
+
+    svc.set_secret("GITHUB_TOKEN", "ghp_failover_pat")?;
+    for acct_id in ["acct-full", "acct-ok-1", "acct-ok-2"] {
+        let resp = handle_request(
+            &json!({
+                "method": "POST",
+                "path": "/accounts/upsert",
+                "body": json!({
+                    "id": acct_id,
+                    "access_token": format!("ya29.{acct_id}"),
+                    "preferred_gpu": "CPU"
+                }).to_string()
+            }),
+            &svc,
+        );
+        assert_eq!(resp.get("status").and_then(Value::as_u64), Some(200));
+    }
+
+    // Target wants 4 runners; MockCleanupGitHubApi has colab-cpu-worker-1 online & #202 offline
+    let tgt_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/targets/upsert",
+            "body": json!({
+                "repo_full_name": "giauphan-kingking",
+                "runner_name": "colab-cpu-worker",
+                "gpu": "CPU",
+                "count": 4,
+                "keep_alive": true,
+                "check_interval_secs": 120
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(tgt_resp.get("status").and_then(Value::as_u64), Some(200));
+
+    let heal_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/targets/heal",
+            "body": json!({ "force": true }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(heal_resp.get("status").and_then(Value::as_u64), Some(200));
+    let body = parse_body_json(&heal_resp)?;
+
+    // 1. Auto-cleanup ran first and cleaned both Colab trash & offline GitHub runner #202
+    assert_eq!(body["report"]["orphans_reclaimed"].as_u64(), Some(1));
+    assert_eq!(body["report"]["offline_named_reclaimed"].as_u64(), Some(1));
+    assert_eq!(body["report"]["github_offline_removed"].as_u64(), Some(1));
+    assert_eq!(body["report"]["healed_runners"].as_u64(), Some(3));
+
+    // 2. Verify cleanup happened strictly BEFORE any boot call
+    let events = mock_colab.events.lock().map_err(|_| "poisoned")?.clone();
+    let first_boot = events
+        .iter()
+        .position(|e| e.starts_with("boot:"))
+        .ok_or("expected boot event")?;
+    let last_clean = events
+        .iter()
+        .rposition(|e| e.starts_with("clean:"))
+        .ok_or("expected clean event")?;
+    assert!(
+        last_clean < first_boot,
+        "cleanup must finish before booting missing runners: {events:?}"
+    );
+
+    // 3. Verify all 3 missing slots (2, 3, 4) booted by failing over from acct-full to acct-ok-*
+    let booted = mock_colab.booted.lock().map_err(|_| "poisoned")?.clone();
+    let booted_names: Vec<&str> = booted.iter().map(|(_, n)| n.as_str()).collect();
+    assert_eq!(
+        booted_names,
+        vec![
+            "colab-cpu-worker-2",
+            "colab-cpu-worker-3",
+            "colab-cpu-worker-4"
+        ]
+    );
+    assert!(
+        booted.iter().all(|(acct, _)| acct != "acct-full"),
+        "full account must be failed over away from"
+    );
+
+    // 4. Verify offline GitHub runner #202 was auto-deleted during the keep-alive cycle
+    let deleted = mock_gh.deleted.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(deleted, vec![("giauphan-kingking".to_string(), 202)]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
