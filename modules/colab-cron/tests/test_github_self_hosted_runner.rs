@@ -300,3 +300,61 @@ fn github_runner_direct_token_launch_works_without_pat_for_org() -> Result<(), B
     assert_eq!(bad_tok.get("status").and_then(Value::as_u64), Some(400));
     Ok(())
 }
+
+#[test]
+fn github_runner_batch_launch_creates_unique_named_runners() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("batch_launch")?;
+    let storage = Arc::new(FileStorageAdapter::try_new(&dir)?);
+    let svc = ColabCronService::new(
+        storage,
+        Arc::new(NoopDispatcher),
+        Arc::new(NoopDispatcher),
+        Arc::new(StaticClock(1_700_000_000)),
+    )?;
+
+    let batch_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/launch-batch",
+            "body": json!({
+                "repo_full_name": "giauphan-kingking",
+                "runner_name": "colab-cpu",
+                "labels": "self-hosted,linux,colab,cpu",
+                "gpu": "CPU",
+                "count": 3,
+                "registration_token": "AXXXX_BATCH_TOK_99",
+                "auto_provision": false
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(batch_resp.get("status").and_then(Value::as_u64), Some(200));
+    let body = parse_body_json(&batch_resp)?;
+    assert_eq!(body["batch"]["count"].as_u64(), Some(3));
+    let launched = body["batch"]["launched"]
+        .as_array()
+        .ok_or("missing launched array")?;
+    assert_eq!(launched.len(), 3);
+    assert_eq!(launched[0]["runner_name"].as_str(), Some("colab-cpu-1"));
+    assert_eq!(launched[1]["runner_name"].as_str(), Some("colab-cpu-2"));
+    assert_eq!(launched[2]["runner_name"].as_str(), Some("colab-cpu-3"));
+    assert!(launched[2]["bundle"]["colab_cell_snippet"]
+        .as_str()
+        .is_some_and(|c| c.contains("AXXXX_BATCH_TOK_99")));
+
+    // Out-of-range count rejected with 400
+    let bad_count = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/launch-batch",
+            "body": json!({
+                "repo_full_name": "giauphan-kingking",
+                "count": 20,
+                "registration_token": "AXXXX_BATCH_TOK_99"
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(bad_count.get("status").and_then(Value::as_u64), Some(400));
+    Ok(())
+}
