@@ -231,6 +231,21 @@ impl ColabApiPort for LiveColabApiAdapter {
             oauth_client,
         )
     }
+
+    fn cleanup_trash_sessions(
+        &self,
+        account: &ColabAccount,
+        protected_online_names: &[String],
+        prune_offline_named: bool,
+        oauth_client: Option<(&str, &str)>,
+    ) -> Result<(usize, usize, Vec<String>), DomainError> {
+        crate::transport::colab_orphan_reclaim::cleanup_account_colab_sessions(
+            account,
+            protected_online_names,
+            prune_offline_named,
+            oauth_client,
+        )
+    }
 }
 
 fn gpu_to_colab_machine_type(gpu: &GpuType) -> &'static str {

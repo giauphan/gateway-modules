@@ -62,7 +62,7 @@ fn spawn_mock_github_api() -> Result<String, Box<dyn Error>> {
                     })
                     .to_string(),
                 )
-            } else if req_line.starts_with("GET /repos/acme/demo/actions/runners ") {
+            } else if req_line.starts_with("GET /repos/acme/demo/actions/runners") {
                 (
                     "200 OK",
                     json!({
@@ -797,6 +797,192 @@ fn keep_alive_watchdog_detects_offline_runners_and_heals_via_pat() -> Result<(),
     assert_eq!(heal_resp.get("status").and_then(Value::as_u64), Some(200));
     let heal_body = parse_body_json(&heal_resp)?;
     assert_eq!(heal_body["report"]["healed_runners"].as_u64(), Some(0));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+struct MockCleanupColabApi {
+    cleaned: std::sync::Mutex<Vec<(String, Vec<String>, bool)>>,
+}
+
+impl colab_cron::ports::ColabApiPort for MockCleanupColabApi {
+    fn list_runtimes(
+        &self,
+        _account: &colab_cron::domain::ColabAccount,
+    ) -> Result<Vec<colab_cron::ports::ColabRuntimeInfo>, colab_cron::domain::DomainError> {
+        Ok(Vec::new())
+    }
+    fn create_runtime(
+        &self,
+        _account: &colab_cron::domain::ColabAccount,
+        _gpu: &colab_cron::domain::GpuType,
+        request_id: &str,
+    ) -> Result<colab_cron::ports::ColabRuntimeInfo, colab_cron::domain::DomainError> {
+        Ok(colab_cron::ports::ColabRuntimeInfo {
+            name: request_id.to_string(),
+            state: "RUNNING".to_string(),
+            machine_type: "CPU".to_string(),
+            accelerator: None,
+            proxy_url: None,
+            proxy_token: None,
+        })
+    }
+    fn delete_runtime(
+        &self,
+        _account: &colab_cron::domain::ColabAccount,
+        _runtime_name: &str,
+    ) -> Result<(), colab_cron::domain::DomainError> {
+        Ok(())
+    }
+    fn check_auth_status(
+        &self,
+        _account: &colab_cron::domain::ColabAccount,
+    ) -> Result<String, colab_cron::domain::DomainError> {
+        Ok("active".to_string())
+    }
+    fn cleanup_trash_sessions(
+        &self,
+        account: &colab_cron::domain::ColabAccount,
+        protected_online_names: &[String],
+        prune_offline_named: bool,
+        _oauth_client: Option<(&str, &str)>,
+    ) -> Result<(usize, usize, Vec<String>), colab_cron::domain::DomainError> {
+        if let Ok(mut g) = self.cleaned.lock() {
+            g.push((
+                account.id.as_str().to_string(),
+                protected_online_names.to_vec(),
+                prune_offline_named,
+            ));
+        }
+        Ok((2, 1, Vec::new()))
+    }
+}
+
+struct MockCleanupGitHubApi {
+    deleted: std::sync::Mutex<Vec<(String, u64)>>,
+}
+
+impl colab_cron::ports::GitHubActionsPort for MockCleanupGitHubApi {
+    fn create_registration_token(
+        &self,
+        _repo_full_name: &str,
+        _github_pat: &str,
+    ) -> Result<colab_cron::ports::GitHubRegistrationToken, colab_cron::domain::DomainError> {
+        Ok(colab_cron::ports::GitHubRegistrationToken {
+            token: "ATOK".to_string(),
+            expires_at: "2026-12-13T00:00:00Z".to_string(),
+        })
+    }
+    fn list_repo_runners(
+        &self,
+        _repo_full_name: &str,
+        _github_pat: &str,
+    ) -> Result<Vec<colab_cron::ports::GitHubActionsRunnerInfo>, colab_cron::domain::DomainError>
+    {
+        Ok(vec![
+            colab_cron::ports::GitHubActionsRunnerInfo {
+                id: 201,
+                name: "colab-cpu-worker-1".to_string(),
+                os: "linux".to_string(),
+                status: "online".to_string(),
+                busy: true,
+                labels: vec!["self-hosted".to_string()],
+            },
+            colab_cron::ports::GitHubActionsRunnerInfo {
+                id: 202,
+                name: "colab-cpu-worker-2".to_string(),
+                os: "linux".to_string(),
+                status: "offline".to_string(),
+                busy: false,
+                labels: vec!["self-hosted".to_string(), "colab".to_string()],
+            },
+            colab_cron::ports::GitHubActionsRunnerInfo {
+                id: 203,
+                name: "vps-unrelated-runner".to_string(),
+                os: "linux".to_string(),
+                status: "offline".to_string(),
+                busy: false,
+                labels: vec!["self-hosted".to_string()],
+            },
+        ])
+    }
+    fn delete_repo_runner(
+        &self,
+        repo_full_name: &str,
+        runner_id: u64,
+        _github_pat: &str,
+    ) -> Result<(), colab_cron::domain::DomainError> {
+        if let Ok(mut g) = self.deleted.lock() {
+            g.push((repo_full_name.to_string(), runner_id));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn cleanup_sessions_prunes_colab_trash_and_offline_github_runners_only(
+) -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("session_cleanup")?;
+    let storage = Arc::new(FileStorageAdapter::try_new(&dir)?);
+    let mock_colab = Arc::new(MockCleanupColabApi {
+        cleaned: std::sync::Mutex::new(Vec::new()),
+    });
+    let mock_gh = Arc::new(MockCleanupGitHubApi {
+        deleted: std::sync::Mutex::new(Vec::new()),
+    });
+    let svc = ColabCronService::new(
+        storage,
+        Arc::new(NoopDispatcher),
+        Arc::new(NoopDispatcher),
+        Arc::new(StaticClock(1_760_000_000)),
+    )?
+    .with_colab_api(Arc::clone(&mock_colab) as Arc<dyn colab_cron::ports::ColabApiPort>)
+    .with_github_actions(Arc::clone(&mock_gh) as Arc<dyn colab_cron::ports::GitHubActionsPort>);
+
+    svc.set_secret("GITHUB_TOKEN", "ghp_clean_pat")?;
+    let acct_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/accounts/upsert",
+            "body": json!({ "id": "acct-clean", "access_token": "ya29.tok", "preferred_gpu": "CPU" }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(acct_resp.get("status").and_then(Value::as_u64), Some(200));
+    let tgt_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/targets/upsert",
+            "body": json!({ "repo_full_name": "giauphan-kingking", "runner_name": "colab-cpu-worker", "count": 2 }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(tgt_resp.get("status").and_then(Value::as_u64), Some(200));
+
+    let resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/sessions/cleanup",
+            "body": json!({ "prune_offline_named": true }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(resp.get("status").and_then(Value::as_u64), Some(200));
+    let body = parse_body_json(&resp)?;
+    assert_eq!(body["report"]["accounts_scanned"].as_u64(), Some(1));
+    assert_eq!(body["report"]["orphans_reclaimed"].as_u64(), Some(2));
+    assert_eq!(body["report"]["offline_named_reclaimed"].as_u64(), Some(1));
+    assert_eq!(body["report"]["github_offline_removed"].as_u64(), Some(1));
+
+    let cleaned = mock_colab.cleaned.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(cleaned.len(), 1);
+    assert!(cleaned[0].1.contains(&"colab-cpu-worker-1".to_string()));
+    assert!(cleaned[0].2);
+
+    // Only Colab-owned offline runner #202 is deleted; unrelated VPS runner #203 is untouched!
+    let deleted = mock_gh.deleted.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(deleted, vec![("giauphan-kingking".to_string(), 202)]);
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

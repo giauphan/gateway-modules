@@ -13,29 +13,60 @@ use std::time::Duration;
 
 const COLAB_WEB_DOMAIN: &str = "https://colab.research.google.com";
 
+/// Parsed entry from `colab sessions` output: `(session_name_if_named, endpoint_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedColabSession {
+    pub name: Option<String>,
+    pub endpoint: String,
+}
+
+/// Parses all session entries (`[?] <endpoint>` and `[<name>] <endpoint>`) from `colab sessions`.
+#[must_use]
+pub fn parse_colab_sessions_output(stdout: &str) -> Vec<ParsedColabSession> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix('[') else {
+            continue;
+        };
+        let Some((label, after_bracket)) = rest.split_once(']') else {
+            continue;
+        };
+        let Some(ep) = after_bracket.split_whitespace().next() else {
+            continue;
+        };
+        let clean_ep = ep.trim();
+        if clean_ep.is_empty()
+            || clean_ep.len() > 128
+            || !clean_ep
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            continue;
+        }
+        let clean_label = label.trim();
+        let name = if clean_label == "?" || clean_label.is_empty() {
+            None
+        } else {
+            Some(clean_label.to_string())
+        };
+        out.push(ParsedColabSession {
+            name,
+            endpoint: clean_ep.to_string(),
+        });
+    }
+    out
+}
+
 /// Parses orphan (`[?] <endpoint>`) Colab session endpoint IDs from `colab sessions` output.
 /// Named runner sessions (`[colab-cpu-worker-1] ...`) are never included.
 #[must_use]
 pub fn parse_orphan_endpoints_from_sessions_output(stdout: &str) -> Vec<String> {
-    let mut orphans = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("[?]") else {
-            continue;
-        };
-        if let Some(ep) = rest.split_whitespace().next() {
-            let clean = ep.trim();
-            if !clean.is_empty()
-                && clean.len() <= 128
-                && clean
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            {
-                orphans.push(clean.to_string());
-            }
-        }
-    }
-    orphans
+    parse_colab_sessions_output(stdout)
+        .into_iter()
+        .filter(|s| s.name.is_none())
+        .map(|s| s.endpoint)
+        .collect()
 }
 
 /// Calls Google Colab's `/tun/m/unassign/<endpoint>` (`GET` XSRF token -> `POST` unassign)
@@ -265,4 +296,93 @@ pub(crate) fn reclaim_orphan_sessions(
         }
     }
     reclaimed
+}
+
+/// Scans `account` via `colab sessions`, reclaims all `[?]` orphans, and (if `prune_offline_named`)
+/// also terminates named sessions not present in `protected_online_names` (never touching online runners).
+///
+/// # Errors
+/// Returns `DomainError::Dispatch` if `colab` CLI is missing or `colab sessions` fails.
+pub fn cleanup_account_colab_sessions(
+    account: &ColabAccount,
+    protected_online_names: &[String],
+    prune_offline_named: bool,
+    oauth_client: Option<(&str, &str)>,
+) -> Result<(usize, usize, Vec<String>), DomainError> {
+    let bin = crate::transport::colab_cli_exec::find_colab_cli_bin().ok_or_else(|| {
+        DomainError::Dispatch("google-colab-cli ('colab') not found on host".to_string())
+    })?;
+    let home_dir = crate::transport::colab_cli_exec::prepare_account_cli_home(
+        &std::env::temp_dir().join("colab-cron-cli"),
+        account,
+        oauth_client,
+    )?;
+    let sessions_file = home_dir.join("sessions.json");
+    let sessions_arg = sessions_file.to_string_lossy().to_string();
+
+    let out = Command::new(&bin)
+        .env("HOME", &home_dir)
+        .args(["--auth=oauth2", "--config", &sessions_arg, "sessions"])
+        .output()
+        .map_err(|e| DomainError::Dispatch(format!("spawn colab sessions failed: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(DomainError::Dispatch(format!(
+            "colab sessions failed: {}",
+            stderr.trim()
+        )));
+    }
+    let parsed = parse_colab_sessions_output(&String::from_utf8_lossy(&out.stdout));
+    let Some(mut token) = read_fresh_access_token(&home_dir, account) else {
+        return Ok((0, 0, Vec::new()));
+    };
+
+    let mut refreshed_once = false;
+    let mut orphans_reclaimed = 0usize;
+    let mut offline_reclaimed = 0usize;
+    let mut errors = Vec::new();
+
+    for sess in parsed {
+        let is_orphan = sess.name.is_none();
+        let should_prune = if is_orphan {
+            true
+        } else if prune_offline_named {
+            let name = sess.name.as_deref().unwrap_or("");
+            !protected_online_names
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(name))
+        } else {
+            false
+        };
+        if !should_prune {
+            continue;
+        }
+        let unassign_res =
+            match unassign_colab_endpoint_at(COLAB_WEB_DOMAIN, &token, &sess.endpoint) {
+                Ok(()) => Ok(()),
+                Err(e) if !refreshed_once && e.to_string().contains("401") => {
+                    refreshed_once = true;
+                    if let Some(new_tok) = try_refresh_token_json(&home_dir) {
+                        token = new_tok;
+                        unassign_colab_endpoint_at(COLAB_WEB_DOMAIN, &token, &sess.endpoint)
+                    } else {
+                        Err(e)
+                    }
+                }
+                Err(e) => Err(e),
+            };
+        if let Err(e) = unassign_res {
+            errors.push(format!(
+                "{}: unassign '{}' failed: {e}",
+                account.id, sess.endpoint
+            ));
+            continue;
+        }
+        if is_orphan {
+            orphans_reclaimed += 1;
+        } else {
+            offline_reclaimed += 1;
+        }
+    }
+    Ok((orphans_reclaimed, offline_reclaimed, errors))
 }
