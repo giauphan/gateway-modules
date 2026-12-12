@@ -79,7 +79,7 @@ jobs:
       - name: Run full test suite (locked)
         run: cargo test --locked --all-targets --all-features
 
-      - name: Run proxy probe, group, and RESI provider policy regression suite
+      - name: Run proxy probe, group, stream-guard, and RESI policy regression suite
         run: |
           cargo test --locked --test test_proxy_probe
           cargo test --locked --test test_proxy_server probe
@@ -87,6 +87,9 @@ jobs:
           cargo test --locked --test test_proxy_pool resi_allowed_providers
           cargo test --locked --test test_proxy_server resi_allowed_providers
           cargo test --locked --test test_storage resi_allowed_providers
+          cargo test --locked --test test_v2_stream_guard_and_clean_score
+          cargo test --locked --lib domain::metrics::tests
+          cargo test --locked --test test_rpc_and_mcp test_v1_56_1_report_proxy_logs_distinguish_saved_vs_heavy_resi_usage
 
       - name: Build release binary (locked)
         run: cargo build --release --locked
@@ -252,6 +255,90 @@ jobs:
               assert lines[4]["status"] == 200, lines[4]
               assert lines[5]["status"] == 200, f"Cleared restriction must allow RESI: {lines[5]}"
               print("Stdio-stream E2E RESI allowed providers check OK")
+          finally:
+              shutil.rmtree(tmp, ignore_errors=True)
+          PY
+
+      - name: Run out-of-process stdio-stream report telemetry & heavy RESI E2E check
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil, subprocess, tempfile
+
+          tmp = tempfile.mkdtemp(prefix="pg_ci_report_e2e_")
+          try:
+              reqs = [
+                  {
+                      "method": "POST",
+                      "path": "/custom/proxy-guard/proxies/add",
+                      "body": {
+                          "url": "socks5://resi_user:secret@gw-us.example.com:9521",
+                          "pool_name": "residential",
+                          "country": "JP",
+                          "tags": ["residential"],
+                      },
+                  },
+                  {
+                      "method": "POST",
+                      "path": "/custom/proxy-guard/proxies/report",
+                      "body": {
+                          "id": "gw-us.example.com:9521:resi_user",
+                          "success": True,
+                          "bytes_saved": 53_445_918,
+                          "upstream_bytes_used": 524_288,
+                          "blocked_requests": 42,
+                          "forwarded_requests": 8,
+                      },
+                  },
+                  {
+                      "method": "POST",
+                      "path": "/custom/proxy-guard/proxies/report",
+                      "body": {
+                          "id": "gw-us.example.com:9521:resi_user",
+                          "success": True,
+                          "bytes_saved": 1_048_576,
+                          "bytes_tx": 1_048_576,
+                          "bytes_rx": 14_680_064,
+                          "forwarded_requests": 12,
+                      },
+                  },
+                  {"method": "GET", "path": "/custom/proxy-guard/logs"},
+                  {"method": "GET", "path": "/custom/proxy-guard/ui"},
+              ]
+              payload = "\n".join(json.dumps(r) for r in reqs) + "\n"
+              env = dict(os.environ, PROXY_GUARD_BASE_DIR=tmp)
+              proc = subprocess.run(
+                  ["./target/release/proxy-guard"],
+                  input=payload,
+                  text=True,
+                  capture_output=True,
+                  env=env,
+                  check=True,
+              )
+              lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
+              assert len(lines) == 5, f"Expected 5 responses, got {len(lines)}: {proc.stdout}"
+              assert lines[0]["status"] == 200, lines[0]
+
+              saved_body = json.loads(lines[1]["body"])
+              assert saved_body["upstream_bytes_used"] == 524_288, saved_body
+              assert saved_body["heavy_resi_usage"] is False, saved_body
+
+              heavy_body = json.loads(lines[2]["body"])
+              assert heavy_body["upstream_bytes_used"] == 15_728_640, heavy_body
+              assert heavy_body["heavy_resi_usage"] is True, heavy_body
+
+              logs_body = json.loads(lines[3]["body"])
+              logs = logs_body["logs"]
+              assert logs[0]["action"] == "Report OK (Heavy RESI)", logs[0]
+              assert "[Heavy RESI Usage]" in logs[0]["reason"], logs[0]
+              assert "upstream 15.00 MB" in logs[0]["reason"], logs[0]
+              assert logs[1]["action"] == "Report OK", logs[1]
+              assert "saved 50.97 MB" in logs[1]["reason"], logs[1]
+              assert "upstream 512.0 KB" in logs[1]["reason"], logs[1]
+
+              ui_html = lines[4]["body"]
+              assert "Report OK (Heavy RESI)" in ui_html
+              assert "Bandwidth saved (blocked/cached/direct), not upstream traffic used" in ui_html
+              print("Stdio-stream E2E report telemetry & heavy RESI check OK")
           finally:
               shutil.rmtree(tmp, ignore_errors=True)
           PY

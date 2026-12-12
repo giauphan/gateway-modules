@@ -278,3 +278,72 @@ pub struct RequestLogEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream_proxy: Option<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_report_metrics_empty_telemetry_produces_no_summary() {
+        let report = ProxyReportMetrics {
+            pool_key: "residential".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(report.effective_upstream_bytes(), 0);
+        assert!(!report.is_heavy_residential_usage());
+        assert_eq!(report.format_telemetry_summary(), None);
+    }
+
+    #[test]
+    fn test_report_metrics_heavy_residential_threshold_and_pool_scoping() {
+        let below_threshold = ProxyReportMetrics {
+            pool_key: "residential".to_string(),
+            upstream_bytes_used: HEAVY_RESI_UPSTREAM_REPORT_BYTES - 1,
+            ..Default::default()
+        };
+        assert!(!below_threshold.is_heavy_residential_usage());
+
+        let at_threshold_resi = ProxyReportMetrics {
+            pool_key: "RESI".to_string(),
+            bytes_tx: 2 * 1024 * 1024,
+            bytes_rx: 8 * 1024 * 1024,
+            ..Default::default()
+        };
+        assert_eq!(
+            at_threshold_resi.effective_upstream_bytes(),
+            HEAVY_RESI_UPSTREAM_REPORT_BYTES
+        );
+        assert!(at_threshold_resi.is_heavy_residential_usage());
+        let summary = at_threshold_resi
+            .format_telemetry_summary()
+            .expect("summary present");
+        assert!(summary.contains("upstream 10.00 MB"));
+        assert!(summary.contains("[Heavy RESI Usage]"));
+
+        let datacenter_heavy = ProxyReportMetrics {
+            pool_key: "surfshark".to_string(),
+            upstream_bytes_used: 50 * 1024 * 1024,
+            ..Default::default()
+        };
+        assert!(!datacenter_heavy.is_heavy_residential_usage());
+    }
+
+    #[test]
+    fn test_report_metrics_formats_all_counters_cleanly() {
+        let report = ProxyReportMetrics {
+            pool_key: "residential".to_string(),
+            bytes_saved: 53_445_918,
+            upstream_bytes_used: 512 * 1024,
+            blocked_requests: 42,
+            forwarded_requests: 8,
+            direct_bypassed_requests: 3,
+            cache_hits: 5,
+            ..Default::default()
+        };
+        assert!(!report.is_heavy_residential_usage());
+        assert_eq!(
+            report.format_telemetry_summary().as_deref(),
+            Some("saved 50.97 MB, upstream 512.0 KB, 42 blocked, 8 fwd, 3 direct, 5 cache")
+        );
+    }
+}
