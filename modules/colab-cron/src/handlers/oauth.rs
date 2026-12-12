@@ -100,6 +100,21 @@ setTimeout(() => window.close(), 1200);
     }
 }
 
+pub fn handle_oauth_status(query_str: &str, service: &ColabCronService) -> Value {
+    let q = parse_query_params(query_str);
+    let state = q.get("state").and_then(Value::as_str).map_or("", str::trim);
+    if state.is_empty() {
+        return make_error_resp(400, "missing 'state' query parameter");
+    }
+    match service.get_oauth_flow_status(state) {
+        Ok(st) => make_json_resp(
+            200,
+            &json!({ "status": st.status, "account_id": st.account_id, "email": st.email }),
+        ),
+        Err(e) => domain_error_resp(&e),
+    }
+}
+
 pub fn handle_oauth_exchange(req: &Value, service: &ColabCronService) -> Value {
     let body = match extract_request_body(req) {
         Ok(b) => b,

@@ -23,7 +23,7 @@ use crate::ports::{
     ClockPort, ClusterConfig, ClusterSnapshot, ClusterStoragePort, ColabApiPort,
     NoopColabApiAdapter, NoopOAuthAdapter, NotificationPort, OAuthPort, WorkerPushDispatchPort,
 };
-use oauth_ops::PendingOAuthFlow;
+use oauth_ops::{CompletedOAuthFlow, PendingOAuthFlow};
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
@@ -52,6 +52,7 @@ pub(crate) struct ClusterState {
     pub colab_accounts: Vec<ColabAccount>,
     pub github_links: Vec<GitHubRepoLink>,
     pub pending_oauth: Vec<PendingOAuthFlow>,
+    pub completed_oauth: Vec<CompletedOAuthFlow>,
     pub pending_push_failures: Vec<PendingPushFailure>,
     pub total_cron_triggers: u64,
     pub total_failovers: u64,
@@ -71,6 +72,7 @@ impl From<ClusterSnapshot> for ClusterState {
             colab_accounts: snap.colab_accounts,
             github_links: snap.github_links,
             pending_oauth: Vec::new(),
+            completed_oauth: Vec::new(),
             pending_push_failures: Vec::new(),
             total_cron_triggers: snap.total_cron_triggers,
             total_failovers: snap.total_failovers,
@@ -192,10 +194,12 @@ impl ColabCronService {
     /// Replaces in-memory state with `backup` while preserving ephemeral, non-persisted fields.
     fn restore_state(guard: &mut ClusterState, backup: ClusterSnapshot) {
         let pending_oauth = std::mem::take(&mut guard.pending_oauth);
+        let completed_oauth = std::mem::take(&mut guard.completed_oauth);
         let pending_push_failures = std::mem::take(&mut guard.pending_push_failures);
         let rr_cursor = guard.rr_cursor;
         *guard = ClusterState::from(backup);
         guard.pending_oauth = pending_oauth;
+        guard.completed_oauth = completed_oauth;
         guard.pending_push_failures = pending_push_failures;
         guard.rr_cursor = rr_cursor;
     }

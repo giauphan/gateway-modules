@@ -545,3 +545,79 @@ fn oauth_remote_link_and_code_exchange_auto_derives_email_id() -> Result<(), Box
     );
     Ok(())
 }
+
+#[test]
+fn oauth_status_polling_tracks_pending_to_completed_for_oneclick_login(
+) -> Result<(), Box<dyn Error>> {
+    let cli_dir = temp_dir("oneclick_status_cli")?;
+    let (mock_base, _) = spawn_mock_oauth_server()?;
+    let svc = build_oauth_service("oneclick_status_data", Some(&mock_base), cli_dir)?;
+    svc.update_config(&json!({
+        "oauth_client_id": "mock-oneclick-cid.apps.googleusercontent.com",
+        "oauth_client_secret": "mock-oneclick-secret"
+    }))?;
+
+    let start_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/oauth/start",
+            "body": json!({
+                "redirect_uri": "http://127.0.0.1:3190/oauth/callback",
+                "preferred_gpu": "T4"
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(start_resp.get("status").and_then(Value::as_u64), Some(200));
+    let start_body = parse_body_json(&start_resp)?;
+    assert_eq!(start_body["oauth"]["flow_mode"].as_str(), Some("popup"));
+    let auth_url = start_body["oauth"]["auth_url"]
+        .as_str()
+        .ok_or("missing auth_url")?;
+    assert!(!auth_url.contains("token_usage=remote"));
+    let state = start_body["oauth"]["state"]
+        .as_str()
+        .ok_or("missing state")?;
+
+    // Before callback: status is pending
+    let st_pending = handle_request(
+        &json!({ "method": "GET", "path": format!("/oauth/status?state={state}") }),
+        &svc,
+    );
+    assert_eq!(st_pending.get("status").and_then(Value::as_u64), Some(200));
+    assert_eq!(
+        parse_body_json(&st_pending)?["status"].as_str(),
+        Some("pending")
+    );
+
+    // Complete via automatic loopback callback
+    let cb_resp = handle_request(
+        &json!({
+            "method": "GET",
+            "path": format!("/oauth/callback?state={state}&code=mock-oneclick-code")
+        }),
+        &svc,
+    );
+    assert_eq!(cb_resp.get("status").and_then(Value::as_u64), Some(200));
+
+    // After callback: status is completed with auto-derived email ID
+    let st_done = handle_request(
+        &json!({ "method": "GET", "path": format!("/oauth/status?state={state}") }),
+        &svc,
+    );
+    let done_body = parse_body_json(&st_done)?;
+    assert_eq!(done_body["status"].as_str(), Some("completed"));
+    assert_eq!(done_body["account_id"].as_str(), Some("oauth.user"));
+    assert_eq!(done_body["email"].as_str(), Some("oauth.user@example.com"));
+
+    // Unknown state returns not_found
+    let st_unknown = handle_request(
+        &json!({ "method": "GET", "path": "/oauth/status?state=nonexistent" }),
+        &svc,
+    );
+    assert_eq!(
+        parse_body_json(&st_unknown)?["status"].as_str(),
+        Some("not_found")
+    );
+    Ok(())
+}

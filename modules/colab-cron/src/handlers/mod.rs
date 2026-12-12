@@ -374,6 +374,12 @@ fn handle_account_routes(
                 .unwrap_or_else(|| oauth::handle_oauth_exchange(req, service)),
         );
     }
+    if clean_path.ends_with("/oauth/status") {
+        return Some(
+            require_methods(method, &["GET"], clean_path)
+                .unwrap_or_else(|| oauth::handle_oauth_status(query_str, service)),
+        );
+    }
     if clean_path.ends_with("/accounts/refresh") {
         return Some(
             require_methods(method, &["POST"], clean_path)

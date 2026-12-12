@@ -5,11 +5,7 @@ window.addEventListener('message', (ev) => {
   if (ev.origin !== window.location.origin) return;
   if (ev.data && ev.data.type === 'colab_oauth_done') {
     if (PENDING_OAUTH_FLOW_MODE === 'popup') {
-      const box = document.getElementById('oauth-link-box');
-      if (box) box.style.display = 'none';
-      PENDING_OAUTH_STATE = '';
-      PENDING_OAUTH_URL = '';
-      PENDING_OAUTH_FLOW_MODE = '';
+      clearPendingOAuthUi('');
     }
     toast(`Connected Google account ${ev.data.account_id}`);
     refreshAll();
