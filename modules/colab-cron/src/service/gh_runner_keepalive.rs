@@ -1,27 +1,25 @@
 //! Application Layer: 24/7 GitHub Actions Runner Keep-Alive Watchdog (`tick()` integration).
 //!
-//! Periodically queries GitHub Actions runners for saved targets with `keep_alive = true`,
-//! detects offline/missing workers, mints fresh registration tokens via the saved GitHub PAT,
-//! and auto-boots replacement Colab sessions via `colab-cli` (rotating across logged-in accounts).
+//! Periodically:
+//! 1. Automatically cleans expired/orphan Colab sessions and stale `offline` GitHub runners.
+//! 2. Queries GitHub Actions runners for saved targets with `keep_alive = true`.
+//! 3. Replenishes missing runner slots until `desired` count is reached, failing over across
+//!    all enabled logged-in Colab accounts when an account hits quota (HTTP 412) or cooldown.
 
 use crate::domain::{
-    DomainError, SavedRunnerTargetSummary, MAX_KEEP_ALIVE_INTERVAL_SECS,
+    DomainError, SavedRunnerTarget, SavedRunnerTargetSummary, MAX_KEEP_ALIVE_INTERVAL_SECS,
     MIN_KEEP_ALIVE_INTERVAL_SECS,
 };
+pub use crate::service::gh_runner_cleanup::SessionCleanupReport;
 use crate::service::gh_runner_ops::GitHubRunnerSpec;
 use crate::service::ColabCronService;
 use serde::Serialize;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct RunnerKeepAliveReport {
     pub checked_targets: usize,
     pub healed_runners: usize,
-    pub errors: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Default)]
-pub struct SessionCleanupReport {
-    pub accounts_scanned: usize,
     pub orphans_reclaimed: usize,
     pub offline_named_reclaimed: usize,
     pub github_offline_removed: usize,
@@ -64,8 +62,11 @@ impl ColabCronService {
         })
     }
 
-    /// Evaluates due `keep_alive` saved runner targets, checks GitHub API for online workers,
-    /// and automatically boots missing runners on Colab using the saved GitHub PAT.
+    /// Evaluates due `keep_alive` saved runner targets:
+    /// 1. Automatically cleans trash/expired Colab sessions & offline GitHub runner registrations.
+    /// 2. Checks GitHub API for online workers on each due target.
+    /// 3. Boots missing runners across all enabled logged-in Colab accounts (with automatic
+    ///    multi-account failover on HTTP 412 / cooldown) until the target's desired count is met.
     ///
     /// # Errors
     /// Returns `DomainError::Storage` if state lock is poisoned.
@@ -98,20 +99,46 @@ impl ColabCronService {
             return Ok(report);
         }
 
-        let account_pool: Vec<String> = self
-            .list_colab_accounts()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|a| a.enabled)
-            .map(|a| a.id.as_str().to_string())
-            .collect();
+        // Step 1: Automatically reclaim trash/expired Colab sessions & offline GitHub runners
+        // before attempting to replenish missing runner slots.
+        let mut clean_prefix = String::new();
+        match self.cleanup_all_colab_sessions(true) {
+            Ok(clean) => {
+                report.orphans_reclaimed = clean.orphans_reclaimed;
+                report.offline_named_reclaimed = clean.offline_named_reclaimed;
+                report.github_offline_removed = clean.github_offline_removed;
+                report.errors.extend(clean.errors);
+                let colab_cleaned = clean.orphans_reclaimed + clean.offline_named_reclaimed;
+                if colab_cleaned > 0 || clean.github_offline_removed > 0 {
+                    clean_prefix = format!(
+                        "Cleaned {colab_cleaned} Colab / {} GitHub offline; ",
+                        clean.github_offline_removed
+                    );
+                }
+            }
+            Err(e) => {
+                report.errors.push(format!("auto-cleanup: {e}"));
+            }
+        }
 
+        let account_pool = self.eligible_keepalive_accounts(now)?;
+        let mut exhausted_accounts: HashSet<String> = HashSet::new();
         let mut rr_idx = 0usize;
+
         for target in due_targets {
             report.checked_targets += 1;
-            let (online_opt, healed_here, heal_msg) =
-                self.reconcile_single_target(&target, &account_pool, &mut rr_idx);
+            let (online_opt, healed_here, raw_msg) = self.reconcile_single_target(
+                &target,
+                &account_pool,
+                &mut exhausted_accounts,
+                &mut rr_idx,
+            );
             report.healed_runners += healed_here;
+            let heal_msg = if clean_prefix.is_empty() {
+                raw_msg
+            } else {
+                format!("{clean_prefix}{raw_msg}")
+            };
             if online_opt.is_none() {
                 report.errors.push(format!("{}: {heal_msg}", target.id));
             }
@@ -126,10 +153,31 @@ impl ColabCronService {
         Ok(report)
     }
 
+    fn eligible_keepalive_accounts(&self, now: u64) -> Result<Vec<String>, DomainError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        let pool = guard
+            .colab_accounts
+            .iter()
+            .filter(|a| {
+                a.enabled
+                    && a.access_token
+                        .as_deref()
+                        .is_some_and(|t| !t.trim().is_empty())
+                    && a.cooldown_until.is_none_or(|until| until <= now)
+            })
+            .map(|a| a.id.as_str().to_string())
+            .collect();
+        Ok(pool)
+    }
+
     fn reconcile_single_target(
         &self,
-        target: &crate::domain::SavedRunnerTarget,
+        target: &SavedRunnerTarget,
         account_pool: &[String],
+        exhausted_accounts: &mut HashSet<String>,
         rr_idx: &mut usize,
     ) -> (Option<usize>, usize, String) {
         let runners = match self
@@ -178,27 +226,15 @@ impl ColabCronService {
             if slot_already_online {
                 continue;
             }
-            let assigned_acct = target.account_id.clone().or_else(|| {
-                account_pool
-                    .get(*rr_idx % account_pool.len().max(1))
-                    .cloned()
-            });
-            *rr_idx += 1;
-            let spec = GitHubRunnerSpec {
-                repo_full_name: target.repo_full_name.clone(),
-                runner_name: candidate_name,
-                labels: target.labels.clone(),
-                ephemeral: target.ephemeral,
-                gpu: target.gpu.clone(),
-                account_id: assigned_acct,
-                github_secret_name: target.github_secret_name.clone(),
-                // Always mint a fresh 1-hour registration token via saved GitHub PAT
-                registration_token: None,
-            };
-            match self.launch_github_runner_on_colab(&spec, true) {
-                Ok(res) if res.dispatched_task_id.is_some() => healed += 1,
-                Ok(res) => last_err = Some(res.status_message),
-                Err(e) => last_err = Some(e.to_string()),
+            match self.boot_slot_with_failover(
+                target,
+                &candidate_name,
+                account_pool,
+                exhausted_accounts,
+                rr_idx,
+            ) {
+                Ok(()) => healed += 1,
+                Err(err) => last_err = Some(err),
             }
         }
 
@@ -212,6 +248,70 @@ impl ColabCronService {
             )
         };
         (Some(matching_online), healed, msg)
+    }
+
+    fn boot_slot_with_failover(
+        &self,
+        target: &SavedRunnerTarget,
+        candidate_name: &str,
+        account_pool: &[String],
+        exhausted_accounts: &mut HashSet<String>,
+        rr_idx: &mut usize,
+    ) -> Result<(), String> {
+        let candidates: Vec<Option<String>> = if let Some(ref pinned) = target.account_id {
+            vec![Some(pinned.clone())]
+        } else if account_pool.is_empty() {
+            vec![None]
+        } else {
+            let len = account_pool.len();
+            let start = *rr_idx % len;
+            (0..len)
+                .map(|offset| &account_pool[(start + offset) % len])
+                .filter(|acct| !exhausted_accounts.contains(*acct))
+                .map(|acct| Some(acct.clone()))
+                .collect()
+        };
+
+        if candidates.is_empty() {
+            return Err("all enabled Colab accounts are full or in cooldown".to_string());
+        }
+
+        let mut last_err = String::from("no eligible Colab account available");
+        for assigned_acct in candidates {
+            *rr_idx = rr_idx.wrapping_add(1);
+            let spec = GitHubRunnerSpec {
+                repo_full_name: target.repo_full_name.clone(),
+                runner_name: candidate_name.to_string(),
+                labels: target.labels.clone(),
+                ephemeral: target.ephemeral,
+                gpu: target.gpu.clone(),
+                account_id: assigned_acct.clone(),
+                github_secret_name: target.github_secret_name.clone(),
+                // Always mint a fresh 1-hour registration token via saved GitHub PAT
+                registration_token: None,
+            };
+            match self.launch_github_runner_on_colab(&spec, true) {
+                Ok(res) if res.dispatched_task_id.is_some() => return Ok(()),
+                Ok(res) => {
+                    if is_account_exhausted_error(&res.status_message) {
+                        if let Some(acct_id) = assigned_acct {
+                            exhausted_accounts.insert(acct_id);
+                        }
+                    }
+                    last_err = res.status_message;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if is_account_exhausted_error(&msg) {
+                        if let Some(acct_id) = assigned_acct {
+                            exhausted_accounts.insert(acct_id);
+                        }
+                    }
+                    last_err = msg;
+                }
+            }
+        }
+        Err(last_err)
     }
 
     fn record_target_heal_status(
@@ -237,152 +337,21 @@ impl ColabCronService {
             Ok(((), false))
         })
     }
-
-    /// Scans all enabled logged-in Colab accounts and reclaims untracked `[?]` orphan sessions.
-    /// When `prune_offline_named` is true AND GitHub PAT queries succeed for all saved targets,
-    /// also terminates named sessions whose GitHub runner is no longer `online` (never touching
-    /// active/busy online runners).
-    ///
-    /// # Errors
-    /// Returns `DomainError::Storage` if state lock is poisoned.
-    pub fn cleanup_all_colab_sessions(
-        &self,
-        prune_offline_named: bool,
-    ) -> Result<SessionCleanupReport, DomainError> {
-        self.sync_from_storage();
-        let (accounts, targets, oauth_pair) = {
-            let guard = self
-                .state
-                .read()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-            let accts: Vec<_> = guard
-                .colab_accounts
-                .iter()
-                .filter(|a| {
-                    a.enabled
-                        && a.access_token
-                            .as_deref()
-                            .is_some_and(|t| !t.trim().is_empty())
-                })
-                .cloned()
-                .collect();
-            let tgts = guard.saved_runner_targets.clone();
-            let pair = guard
-                .config
-                .oauth_client_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|cid| {
-                    (
-                        cid.to_string(),
-                        guard
-                            .config
-                            .oauth_client_secret
-                            .as_deref()
-                            .unwrap_or("")
-                            .to_string(),
-                    )
-                });
-            (accts, tgts, pair)
-        };
-
-        let oauth_ref = oauth_pair
-            .as_ref()
-            .map(|(cid, csec)| (cid.as_str(), csec.as_str()));
-        let mut report = SessionCleanupReport::default();
-        for acct in &accounts {
-            // Revalidate GitHub online runners immediately before each account's Colab cleanup
-            let (protected_online, _, can_prune_named) =
-                self.collect_github_runner_cleanup_snapshot(&targets, prune_offline_named);
-            report.accounts_scanned += 1;
-            match self.colab_api.cleanup_trash_sessions(
-                acct,
-                &protected_online,
-                can_prune_named,
-                oauth_ref,
-            ) {
-                Ok((orphans, offline, acct_errors)) => {
-                    report.orphans_reclaimed += orphans;
-                    report.offline_named_reclaimed += offline;
-                    report.errors.extend(acct_errors);
-                }
-                Err(e) => report.errors.push(format!("{}: {e}", acct.id)),
-            }
-        }
-
-        // Revalidate GitHub runner statuses right before deleting offline Colab-owned registrations
-        let (_, offline_gh_runners, can_delete_gh) =
-            self.collect_github_runner_cleanup_snapshot(&targets, prune_offline_named);
-        if can_delete_gh {
-            let secrets = {
-                let guard = self
-                    .state
-                    .read()
-                    .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-                guard.secrets_map()
-            };
-            for (repo, secret_name, runner_id) in offline_gh_runners {
-                if let Some(pat) = secrets.get(&secret_name) {
-                    match self
-                        .github_actions
-                        .delete_repo_runner(&repo, runner_id, pat)
-                    {
-                        Ok(()) => report.github_offline_removed += 1,
-                        Err(e) => report
-                            .errors
-                            .push(format!("github:{repo}#{runner_id}: {e}")),
-                    }
-                }
-            }
-        }
-        Ok(report)
-    }
-
-    fn collect_github_runner_cleanup_snapshot(
-        &self,
-        targets: &[crate::domain::SavedRunnerTarget],
-        prune_offline_named: bool,
-    ) -> (Vec<String>, Vec<(String, String, u64)>, bool) {
-        let mut protected_online: Vec<String> = Vec::new();
-        let mut offline_gh_runners: Vec<(String, String, u64)> = Vec::new();
-        let mut can_prune_named = prune_offline_named && !targets.is_empty();
-        if !can_prune_named {
-            return (protected_online, offline_gh_runners, false);
-        }
-        for t in targets {
-            if let Ok(runners) =
-                self.list_github_repo_runners(&t.repo_full_name, &t.github_secret_name)
-            {
-                for r in runners {
-                    if r.status.eq_ignore_ascii_case("online") || r.busy {
-                        let slug = sanitize_runner_session_slug(&r.name);
-                        protected_online.push(r.name);
-                        if !slug.is_empty() {
-                            protected_online.push(slug);
-                        }
-                    } else if r.status.eq_ignore_ascii_case("offline")
-                        && r.id > 0
-                        && is_colab_owned_runner(&r, &t.runner_name)
-                    {
-                        offline_gh_runners.push((
-                            t.repo_full_name.clone(),
-                            t.github_secret_name.clone(),
-                            r.id,
-                        ));
-                    }
-                }
-            } else {
-                // Fail safe: never prune named sessions if GitHub online list is unavailable
-                can_prune_named = false;
-                break;
-            }
-        }
-        (protected_online, offline_gh_runners, can_prune_named)
-    }
 }
 
-fn is_target_slot_name(online_name: &str, base_name: &str, desired: usize) -> bool {
+fn is_account_exhausted_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("allocation refused")
+        || lower.contains("precondition failed")
+        || lower.contains("too many active sessions")
+        || lower.contains("412")
+        || lower.contains("cooldown")
+        || lower.contains("usage limit")
+        || lower.contains("capacity limit")
+        || lower.contains("is disabled")
+}
+
+pub(crate) fn is_target_slot_name(online_name: &str, base_name: &str, desired: usize) -> bool {
     if desired == 1 && online_name.eq_ignore_ascii_case(base_name) {
         return true;
     }
@@ -402,32 +371,6 @@ fn is_target_slot_name(online_name: &str, base_name: &str, desired: usize) -> bo
             .and_then(|num| num.parse::<usize>().ok())
             .is_some_and(|n| n == slot)
     })
-}
-
-fn sanitize_runner_session_slug(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(48));
-    for ch in raw.chars() {
-        if out.len() >= 48 {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-            out.push(ch.to_ascii_lowercase());
-        } else if !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    out.trim_matches('-').to_string()
-}
-
-fn is_colab_owned_runner(
-    runner: &crate::ports::GitHubActionsRunnerInfo,
-    target_base_name: &str,
-) -> bool {
-    let has_colab_label = runner
-        .labels
-        .iter()
-        .any(|l| l.eq_ignore_ascii_case("colab"));
-    has_colab_label || is_target_slot_name(&runner.name, target_base_name, 16)
 }
 
 #[cfg(test)]
