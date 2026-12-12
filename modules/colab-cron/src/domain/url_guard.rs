@@ -29,7 +29,7 @@ pub fn is_private_ipv4(ip: Ipv4Addr) -> bool {
 
 /// Checks if an IPv6 address is non-public-unicast (loopback, ULA `fc00::/7`, link-local `fe80::/10`,
 /// NAT64 `64:ff9b::/96` & `64:ff9b:1::/48`, IPv4-compatible `::/96`, SIIT `::ffff:0:0/96`,
-/// documentation `2001:db8::/32`, or mapped/6to4 private IPv4).
+/// documentation `2001:db8::/32`, Teredo `2001::/32`, or mapped/6to4 private IPv4).
 #[must_use]
 pub fn is_private_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
@@ -65,7 +65,7 @@ pub fn is_private_ipv6(ip: Ipv6Addr) -> bool {
         || (segs[0] & 0xfe00) == 0xfc00
         || (segs[0] & 0xffc0) == 0xfe80
         || (segs[0] & 0xffc0) == 0xfec0
-        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        || (segs[0] == 0x2001 && (segs[1] == 0x0db8 || segs[1] == 0x0000))
 }
 
 /// Checks if any `IpAddr` (IPv4 or IPv6) is private, loopback, link-local, NAT64, or non-public-unicast.

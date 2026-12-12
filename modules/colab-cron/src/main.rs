@@ -3,7 +3,9 @@
 use anyhow::{Context, Result};
 use colab_cron::handlers::handle_request;
 use colab_cron::ports::{ClusterStoragePort, SystemClock};
-use colab_cron::rpc::make_json_resp;
+use colab_cron::rpc::{
+    make_json_resp, read_bounded_stdio_line, BoundedLineOutcome, MAX_STDIO_LINE_BYTES,
+};
 use colab_cron::service::ColabCronService;
 use colab_cron::storage::{resolve_gateway_db_path, FileStorageAdapter, SqliteClusterStorage};
 use colab_cron::transport::colab_api_client::LiveColabApiAdapter;
@@ -11,7 +13,7 @@ use colab_cron::transport::http_client::UreqWorkerDispatcher;
 use colab_cron::transport::http_server::start_http_listener_on;
 use colab_cron::transport::oauth::LiveOAuthAdapter;
 use serde_json::{json, Value};
-use std::io::{self, BufRead};
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -120,6 +122,50 @@ fn load_optional_config_json(base_dir: &std::path::Path, service: &ColabCronServ
     }
 }
 
+fn process_stdin_loop(service: &ColabCronService) {
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut scratch = Vec::with_capacity(8192);
+
+    loop {
+        match read_bounded_stdio_line(&mut reader, &mut scratch, MAX_STDIO_LINE_BYTES) {
+            Ok(BoundedLineOutcome::Eof) | Err(_) => break,
+            Ok(BoundedLineOutcome::TooLarge { drained_bytes }) => {
+                let err = make_json_resp(
+                    413,
+                    &json!({
+                        "error": format!(
+                            "Payload Too Large: stdin request line ({drained_bytes} bytes) exceeds {MAX_STDIO_LINE_BYTES} byte limit"
+                        )
+                    }),
+                );
+                println!("{}", serde_json::to_string(&err).unwrap_or_default());
+            }
+            Ok(BoundedLineOutcome::InvalidUtf8) => {
+                let err = make_json_resp(400, &json!({ "error": "Invalid UTF-8 in request line" }));
+                println!("{}", serde_json::to_string(&err).unwrap_or_default());
+            }
+            Ok(BoundedLineOutcome::Line(raw_line)) => {
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let req: Value = match serde_json::from_str(trimmed) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err =
+                            make_json_resp(400, &json!({ "error": format!("Invalid JSON: {e}") }));
+                        println!("{}", serde_json::to_string(&err).unwrap_or_default());
+                        continue;
+                    }
+                };
+                let resp = handle_request(&req, service);
+                println!("{}", serde_json::to_string(&resp).unwrap_or_default());
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let Some(cli) = parse_cli(&args) else {
@@ -196,26 +242,7 @@ fn main() -> Result<()> {
         })
         .context("failed to spawn background scheduler thread")?;
 
-    let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        let Ok(raw_line) = line else {
-            break;
-        };
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let req: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                let err = make_json_resp(400, &json!({ "error": format!("Invalid JSON: {e}") }));
-                println!("{}", serde_json::to_string(&err).unwrap_or_default());
-                continue;
-            }
-        };
-        let resp = handle_request(&req, &service);
-        println!("{}", serde_json::to_string(&resp).unwrap_or_default());
-    }
+    process_stdin_loop(&service);
 
     stop_flag.store(true, Ordering::Relaxed);
     if let Err(e) = scheduler_handle.join() {

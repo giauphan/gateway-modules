@@ -1,7 +1,86 @@
-//! JSON-RPC / stdio-stream protocol framing, header extraction, and HTML escaping helpers.
+//! JSON-RPC / stdio-stream protocol framing, bounded line reading, header extraction, and HTML escaping helpers.
 
 use crate::domain::DomainError;
 use serde_json::{json, Value};
+use std::io::{self, BufRead};
+
+/// Maximum permitted `stdio-stream` JSON request line size (`4 MiB`).
+pub const MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BoundedLineOutcome {
+    Eof,
+    Line(String),
+    TooLarge { drained_bytes: usize },
+    InvalidUtf8,
+}
+
+/// Reads a single `\n`-delimited line from `reader` storing at most `max_bytes` in `scratch`.
+///
+/// If a line exceeds `max_bytes`, `scratch` is cleared immediately and the remainder of that line
+/// up to `\n` (or EOF) is drained without unbounded allocation so subsequent lines remain intact.
+///
+/// # Errors
+/// Returns `io::Error` if the underlying `BufRead` encounters an I/O failure.
+pub fn read_bounded_stdio_line<R: BufRead>(
+    reader: &mut R,
+    scratch: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<BoundedLineOutcome> {
+    scratch.clear();
+    let mut overflowed = false;
+    let mut total_seen = 0_usize;
+
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if total_seen == 0 {
+                return Ok(BoundedLineOutcome::Eof);
+            }
+            break;
+        }
+
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let line_chunk = &available[..nl_pos];
+            total_seen = total_seen.saturating_add(line_chunk.len());
+            if !overflowed {
+                if scratch.len().saturating_add(line_chunk.len()) <= max_bytes {
+                    scratch.extend_from_slice(line_chunk);
+                } else {
+                    scratch.clear();
+                    overflowed = true;
+                }
+            }
+            reader.consume(nl_pos + 1);
+            break;
+        }
+
+        let chunk_len = available.len();
+        total_seen = total_seen.saturating_add(chunk_len);
+        if !overflowed {
+            if scratch.len().saturating_add(chunk_len) <= max_bytes {
+                scratch.extend_from_slice(available);
+            } else {
+                scratch.clear();
+                overflowed = true;
+            }
+        }
+        reader.consume(chunk_len);
+    }
+
+    if overflowed {
+        return Ok(BoundedLineOutcome::TooLarge {
+            drained_bytes: total_seen,
+        });
+    }
+    if scratch.last() == Some(&b'\r') {
+        scratch.pop();
+    }
+    match std::str::from_utf8(scratch) {
+        Ok(s) => Ok(BoundedLineOutcome::Line(s.to_string())),
+        Err(_) => Ok(BoundedLineOutcome::InvalidUtf8),
+    }
+}
 
 #[must_use]
 pub fn make_json_resp(status: u16, data: &Value) -> Value {
