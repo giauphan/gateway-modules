@@ -57,6 +57,12 @@ jobs:
       - name: Build release binary (locked)
         run: cargo build --locked --release
 
+      - name: Run Playwright UI E2E tests (all 3 dashboard tabs)
+        run: |
+          python3 -m pip install --quiet playwright
+          python3 -m playwright install chromium --with-deps
+          python3 tests/test_ui_e2e.py
+
       - name: Verify launcher and manifest version sync
         run: |
           chmod +x ./run.sh
