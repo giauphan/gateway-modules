@@ -492,6 +492,20 @@ impl GeminiClientPort for LiveGeminiClient {
                 continuation,
             );
         }
+        if cfg.api_key.trim().is_empty() {
+            if let Some(refreshed) = self.refresh_xsrf_config(cfg) {
+                return self.send_prompt_via_stream_generate(
+                    &refreshed,
+                    &origin,
+                    trimmed,
+                    model,
+                    continuation,
+                );
+            }
+            return Err(DomainError::Upstream(
+                "Gemini Web session cookie is expired or missing SNlM0e XSRF token. Paste a fresh Cookie or Copy-as-cURL in Session & HAR Import.".to_string(),
+            ));
+        }
         let rid = self.next_webchannel_rid();
 
         // Step 1: WebChannel handshake (count=0)
@@ -585,6 +599,16 @@ impl GeminiClientPort for LiveGeminiClient {
         }
         if decoded.text.is_empty() {
             if let Some(rpc_err) = extract_webchannel_rpc_error(&poll_resp.body) {
+                // Auto-recover from processSession 403/400 by bootstrapping SNlM0e and switching to StreamGenerate.
+                if let Some(refreshed) = self.refresh_xsrf_config(cfg) {
+                    return self.send_prompt_via_stream_generate(
+                        &refreshed,
+                        &origin,
+                        trimmed,
+                        model,
+                        continuation,
+                    );
+                }
                 return Err(DomainError::Upstream(format!(
                     "Gemini Web processSession error: {rpc_err}"
                 )));
