@@ -76,7 +76,11 @@ pub fn decode_stream_generate_response(raw: &str, model: &str) -> ChatReply {
                 continue;
             };
             if let Some(ids) = inner.get(1).and_then(Value::as_array) {
-                if let Some(cid) = ids.first().and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                if let Some(cid) = ids
+                    .first()
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
                     conversation_id = Some(cid.to_string());
                 }
                 if let Some(rid) = ids.get(1).and_then(Value::as_str).filter(|s| !s.is_empty()) {
