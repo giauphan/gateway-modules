@@ -263,6 +263,15 @@ pub fn bidirectional_splice_tls_with_budget(
     upstream: &mut StreamOwned<ClientConnection, TcpStream>,
     budget: Option<&TunnelBudgetPolicy>,
 ) -> (u64, u64, Option<&'static str>) {
+    bidirectional_splice_tls_with_policy(client, upstream, budget, None)
+}
+
+pub(super) fn bidirectional_splice_tls_with_policy(
+    client: &mut TcpStream,
+    upstream: &mut StreamOwned<ClientConnection, TcpStream>,
+    budget: Option<&TunnelBudgetPolicy>,
+    sni_blocker: Option<&(dyn Fn(&str) -> bool + Sync)>,
+) -> (u64, u64, Option<&'static str>) {
     let _ = client.set_nonblocking(true);
     let _ = upstream.get_ref().set_nonblocking(true);
 
@@ -277,6 +286,7 @@ pub fn bidirectional_splice_tls_with_budget(
     let mut win_started = Instant::now();
     let mut win_rx = 0u64;
     let mut streak = 0u8;
+    let mut checked_first_client_packet = false;
 
     while !(client_eof && upstream_eof) {
         let mut did_work = false;
@@ -293,6 +303,20 @@ pub fn bidirectional_splice_tls_with_budget(
                     did_work = true;
                 }
                 Ok(n) => {
+                    if !checked_first_client_packet {
+                        checked_first_client_packet = true;
+                        if let Some(blocker) = sni_blocker {
+                            if let Some(sni_host) =
+                                super::utils::extract_tls_client_hello_sni(&client_buf[..n])
+                            {
+                                if blocker(&sni_host) {
+                                    let _ = client.shutdown(Shutdown::Both);
+                                    let _ = upstream.sock.shutdown(Shutdown::Both);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     // Buffer plaintext directly into rustls (in-memory only, never returns WouldBlock)
                     let mut written = 0usize;
                     while written < n {

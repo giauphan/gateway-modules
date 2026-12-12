@@ -3,7 +3,7 @@
 //! Clean Architecture: Interface Adapters / Infrastructure Layer.
 
 use super::upstream_stream::{
-    bidirectional_splice_tls_with_budget, TunnelBudgetPolicy, UpstreamStream,
+    bidirectional_splice_tls_with_policy, TunnelBudgetPolicy, UpstreamStream,
 };
 use super::utils::{
     base64_encode, extract_tls_client_hello_sni, find_header_end, perform_socks5_connect,
@@ -292,12 +292,25 @@ pub(super) fn splice_established_tunnel(
         None
     };
 
+    let sni_client_ip = tunnel.client_ip.clone();
+    let check_sni_blocked = |sni_host: &str| -> bool {
+        let sni_url = format!("https://{sni_host}/");
+        service
+            .evaluate_url_for_live_proxy(&sni_url, "CONNECT", None, sni_client_ip.as_deref())
+            .is_blocked()
+    };
+    let sni_guard: Option<&(dyn Fn(&str) -> bool + Sync)> = if client_prefix.is_empty() {
+        Some(&check_sni_blocked)
+    } else {
+        None
+    };
+
     let (spliced_tx, spliced_rx, abort_reason) = match &mut tunnel.upstream {
         UpstreamStream::Plain(tcp) => {
-            bidirectional_splice_with_budget(client, tcp, budget_policy.as_ref())
+            bidirectional_splice_with_policy(client, tcp, budget_policy.as_ref(), sni_guard)
         }
         UpstreamStream::Tls(tls) => {
-            bidirectional_splice_tls_with_budget(client, tls, budget_policy.as_ref())
+            bidirectional_splice_tls_with_policy(client, tls, budget_policy.as_ref(), sni_guard)
         }
     };
     total_tx = total_tx.saturating_add(spliced_tx);
@@ -639,6 +652,15 @@ pub fn bidirectional_splice_with_budget(
     stream_b: &mut TcpStream,
     budget: Option<&TunnelBudgetPolicy>,
 ) -> (u64, u64, Option<&'static str>) {
+    bidirectional_splice_with_policy(stream_a, stream_b, budget, None)
+}
+
+pub(super) fn bidirectional_splice_with_policy(
+    stream_a: &mut TcpStream,
+    stream_b: &mut TcpStream,
+    budget: Option<&TunnelBudgetPolicy>,
+    sni_blocker: Option<&(dyn Fn(&str) -> bool + Sync)>,
+) -> (u64, u64, Option<&'static str>) {
     let mut a_reader = match stream_a.try_clone() {
         Ok(c) => c,
         Err(_) => return (0, 0, None),
@@ -656,79 +678,91 @@ pub fn bidirectional_splice_with_budget(
         Err(_) => return (0, 0, None),
     };
 
-    let t1 = thread::spawn(move || -> u64 {
+    let mut rx_bytes = 0u64;
+    let mut abort_reason: Option<&'static str> = None;
+
+    let tx_bytes = thread::scope(|scope| {
+        let t1 = scope.spawn(move || -> u64 {
+            let mut buf = [0u8; SPLICE_BUF_SIZE];
+            let mut tx_bytes = 0u64;
+            let mut checked_first_client_packet = false;
+            loop {
+                match a_reader.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = b_writer.shutdown(Shutdown::Write);
+                        break;
+                    }
+                    Err(_) => {
+                        let _ = b_writer.shutdown(Shutdown::Both);
+                        break;
+                    }
+                    Ok(n) => {
+                        if !checked_first_client_packet {
+                            checked_first_client_packet = true;
+                            if let Some(blocker) = sni_blocker {
+                                if let Some(sni_host) = extract_tls_client_hello_sni(&buf[..n]) {
+                                    if blocker(&sni_host) {
+                                        let _ = a_reader.shutdown(Shutdown::Both);
+                                        let _ = b_writer.shutdown(Shutdown::Both);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if b_writer.write_all(&buf[..n]).is_err() {
+                            let _ = a_reader.shutdown(Shutdown::Both);
+                            break;
+                        }
+                        tx_bytes = tx_bytes.saturating_add(n as u64);
+                    }
+                }
+            }
+            tx_bytes
+        });
+
         let mut buf = [0u8; SPLICE_BUF_SIZE];
-        let mut tx_bytes = 0u64;
+        let mut win_started = Instant::now();
+        let mut win_rx = 0u64;
+        let mut streak = 0u8;
+
         loop {
-            match a_reader.read(&mut buf) {
+            match b_reader.read(&mut buf) {
                 Ok(0) => {
-                    let _ = b_writer.shutdown(Shutdown::Write);
+                    let _ = a_writer.flush();
+                    let _ = a_writer.shutdown(Shutdown::Write);
                     break;
                 }
                 Err(_) => {
-                    let _ = b_writer.shutdown(Shutdown::Both);
+                    let _ = a_writer.shutdown(Shutdown::Both);
                     break;
                 }
                 Ok(n) => {
-                    if b_writer.write_all(&buf[..n]).is_err() {
-                        let _ = a_reader.shutdown(Shutdown::Both);
-                        break;
+                    rx_bytes = rx_bytes.saturating_add(n as u64);
+                    if let Some(pol) = budget {
+                        if let Err(reason) = pol.account_rx(
+                            n as u64,
+                            rx_bytes,
+                            &mut win_started,
+                            &mut win_rx,
+                            &mut streak,
+                        ) {
+                            abort_reason = Some(reason);
+                            let _ = a_writer.shutdown(Shutdown::Both);
+                            let _ = b_reader.shutdown(Shutdown::Both);
+                            break;
+                        }
                     }
-                    tx_bytes = tx_bytes.saturating_add(n as u64);
-                }
-            }
-        }
-        tx_bytes
-    });
-
-    let mut buf = [0u8; SPLICE_BUF_SIZE];
-    let mut rx_bytes = 0u64;
-    let mut abort_reason: Option<&'static str> = None;
-    let mut sni_checked = false;
-    let mut win_started = Instant::now();
-    let mut win_rx = 0u64;
-    let mut streak = 0u8;
-    let _ = sni_checked;
-    sni_checked = true;
-    let _ = sni_checked;
-
-    loop {
-        match b_reader.read(&mut buf) {
-            Ok(0) => {
-                let _ = a_writer.flush();
-                let _ = a_writer.shutdown(Shutdown::Write);
-                break;
-            }
-            Err(_) => {
-                let _ = a_writer.shutdown(Shutdown::Both);
-                break;
-            }
-            Ok(n) => {
-                rx_bytes = rx_bytes.saturating_add(n as u64);
-                if let Some(pol) = budget {
-                    if let Err(reason) = pol.account_rx(
-                        n as u64,
-                        rx_bytes,
-                        &mut win_started,
-                        &mut win_rx,
-                        &mut streak,
-                    ) {
-                        abort_reason = Some(reason);
-                        let _ = a_writer.shutdown(Shutdown::Both);
+                    if a_writer.write_all(&buf[..n]).is_err() {
                         let _ = b_reader.shutdown(Shutdown::Both);
                         break;
                     }
                 }
-                if a_writer.write_all(&buf[..n]).is_err() {
-                    let _ = b_reader.shutdown(Shutdown::Both);
-                    break;
-                }
             }
         }
-    }
 
-    let _ = stream_a.shutdown(Shutdown::Both);
-    let _ = stream_b.shutdown(Shutdown::Both);
-    let tx_bytes = t1.join().unwrap_or(0);
+        let _ = stream_a.shutdown(Shutdown::Both);
+        let _ = stream_b.shutdown(Shutdown::Both);
+        t1.join().unwrap_or(0)
+    });
     (tx_bytes, rx_bytes, abort_reason)
 }

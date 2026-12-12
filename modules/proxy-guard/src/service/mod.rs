@@ -36,6 +36,24 @@ fn current_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Strips rotating sticky-session tokens (`-session-<id>`, `_session_<id>`, `~session-<id>`,
+/// `-sess-<id>`) so cross-session duplicate reports for the same proxy family map to one key.
+fn canonical_proxy_family(proxy_id_lower: &str) -> String {
+    for marker in ["-session-", "_session_", "~session-", "-sess-"] {
+        if let Some(pos) = proxy_id_lower.find(marker) {
+            let after_marker = &proxy_id_lower[pos + marker.len()..];
+            let token_end = after_marker
+                .find(['-', '_', '~', ':', '/'])
+                .unwrap_or(after_marker.len());
+            let mut out = String::with_capacity(proxy_id_lower.len());
+            out.push_str(&proxy_id_lower[..pos]);
+            out.push_str(&after_marker[token_end..]);
+            return out;
+        }
+    }
+    proxy_id_lower.to_string()
+}
+
 pub struct ProxyGuardService {
     pub(super) rule_repo: Arc<dyn RuleRepositoryPort>,
     pub(super) metrics_repo: Arc<dyn MetricsStoragePort>,
@@ -62,6 +80,7 @@ pub struct ProxyGuardService {
     next_req_seq: AtomicU64,
     resi_session_quotas: Mutex<std::collections::HashMap<String, (u64, Arc<AtomicU64>)>>,
     session_report_watermarks: Mutex<std::collections::HashMap<String, (u64, ProxyReportMetrics)>>,
+    recent_report_signatures: Mutex<std::collections::HashMap<String, u64>>,
 }
 
 impl ProxyGuardService {
@@ -140,6 +159,7 @@ impl ProxyGuardService {
             next_req_seq: AtomicU64::new(initial_req_seq),
             resi_session_quotas: Mutex::new(std::collections::HashMap::new()),
             session_report_watermarks: Mutex::new(std::collections::HashMap::new()),
+            recent_report_signatures: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -322,7 +342,8 @@ impl ProxyGuardService {
     }
 
     /// Deduplicates cumulative or retried `POST /proxies/report` counters for concrete per-session
-    /// leases (or callers passing `cumulative: true`) so `FlowMetrics` records only the net delta.
+    /// leases (or callers passing `cumulative: true`) so `FlowMetrics` records only the net delta,
+    /// and suppresses identical cross-session replays for the same proxy family within 60 seconds.
     pub fn normalize_report_metrics_for_lease(
         &self,
         proxy_id: &str,
@@ -331,6 +352,7 @@ impl ProxyGuardService {
         report: ProxyReportMetrics,
     ) -> (ProxyReportMetrics, bool) {
         const REPORT_WATERMARK_TTL_SECS: u64 = 3_600;
+        const CROSS_SESSION_REPLAY_WINDOW_SECS: u64 = 60;
         const MAX_WATERMARK_ENTRIES: usize = 512;
 
         let id_low = proxy_id.to_ascii_lowercase();
@@ -342,8 +364,42 @@ impl ProxyGuardService {
             return (report, false);
         }
 
-        let key = format!("{proxy_id}|{}", session_id.unwrap_or(""));
         let now = current_epoch_secs();
+        if report.has_any_counters() {
+            let family = canonical_proxy_family(&id_low);
+            let sig = format!(
+                "{family}|{}|{}|{}|{}|{}|{}|{}",
+                report.bytes_saved,
+                report.blocked_requests,
+                report.forwarded_requests,
+                report.direct_bypassed_requests,
+                report.upstream_bytes_used,
+                report.bytes_tx,
+                report.bytes_rx,
+            );
+            if let Ok(mut sigs) = self.recent_report_signatures.lock() {
+                if sigs.len() >= MAX_WATERMARK_ENTRIES {
+                    sigs.retain(|_, ts| now.saturating_sub(*ts) < CROSS_SESSION_REPLAY_WINDOW_SECS);
+                    if sigs.len() >= MAX_WATERMARK_ENTRIES {
+                        sigs.clear();
+                    }
+                }
+                if let Some(&prev_ts) = sigs.get(&sig) {
+                    if now.saturating_sub(prev_ts) < CROSS_SESSION_REPLAY_WINDOW_SECS {
+                        return (
+                            ProxyReportMetrics {
+                                pool_key: report.pool_key,
+                                ..Default::default()
+                            },
+                            true,
+                        );
+                    }
+                }
+                sigs.insert(sig, now);
+            }
+        }
+
+        let key = format!("{proxy_id}|{}", session_id.unwrap_or(""));
         if let Ok(mut map) = self.session_report_watermarks.lock() {
             if map.len() >= MAX_WATERMARK_ENTRIES {
                 map.retain(|_, (ts, _)| now.saturating_sub(*ts) < REPORT_WATERMARK_TTL_SECS);

@@ -1469,6 +1469,25 @@ fn test_v1_57_0_unmetered_heavy_resi_requests_and_session_delta_dedup() {
     let b3: Value = serde_json::from_str(r3["body"].as_str().unwrap()).unwrap();
     assert_eq!(b3["delta_applied"], true);
 
+    // 4. Cross-session identical replay for the same proxy family within 60s also records zero delta
+    let r4 = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/report",
+            "body": {
+                "id": "gw-us.bifrostnetwork.cc:9521:resi.eco_4a51f9c944-country-jp-session-0ba2e8616a68-ttl-300",
+                "success": true,
+                "bytes_saved": 100_000_000,
+                "blocked_requests": 2_000,
+                "forwarded_requests": 650
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(r4["status"], 200);
+    let b4: Value = serde_json::from_str(r4["body"].as_str().unwrap()).unwrap();
+    assert_eq!(b4["delta_applied"], true);
+
     let metrics = svc.get_metrics();
     assert_eq!(metrics.bytes_saved, 100_000_000);
     assert_eq!(metrics.blocked_requests, 2_000);
@@ -1476,10 +1495,11 @@ fn test_v1_57_0_unmetered_heavy_resi_requests_and_session_delta_dedup() {
 
     let logs = svc.get_request_logs(10);
     assert!(logs[0].reason.contains("duplicate report (delta 0)"));
-    assert!(logs[1].reason.contains("delta saved"));
-    assert_eq!(logs[2].action, "Report OK (Heavy RESI)");
-    assert!(logs[2].reason.contains("[Heavy RESI Requests]"));
-    assert!(logs[2].reason.contains("est. upstream"));
+    assert!(logs[1].reason.contains("duplicate report (delta 0)"));
+    assert!(logs[2].reason.contains("delta saved"));
+    assert_eq!(logs[3].action, "Report OK (Heavy RESI)");
+    assert!(logs[3].reason.contains("[Heavy RESI Requests]"));
+    assert!(logs[3].reason.contains("est. upstream"));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

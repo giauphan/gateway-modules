@@ -722,3 +722,124 @@ fn test_live_http_origin_form_chunked_hex10_and_etag_revalidation_overflow_strea
     stop_flag.store(true, Ordering::Relaxed);
     let _ = up_thread.join();
 }
+
+fn build_tls_client_hello_with_sni(hostname: &str) -> Vec<u8> {
+    let host_bytes = hostname.as_bytes();
+    let sni_entry_len = 1 + 2 + host_bytes.len();
+    let sni_list_len = sni_entry_len;
+    let sni_ext_data_len = 2 + sni_list_len;
+    let exts_len = 4 + sni_ext_data_len;
+
+    let mut body = Vec::with_capacity(64 + host_bytes.len());
+    body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+    body.extend_from_slice(&[0x11; 32]); // random
+    body.push(0x00); // session_id len
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher suites
+    body.extend_from_slice(&[0x01, 0x00]); // compression methods
+    body.extend_from_slice(&(exts_len as u16).to_be_bytes());
+    body.extend_from_slice(&[0x00, 0x00]); // SNI extension type
+    body.extend_from_slice(&(sni_ext_data_len as u16).to_be_bytes());
+    body.extend_from_slice(&(sni_list_len as u16).to_be_bytes());
+    body.push(0x00); // host_name type
+    body.extend_from_slice(&(host_bytes.len() as u16).to_be_bytes());
+    body.extend_from_slice(host_bytes);
+
+    let hs_len = body.len();
+    let mut hs = Vec::with_capacity(4 + hs_len);
+    hs.push(0x01); // ClientHello
+    hs.push(((hs_len >> 16) & 0xFF) as u8);
+    hs.push(((hs_len >> 8) & 0xFF) as u8);
+    hs.push((hs_len & 0xFF) as u8);
+    hs.extend_from_slice(&body);
+
+    let mut record = Vec::with_capacity(5 + hs.len());
+    record.push(0x16); // TLS Handshake
+    record.extend_from_slice(&[0x03, 0x01]); // record version
+    record.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    record.extend_from_slice(&hs);
+    record
+}
+
+#[test]
+fn test_non_pipelined_tls_client_hello_sni_blocked_at_zero_upstream_bytes() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = TestDir::new("pg_v1571_sni_non_pipelined");
+    let service = build_test_service(&dir);
+
+    let upstream_received_after_connect = Arc::new(AtomicUsize::new(0));
+    let up_rx_clone = Arc::clone(&upstream_received_after_connect);
+    let up_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
+    let up_port = up_listener.local_addr().expect("up addr").port();
+
+    let up_thread = thread::spawn(move || {
+        if let Ok((mut stream, _)) = up_listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut hdr = Vec::new();
+            let mut tmp = [0u8; 512];
+            while let Ok(n) = stream.read(&mut tmp) {
+                if n == 0 {
+                    break;
+                }
+                hdr.extend_from_slice(&tmp[..n]);
+                if hdr.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let _ = stream.flush();
+            let mut post_buf = [0u8; 1024];
+            if let Ok(n) = stream.read(&mut post_buf) {
+                up_rx_clone.fetch_add(n, Ordering::SeqCst);
+            }
+        }
+    });
+
+    let mut up_proxy = UpstreamProxy::parse(
+        &format!("http://resi_u:p@127.0.0.1:{up_port}"),
+        Some("Mock RESI"),
+        Some("US"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse mock upstream");
+    up_proxy.pool_name = Some("residential".to_string());
+    service.add_proxy(up_proxy).expect("add mock upstream");
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (srv_handle, proxy_port) = server.start_background().expect("start proxy");
+
+    // 1. Send plain CONNECT to raw IP (NO pipelined ClientHello, like real Chromium/Firefox)
+    let mut client = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).expect("connect");
+    client.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    client
+        .write_all(b"CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: 93.184.216.34:443\r\n\r\n")
+        .expect("send connect");
+
+    let mut resp = [0u8; 128];
+    let n = client.read(&mut resp).expect("read 200");
+    let resp_str = String::from_utf8_lossy(&resp[..n]);
+    assert!(
+        resp_str.starts_with("HTTP/1.1 200"),
+        "Expected 200, got: {resp_str}"
+    );
+
+    // 2. Now send non-pipelined TLS ClientHello targeting blocked video CDN `googlevideo.com`
+    let client_hello = build_tls_client_hello_with_sni("r1---sn-test.googlevideo.com");
+    client.write_all(&client_hello).expect("send client hello");
+    let _ = client.flush();
+
+    // Proxy Guard must close the tunnel without forwarding the ClientHello to upstream
+    let mut eof_buf = [0u8; 64];
+    let _ = client.read(&mut eof_buf);
+
+    let _ = up_thread.join();
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+
+    assert_eq!(
+        upstream_received_after_connect.load(Ordering::SeqCst),
+        0,
+        "Non-pipelined TLS ClientHello to blocked SNI must be dropped before forwarding any bytes upstream"
+    );
+}
