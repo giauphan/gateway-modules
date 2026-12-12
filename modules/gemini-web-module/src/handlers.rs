@@ -433,13 +433,13 @@ fn apply_config_patch(cfg: &mut GeminiConfig, body: &Value) {
     if let Some(v) = extract_i64_param(body, "authuser") {
         cfg.authuser = v;
     }
-    set_trimmed_str(body, "default_model", &mut cfg.default_model);
+    set_non_empty_str(body, "default_model", &mut cfg.default_model);
     if let Some(raw_base) = body.get("base_url").and_then(Value::as_str) {
         let trimmed = raw_base.trim();
         cfg.base_url = validate_base_origin(trimmed).unwrap_or_else(|_| trimmed.to_string());
     }
-    set_trimmed_str(body, "process_session_url", &mut cfg.process_session_url);
-    set_trimmed_str(body, "build_label", &mut cfg.build_label);
+    set_non_empty_str(body, "process_session_url", &mut cfg.process_session_url);
+    set_non_empty_str(body, "build_label", &mut cfg.build_label);
     set_non_empty_str(body, "at_token", &mut cfg.at_token);
     set_non_empty_str(body, "api_key", &mut cfg.api_key);
     if set_non_empty_str(body, "cookie", &mut cfg.cookie) {
@@ -448,12 +448,6 @@ fn apply_config_patch(cfg: &mut GeminiConfig, body: &Value) {
     set_non_empty_str(body, "sapisid", &mut cfg.sapisid);
     if let Some(v) = extract_u64_param(body, "timeout_secs") {
         cfg.timeout_secs = v;
-    }
-}
-
-fn set_trimmed_str(body: &Value, key: &str, target: &mut String) {
-    if let Some(v) = body.get(key).and_then(Value::as_str) {
-        *target = v.trim().to_string();
     }
 }
 
