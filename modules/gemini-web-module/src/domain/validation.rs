@@ -183,7 +183,7 @@ pub fn extract_sapisid_from_cookie(cookie: &str) -> Option<String> {
 /// Validates an upstream URL and restricts it to trusted Google Gemini domains
 /// (`gemini.google.com`, `*.google.com`, `*.googleapis.com`) over `https://`.
 pub fn validate_upstream_url(raw_url: &str) -> Result<String, DomainError> {
-    let _ = parse_validated_google_origin(raw_url)?;
+    parse_validated_google_origin(raw_url)?;
     Ok(raw_url.trim().to_string())
 }
 
