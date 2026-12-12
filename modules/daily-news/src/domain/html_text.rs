@@ -65,8 +65,12 @@ pub fn clean_html_entities(text: &str) -> String {
 fn is_block_tag(t: &str) -> bool {
     matches!(
         t,
-        "p" | "div" | "br" | "li" | "tr" | "td" | "article" | "section" | "blockquote"
+        "p" | "div" | "li" | "tr" | "article" | "section" | "blockquote"
     ) || (t.len() == 2 && t.starts_with('h') && t.ends_with(|c: char| ('1'..='6').contains(&c)))
+}
+
+fn is_space_break_tag(t: &str) -> bool {
+    matches!(t, "br" | "td")
 }
 
 fn starts_with_ci(chars: &[char], needle: &str) -> bool {
@@ -114,7 +118,22 @@ fn raw_text_closing_tag(raw_tag: &'static str) -> &'static str {
     }
 }
 
-fn classify_completed_tag(tag_buf: &str) -> (Option<&'static str>, bool) {
+/// Internal marker inserted where a block element ends or begins; turned into a
+/// single `\n` during normalization so block boundaries survive whitespace
+/// collapsing (sentence extraction relies on them).
+const BLOCK_BOUNDARY: char = '\u{1e}';
+
+fn tag_boundary(tag_name: &str) -> Option<char> {
+    if is_block_tag(tag_name) {
+        Some(BLOCK_BOUNDARY)
+    } else if is_space_break_tag(tag_name) {
+        Some(' ')
+    } else {
+        None
+    }
+}
+
+fn classify_completed_tag(tag_buf: &str) -> (Option<&'static str>, Option<char>) {
     let tag_lower = tag_buf.to_ascii_lowercase();
     let tag_name = tag_lower
         .trim_start_matches('/')
@@ -126,13 +145,13 @@ fn classify_completed_tag(tag_buf: &str) -> (Option<&'static str>, bool) {
     let is_self_closing = tag_lower.trim_end().ends_with('/');
     if !is_closing && !is_self_closing {
         if tag_name == "script" {
-            return (Some("script"), false);
+            return (Some("script"), None);
         }
         if tag_name == "style" {
-            return (Some("style"), false);
+            return (Some("style"), None);
         }
     }
-    (None, is_block_tag(tag_name))
+    (None, tag_boundary(tag_name))
 }
 
 #[derive(Default)]
@@ -172,10 +191,10 @@ impl HtmlScanState {
             self.quote = Some(c);
         } else if c == '>' {
             self.in_tag = false;
-            let (next_raw, add_space) = classify_completed_tag(&self.tag_buf);
+            let (next_raw, boundary) = classify_completed_tag(&self.tag_buf);
             self.raw_text_tag = next_raw;
-            if add_space {
-                cleaned.push(' ');
+            if let Some(boundary) = boundary {
+                cleaned.push(boundary);
             }
             self.tag_buf.clear();
         } else {
@@ -206,6 +225,37 @@ impl HtmlScanState {
     }
 }
 
+/// Collapses arbitrary whitespace to single spaces while preserving block
+/// boundaries as exactly one `\n`, so consecutive unpunctuated paragraphs stay
+/// separate sentences instead of merging into one.
+fn normalize_extracted_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_newline = false;
+    let mut pending_space = false;
+    for c in text.chars() {
+        if c == BLOCK_BOUNDARY {
+            pending_newline = true;
+            pending_space = false;
+        } else if c.is_whitespace() {
+            if !pending_newline {
+                pending_space = true;
+            }
+        } else {
+            if pending_newline {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                pending_newline = false;
+            } else if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
 pub fn extract_main_text(html: &str) -> String {
     let chars: Vec<char> = html.chars().collect();
     let mut cleaned = String::with_capacity(html.len());
@@ -227,7 +277,7 @@ pub fn extract_main_text(html: &str) -> String {
     }
 
     let decoded = clean_html_entities(&cleaned);
-    decoded.split_whitespace().collect::<Vec<&str>>().join(" ")
+    normalize_extracted_text(&decoded)
 }
 
 #[cfg(test)]
@@ -281,6 +331,16 @@ mod tests {
         assert_eq!(
             extract_main_text(html),
             "Latency < 10ms, throughput improved 30%."
+        );
+    }
+
+    #[test]
+    fn test_extract_main_text_separates_unpunctuated_paragraph_blocks() {
+        let html =
+            "<p>Latency regressed under concurrent load</p><p>Batching restored throughput</p>";
+        assert_eq!(
+            extract_main_text(html),
+            "Latency regressed under concurrent load\nBatching restored throughput"
         );
     }
 

@@ -333,6 +333,7 @@ fn select_solution_sentence<'a>(raw_sentences: &[&'a str], problem: &'a str) -> 
                     || lower.contains("solution")
                     || lower.contains("architecture"))
         })
+        .or_else(|| raw_sentences.iter().skip_while(|s| **s != problem).nth(1))
         .or_else(|| raw_sentences.get(1))
         .copied()
         .unwrap_or(problem)
