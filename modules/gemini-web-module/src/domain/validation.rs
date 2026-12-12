@@ -180,6 +180,52 @@ pub fn extract_sapisid_from_cookie(cookie: &str) -> Option<String> {
     None
 }
 
+/// Masks a secret token for safe UI display (e.g. `ANboWQ6V...7602`), never exposing full secrets.
+pub fn mask_secret_preview(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 12 {
+        return format!("{}...", chars.iter().take(4).collect::<String>());
+    }
+    let head: String = chars.iter().take(8).collect();
+    let tail: String = chars.iter().skip(chars.len() - 4).collect();
+    format!("{head}...{tail}")
+}
+
+/// Returns `(cookie_count, safe_masked_summary)` for a Cookie header without leaking raw token values.
+pub fn summarize_cookie_preview(cookie: &str) -> (usize, String) {
+    let mut count = 0usize;
+    let mut highlights: Vec<String> = Vec::new();
+    for part in cookie.split(';') {
+        let trimmed = part.trim();
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+        count += 1;
+        if matches!(key, "__Secure-1PSID" | "SAPISID" | "__Secure-1PSIDTS") && highlights.len() < 3
+        {
+            highlights.push(format!("{key}={}", mask_secret_preview(val)));
+        }
+    }
+    if count == 0 {
+        return (0, String::new());
+    }
+    let summary = if highlights.is_empty() {
+        format!("{count} cookie(s)")
+    } else {
+        format!("{count} cookie(s): {}", highlights.join("; "))
+    };
+    (count, summary)
+}
+
 /// Validates an upstream URL and restricts it to trusted Google Gemini domains
 /// (`gemini.google.com`, `*.google.com`, `*.googleapis.com`) over `https://`.
 pub fn validate_upstream_url(raw_url: &str) -> Result<String, DomainError> {

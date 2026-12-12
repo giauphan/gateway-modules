@@ -305,3 +305,54 @@ fn send_prompt_uses_stream_generate_when_at_token_is_configured() {
     assert_eq!(reply.response_id.as_deref(), Some("r_sg_001"));
     assert_eq!(reply.candidate_id.as_deref(), Some("rc_sg_001"));
 }
+
+#[test]
+fn config_and_ui_show_masked_saved_session_preview_without_leaking_raw_secrets() {
+    let repo = Arc::new(InMemoryTaskRepository::new());
+    let client = Arc::new(MockBootstrapClient {
+        html: String::new(),
+    });
+    let service = GeminiWebService::new(repo, client);
+
+    let secret_psid = "g.a000FQkYwboG2FtdrICp64zIswoJ96BAVc_SECRET_VALUE_9999";
+    let secret_at = "ANboWQ6Vyu7h0yzwz6eY_SECRET_AT:1797050000";
+    let secret_key = "AIzaSyAPW83vB9zFQqfpMup_cMJdELqDQkWvTho";
+
+    let save_req = json!({
+        "method": "POST",
+        "path": "/custom/gemini-web/config",
+        "body": json!({
+            "authuser": 0,
+            "cookie": format!("__Secure-1PSID={secret_psid}; SAPISID=rKAsCUT848tAeqsO/AobDwkEyredzP76K3"),
+            "at_token": secret_at,
+            "api_key": secret_key
+        }).to_string()
+    });
+    let save_resp = handle_request(&save_req, &service);
+    assert_eq!(save_resp["status"], 200);
+    let body_str = save_resp["body"].as_str().expect("body");
+    assert!(!body_str.contains(secret_psid), "must not leak raw PSID");
+    assert!(!body_str.contains(secret_at), "must not leak raw at_token");
+    assert!(!body_str.contains(secret_key), "must not leak raw api_key");
+
+    let cfg_json: Value = serde_json::from_str(body_str).expect("json");
+    assert_eq!(cfg_json["cookie_count"], 2);
+    assert!(cfg_json["cookie_preview"]
+        .as_str()
+        .expect("cookie_preview")
+        .contains("2 cookie(s)"));
+    assert_eq!(cfg_json["at_token_preview"], "ANboWQ6V...0000");
+    assert_eq!(cfg_json["api_key_preview"], "AIzaSyAP...vTho");
+
+    let ui_req = json!({
+        "method": "GET",
+        "path": "/custom/gemini-web/ui"
+    });
+    let ui_resp = handle_request(&ui_req, &service);
+    assert_eq!(ui_resp["status"], 200);
+    let html = ui_resp["body"].as_str().expect("html");
+    assert!(html.contains("savedCookiePreview"));
+    assert!(html.contains("2 cookie(s)"));
+    assert!(html.contains("ANboWQ6V...0000"));
+    assert!(!html.contains(secret_psid), "HTML must not leak raw PSID");
+}

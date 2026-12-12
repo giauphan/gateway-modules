@@ -1,6 +1,9 @@
 //! Embedded Zero-CDN Tabbed Dashboard UI for `gemini-web-module`.
 
-use crate::domain::{truncate_chars, GeminiConfig, GeminiTask, TaskStatus, PHYSICAL_TABLE_TASK};
+use crate::domain::{
+    mask_secret_preview, summarize_cookie_preview, truncate_chars, GeminiConfig, GeminiTask,
+    TaskStatus, PHYSICAL_TABLE_TASK,
+};
 
 pub fn render_dashboard_html(mount: &str, cfg: &GeminiConfig, tasks: &[GeminiTask]) -> String {
     render_dashboard_html_with_tab(mount, cfg, tasks, "tasks")
@@ -34,6 +37,24 @@ pub fn render_dashboard_html_with_tab(
     let safe_tab_js = escape_js_string(active_tab);
     let model_esc = escape_html(&cfg.default_model);
     let bl_esc = escape_html(&cfg.build_label);
+    let (_, cookie_preview_raw) = summarize_cookie_preview(&cfg.cookie);
+    let cookie_preview_esc = if cookie_preview_raw.is_empty() {
+        "(not configured)".to_string()
+    } else {
+        escape_html(&cookie_preview_raw)
+    };
+    let at_preview_raw = mask_secret_preview(&cfg.at_token);
+    let at_preview_esc = if at_preview_raw.is_empty() {
+        "(not configured)".to_string()
+    } else {
+        escape_html(&at_preview_raw)
+    };
+    let api_preview_raw = mask_secret_preview(&cfg.api_key);
+    let api_preview_esc = if api_preview_raw.is_empty() {
+        "(not configured)".to_string()
+    } else {
+        escape_html(&api_preview_raw)
+    };
 
     format!(
         r#"<!doctype html>
@@ -156,6 +177,25 @@ pre{{background:var(--panel2);border:1px solid var(--border);border-radius:6px;p
   </div>
 
   <div class="tab-pane" id="pane-session">
+    <div class="card">
+      <h2>📦 Saved Session &amp; Data Overview
+        <span class="row" style="margin:0">
+          <button class="sec" onclick="syncConfigHeader()">↻ Refresh Saved Data</button>
+          <button class="sec" onclick="switchTab('tasks')">📋 View Tasks</button>
+          <button class="sec" onclick="switchTab('conversations');loadConversations()">💬 Load Conversations</button>
+        </span>
+      </h2>
+      <table>
+        <tbody>
+          <tr><th style="width:180px">Saved Cookie</th><td><code id="savedCookiePreview">{cookie_preview_esc}</code></td></tr>
+          <tr><th>XSRF Token (<code>at</code>)</th><td><code id="savedAtPreview">{at_preview_esc}</code></td></tr>
+          <tr><th>API Key</th><td><code id="savedApiPreview">{api_preview_esc}</code></td></tr>
+          <tr><th>AuthUser / Model</th><td>AuthUser: <code id="savedAuthuser">{authuser}</code> &bull; Model: <code id="savedModel">{model_esc}</code> &bull; Build: <code id="savedBl">{bl_esc}</code></td></tr>
+          <tr><th>Saved Tasks in DB</th><td><code id="savedTaskCount">{task_len}</code> task(s) in <code>{PHYSICAL_TABLE_TASK}</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+
     <div class="card">
       <h2>⚡ Quick 1-Step Setup (Paste Cookie, Copy as cURL, or Load ck-gemini.txt)</h2>
       <p class="meta">Paste a raw Cookie header, Chrome DevTools "Copy as cURL" from any <code>gemini.google.com</code> request, or select <code>ck-gemini.txt</code> / Netscape <code>cookies.txt</code>. Tokens (<code>SNlM0e</code>, <code>bl</code>, <code>d2zJAe</code>) and login state are refreshed automatically.</p>
@@ -344,6 +384,14 @@ async function syncConfigHeader(cfgOverride) {{
       const ct = document.getElementById('cfgTimeout');
       if (ct) ct.value = String(cfg.timeout_secs);
     }}
+    const setText = (id, val) => {{ const el = document.getElementById(id); if (el) el.textContent = val; }};
+    setText('savedCookiePreview', cfg.cookie_preview || '(not configured)');
+    setText('savedAtPreview', cfg.at_token_preview || '(not configured)');
+    setText('savedApiPreview', cfg.api_key_preview || '(not configured)');
+    if (cfg.authuser !== undefined) setText('savedAuthuser', String(cfg.authuser));
+    if (cfg.default_model) setText('savedModel', cfg.default_model);
+    if (cfg.build_label) setText('savedBl', cfg.build_label);
+    if (cfg.task_count !== undefined) setText('savedTaskCount', String(cfg.task_count));
   }} catch (_) {{}}
 }}
 
