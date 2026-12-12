@@ -17,6 +17,19 @@ pub struct PoolTrafficStats {
     pub bytes_rx: u64,
 }
 
+/// Threshold above which a residential pool health report is flagged as heavy upstream usage (`10 MiB`).
+pub const HEAVY_RESI_UPSTREAM_REPORT_BYTES: u64 = 10 * 1024 * 1024;
+
+fn format_bytes_compact(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Client-supplied or direct-proxy completion report aggregated into [`FlowMetrics`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyReportMetrics {
@@ -30,6 +43,56 @@ pub struct ProxyReportMetrics {
     pub bytes_rx: u64,
     pub cache_hits: u64,
     pub cache_bytes_saved: u64,
+}
+
+impl ProxyReportMetrics {
+    /// Returns the effective upstream bytes consumed (explicit `upstream_bytes_used` or `bytes_tx + bytes_rx`).
+    pub fn effective_upstream_bytes(&self) -> u64 {
+        if self.upstream_bytes_used > 0 {
+            self.upstream_bytes_used
+        } else {
+            self.bytes_tx.saturating_add(self.bytes_rx)
+        }
+    }
+
+    /// Returns `true` when this report belongs to a residential pool and consumed at least 10 MiB upstream.
+    pub fn is_heavy_residential_usage(&self) -> bool {
+        let low = self.pool_key.trim().to_ascii_lowercase();
+        let is_resi = low == "residential" || low == "resi" || low.contains("residential");
+        is_resi && self.effective_upstream_bytes() >= HEAVY_RESI_UPSTREAM_REPORT_BYTES
+    }
+
+    /// Formats a concise telemetry breakdown distinguishing saved bytes from actual upstream usage.
+    pub fn format_telemetry_summary(&self) -> Option<String> {
+        let upstream_used = self.effective_upstream_bytes();
+        let mut parts = Vec::with_capacity(6);
+        if self.bytes_saved > 0 {
+            parts.push(format!("saved {}", format_bytes_compact(self.bytes_saved)));
+        }
+        if upstream_used > 0 {
+            parts.push(format!("upstream {}", format_bytes_compact(upstream_used)));
+        }
+        if self.blocked_requests > 0 {
+            parts.push(format!("{} blocked", self.blocked_requests));
+        }
+        if self.forwarded_requests > 0 {
+            parts.push(format!("{} fwd", self.forwarded_requests));
+        }
+        if self.direct_bypassed_requests > 0 {
+            parts.push(format!("{} direct", self.direct_bypassed_requests));
+        }
+        if self.cache_hits > 0 {
+            parts.push(format!("{} cache", self.cache_hits));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let mut summary = parts.join(", ");
+        if self.is_heavy_residential_usage() {
+            summary.push_str(" [Heavy RESI Usage]");
+        }
+        Some(summary)
+    }
 }
 
 /// Cumulative flow optimization metrics and cost savings.

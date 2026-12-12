@@ -253,15 +253,26 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             .unwrap_or(0),
     };
     service.record_proxy_report_metrics(&report_metrics);
+    let upstream_used_bytes = report_metrics.effective_upstream_bytes();
+    let is_heavy_resi_usage = report_metrics.is_heavy_residential_usage();
+    let final_report_action = if success && is_heavy_resi_usage {
+        "Report OK (Heavy RESI)".to_string()
+    } else {
+        report_action
+    };
+    let final_report_reason = match report_metrics.format_telemetry_summary() {
+        Some(summary) => format!("{report_reason} · {summary}"),
+        None => report_reason,
+    };
     service.log_request(RequestLogEntry {
         id: format!("report_{id}"),
         timestamp: current_utc_time_str(),
         method: "REPORT".to_string(),
         url: format!("proxy://{id}"),
         host: id.to_string(),
-        action: report_action,
+        action: final_report_action,
         category: "ProxyHealth".to_string(),
-        reason: report_reason,
+        reason: final_report_reason,
         bytes_saved: report_metrics.bytes_saved,
         client_ip,
         upstream_proxy: Some(id.to_string()),
@@ -277,6 +288,8 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             "provider_scoped": is_provider_scoped_cooldown,
             "client_scoped": is_client_scoped_failure,
             "provider": provider,
+            "upstream_bytes_used": upstream_used_bytes,
+            "heavy_resi_usage": is_heavy_resi_usage,
             "metrics_recorded": true,
             "message": "Proxy health result recorded"
         }),

@@ -201,7 +201,10 @@ pub(super) fn render_log_rows(service: &ProxyGuardService) -> (usize, String) {
                 "<span class='badge err'>{}</span>",
                 html_escape(&log.action)
             )
-        } else if log.action.starts_with("Mocked") || log.action.starts_with("Cooldown") {
+        } else if log.action.starts_with("Mocked")
+            || log.action.starts_with("Cooldown")
+            || log.action.contains("Heavy RESI")
+        {
             format!(
                 "<span class='badge warn'>{}</span>",
                 html_escape(&log.action)
@@ -255,7 +258,7 @@ pub(super) fn render_log_rows(service: &ProxyGuardService) -> (usize, String) {
                 <td style='max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' title='{}'><strong>{}</strong><br><span style='font-size:11px;color:#8b949e;'>{}</span></td>
                 <td><span class='tag'>{}</span></td>
                 <td>{}</td>
-                <td><strong style='color:var(--green);'>{}</strong></td>
+                <td title='Bandwidth saved (blocked/cached/direct), not upstream traffic used'><strong style='color:var(--green);'>{}</strong></td>
             </tr>"#,
             html_escape(&log.timestamp),
             client_ip_display,

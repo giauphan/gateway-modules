@@ -1276,3 +1276,99 @@ fn test_v1_37_0_rule_crud_cache_clear_restore_all_and_ui_controls() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_v1_56_1_report_proxy_logs_distinguish_saved_vs_heavy_resi_usage() {
+    use proxy_guard::domain::UpstreamProxy;
+    use proxy_guard::storage::GatewaySqliteStorage;
+    use proxy_guard::MetricsPort;
+    let temp_dir = std::env::temp_dir().join("pg_test_v1_56_1_report_telemetry");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("mkdir");
+    let db_path = temp_dir.join("gateway.db");
+
+    let sqlite = Arc::new(GatewaySqliteStorage::open(&db_path, &temp_dir).expect("open sqlite"));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&sqlite) as Arc<_>,
+        ProxyRotationStrategy::LowestFailures,
+    ));
+    let svc = ProxyGuardService::new(
+        Arc::clone(&sqlite) as Arc<_>,
+        Arc::clone(&sqlite) as Arc<_>,
+        pool,
+        3.5,
+    );
+
+    let mut proxy = UpstreamProxy::parse(
+        "socks5://resi_user:secret@gw-us.example.com:9521",
+        Some("Bifrost RESI"),
+        Some("JP"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse residential proxy");
+    proxy.pool_name = Some("residential".to_string());
+    let proxy_id = svc.add_proxy(proxy).expect("add proxy");
+
+    // 1. High bytes_saved (50.97 MB) with small upstream usage (512 KB) is NOT heavy RESI usage
+    let saved_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/report",
+            "body": {
+                "id": proxy_id,
+                "success": true,
+                "bytes_saved": 53_445_918,
+                "upstream_bytes_used": 524_288,
+                "blocked_requests": 42,
+                "forwarded_requests": 8
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(saved_resp["status"], 200);
+    let saved_body: Value = serde_json::from_str(saved_resp["body"].as_str().unwrap()).unwrap();
+    assert_eq!(saved_body["upstream_bytes_used"], 524_288);
+    assert_eq!(saved_body["heavy_resi_usage"], false);
+
+    // 2. High actual upstream usage (>= 10 MiB) on residential pool IS flagged as Heavy RESI
+    let heavy_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/report",
+            "body": {
+                "id": proxy_id,
+                "success": true,
+                "bytes_saved": 1_048_576,
+                "bytes_tx": 1_048_576,
+                "bytes_rx": 14_680_064,
+                "forwarded_requests": 12
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(heavy_resp["status"], 200);
+    let heavy_body: Value = serde_json::from_str(heavy_resp["body"].as_str().unwrap()).unwrap();
+    assert_eq!(heavy_body["upstream_bytes_used"], 15_728_640);
+    assert_eq!(heavy_body["heavy_resi_usage"], true);
+
+    let logs = svc.get_request_logs(10);
+    assert!(logs.len() >= 2);
+    // Most recent log is the heavy RESI report
+    assert_eq!(logs[0].action, "Report OK (Heavy RESI)");
+    assert!(logs[0].reason.contains("upstream 15.00 MB"));
+    assert!(logs[0].reason.contains("[Heavy RESI Usage]"));
+    // Previous log is the high-savings / low-upstream report
+    assert_eq!(logs[1].action, "Report OK");
+    assert!(logs[1].reason.contains("saved 50.97 MB"));
+    assert!(logs[1].reason.contains("upstream 512.0 KB"));
+    assert!(logs[1].reason.contains("42 blocked, 8 fwd"));
+    assert!(!logs[1].reason.contains("[Heavy RESI Usage]"));
+
+    let ui_resp = handle_request(json!({ "method": "GET", "path": "/ui" }), &svc);
+    assert_eq!(ui_resp["status"], 200);
+    let html = ui_resp["body"].as_str().unwrap();
+    assert!(html.contains("Report OK (Heavy RESI)"));
+    assert!(html.contains("Bandwidth saved (blocked/cached/direct), not upstream traffic used"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
