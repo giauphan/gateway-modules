@@ -1540,3 +1540,70 @@ fn test_v1_57_0_unmetered_heavy_resi_requests_and_session_delta_dedup() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_v1_58_0_debug_log_file_cache_rotates_zips_and_exposes_files_endpoint() {
+    use proxy_guard::storage::{
+        DebugLogFileCache, GatewaySqliteStorage, DEFAULT_DEBUG_LOG_RETENTION_SECS,
+    };
+
+    let temp_dir = std::env::temp_dir().join("pg_test_v1_58_0_debug_log_zip");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("mkdir");
+    let db_path = temp_dir.join("gateway.db");
+    let log_dir = temp_dir.join("cache").join("logs");
+
+    let sqlite = Arc::new(GatewaySqliteStorage::open(&db_path, &temp_dir).expect("open sqlite"));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&sqlite) as Arc<_>,
+        ProxyRotationStrategy::LowestFailures,
+    ));
+    let debug_cache = Arc::new(DebugLogFileCache::new(
+        log_dir.clone(),
+        1024,
+        DEFAULT_DEBUG_LOG_RETENTION_SECS,
+    ));
+    let svc = ProxyGuardService::new(
+        Arc::clone(&sqlite) as Arc<_>,
+        Arc::clone(&sqlite) as Arc<_>,
+        pool,
+        3.5,
+    )
+    .with_debug_log_archive(debug_cache);
+
+    for idx in 0..10 {
+        let resp = handle_request(
+            json!({
+                "method": "POST",
+                "path": "/custom/proxy-guard/proxies/report",
+                "body": {
+                    "id": format!("gw-us.example.com:9521:resi_user_{idx}"),
+                    "success": true,
+                    "bytes_saved": 1_048_576,
+                    "forwarded_requests": 5
+                }
+            }),
+            &svc,
+        );
+        assert_eq!(resp["status"], 200);
+    }
+
+    let files_resp = handle_request(
+        json!({
+            "method": "GET",
+            "path": "/custom/proxy-guard/logs/files?prune=true"
+        }),
+        &svc,
+    );
+    assert_eq!(files_resp["status"], 200);
+    let body: Value = serde_json::from_str(files_resp["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["config"]["enabled"], true);
+    assert_eq!(body["config"]["retention_secs"], 2 * 24 * 60 * 60);
+    let files = body["files"].as_array().expect("files array");
+    assert!(
+        files.iter().any(|f| f["compressed"] == true),
+        "Expected at least one zipped debug log archive: {body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

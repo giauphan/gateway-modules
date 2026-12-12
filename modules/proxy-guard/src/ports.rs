@@ -604,3 +604,55 @@ pub trait HttpCachePort: Send + Sync {
     fn store(&self, key: &str, url: &str, raw_response: &[u8]) -> bool;
     fn refresh_not_modified(&self, key: &str, url: &str) -> Option<CachedHttpResponse>;
 }
+
+/// Metadata for a single active or zipped debug log cache file.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DebugLogFileInfo {
+    pub name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub compressed: bool,
+    pub modified_epoch_secs: u64,
+}
+
+/// Active configuration summary for the file-backed debug log cache.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DebugLogConfigSummary {
+    pub enabled: bool,
+    pub directory: String,
+    pub max_file_bytes: u64,
+    pub retention_secs: u64,
+}
+
+/// Outward Port: File-backed debug log cache with size-based ZIP rotation and TTL pruning.
+pub trait DebugLogArchivePort: Send + Sync {
+    fn append_entry(&self, entry: &RequestLogEntry);
+    fn list_files(&self) -> Vec<DebugLogFileInfo>;
+    fn prune_expired(&self) -> usize;
+    fn config_summary(&self) -> DebugLogConfigSummary;
+}
+
+/// Default no-op debug log archive used when file logging is disabled (e.g. unit tests).
+#[derive(Debug, Default)]
+pub struct NoopDebugLogArchive;
+
+impl DebugLogArchivePort for NoopDebugLogArchive {
+    fn append_entry(&self, _entry: &RequestLogEntry) {}
+
+    fn list_files(&self) -> Vec<DebugLogFileInfo> {
+        Vec::new()
+    }
+
+    fn prune_expired(&self) -> usize {
+        0
+    }
+
+    fn config_summary(&self) -> DebugLogConfigSummary {
+        DebugLogConfigSummary {
+            enabled: false,
+            directory: String::new(),
+            max_file_bytes: 0,
+            retention_secs: 0,
+        }
+    }
+}

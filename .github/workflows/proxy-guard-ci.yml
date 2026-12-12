@@ -89,8 +89,10 @@ jobs:
           cargo test --locked --test test_storage resi_allowed_providers
           cargo test --locked --test test_v2_stream_guard_and_clean_score
           cargo test --locked --lib domain::metrics::tests
+          cargo test --locked --lib storage::debug_log_cache::tests
           cargo test --locked --test test_rpc_and_mcp test_v1_56_1_report_proxy_logs_distinguish_saved_vs_heavy_resi_usage
           cargo test --locked --test test_rpc_and_mcp test_v1_57_0_unmetered_heavy_resi_requests_and_session_delta_dedup
+          cargo test --locked --test test_rpc_and_mcp test_v1_58_0_debug_log_file_cache_rotates_zips_and_exposes_files_endpoint
 
       - name: Build release binary (locked)
         run: cargo build --release --locked
@@ -388,6 +390,71 @@ jobs:
               # Deduped session total (100_000_000) + earlier reports (53_445_918 + 1_048_576)
               assert metrics_body["bytes_saved"] == 154_494_494, metrics_body
               print("Stdio-stream E2E report telemetry, heavy RESI & dedup check OK")
+          finally:
+              shutil.rmtree(tmp, ignore_errors=True)
+          PY
+
+      - name: Run out-of-process stdio-stream debug log zip & 2-day retention E2E check
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil, subprocess, tempfile, time, zipfile
+
+          tmp = tempfile.mkdtemp(prefix="pg_ci_debug_zip_e2e_")
+          try:
+              log_dir = os.path.join(tmp, "cache", "logs")
+              os.makedirs(log_dir, exist_ok=True)
+              # Pre-seed an expired 3-day-old archive to verify 2-day retention pruning
+              stale_zip = os.path.join(log_dir, "proxy-guard-debug-20200101-000000-1.zip")
+              with open(stale_zip, "wb") as f:
+                  f.write(b"PK\x03\x04stale")
+              three_days_ago = time.time() - (3 * 24 * 60 * 60)
+              os.utime(stale_zip, (three_days_ago, three_days_ago))
+
+              reqs = []
+              for i in range(260):
+                  reqs.append({
+                      "method": "POST",
+                      "path": "/custom/proxy-guard/proxies/report",
+                      "body": {
+                          "id": f"gw-us.example.com:9521:debug_u_{i}",
+                          "success": True,
+                          "bytes_saved": 2_097_152,
+                          "forwarded_requests": 4,
+                          "error": "x" * 180,
+                      },
+                  })
+              reqs.append({"method": "GET", "path": "/custom/proxy-guard/logs/files?prune=true"})
+
+              payload = "\n".join(json.dumps(r) for r in reqs) + "\n"
+              env = dict(
+                  os.environ,
+                  PROXY_GUARD_BASE_DIR=tmp,
+                  PROXY_GUARD_LOG_MAX_BYTES="65536",
+              )
+              proc = subprocess.run(
+                  ["./target/release/proxy-guard"],
+                  input=payload,
+                  text=True,
+                  capture_output=True,
+                  env=env,
+                  check=True,
+              )
+              lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
+              assert len(lines) == len(reqs), f"Expected {len(reqs)} responses, got {len(lines)}"
+              files_body = json.loads(lines[-1]["body"])
+              assert files_body["config"]["enabled"] is True, files_body
+              assert files_body["config"]["retention_secs"] == 172800, files_body
+              assert not os.path.exists(stale_zip), "3-day-old zip archive must be pruned (max 2d retention)"
+
+              zips = [f for f in files_body["files"] if f["compressed"]]
+              assert len(zips) >= 1, f"Expected rotated .zip debug logs: {files_body}"
+              with zipfile.ZipFile(zips[0]["path"], "r") as zf:
+                  assert zf.testzip() is None, "ZIP CRC32 integrity check failed"
+                  names = zf.namelist()
+                  assert len(names) == 1 and names[0].endswith(".jsonl"), names
+                  content = zf.read(names[0]).decode("utf-8")
+                  assert "debug_u_" in content
+              print(f"Stdio-stream E2E debug log zip & 2d retention OK ({len(zips)} zip(s) verified)")
           finally:
               shutil.rmtree(tmp, ignore_errors=True)
           PY

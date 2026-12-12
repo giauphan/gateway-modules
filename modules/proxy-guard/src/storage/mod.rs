@@ -4,9 +4,13 @@
 //! Implements RuleRepositoryPort and MetricsStoragePort with atomic file replacement.
 
 mod config_sync;
+pub mod debug_log_cache;
 mod io;
 pub mod sqlite_db;
 
+pub use debug_log_cache::{
+    DebugLogFileCache, DEFAULT_DEBUG_LOG_MAX_BYTES, DEFAULT_DEBUG_LOG_RETENTION_SECS,
+};
 pub use sqlite_db::{resolve_gateway_db_path, GatewaySqliteStorage};
 
 use crate::domain::{

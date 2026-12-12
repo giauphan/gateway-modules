@@ -13,7 +13,8 @@ use crate::domain::{
 };
 use crate::http_cache::{HttpCacheConfig, HttpResponseCache};
 use crate::ports::{
-    FlowOptimizerPort, HttpCachePort, MetricsPort, MetricsStoragePort, ProxyPoolManagementPort,
+    DebugLogArchivePort, DebugLogConfigSummary, DebugLogFileInfo, FlowOptimizerPort, HttpCachePort,
+    MetricsPort, MetricsStoragePort, NoopDebugLogArchive, ProxyPoolManagementPort,
     RuleRepositoryPort,
 };
 use crate::rules_engine::RulesEngine;
@@ -71,6 +72,7 @@ pub struct ProxyGuardService {
     pub(super) logs_batch_threshold: AtomicU64,
     pub(super) last_logs_flush: Mutex<Instant>,
     http_cache: Arc<dyn HttpCachePort>,
+    pub(super) debug_log_archive: Arc<dyn DebugLogArchivePort>,
     pub(super) rule_edit_lock: Mutex<()>,
     pub(super) metrics_lock: Mutex<()>,
     pub(super) logs_persist_lock: Mutex<()>,
@@ -150,6 +152,7 @@ impl ProxyGuardService {
                     .unwrap_or_else(Instant::now),
             ),
             http_cache,
+            debug_log_archive: Arc::new(NoopDebugLogArchive),
             rule_edit_lock: Mutex::new(()),
             metrics_lock: Mutex::new(()),
             logs_persist_lock: Mutex::new(()),
@@ -339,6 +342,24 @@ impl ProxyGuardService {
             return Arc::clone(&entry.1);
         }
         Arc::new(AtomicU64::new(RESI_QUOTA_BYTES_PER_WINDOW))
+    }
+
+    /// Attaches a file-backed rotating/zipping debug log archive to this service.
+    pub fn with_debug_log_archive(mut self, archive: Arc<dyn DebugLogArchivePort>) -> Self {
+        self.debug_log_archive = archive;
+        self
+    }
+
+    pub fn list_debug_log_files(&self) -> Vec<DebugLogFileInfo> {
+        self.debug_log_archive.list_files()
+    }
+
+    pub fn debug_log_config(&self) -> DebugLogConfigSummary {
+        self.debug_log_archive.config_summary()
+    }
+
+    pub fn prune_debug_logs(&self) -> usize {
+        self.debug_log_archive.prune_expired()
     }
 
     pub(super) fn clear_report_dedup_state(&self) {

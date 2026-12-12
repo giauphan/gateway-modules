@@ -266,6 +266,21 @@ fn handle_custom_route(
         return Some(handle_get_metrics(service));
     }
 
+    if clean_path.ends_with("/logs/files") {
+        let mut body = extract_request_body(req).unwrap_or_else(|_| json!({}));
+        if !query_str.is_empty() {
+            let q_map = crate::rpc::parse_query_params(query_str);
+            if let Some(obj) = body.as_object_mut() {
+                for (k, v) in q_map {
+                    obj.entry(k).or_insert(v);
+                }
+            } else {
+                body = Value::Object(q_map);
+            }
+        }
+        return Some(handle_get_debug_log_files(&body, service));
+    }
+
     if clean_path.ends_with("/logs/clear") {
         return Some(handle_clear_logs(service));
     }

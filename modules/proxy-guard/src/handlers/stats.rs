@@ -91,3 +91,38 @@ pub fn handle_clear_logs(service: &ProxyGuardService) -> Value {
         json!({ "status": "ok", "message": "Request logs cleared" }),
     )
 }
+
+pub fn handle_get_debug_log_files(query_val: &Value, service: &ProxyGuardService) -> Value {
+    let should_prune = query_val
+        .get("prune")
+        .and_then(|v| {
+            v.as_bool().or_else(|| {
+                v.as_str().map(|s| {
+                    matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+            })
+        })
+        .unwrap_or(false);
+    let pruned_count = if should_prune {
+        service.prune_debug_logs()
+    } else {
+        0
+    };
+    let files = service.list_debug_log_files();
+    let total_size_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+    let cfg = service.debug_log_config();
+    make_json_resp(
+        200,
+        json!({
+            "status": "ok",
+            "config": cfg,
+            "pruned_count": pruned_count,
+            "files_count": files.len(),
+            "total_size_bytes": total_size_bytes,
+            "files": files
+        }),
+    )
+}

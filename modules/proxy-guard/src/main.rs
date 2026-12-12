@@ -18,7 +18,9 @@ use proxy_guard::proxy_server::utils::parse_and_validate_ip_allowlist_entry;
 use proxy_guard::proxy_server::ProxyServer;
 use proxy_guard::rpc::make_json_resp;
 use proxy_guard::service::ProxyGuardService;
-use proxy_guard::storage::{resolve_gateway_db_path, FileStorageAdapter, GatewaySqliteStorage};
+use proxy_guard::storage::{
+    resolve_gateway_db_path, DebugLogFileCache, FileStorageAdapter, GatewaySqliteStorage,
+};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read};
 use std::path::PathBuf;
@@ -615,12 +617,11 @@ fn main() {
         ProxyRotationStrategy::RoundRobin,
     ));
 
-    let service = Arc::new(ProxyGuardService::new(
-        rule_repo,
-        metrics_repo,
-        proxy_pool,
-        cost_usd,
-    ));
+    let debug_log_cache = Arc::new(DebugLogFileCache::from_base_dir(&base_dir));
+    let service = Arc::new(
+        ProxyGuardService::new(rule_repo, metrics_repo, proxy_pool, cost_usd)
+            .with_debug_log_archive(debug_log_cache),
+    );
 
     let effective_port = init_proxies(
         &service,

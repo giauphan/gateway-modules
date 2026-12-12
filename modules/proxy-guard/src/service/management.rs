@@ -276,6 +276,7 @@ impl MetricsPort for ProxyGuardService {
     }
 
     fn log_request(&self, entry: RequestLogEntry) {
+        self.debug_log_archive.append_entry(&entry);
         let _persist_guard = self.logs_persist_lock.lock();
         if let Ok(mut logs) = self.request_logs.write() {
             if logs.len() >= 100 {
