@@ -14,19 +14,19 @@ pub fn render_dashboard_html_with_tab(
 ) -> String {
     let version = env!("CARGO_PKG_VERSION");
     let cookie_badge = if cfg.cookie.trim().is_empty() {
-        "<span class='badge warn'>No Cookie</span>"
+        "<span id='badgeCookie' class='badge warn'>No Cookie</span>"
     } else {
-        "<span class='badge ok'>Cookie Set</span>"
+        "<span id='badgeCookie' class='badge ok'>Cookie Set</span>"
     };
     let at_badge = if cfg.at_token.trim().is_empty() {
-        "<span class='badge warn'>No XSRF (at)</span>"
+        "<span id='badgeAt' class='badge warn'>No XSRF (at)</span>"
     } else {
-        "<span class='badge ok'>XSRF Ready</span>"
+        "<span id='badgeAt' class='badge ok'>XSRF Ready</span>"
     };
     let api_badge = if cfg.api_key.trim().is_empty() {
-        "<span class='badge'>No API Key</span>"
+        "<span id='badgeApi' class='badge'>No API Key</span>"
     } else {
-        "<span class='badge ok'>API Key Ready</span>"
+        "<span id='badgeApi' class='badge ok'>API Key Ready</span>"
     };
 
     let rows = render_initial_task_rows(tasks);
@@ -157,14 +157,17 @@ pre{{background:var(--panel2);border:1px solid var(--border);border-radius:6px;p
 
   <div class="tab-pane" id="pane-session">
     <div class="card">
-      <h2>⚡ Quick 1-Step Setup (Paste Cookie, Copy as cURL, or cookies.txt)</h2>
-      <p class="meta">Paste a raw Cookie header, Chrome DevTools "Copy as cURL" from any <code>gemini.google.com</code> request, or Netscape <code>cookies.txt</code>. Tokens (<code>SNlM0e</code>, <code>bl</code>) and login state are refreshed automatically.</p>
+      <h2>⚡ Quick 1-Step Setup (Paste Cookie, Copy as cURL, or Load ck-gemini.txt)</h2>
+      <p class="meta">Paste a raw Cookie header, Chrome DevTools "Copy as cURL" from any <code>gemini.google.com</code> request, or select <code>ck-gemini.txt</code> / Netscape <code>cookies.txt</code>. Tokens (<code>SNlM0e</code>, <code>bl</code>, <code>d2zJAe</code>) and login state are refreshed automatically.</p>
+      <div class="row">
+        <input type="file" id="quickSessionFile" accept=".txt,.cookie,.curl,text/plain" onchange="loadQuickSessionFile(this)" />
+      </div>
       <textarea id="quickSessionInput" rows="4" placeholder="Paste Cookie (__Secure-1PSID=...; SAPISID=...) OR curl 'https://gemini.google.com/...' -H 'cookie: ...'"></textarea>
       <div class="row">
         <button class="ok" id="btnBootstrap" onclick="bootstrapSession(false)">⚡ Save &amp; Auto-Verify Session</button>
         <button class="sec" id="btnTestSession" onclick="bootstrapSession(true)">🔍 Test &amp; Refresh Current Session</button>
       </div>
-      <pre id="bootstrapOut">(Paste Cookie or Copy as cURL above, or click "Test &amp; Refresh Current Session")</pre>
+      <pre id="bootstrapOut">(Paste Cookie or Copy as cURL above, select ck-gemini.txt, or click "Test &amp; Refresh Current Session")</pre>
     </div>
 
     <div class="card">
@@ -192,8 +195,9 @@ pre{{background:var(--panel2);border:1px solid var(--border);border-radius:6px;p
       <div class="row">
         <input id="cfgAtToken" type="password" placeholder="XSRF Token (at) — leave blank to keep current" />
         <input id="cfgApiKey" type="password" placeholder="X-Goog-Api-Key — leave blank to keep current" />
-        <button onclick="saveSessionConfig()">Save Session Config</button>
+        <button id="btnSaveCfg" onclick="saveSessionConfig()">💾 Save Session Config</button>
       </div>
+      <pre id="cfgOut" style="display:none"></pre>
     </div>
   </div>
 
@@ -296,8 +300,65 @@ async function apiJson(path, opts) {{
   const txt = await r.text();
   let data = {{}};
   try {{ data = txt ? JSON.parse(txt) : {{}}; }} catch (_) {{ data = {{ error: txt }}; }}
-  if (!r.ok) throw new Error(data.error || txt || ('HTTP ' + r.status));
+  if (!r.ok) {{
+    const errMsg = (typeof data.error === 'string' ? data.error : (data.error && data.error.message)) || data.message || txt || ('HTTP ' + r.status);
+    throw new Error(errMsg);
+  }}
   return data;
+}}
+
+function setBadge(id, ok, okText, warnText, warnCls) {{
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.className = 'badge ' + (ok ? 'ok' : (warnCls || 'warn'));
+  el.textContent = ok ? okText : warnText;
+}}
+
+async function syncConfigHeader(cfgOverride) {{
+  try {{
+    const cfg = cfgOverride || await apiJson('/config');
+    const hdrModel = document.getElementById('hdrModel');
+    const hdrAuth = document.getElementById('hdrAuth');
+    if (hdrModel && cfg.default_model) hdrModel.textContent = cfg.default_model;
+    if (hdrAuth && cfg.authuser !== undefined) hdrAuth.textContent = String(cfg.authuser);
+    setBadge('badgeCookie', !!cfg.cookie_configured, 'Cookie Set', 'No Cookie', 'warn');
+    setBadge('badgeAt', !!cfg.at_token_configured, 'XSRF Ready', 'No XSRF (at)', 'warn');
+    setBadge('badgeApi', !!cfg.api_key_configured, 'API Key Ready', 'No API Key', '');
+    if (cfg.authuser !== undefined) {{
+      const ca = document.getElementById('cfgAuthuser');
+      const ta = document.getElementById('taskAuthuser');
+      if (ca) ca.value = String(cfg.authuser);
+      if (ta) ta.value = String(cfg.authuser);
+    }}
+    if (cfg.default_model) {{
+      const cm = document.getElementById('cfgModel');
+      const tm = document.getElementById('taskModel');
+      if (cm) cm.value = cfg.default_model;
+      if (tm) tm.value = cfg.default_model;
+    }}
+    if (cfg.build_label) {{
+      const cb = document.getElementById('cfgBuildLabel');
+      if (cb) cb.value = cfg.build_label;
+    }}
+    if (cfg.timeout_secs) {{
+      const ct = document.getElementById('cfgTimeout');
+      if (ct) ct.value = String(cfg.timeout_secs);
+    }}
+  }} catch (_) {{}}
+}}
+
+async function loadQuickSessionFile(fileInput) {{
+  if (!fileInput || !fileInput.files || !fileInput.files.length) return;
+  try {{
+    const text = (await fileInput.files[0].text()).replace(/^\uFEFF/, '').trim();
+    document.getElementById('quickSessionInput').value = text;
+    document.getElementById('bootstrapOut').textContent = 'Loaded ' + fileInput.files[0].name + ' (' + text.length + ' chars). Click "Save & Auto-Verify Session" to apply.';
+    toast('Loaded ' + fileInput.files[0].name);
+  }} catch (e) {{
+    showErr('Failed reading file: ' + e.message);
+  }} finally {{
+    fileInput.value = '';
+  }}
 }}
 
 async function refreshTasks() {{
@@ -457,6 +518,7 @@ async function bootstrapSession(testExistingOnly) {{
     }});
     document.getElementById('bootstrapOut').textContent = JSON.stringify(res, null, 2);
     if (!testExistingOnly) document.getElementById('quickSessionInput').value = '';
+    await syncConfigHeader();
     toast(res.authenticated ? ('Session OK: ' + (res.email || 'authenticated')) : 'Session saved (not authenticated)');
   }} catch (e) {{
     document.getElementById('bootstrapOut').textContent = 'Bootstrap error: ' + e.message;
@@ -473,6 +535,7 @@ async function importHar() {{
     }});
     document.getElementById('harOut').textContent = JSON.stringify(summary, null, 2);
     toast(`Imported HAR: seeded ${{(summary.seeded_task_ids || []).length}} task(s)`);
+    await syncConfigHeader();
     await refreshTasks();
   }} catch (e) {{ showErr(e.message); }}
 }}
@@ -482,7 +545,7 @@ async function uploadHarFile() {{
   if (!input.files || !input.files.length) {{ showErr('Select a .har or .json file first'); return; }}
   try {{
     document.getElementById('harOut').textContent = 'Parsing & compacting HAR file...';
-    const raw = await input.files[0].text();
+    const raw = (await input.files[0].text()).replace(/^\uFEFF/, '');
     const parsed = JSON.parse(raw);
     const entries = (parsed.log && Array.isArray(parsed.log.entries)) ? parsed.log.entries : [];
     const keepHeaders = new Set(['cookie', 'x-goog-authuser', 'x-goog-api-key']);
@@ -514,33 +577,56 @@ async function uploadHarFile() {{
     }});
     document.getElementById('harOut').textContent = JSON.stringify(summary, null, 2);
     toast(`Uploaded HAR: authuser=${{summary.authuser ?? '-'}}, seeded ${{(summary.seeded_task_ids || []).length}} task(s)`);
+    await syncConfigHeader();
     await refreshTasks();
-  }} catch (e) {{ showErr('HAR upload error: ' + e.message); }}
+  }} catch (e) {{
+    showErr('HAR upload error: ' + e.message);
+  }} finally {{
+    input.value = '';
+  }}
 }}
 
 async function saveSessionConfig() {{
+  const btn = document.getElementById('btnSaveCfg');
+  const out = document.getElementById('cfgOut');
   try {{
+    if (btn) btn.disabled = true;
+    const rawAuth = document.getElementById('cfgAuthuser').value.trim();
+    const authuser = rawAuth === '' ? 0 : Number(rawAuth);
     const payload = {{
-      authuser: Number(document.getElementById('cfgAuthuser').value || 2),
+      authuser: Number.isFinite(authuser) ? authuser : 0,
       default_model: document.getElementById('cfgModel').value.trim(),
       build_label: document.getElementById('cfgBuildLabel').value.trim(),
       timeout_secs: Number(document.getElementById('cfgTimeout').value || 30)
     }};
-    const cookie = document.getElementById('cfgCookie').value.trim();
-    const at_token = document.getElementById('cfgAtToken').value.trim();
-    const api_key = document.getElementById('cfgApiKey').value.trim();
+    const cleanOneLine = s => s.replace(/[\r\n\0]+/g, ' ').trim();
+    const cookie = cleanOneLine(document.getElementById('cfgCookie').value);
+    const at_token = cleanOneLine(document.getElementById('cfgAtToken').value);
+    const api_key = cleanOneLine(document.getElementById('cfgApiKey').value);
     if (cookie) payload.cookie = cookie;
     if (at_token) payload.at_token = at_token;
     if (api_key) payload.api_key = api_key;
-    await apiJson('/config', {{
+    const saved = await apiJson('/config', {{
       method: 'POST', headers: {{ 'content-type': 'application/json' }}, body: JSON.stringify(payload)
     }});
     document.getElementById('cfgCookie').value = '';
     document.getElementById('cfgAtToken').value = '';
     document.getElementById('cfgApiKey').value = '';
+    if (out) {{
+      out.style.display = 'block';
+      out.textContent = JSON.stringify(saved, null, 2);
+    }}
+    await syncConfigHeader(saved);
     toast('Session configuration saved');
-    location.reload();
-  }} catch (e) {{ showErr(e.message); }}
+  }} catch (e) {{
+    if (out) {{
+      out.style.display = 'block';
+      out.textContent = 'Save error: ' + e.message;
+    }}
+    showErr(e.message);
+  }} finally {{
+    if (btn) btn.disabled = false;
+  }}
 }}
 
 async function loadConversations() {{
