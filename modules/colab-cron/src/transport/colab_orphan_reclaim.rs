@@ -5,7 +5,8 @@
 //! (`GET` XSRF token -> `POST` unassign) using the account's logged-in OAuth bearer token.
 
 use crate::domain::{ColabAccount, DomainError};
-use crate::transport::oauth::url_encode_component;
+use crate::transport::oauth::{discover_colab_cli_oauth_client, url_encode_component};
+use crate::transport::process_runner::{run_command_with_timeout, DEFAULT_COLAB_SESSIONS_TIMEOUT};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -177,17 +178,25 @@ fn try_refresh_token_json(home_dir: &Path) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())?
         .to_string();
-    let client_id = val
+    let disk_client_id = val
         .get("client_id")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let client_secret = val
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let disk_client_secret = val
         .get("client_secret")
         .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .to_string();
+        .map(str::to_string);
+    let (client_id, client_secret) = if let Some(cid) = disk_client_id {
+        (cid, disk_client_secret.unwrap_or_default())
+    } else {
+        let discovered = discover_colab_cli_oauth_client()?;
+        (
+            discovered.client_id,
+            discovered.client_secret.unwrap_or_default(),
+        )
+    };
     let token_uri = val
         .get("token_uri")
         .and_then(serde_json::Value::as_str)
@@ -203,6 +212,16 @@ fn try_refresh_token_json(home_dir: &Path) -> Option<String> {
             "token".to_string(),
             serde_json::Value::String(fresh.clone()),
         );
+        obj.insert(
+            "client_id".to_string(),
+            serde_json::Value::String(client_id),
+        );
+        if !client_secret.is_empty() {
+            obj.insert(
+                "client_secret".to_string(),
+                serde_json::Value::String(client_secret),
+            );
+        }
         if let Ok(bytes) = serde_json::to_vec_pretty(&val) {
             if let Err(e) = fs::write(&token_path, bytes) {
                 eprintln!("colab-cron: warning: failed to update token.json after refresh: {e}");
@@ -255,11 +274,18 @@ pub(crate) fn reclaim_orphan_sessions(
     sessions_arg: &str,
     account: &ColabAccount,
 ) -> usize {
-    let Ok(out) = Command::new(bin)
-        .env("HOME", home_dir)
-        .args(["--auth=oauth2", "--config", sessions_arg, "sessions"])
-        .output()
-    else {
+    let mut sessions_cmd = Command::new(bin);
+    sessions_cmd.env("HOME", home_dir).args([
+        "--auth=oauth2",
+        "--config",
+        sessions_arg,
+        "sessions",
+    ]);
+    let Ok(out) = run_command_with_timeout(
+        &mut sessions_cmd,
+        DEFAULT_COLAB_SESSIONS_TIMEOUT,
+        "colab sessions",
+    ) else {
         return 0;
     };
     if !out.status.success() {
@@ -320,11 +346,18 @@ pub fn cleanup_account_colab_sessions(
     let sessions_file = home_dir.join("sessions.json");
     let sessions_arg = sessions_file.to_string_lossy().to_string();
 
-    let out = Command::new(&bin)
-        .env("HOME", &home_dir)
-        .args(["--auth=oauth2", "--config", &sessions_arg, "sessions"])
-        .output()
-        .map_err(|e| DomainError::Dispatch(format!("spawn colab sessions failed: {e}")))?;
+    let mut sessions_cmd = Command::new(&bin);
+    sessions_cmd.env("HOME", &home_dir).args([
+        "--auth=oauth2",
+        "--config",
+        &sessions_arg,
+        "sessions",
+    ]);
+    let out = run_command_with_timeout(
+        &mut sessions_cmd,
+        DEFAULT_COLAB_SESSIONS_TIMEOUT,
+        "colab sessions",
+    )?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(DomainError::Dispatch(format!(

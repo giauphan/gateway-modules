@@ -236,7 +236,7 @@ function openEditProxyModal(btn) {
   const stickyTtl = document.getElementById('editProxyStickyTtl');
   if (stickyChk) stickyChk.checked = ds.stickyEnabled === 'true';
   syncQuickSelect('editProxyStickyTemplateSelect', 'editProxyStickyTemplate', ds.stickyTemplate || '');
-  if (stickyTtl) stickyTtl.value = ds.stickyTtl || '300';
+  if (stickyTtl) stickyTtl.value = ds.stickyTtl || '900';
   modal.style.display = 'block';
   modal.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
@@ -259,8 +259,8 @@ async function submitEditProxy() {
   }
   const stickyEnabled = !!document.getElementById('editProxyStickyEnabled')?.checked;
   const stickyTemplate = (document.getElementById('editProxyStickyTemplate')?.value || '').trim();
-  const stickyTtlRaw = parseInt((document.getElementById('editProxyStickyTtl')?.value || '300').trim(), 10);
-  const stickyTtl = (Number.isInteger(stickyTtlRaw) && stickyTtlRaw >= 60) ? stickyTtlRaw : 300;
+  const stickyTtlRaw = parseInt((document.getElementById('editProxyStickyTtl')?.value || '900').trim(), 10);
+  const stickyTtl = (Number.isInteger(stickyTtlRaw) && stickyTtlRaw >= 60) ? stickyTtlRaw : 900;
   const sticky_session = (stickyEnabled || stickyTemplate)
     ? { enabled: true, ttl_secs: stickyTtl, username_template: stickyTemplate || null }
     : null;
@@ -307,8 +307,8 @@ function readAddStickySessionConfig() {
   const enabled = !!document.getElementById('proxyStickyEnabled')?.checked;
   const tmpl = (document.getElementById('proxyStickyTemplate')?.value || '').trim();
   if (!enabled && !tmpl) return undefined;
-  const ttlRaw = parseInt((document.getElementById('proxyStickyTtl')?.value || '300').trim(), 10);
-  const ttl_secs = (Number.isInteger(ttlRaw) && ttlRaw >= 60) ? ttlRaw : 300;
+  const ttlRaw = parseInt((document.getElementById('proxyStickyTtl')?.value || '900').trim(), 10);
+  const ttl_secs = (Number.isInteger(ttlRaw) && ttlRaw >= 60) ? ttlRaw : 900;
   return { enabled: true, ttl_secs, username_template: tmpl || null };
 }
 

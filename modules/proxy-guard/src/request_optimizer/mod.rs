@@ -12,7 +12,8 @@ pub use constants::*;
 /// Performs three operations:
 /// 1. Strips unnecessary tracking/fingerprinting request headers.
 /// 2. Strips tracking query parameters from the request URL.
-/// 3. Forces `Accept-Encoding: gzip, deflate` to ensure compressed responses.
+/// 3. Preserves high-ratio client compression encodings (`zstd`, `br`, `gzip`, `deflate`)
+///    while adding `Accept-Encoding: gzip, deflate` when the client omitted the header.
 ///
 /// Returns the rewritten header bytes. If parsing fails, returns the original unchanged.
 pub fn optimize_request_headers(raw_headers: &[u8]) -> Vec<u8> {
@@ -221,6 +222,15 @@ fn parse_accept_encoding(val: &str) -> Vec<AcceptCoding> {
     codings
 }
 
+fn is_coding_explicitly_acceptable(codings: &[AcceptCoding], target: &str) -> bool {
+    for c in codings {
+        if c.name == target {
+            return c.q > 0.0;
+        }
+    }
+    false
+}
+
 fn is_coding_acceptable(codings: &[AcceptCoding], target: &str) -> bool {
     let mut wildcard_q = None;
     for c in codings {
@@ -240,14 +250,26 @@ fn compute_optimized_accept_encoding(val: &str) -> Option<String> {
         return None;
     }
     let codings = parse_accept_encoding(trimmed);
-    let gzip_ok = is_coding_acceptable(&codings, "gzip");
-    let deflate_ok = is_coding_acceptable(&codings, "deflate");
+    let mut selected: Vec<&'static str> = Vec::with_capacity(4);
+    // Preserve high-compression codecs (`zstd`, `br`) whenever explicitly advertised by the client
+    // (saves 20-32% wire payload vs forcing fallback to gzip/deflate; proxy pipes raw compressed bytes).
+    if is_coding_explicitly_acceptable(&codings, "zstd") {
+        selected.push("zstd");
+    }
+    if is_coding_explicitly_acceptable(&codings, "br") {
+        selected.push("br");
+    }
+    if is_coding_acceptable(&codings, "gzip") {
+        selected.push("gzip");
+    }
+    if is_coding_acceptable(&codings, "deflate") {
+        selected.push("deflate");
+    }
 
-    match (gzip_ok, deflate_ok) {
-        (true, true) => Some("Accept-Encoding: gzip, deflate\r\n".to_string()),
-        (true, false) => Some("Accept-Encoding: gzip\r\n".to_string()),
-        (false, true) => Some("Accept-Encoding: deflate\r\n".to_string()),
-        (false, false) => None,
+    if selected.is_empty() {
+        None
+    } else {
+        Some(format!("Accept-Encoding: {}\r\n", selected.join(", ")))
     }
 }
 
@@ -380,11 +402,14 @@ mod tests {
     }
 
     #[test]
-    fn test_optimize_replaces_accept_encoding_with_gzip() {
+    fn test_optimize_preserves_zstd_and_br_accept_encoding() {
         let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: br, zstd, gzip, deflate\r\n\r\n";
         let optimized = optimize_request_headers(raw);
         let s = std::str::from_utf8(&optimized).unwrap();
-        assert!(s.contains("Accept-Encoding: gzip, deflate"));
+        assert!(
+            s.contains("Accept-Encoding: zstd, br, gzip, deflate\r\n"),
+            "must preserve zstd and br codecs, got: {s}"
+        );
         // Should not have duplicate accept-encoding
         assert_eq!(s.matches("Accept-Encoding").count(), 1);
     }
@@ -394,18 +419,21 @@ mod tests {
         let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: br, gzip\r\n\r\n";
         let optimized = optimize_request_headers(raw);
         let s = std::str::from_utf8(&optimized).unwrap();
-        assert!(s.contains("Accept-Encoding: gzip\r\n"));
+        assert!(s.contains("Accept-Encoding: br, gzip\r\n"));
         assert!(!s.contains("deflate"));
+        assert!(!s.contains("zstd"));
     }
 
     #[test]
     fn test_optimize_accept_encoding_respects_q0() {
         let raw =
-            b"GET / HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip, deflate;q=0\r\n\r\n";
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: zstd;q=0, br;q=0, gzip, deflate;q=0\r\n\r\n";
         let optimized = optimize_request_headers(raw);
         let s = std::str::from_utf8(&optimized).unwrap();
         assert!(s.contains("Accept-Encoding: gzip\r\n"));
         assert!(!s.contains("deflate\r\n"));
+        assert!(!s.contains("zstd"));
+        assert!(!s.contains("br"));
     }
 
     #[test]
@@ -414,6 +442,15 @@ mod tests {
         let optimized = optimize_request_headers(raw);
         let s = std::str::from_utf8(&optimized).unwrap();
         assert!(s.contains("Accept-Encoding: br\r\n"));
+        assert!(!s.contains("gzip"));
+    }
+
+    #[test]
+    fn test_optimize_accept_encoding_preserves_zstd_only() {
+        let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: zstd\r\n\r\n";
+        let optimized = optimize_request_headers(raw);
+        let s = std::str::from_utf8(&optimized).unwrap();
+        assert!(s.contains("Accept-Encoding: zstd\r\n"));
         assert!(!s.contains("gzip"));
     }
 

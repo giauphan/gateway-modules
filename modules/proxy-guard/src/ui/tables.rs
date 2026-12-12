@@ -107,7 +107,7 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
         } else {
             "false"
         };
-        let sticky_ttl = p.sticky_session.as_ref().map(|s| s.ttl_secs).unwrap_or(300);
+        let sticky_ttl = p.sticky_session.as_ref().map(|s| s.ttl_secs).unwrap_or(900);
         let escaped_sticky_tmpl = html_escape(
             p.sticky_session
                 .as_ref()

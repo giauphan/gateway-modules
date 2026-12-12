@@ -225,7 +225,7 @@ pub(super) fn render_edit_proxy_modal(edit_pool_select: &str, edit_tag_select: &
           <input type="checkbox" id="editProxyStickyEnabled" style="width:auto;margin:0;"> Sticky / Dynamic Template
         </label>
         {edit_sticky_template_select}
-        <input type="number" id="editProxyStickyTtl" min="60" max="86400" value="300" placeholder="TTL (s)" style="max-width:110px;">
+        <input type="number" id="editProxyStickyTtl" min="60" max="86400" value="900" placeholder="TTL (s)" style="max-width:110px;">
       </div>
       <div class="row-flex" style="align-items:center;justify-content:space-between;">
         <div class="row-flex" style="gap:12px;flex:1;">

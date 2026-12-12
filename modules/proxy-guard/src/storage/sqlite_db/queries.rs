@@ -5,7 +5,6 @@
 
 use crate::domain::{DefaultRoute, FlowMetrics, RequestLogEntry, Rule, RuleAction, UpstreamProxy};
 use crate::http_cache::HttpCacheConfig;
-use crate::rules_engine::RulesEngine;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -632,13 +631,22 @@ pub(super) fn save_rules_conn(conn: &mut Connection, rules: &[Rule]) -> Result<(
 }
 
 pub(super) fn load_rules_conn(conn: &Connection) -> Vec<Rule> {
+    let tombstoned: std::collections::HashSet<String> =
+        load_setting_conn::<Vec<String>>(conn, "tombstoned_builtin_rules")
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
     let Ok(mut stmt) = conn.prepare(&format!(
         "SELECT rule_json FROM \"{TBL_RULES}\" ORDER BY rowid ASC"
     )) else {
-        return RulesEngine::builtin_rules();
+        let mut out = Vec::new();
+        super::super::merge_builtin_rules_with_tombstones(&mut out, &tombstoned);
+        return out;
     };
     let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
-        return RulesEngine::builtin_rules();
+        let mut out = Vec::new();
+        super::super::merge_builtin_rules_with_tombstones(&mut out, &tombstoned);
+        return out;
     };
     let mut out = Vec::new();
     for raw in rows.flatten() {
@@ -646,18 +654,8 @@ pub(super) fn load_rules_conn(conn: &Connection) -> Vec<Rule> {
             out.push(rule);
         }
     }
-    if out.is_empty() {
-        RulesEngine::builtin_rules()
-    } else {
-        let existing_ids: std::collections::HashSet<String> =
-            out.iter().map(|r| r.id.clone()).collect();
-        for builtin in RulesEngine::builtin_rules() {
-            if !existing_ids.contains(&builtin.id) {
-                out.push(builtin);
-            }
-        }
-        out
-    }
+    super::super::merge_builtin_rules_with_tombstones(&mut out, &tombstoned);
+    out
 }
 
 pub(super) fn save_setting_conn<T: serde::Serialize>(

@@ -341,3 +341,262 @@ fn orphan_reclaimer_refreshes_expired_oauth_token() -> Result<(), Box<dyn Error>
         .map_err(|e| format!("token mock error: {e}"))?;
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn process_runner_kills_and_reaps_hanging_subprocess_on_timeout() -> Result<(), Box<dyn Error>> {
+    use colab_cron::transport::process_runner::run_command_with_timeout;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let mut cmd = Command::new("sleep");
+    cmd.arg("30");
+    let started = Instant::now();
+    let res = run_command_with_timeout(&mut cmd, Duration::from_millis(200), "colab hung");
+    let elapsed = started.elapsed();
+
+    let Err(err) = res else {
+        return Err("hanging command must time out".into());
+    };
+    assert!(
+        err.to_string().contains("timed out"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "timeout reaper must terminate promptly, took {elapsed:?}"
+    );
+
+    // CodeRabbit Finding #1: descendant inheriting stdout/stderr pipes must not delay timeout return
+    let mut subshell = Command::new("sh");
+    subshell.args(["-c", "sleep 30 & wait"]);
+    let sub_started = Instant::now();
+    let sub_res =
+        run_command_with_timeout(&mut subshell, Duration::from_millis(200), "colab subshell");
+    let sub_elapsed = sub_started.elapsed();
+    let Err(sub_err) = sub_res else {
+        return Err("subshell command must time out".into());
+    };
+    assert!(sub_err.to_string().contains("timed out"));
+    assert!(
+        sub_elapsed < Duration::from_secs(3),
+        "pipe cleanup must not block past timeout, took {sub_elapsed:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn colab_cli_preserves_fresher_disk_token_and_reads_refreshed_token() -> Result<(), Box<dyn Error>>
+{
+    use colab_cron::transport::colab_cli_exec::read_refreshed_account_token_in;
+
+    let root = make_temp_dir("token_sync")?;
+    let fake_bin = root.join("fake-colab");
+    let seen_tokens = root.join("seen_tokens.log");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+tok_file="$HOME/.config/colab-cli/token.json"
+python3 - "$tok_file" "{seen}" <<'PY'
+import json, sys
+tok_path, log_path = sys.argv[1], sys.argv[2]
+data = json.load(open(tok_path))
+with open(log_path, "a") as f:
+    f.write(data.get("token", "") + "\n")
+if data.get("token") == "ya29.test-access-token":
+    data["token"] = "ya29.cli-refreshed-token-v2"
+    with open(tok_path, "w") as f:
+        json.dump(data, f)
+PY
+sub=""
+cfg=""
+sess=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --config) cfg="$2"; shift 2 ;;
+    new|exec) sub="$1"; shift ;;
+    -s) sess="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ "$sub" = "new" ]; then
+  printf '{{"sessions":{{"%s":{{"endpoint":"m-s-tok"}}}}}}' "$sess" > "$cfg"
+fi
+echo "OK"
+"#,
+        seen = seen_tokens.display()
+    );
+    write_executable(&fake_bin, &script)?;
+
+    let account = make_test_account("acct-toksync")?;
+    let base_dir = root.join("cli-homes");
+
+    // 1. First invocation: CLI refreshes token.json from ya29.test-access-token -> ya29.cli-refreshed-token-v2
+    let _ = execute_script_via_colab_cli_with_bin(
+        &fake_bin,
+        &base_dir,
+        &account,
+        "colab-tok-1",
+        &GpuType::Cpu,
+        "print('run1')",
+        Some(("cid", "csec")),
+    )?;
+    assert_eq!(
+        read_refreshed_account_token_in(&base_dir, &account).as_deref(),
+        Some("ya29.cli-refreshed-token-v2")
+    );
+
+    // Unverified #U1: mismatched refresh_token must NOT read back stale token from older login
+    let mut relogged = account.clone();
+    relogged.access_token = Some("ya29.new-login-token".to_string());
+    relogged.refresh_token = Some("1//new-refresh-credential".to_string());
+    assert_eq!(
+        read_refreshed_account_token_in(&base_dir, &relogged),
+        None,
+        "stale token.json from different refresh_token must be ignored"
+    );
+
+    // 2. Second invocation with stale in-RAM account (older updated_at): write_account_token_json must NOT
+    //    clobber the fresher CLI-refreshed token on disk!
+    let _ = execute_script_via_colab_cli_with_bin(
+        &fake_bin,
+        &base_dir,
+        &account,
+        "colab-tok-1",
+        &GpuType::Cpu,
+        "print('run2')",
+        Some(("cid", "csec")),
+    )?;
+
+    let seen_lines: Vec<String> = fs::read_to_string(&seen_tokens)?
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(
+        seen_lines.last().map(String::as_str) == Some("ya29.cli-refreshed-token-v2"),
+        "second run must preserve refreshed disk token instead of clobbering with stale RAM token: {seen_lines:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+struct RefreshingColabApi;
+impl colab_cron::ports::ColabApiPort for RefreshingColabApi {
+    fn list_runtimes(
+        &self,
+        _account: &ColabAccount,
+    ) -> Result<Vec<colab_cron::ports::ColabRuntimeInfo>, colab_cron::domain::DomainError> {
+        Ok(Vec::new())
+    }
+    fn create_runtime(
+        &self,
+        _account: &ColabAccount,
+        _gpu: &GpuType,
+        _request_id: &str,
+    ) -> Result<colab_cron::ports::ColabRuntimeInfo, colab_cron::domain::DomainError> {
+        Err(colab_cron::domain::DomainError::Dispatch(
+            "skip v1beta".into(),
+        ))
+    }
+    fn delete_runtime(
+        &self,
+        _account: &ColabAccount,
+        _name: &str,
+    ) -> Result<(), colab_cron::domain::DomainError> {
+        Ok(())
+    }
+    fn check_auth_status(
+        &self,
+        _account: &ColabAccount,
+    ) -> Result<String, colab_cron::domain::DomainError> {
+        Ok("free".into())
+    }
+    fn execute_script_on_session(
+        &self,
+        _account: &ColabAccount,
+        _session_name: &str,
+        _gpu: &GpuType,
+        _python_script: &str,
+        _oauth_client: Option<(&str, &str)>,
+    ) -> Result<String, colab_cron::domain::DomainError> {
+        Ok("STARTED".into())
+    }
+    fn read_refreshed_access_token(&self, _account: &ColabAccount) -> Option<String> {
+        Some("ya29.persisted-fresh-token".to_string())
+    }
+}
+
+struct StubGhActions;
+impl colab_cron::ports::GitHubActionsPort for StubGhActions {
+    fn create_registration_token(
+        &self,
+        _repo: &str,
+        _pat: &str,
+    ) -> Result<colab_cron::ports::GitHubRegistrationToken, colab_cron::domain::DomainError> {
+        Ok(colab_cron::ports::GitHubRegistrationToken {
+            token: "A_MOCK_RUNNER_REG_TOKEN_123456".into(),
+            expires_at: "2026-12-13T00:00:00Z".into(),
+        })
+    }
+    fn list_repo_runners(
+        &self,
+        _repo: &str,
+        _pat: &str,
+    ) -> Result<Vec<colab_cron::ports::GitHubActionsRunnerInfo>, colab_cron::domain::DomainError>
+    {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn headless_runner_boot_syncs_refreshed_oauth_token_into_cluster_state(
+) -> Result<(), Box<dyn Error>> {
+    use colab_cron::ports::{ClusterStoragePort, NoopDispatcher, SystemClock};
+    use colab_cron::service::gh_runner_ops::GitHubRunnerSpec;
+    use colab_cron::service::ColabCronService;
+    use colab_cron::storage::FileStorageAdapter;
+    use std::sync::Arc;
+
+    let root = make_temp_dir("state_token_sync")?;
+    let storage = Arc::new(FileStorageAdapter::try_new(&root)?);
+    let service = ColabCronService::new(
+        storage.clone(),
+        Arc::new(NoopDispatcher),
+        Arc::new(NoopDispatcher),
+        Arc::new(SystemClock),
+    )?
+    .with_colab_api(Arc::new(RefreshingColabApi))
+    .with_github_actions(Arc::new(StubGhActions));
+    let mut acct = make_test_account("acct-state-sync")?;
+    acct.access_token = Some("ya29.initial-expired-token".into());
+    service.upsert_colab_account(acct)?;
+
+    let spec = GitHubRunnerSpec {
+        repo_full_name: "owner/repo".into(),
+        runner_name: "colab-sync-1".into(),
+        labels: vec!["colab".into()],
+        ephemeral: false,
+        gpu: GpuType::Cpu,
+        account_id: Some("acct-state-sync".into()),
+        github_secret_name: "GITHUB_TOKEN".into(),
+        registration_token: Some("A_DIRECT_TOKEN_1234567890".into()),
+    };
+    let _res = service.launch_github_runner_on_colab(&spec, true)?;
+
+    // Verify refreshed access_token was persisted back into storage snapshot!
+    let snap = storage.load_snapshot()?;
+    let saved = snap
+        .colab_accounts
+        .iter()
+        .find(|a| a.id.as_str() == "acct-state-sync")
+        .ok_or("saved account missing")?;
+    assert_eq!(
+        saved.access_token.as_deref(),
+        Some("ya29.persisted-fresh-token")
+    );
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}

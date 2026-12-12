@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 fn default_sticky_ttl_secs() -> u64 {
-    600
+    900
 }
 
 /// Sticky session configuration for rotating residential proxies.

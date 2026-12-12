@@ -3618,7 +3618,7 @@ fn test_authenticated_socks5_auto_bridges_playwright_config_over_http() {
     let auth_seen = observed_auth.lock().expect("lock").clone();
     let (seen_user, seen_pass) = auth_seen.expect("mock socks5 must receive RFC 1929 auth");
     assert!(
-        seen_user.starts_with("resi_user-country-us-session-") && seen_user.ends_with("-ttl-300"),
+        seen_user.starts_with("resi_user-country-us-session-") && seen_user.ends_with("-ttl-900"),
         "unexpected upstream socks5 username: {seen_user}"
     );
     assert_eq!(seen_pass, "secret_pw");

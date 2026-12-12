@@ -14,7 +14,7 @@ use super::utils::{is_private_or_restricted, resolve_cached_addrs, try_connect_s
 use super::ProxySlotGuard;
 use crate::domain::{ProxyProtocol, ProxySelectionQuery, RequestLogEntry, UpstreamProxy};
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
-use crate::service::{current_utc_time_str, ProxyGuardService};
+use crate::service::{current_utc_time_str, ProxyGuardService, SlidingQuotaBucket};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream, UdpSocket,
@@ -270,8 +270,8 @@ pub(super) const RESI_UDP_MAX_TX_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(super) struct UdpResiBudget {
     pub max_rx_bytes: u64,
-    pub session_quota: Option<Arc<AtomicU64>>,
-    pub ip_quota: Option<Arc<AtomicU64>>,
+    pub session_quota: Option<Arc<SlidingQuotaBucket>>,
+    pub ip_quota: Option<Arc<SlidingQuotaBucket>>,
 }
 
 /// Detects RFC 9000 / RFC 9369 QUIC Long-Header handshakes on UDP port 443 so residential
@@ -297,8 +297,8 @@ pub(super) struct ActivePoolRelay<'a> {
     pub relay_stop: Arc<AtomicBool>,
     pub budget_aborted: Arc<AtomicBool>,
     pub max_tx_bytes: Option<u64>,
-    pub session_quota: Option<Arc<AtomicU64>>,
-    pub ip_quota: Option<Arc<AtomicU64>>,
+    pub session_quota: Option<Arc<SlidingQuotaBucket>>,
+    pub ip_quota: Option<Arc<SlidingQuotaBucket>>,
     pub reader_thread: Option<JoinHandle<()>>,
 }
 

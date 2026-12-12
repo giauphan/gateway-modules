@@ -108,7 +108,9 @@ impl UpstreamProxy {
                     .unwrap_or_else(|| format!("{}-session-{token}", a.password));
                 (a.username.clone(), updated_pw)
             } else if let Some(replaced) = replace_inline_session_segment(&a.username, token) {
-                (replaced, a.password.clone())
+                let ttl_secs = cfg.ttl_secs.max(60);
+                let with_ttl = replace_inline_ttl_segment(&replaced, ttl_secs).unwrap_or(replaced);
+                (with_ttl, a.password.clone())
             } else {
                 let user_lower = a.username.to_ascii_lowercase();
                 let base_username = if let Some(idx) = user_lower.find("-sessid-") {
@@ -131,7 +133,8 @@ impl UpstreamProxy {
                     .unwrap_or_else(|| format!("{}-session-{token}", a.password));
                 (a.username.clone(), updated_pw)
             } else if let Some(replaced) = replace_inline_session_segment(&a.username, token) {
-                (replaced, a.password.clone())
+                let with_ttl = replace_inline_ttl_segment(&replaced, 900).unwrap_or(replaced);
+                (with_ttl, a.password.clone())
             } else {
                 let user_lower = a.username.to_ascii_lowercase();
                 let base_username = if let Some(idx) = user_lower.find("-sessid-") {
@@ -140,7 +143,7 @@ impl UpstreamProxy {
                     a.username.as_str()
                 };
                 (
-                    format!("{base_username}-sessid-{token}-sesstime-10"),
+                    format!("{base_username}-sessid-{token}-sesstime-15"),
                     a.password.clone(),
                 )
             }
@@ -268,6 +271,32 @@ fn replace_inline_session_segment(username: &str, token: &str) -> Option<String>
             let mut out = String::with_capacity(prefix.len() + token.len() + suffix.len());
             out.push_str(prefix);
             out.push_str(token);
+            out.push_str(suffix);
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// Replaces an inline `-ttl-<digits>` or `_ttl_<digits>` segment when sticky session config
+/// explicitly specifies `ttl_secs`, keeping exit IPs pinned for full Camoufox GeoIP sessions (600-900s).
+fn replace_inline_ttl_segment(username: &str, ttl_secs: u64) -> Option<String> {
+    let lower = username.to_ascii_lowercase();
+    for marker in ["-ttl-", "_ttl_"] {
+        if let Some(pos) = lower.find(marker) {
+            let prefix = &username[..pos + marker.len()];
+            let after = &username[pos + marker.len()..];
+            let end = after
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(after.len());
+            if end == 0 {
+                continue;
+            }
+            let suffix = &after[end..];
+            let ttl_str = ttl_secs.to_string();
+            let mut out = String::with_capacity(prefix.len() + ttl_str.len() + suffix.len());
+            out.push_str(prefix);
+            out.push_str(&ttl_str);
             out.push_str(suffix);
             return Some(out);
         }

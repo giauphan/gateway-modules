@@ -3,6 +3,9 @@
 use crate::domain::{ColabAccount, ColabAuthMode, DomainError, GpuType};
 use crate::ports::{ColabApiPort, ColabRuntimeInfo};
 use crate::transport::oauth::url_encode_component;
+use crate::transport::process_runner::{
+    run_command_with_timeout, DEFAULT_COLAB_EXEC_TIMEOUT, DEFAULT_COLAB_NEW_TIMEOUT,
+};
 use serde_json::{json, Value};
 use std::process::Command;
 use std::time::Duration;
@@ -46,15 +49,18 @@ impl LiveColabApiAdapter {
     }
 
     fn run_colab_cli(profile: &str, args: &[&str]) -> Result<String, DomainError> {
-        let out = Command::new("colab")
-            .env("COLAB_PROFILE", profile)
-            .args(args)
-            .output()
-            .map_err(|e| {
-                DomainError::Dispatch(format!(
-                    "failed to invoke google-colab-cli ('colab') for profile '{profile}': {e}"
-                ))
-            })?;
+        let timeout = if args.first().copied() == Some("new") {
+            DEFAULT_COLAB_NEW_TIMEOUT
+        } else {
+            DEFAULT_COLAB_EXEC_TIMEOUT
+        };
+        let mut cmd = Command::new("colab");
+        cmd.env("COLAB_PROFILE", profile).args(args);
+        let out = run_command_with_timeout(
+            &mut cmd,
+            timeout,
+            &format!("colab-cli (profile '{profile}')"),
+        )?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(DomainError::Dispatch(format!(
@@ -245,6 +251,10 @@ impl ColabApiPort for LiveColabApiAdapter {
             prune_offline_named,
             oauth_client,
         )
+    }
+
+    fn read_refreshed_access_token(&self, account: &ColabAccount) -> Option<String> {
+        crate::transport::colab_cli_exec::read_refreshed_account_token(account)
     }
 }
 

@@ -22,6 +22,7 @@ use crate::ports::{MetricsStoragePort, ProxyPoolStoragePort, RuleRepositoryPort}
 use crate::rules_engine::RulesEngine;
 use io::atomic_write_file_opts;
 use serde::de::DeserializeOwned;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +31,7 @@ use std::sync::RwLock;
 pub struct FileStorageAdapter {
     base_dir: PathBuf,
     rules_cache: RwLock<Vec<Rule>>,
+    tombstoned_rules_cache: RwLock<Vec<String>>,
     whitelist_cache: RwLock<Vec<String>>,
     default_route_cache: RwLock<DefaultRoute>,
     cache_config_cache: RwLock<HttpCacheConfig>,
@@ -37,12 +39,47 @@ pub struct FileStorageAdapter {
     request_logs_cache: RwLock<Vec<RequestLogEntry>>,
     proxies_cache: RwLock<Vec<UpstreamProxy>>,
     rules_corrupted: AtomicBool,
+    tombstoned_rules_corrupted: AtomicBool,
     whitelist_corrupted: AtomicBool,
     default_route_corrupted: AtomicBool,
     cache_config_corrupted: AtomicBool,
     metrics_corrupted: AtomicBool,
     request_logs_corrupted: AtomicBool,
     proxies_corrupted: AtomicBool,
+}
+
+/// Legacy built-in rules retired in v1.61.0 due to Zero-MITM HTTPS CONNECT conflicts (`BUG-1`).
+pub(crate) const RETIRED_CONFLICT_BUILTIN_RULE_IDS: &[&str] =
+    &["threatmetrix-profiling", "launchdarkly-app-flags"];
+
+/// Merges newly added built-in rules into a persisted rules list while respecting
+/// user-deleted built-in tombstones and inheriting disabled category states identically
+/// across File and SQLite storage backends (`BUG-3`).
+pub(crate) fn merge_builtin_rules_with_tombstones(
+    loaded: &mut Vec<Rule>,
+    tombstoned_ids: &HashSet<String>,
+) {
+    for r in loaded.iter_mut() {
+        if (r.id == "fonts-google" || r.id == "fonts-gstatic") && r.priority < 85 {
+            r.priority = 85;
+        }
+    }
+    let existing_ids: HashSet<String> = loaded.iter().map(|r| r.id.clone()).collect();
+    for mut builtin in RulesEngine::builtin_rules() {
+        if tombstoned_ids.contains(&builtin.id) || existing_ids.contains(&builtin.id) {
+            continue;
+        }
+        let has_cat = loaded.iter().any(|r| r.category == builtin.category);
+        if has_cat
+            && loaded
+                .iter()
+                .filter(|r| r.category == builtin.category)
+                .all(|r| !r.enabled)
+        {
+            builtin.enabled = false;
+        }
+        loaded.push(builtin);
+    }
 }
 
 fn normalize_legacy_proxy_ids(loaded: &mut [UpstreamProxy]) {
@@ -92,6 +129,7 @@ impl FileStorageAdapter {
         let adapter = Self {
             base_dir: base_dir.to_path_buf(),
             rules_cache: RwLock::new(RulesEngine::builtin_rules()),
+            tombstoned_rules_cache: RwLock::new(Vec::new()),
             whitelist_cache: RwLock::new(Vec::new()),
             default_route_cache: RwLock::new(DefaultRoute::ForwardUpstream),
             cache_config_cache: RwLock::new(HttpCacheConfig::default()),
@@ -99,6 +137,7 @@ impl FileStorageAdapter {
             request_logs_cache: RwLock::new(Vec::new()),
             proxies_cache: RwLock::new(Vec::new()),
             rules_corrupted: AtomicBool::new(false),
+            tombstoned_rules_corrupted: AtomicBool::new(false),
             whitelist_corrupted: AtomicBool::new(false),
             default_route_corrupted: AtomicBool::new(false),
             cache_config_corrupted: AtomicBool::new(false),
@@ -113,6 +152,12 @@ impl FileStorageAdapter {
 
     fn rules_file(&self) -> PathBuf {
         self.base_dir.join(".state").join("rules.json")
+    }
+
+    fn tombstoned_rules_file(&self) -> PathBuf {
+        self.base_dir
+            .join(".state")
+            .join("tombstoned_builtin_rules.json")
     }
 
     fn whitelist_file(&self) -> PathBuf {
@@ -183,32 +228,87 @@ impl FileStorageAdapter {
 
     fn load_persisted_state(&self) {
         load_json_state(
+            &self.tombstoned_rules_file(),
+            "tombstoned_builtin_rules",
+            &self.tombstoned_rules_cache,
+            &self.tombstoned_rules_corrupted,
+            |_| {},
+        );
+        let tombstones_ok = !self.tombstoned_rules_corrupted.load(Ordering::SeqCst);
+        let tombstoned_set: HashSet<String> = if tombstones_ok {
+            self.tombstoned_rules_cache
+                .read()
+                .map(|t| t.iter().cloned().collect())
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
+        let retired_marker = self
+            .base_dir
+            .join(".state")
+            .join("retired_conflict_rules_v1_61.done");
+        let run_retired_migration = !retired_marker.is_file() && tombstones_ok;
+        let mut retired_changed = false;
+        let mut rules_loaded_from_disk = false;
+        load_json_state(
             &self.rules_file(),
             "rules",
             &self.rules_cache,
             &self.rules_corrupted,
             |loaded: &mut Vec<Rule>| {
-                for r in loaded.iter_mut() {
-                    if (r.id == "fonts-google" || r.id == "fonts-gstatic") && r.priority < 85 {
-                        r.priority = 85;
+                rules_loaded_from_disk = true;
+                if run_retired_migration {
+                    let before = loaded.len();
+                    loaded.retain(|r| !RETIRED_CONFLICT_BUILTIN_RULE_IDS.contains(&r.id.as_str()));
+                    if loaded.len() != before {
+                        retired_changed = true;
                     }
                 }
-                for mut builtin in RulesEngine::builtin_rules() {
-                    if !loaded.iter().any(|r| r.id == builtin.id) {
-                        let has_cat = loaded.iter().any(|r| r.category == builtin.category);
-                        if has_cat
-                            && loaded
-                                .iter()
-                                .filter(|r| r.category == builtin.category)
-                                .all(|r| !r.enabled)
-                        {
-                            builtin.enabled = false;
-                        }
-                        loaded.push(builtin);
-                    }
+                if tombstones_ok {
+                    merge_builtin_rules_with_tombstones(loaded, &tombstoned_set);
                 }
             },
         );
+        if !rules_loaded_from_disk
+            && !self.rules_corrupted.load(Ordering::SeqCst)
+            && tombstones_ok
+            && !tombstoned_set.is_empty()
+        {
+            if let Ok(mut rules) = self.rules_cache.write() {
+                rules.clear();
+                merge_builtin_rules_with_tombstones(&mut rules, &tombstoned_set);
+            }
+        }
+        if run_retired_migration && !self.rules_corrupted.load(Ordering::SeqCst) {
+            let persist_ok = if retired_changed {
+                match self
+                    .rules_cache
+                    .read()
+                    .ok()
+                    .and_then(|rules| serde_json::to_string_pretty(&*rules).ok())
+                {
+                    Some(json) => match atomic_write_file_opts(&self.rules_file(), &json, true) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            eprintln!(
+                                "[proxy-guard] Warning: Failed to persist retired rules migration: {e}"
+                            );
+                            false
+                        }
+                    },
+                    None => false,
+                }
+            } else {
+                true
+            };
+            if persist_ok {
+                if let Err(e) = atomic_write_file_opts(&retired_marker, "1", true) {
+                    eprintln!(
+                        "[proxy-guard] Warning: Failed to write retired rules migration marker: {e}"
+                    );
+                }
+            }
+        }
         load_json_state(
             &self.whitelist_file(),
             "whitelist",
@@ -357,6 +457,30 @@ impl RuleRepositoryPort for FileStorageAdapter {
         let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
         atomic_write_file_opts(&self.cache_config_file(), &json, true)?;
         *lock = config.clone();
+        Ok(())
+    }
+
+    fn load_tombstoned_builtin_rules(&self) -> Vec<String> {
+        self.tombstoned_rules_cache
+            .read()
+            .map(|t| t.clone())
+            .unwrap_or_default()
+    }
+
+    fn save_tombstoned_builtin_rules(&self, ids: &[String]) -> Result<(), String> {
+        if self.tombstoned_rules_corrupted.load(Ordering::SeqCst) {
+            return Err(format!(
+                "Cannot overwrite unreadable/corrupted tombstoned rules file {:?}; manual recovery required",
+                self.tombstoned_rules_file()
+            ));
+        }
+        let mut lock = self
+            .tombstoned_rules_cache
+            .write()
+            .map_err(|e| format!("Lock acquisition error: {e}"))?;
+        let json = serde_json::to_string_pretty(ids).map_err(|e| e.to_string())?;
+        atomic_write_file_opts(&self.tombstoned_rules_file(), &json, true)?;
+        *lock = ids.to_vec();
         Ok(())
     }
 }

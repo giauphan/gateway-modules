@@ -5,9 +5,9 @@
 use super::utils::{find_header_end, is_chunked_transfer_encoding, parse_content_length};
 use crate::domain::FilterDecision;
 use crate::mock_factory::MockFactory;
+use crate::service::SlidingQuotaBucket;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const HTTP_STREAM_BUF_SIZE: usize = 32 * 1024;
@@ -22,38 +22,27 @@ pub(super) enum RequestBodyForwardError {
     BodyCapExceeded(u64),
 }
 
-fn deduct_single_quota(bucket: &AtomicU64, delta: u64) {
-    if delta == 0 {
-        return;
-    }
-    let mut cur = bucket.load(Ordering::Relaxed);
-    loop {
-        let next = cur.saturating_sub(delta);
-        match bucket.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => break,
-            Err(actual) => cur = actual,
-        }
-    }
-}
-
 pub(super) struct ResiQuotas {
-    session: Option<Arc<AtomicU64>>,
-    ip: Option<Arc<AtomicU64>>,
+    session: Option<Arc<SlidingQuotaBucket>>,
+    ip: Option<Arc<SlidingQuotaBucket>>,
 }
 
 impl ResiQuotas {
-    pub(super) fn new(session: Option<Arc<AtomicU64>>, ip: Option<Arc<AtomicU64>>) -> Self {
+    pub(super) fn new(
+        session: Option<Arc<SlidingQuotaBucket>>,
+        ip: Option<Arc<SlidingQuotaBucket>>,
+    ) -> Self {
         Self { session, ip }
     }
 
     pub(super) fn deduct(&self, bytes: u64) {
         if let Some(ref q) = self.session {
-            deduct_single_quota(q, bytes);
+            q.deduct(bytes);
         }
         if let Some(ref q) = self.ip {
             let aliased = self.session.as_ref().is_some_and(|sq| Arc::ptr_eq(sq, q));
             if !aliased {
-                deduct_single_quota(q, bytes);
+                q.deduct(bytes);
             }
         }
     }
@@ -69,18 +58,10 @@ impl ResiQuotas {
         body_prefix: &[u8],
         max_body_bytes: u64,
     ) -> Option<&'static str> {
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|q| q.load(Ordering::Relaxed) == 0)
-        {
+        if self.session.as_ref().is_some_and(|q| q.remaining() == 0) {
             return Some("resi-session-quota-exhausted");
         }
-        if self
-            .ip
-            .as_ref()
-            .is_some_and(|q| q.load(Ordering::Relaxed) == 0)
-        {
+        if self.ip.as_ref().is_some_and(|q| q.remaining() == 0) {
             return Some("resi-ip-quota-exhausted");
         }
         let declared_len = parse_content_length(header_bytes).unwrap_or(0) as u64;
@@ -97,10 +78,10 @@ impl ResiQuotas {
     ) -> Option<u64> {
         let mut cap = max_resi_rx?;
         if let Some(ref q) = self.session {
-            cap = cap.min(q.load(Ordering::Relaxed).saturating_sub(bytes_tx));
+            cap = cap.min(q.remaining().saturating_sub(bytes_tx));
         }
         if let Some(ref q) = self.ip {
-            cap = cap.min(q.load(Ordering::Relaxed).saturating_sub(bytes_tx));
+            cap = cap.min(q.remaining().saturating_sub(bytes_tx));
         }
         Some(cap)
     }
