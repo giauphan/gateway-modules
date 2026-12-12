@@ -16,7 +16,17 @@ pub fn handle_oauth_start(req: &Value, service: &ColabCronService) -> Value {
     let account_id = body
         .get("account_id")
         .and_then(Value::as_str)
-        .unwrap_or("acct-oauth-1");
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                format!("acct-oauth-{ts}")
+            },
+            str::to_string,
+        );
     let preferred_gpu = body
         .get("preferred_gpu")
         .and_then(Value::as_str)
@@ -30,7 +40,7 @@ pub fn handle_oauth_start(req: &Value, service: &ColabCronService) -> Value {
         .filter(|s| !s.is_empty())
         .unwrap_or(&default_redirect);
 
-    match service.start_oauth_login(account_id, redirect_uri, preferred_gpu) {
+    match service.start_oauth_login(&account_id, redirect_uri, preferred_gpu) {
         Ok(res) => make_json_resp(200, &json!({ "status": "ok", "oauth": res })),
         Err(e) => domain_error_resp(&e),
     }
@@ -90,10 +100,22 @@ pub fn handle_refresh_account(req: &Value, service: &ColabCronService) -> Value 
 
 pub fn handle_import_cli_profiles(service: &ColabCronService) -> Value {
     match service.import_colab_cli_profiles() {
-        Ok(imported) => make_json_resp(
-            200,
-            &json!({ "status": "ok", "count": imported.len(), "accounts": imported }),
-        ),
+        Ok(imported) => {
+            let hint = if imported.is_empty() {
+                Some("No colab-cli profiles found in ~/.config/colab-cli. Run: COLAB_PROFILE=acct-1 colab auth login")
+            } else {
+                None
+            };
+            make_json_resp(
+                200,
+                &json!({
+                    "status": "ok",
+                    "count": imported.len(),
+                    "accounts": imported,
+                    "hint": hint
+                }),
+            )
+        }
         Err(e) => domain_error_resp(&e),
     }
 }
