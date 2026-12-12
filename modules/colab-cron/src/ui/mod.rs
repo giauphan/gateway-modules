@@ -269,18 +269,18 @@ const ACCOUNTS_AND_GITHUB_HTML: &str = r##"  <div class="tab-section" data-tab="
 
         <div class="login-pane" id="login-pane-oauth">
           <div class="row">
-            <button type="button" class="ok" onclick="startGoogleOAuthLogin()">🔐 Get Google Login Link</button>
+            <button type="button" class="ok" onclick="startGoogleOAuthLogin()">🔐 Login with Google (1-Click)</button>
             <input id="oauth-acc-id" style="flex:1;min-width:150px" placeholder="Account ID (optional — auto from email)">
             <select id="oauth-gpu"><option>T4</option><option>CPU</option><option>L4</option><option>A100</option><option>V100</option><option>TPU_V2</option></select>
           </div>
           <div id="oauth-link-box" style="display:none;border:1px solid var(--accent);border-radius:8px;padding:10px 12px;margin-bottom:10px;background:#0d1626;">
             <div class="row" style="margin-bottom:6px;">
-              <b style="font-size:12px;color:#93c5fd;">Step 1:</b>
-              <a id="oauth-auth-link" href="#" target="_blank" rel="noopener" style="color:#60a5fa;font-weight:600;font-size:13px;">🌐 Open Google Login Link ↗</a>
+              <b id="oauth-step1-label" style="font-size:12px;color:#93c5fd;">⏳ Waiting for Google Sign-In...</b>
+              <a id="oauth-auth-link" href="#" target="_blank" rel="noopener" style="color:#60a5fa;font-weight:600;font-size:13px;">🌐 Open Google Login ↗</a>
               <button type="button" class="sec" onclick="copyCurrentOAuthLink()">📋 Copy Link</button>
             </div>
-            <div style="font-size:11px;color:var(--muted);word-break:break-all;margin-bottom:8px;"><code id="oauth-auth-url-preview"></code></div>
-            <div id="oauth-code-step" class="row" style="margin-bottom:0;">
+            <div id="oauth-url-row" style="font-size:11px;color:var(--muted);word-break:break-all;margin-bottom:8px;"><code id="oauth-auth-url-preview"></code></div>
+            <div id="oauth-code-step" class="row" style="margin-bottom:0;display:none;">
               <b style="font-size:12px;color:#34d399;">Step 2:</b>
               <input id="oauth-code-input" style="flex:1;min-width:200px" placeholder="Paste authorization code from Google (or full redirect URL)">
               <button type="button" class="sec" onclick="pasteOAuthCode()">📋 Paste</button>

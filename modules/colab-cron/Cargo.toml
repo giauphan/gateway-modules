@@ -1,6 +1,6 @@
 [package]
 name = "colab-cron"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 description = "Self-hosted CI/CD & Cronjob Orchestrator across multi-Google Colab workers for Toolcase Gateway"
 license = "MIT"

@@ -340,10 +340,27 @@ pub fn discover_colab_cli_oauth_client() -> Option<DiscoveredOAuthClient> {
             return Some(found);
         }
     }
-    let lib_roots = [
+    let mut lib_roots = vec![
         home.join(".local/share/uv/tools/google-colab-cli/lib"),
         home.join(".local/lib"),
+        PathBuf::from("/usr/local/lib"),
     ];
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let bin = dir.join("colab");
+            if let Ok(resolved) = std::fs::canonicalize(&bin) {
+                if let Some(venv_lib) = resolved
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|p| p.join("lib"))
+                {
+                    if !lib_roots.contains(&venv_lib) {
+                        lib_roots.push(venv_lib);
+                    }
+                }
+            }
+        }
+    }
     for lib_root in &lib_roots {
         if let Ok(entries) = std::fs::read_dir(lib_root) {
             for entry in entries.flatten() {

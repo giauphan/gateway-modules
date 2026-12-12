@@ -8,6 +8,55 @@ let PENDING_OAUTH_STATE = '';
 let PENDING_OAUTH_URL = '';
 let PENDING_OAUTH_FLOW_MODE = '';
 let OAUTH_START_SEQ = 0;
+let OAUTH_POLL_TIMER = null;
+
+function stopOAuthPoll() {
+  if (OAUTH_POLL_TIMER !== null) {
+    clearInterval(OAUTH_POLL_TIMER);
+    OAUTH_POLL_TIMER = null;
+  }
+}
+
+function clearPendingOAuthUi(expectedState) {
+  if (expectedState && PENDING_OAUTH_STATE !== expectedState) return;
+  stopOAuthPoll();
+  const codeEl = document.getElementById('oauth-code-input');
+  if (codeEl) codeEl.value = '';
+  const box = document.getElementById('oauth-link-box');
+  if (box) box.style.display = 'none';
+  const oauthAccEl = document.getElementById('oauth-acc-id');
+  if (oauthAccEl) oauthAccEl.value = '';
+  PENDING_OAUTH_STATE = '';
+  PENDING_OAUTH_URL = '';
+  PENDING_OAUTH_FLOW_MODE = '';
+}
+
+function startOAuthStatusPoll(attemptState) {
+  stopOAuthPoll();
+  if (!attemptState) return;
+  const startedAt = Date.now();
+  OAUTH_POLL_TIMER = setInterval(async () => {
+    if (PENDING_OAUTH_STATE !== attemptState || Date.now() - startedAt > 180000) {
+      stopOAuthPoll();
+      return;
+    }
+    try {
+      const st = await getJson('/oauth/status?state=' + encodeURIComponent(attemptState));
+      if (PENDING_OAUTH_STATE !== attemptState) {
+        stopOAuthPoll();
+        return;
+      }
+      if (st.status === 'completed') {
+        clearPendingOAuthUi(attemptState);
+        const label = st.email ? `${st.account_id || ''} (${st.email})` : (st.account_id || 'account');
+        toast(`✅ Connected Google account ${label}`);
+        await refreshAll();
+      } else if (st.status === 'not_found') {
+        stopOAuthPoll();
+      }
+    } catch (_) {}
+  }, 2000);
+}
 
 function switchAccountLoginMode(mode, userInitiated) {
   if (userInitiated) ACCOUNT_MODE_USER_SELECTED = true;
@@ -254,20 +303,29 @@ async function startGoogleOAuthLogin() {
     PENDING_OAUTH_FLOW_MODE = oauth.flow_mode || 'remote';
 
     const box = document.getElementById('oauth-link-box');
+    const step1Label = document.getElementById('oauth-step1-label');
     const link = document.getElementById('oauth-auth-link');
+    const urlRow = document.getElementById('oauth-url-row');
     const preview = document.getElementById('oauth-auth-url-preview');
     const codeStep = document.getElementById('oauth-code-step');
     const codeInput = document.getElementById('oauth-code-input');
     if (link) link.href = PENDING_OAUTH_URL;
     if (preview) preview.textContent = PENDING_OAUTH_URL;
     if (codeInput) codeInput.value = '';
-    if (codeStep) codeStep.style.display = 'flex';
     if (box) box.style.display = 'block';
 
     if (oauth.flow_mode === 'popup') {
+      if (step1Label) step1Label.textContent = '⏳ Waiting for Google Sign-In (auto-completes)...';
+      if (urlRow) urlRow.style.display = 'none';
+      if (codeStep) codeStep.style.display = 'none';
       const popup = window.open(PENDING_OAUTH_URL, 'colab_oauth', 'width=540,height=680');
-      toast(popup ? 'Opened Google login popup (link also shown below)' : 'Click "Open Google Login Link ↗" below');
+      startOAuthStatusPoll(PENDING_OAUTH_STATE);
+      toast(popup ? 'Sign in with Google — will auto-connect!' : 'Popup blocked — click "Open Google Login ↗" below');
     } else {
+      stopOAuthPoll();
+      if (step1Label) step1Label.textContent = 'Step 1 (Remote host):';
+      if (urlRow) urlRow.style.display = 'block';
+      if (codeStep) codeStep.style.display = 'flex';
       toast('Login link ready! Open it, sign in, then paste the code below');
     }
   } catch (e) {
@@ -321,16 +379,7 @@ async function completeOAuthCodeLogin() {
       code
     });
     const acc = res.account || {};
-    if (PENDING_OAUTH_STATE === attemptState) {
-      if (codeEl) codeEl.value = '';
-      const box = document.getElementById('oauth-link-box');
-      if (box) box.style.display = 'none';
-      const oauthAccEl = document.getElementById('oauth-acc-id');
-      if (oauthAccEl) oauthAccEl.value = '';
-      PENDING_OAUTH_STATE = '';
-      PENDING_OAUTH_URL = '';
-      PENDING_OAUTH_FLOW_MODE = '';
-    }
+    clearPendingOAuthUi(attemptState);
     toast(`Connected Google account ${acc.id || ''}${acc.email ? ' (' + acc.email + ')' : ''}`);
     await refreshAll();
   } catch (e) { toast('Error: ' + e.message); }

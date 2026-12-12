@@ -10,6 +10,8 @@ use crate::transport::oauth::{
 use serde::Serialize;
 
 const OAUTH_FLOW_TTL_SECS: u64 = 600;
+const OAUTH_COMPLETED_TTL_SECS: u64 = 180;
+const MAX_COMPLETED_OAUTH_ENTRIES: usize = 64;
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const REMOTE_REDIRECT_URI: &str = "https://sdk.cloud.google.com/applicationdefaultauthcode.html";
 const COLAB_SCOPES: &str =
@@ -25,6 +27,21 @@ pub struct PendingOAuthFlow {
     pub code_verifier: String,
     pub redirect_uri: String,
     pub expires_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletedOAuthFlow {
+    pub state: String,
+    pub account_id: AccountId,
+    pub email: Option<String>,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OAuthFlowStatus {
+    pub status: &'static str,
+    pub account_id: Option<AccountId>,
+    pub email: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,7 +143,8 @@ impl ColabCronService {
     ) -> Result<OAuthStartResult, DomainError> {
         let account_id = AccountId::parse(raw_account_id)?;
         let (client_id, _, oauth_source, supports_remote_redirect) = self.resolve_oauth_client()?;
-        let use_remote = force_remote.unwrap_or(supports_remote_redirect);
+        let use_remote = force_remote
+            .unwrap_or_else(|| supports_remote_redirect && !is_loopback_redirect_uri(redirect_uri));
 
         let effective_redirect = if use_remote {
             REMOTE_REDIRECT_URI
@@ -166,7 +184,7 @@ impl ColabCronService {
             });
         }
 
-        let scopes = if use_remote {
+        let scopes = if use_remote || oauth_source == "colab_cli" {
             COLAB_REMOTE_SCOPES
         } else {
             COLAB_SCOPES
@@ -246,7 +264,7 @@ impl ColabCronService {
             .email
             .clone()
             .unwrap_or_else(|| final_id.as_str().to_string());
-        self.upsert_colab_account(ColabAccount {
+        let summary = self.upsert_colab_account(ColabAccount {
             id: final_id,
             email: tok.email,
             colab_profile: profile,
@@ -266,6 +284,64 @@ impl ColabCronService {
             last_verified_at: Some(now),
             created_at: now,
             updated_at: now,
+        })?;
+
+        if let Ok(mut guard) = self.state.write() {
+            guard.completed_oauth.retain(|c| c.expires_at > now);
+            if guard.completed_oauth.len() >= MAX_COMPLETED_OAUTH_ENTRIES {
+                guard.completed_oauth.remove(0);
+            }
+            guard.completed_oauth.push(CompletedOAuthFlow {
+                state: flow.state,
+                account_id: summary.id.clone(),
+                email: summary.email.clone(),
+                expires_at: now.saturating_add(OAUTH_COMPLETED_TTL_SECS),
+            });
+        }
+
+        Ok(summary)
+    }
+
+    /// Checks whether an in-flight `OAuth2` login identified by `state_param` is pending or completed.
+    ///
+    /// # Errors
+    /// Returns `DomainError::Storage` if state lock is poisoned.
+    pub fn get_oauth_flow_status(&self, state_param: &str) -> Result<OAuthFlowStatus, DomainError> {
+        let now = self.now();
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        if let Some(done) = guard.completed_oauth.iter().find(|c| {
+            c.expires_at > now
+                && crate::transport::crypto::constant_time_eq(
+                    c.state.as_bytes(),
+                    state_param.as_bytes(),
+                )
+        }) {
+            return Ok(OAuthFlowStatus {
+                status: "completed",
+                account_id: Some(done.account_id.clone()),
+                email: done.email.clone(),
+            });
+        }
+        if guard.pending_oauth.iter().any(|f| {
+            f.expires_at > now
+                && crate::transport::crypto::constant_time_eq(
+                    f.state.as_bytes(),
+                    state_param.as_bytes(),
+                )
+        }) {
+            return Ok(OAuthFlowStatus {
+                status: "pending",
+                account_id: None,
+                email: None,
+            });
+        }
+        Ok(OAuthFlowStatus {
+            status: "not_found",
+            account_id: None,
+            email: None,
         })
     }
 
@@ -422,6 +498,16 @@ fn shell_single_quote(raw: &str) -> String {
         return raw.to_string();
     }
     format!("'{}'", raw.replace('\'', "'\"'\"'"))
+}
+
+fn is_loopback_redirect_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("");
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
 }
 
 fn derive_email_account_id(email: Option<&str>) -> Option<AccountId> {
