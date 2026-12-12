@@ -359,35 +359,46 @@ const ACCOUNTS_AND_GITHUB_HTML: &str = r##"  <div class="tab-section" data-tab="
 
       <div class="card">
         <h2>🚀 7. GitHub Actions Self-Hosted Runner (<code>runs-on: self-hosted</code>)</h2>
-        <div class="helper-box">
-          <span>Use your logged-in Google Colab account as a native GitHub Actions runner: <code>runs-on: [self-hosted, colab]</code></span>
+        <div class="row" style="margin-bottom:8px;">
+          <span style="font-size:12px;color:var(--muted);font-weight:600;">Templates:</span>
+          <button type="button" class="sec" onclick="applyGhRunnerTemplate('org_cpu')">⚡ Org CPU</button>
+          <button type="button" class="sec" onclick="applyGhRunnerTemplate('rust_cpu')">🦀 Rust CI (CPU)</button>
+          <button type="button" class="sec" onclick="applyGhRunnerTemplate('android_cpu')">📱 Android (CPU)</button>
+          <button type="button" class="sec" onclick="applyGhRunnerTemplate('gpu_t4')">🎮 GPU ML (T4)</button>
         </div>
         <div class="row">
-          <input id="ghr-repo" style="flex:2;min-width:190px" placeholder="GitHub Repo (owner/repo) or Org (e.g. giauphan-kingking)">
+          <input id="ghr-repo" style="flex:2;min-width:190px" placeholder="GitHub Repo (owner/repo) or Org (e.g. giauphan-kingking)" oninput="saveGhRunnerTemplateLocal()">
           <select id="ghr-account" style="flex:1;min-width:160px"><option value="">(Any / No Auto-Provision)</option></select>
-          <select id="ghr-gpu"><option>T4</option><option>CPU</option><option>L4</option><option>A100</option><option>V100</option></select>
+          <select id="ghr-gpu" onchange="saveGhRunnerTemplateLocal()"><option>CPU</option><option>T4</option><option>L4</option><option>A100</option><option>V100</option></select>
         </div>
         <div class="row">
-          <input id="ghr-name" placeholder="Runner Name (optional)">
-          <input id="ghr-labels" value="self-hosted,linux,colab" placeholder="Labels (comma-sep)">
-          <label style="font-size:12px;"><input type="checkbox" id="ghr-autoprov" checked> Auto-Provision Colab</label>
-          <label style="font-size:12px;"><input type="checkbox" id="ghr-ephemeral"> Ephemeral (1 job)</label>
-        </div>
-        <div class="row">
-          <input id="ghr-secret-name" value="GITHUB_TOKEN" style="max-width:150px" placeholder="PAT Secret Name">
-          <input id="ghr-pat-val" type="password" style="flex:1;min-width:180px" placeholder="Paste GitHub PAT once (repo scope, write-only)">
-          <button type="button" class="sec" onclick="saveGhRunnerPatQuick()">💾 Save PAT</button>
+          <input id="ghr-runner-token" type="password" style="flex:2;min-width:220px" placeholder="Paste GitHub Runner Token (Settings → Actions → Runners → New runner)">
+          <button type="button" class="sec" onclick="pasteGhRunnerToken()">📋 Paste</button>
         </div>
         <div class="row">
           <button type="button" class="ok" onclick="launchGhRunnerOnColab()">🚀 Launch Runner on Colab</button>
-          <button type="button" class="sec" onclick="downloadGhRunnerNotebook()">⬇ Download Runner .ipynb</button>
-          <button type="button" class="sec" onclick="copyGhRunnerColabCell()">📋 Copy Colab Cell</button>
-          <button type="button" class="sec" onclick="listGhRepoRunners()">↻ List GitHub Runners</button>
+          <button type="button" class="sec" onclick="downloadGhRunnerNotebook()">⬇ Download Ready .ipynb</button>
+          <button type="button" class="sec" onclick="copyGhRunnerColabCell()">📋 Copy Ready Cell</button>
+          <button type="button" class="sec" onclick="listGhRepoRunners()">↻ List Runners</button>
         </div>
+        <details class="adv-details">
+          <summary>⚙ Runner Options &amp; Optional GitHub PAT (auto-fetch token)</summary>
+          <div class="row">
+            <input id="ghr-name" placeholder="Runner Name (optional)" oninput="saveGhRunnerTemplateLocal()">
+            <input id="ghr-labels" value="self-hosted,linux,colab,cpu" placeholder="Labels (comma-sep)" oninput="saveGhRunnerTemplateLocal()">
+            <label style="font-size:12px;"><input type="checkbox" id="ghr-autoprov" checked> Auto-Provision Colab</label>
+            <label style="font-size:12px;"><input type="checkbox" id="ghr-ephemeral"> Ephemeral (1 job)</label>
+          </div>
+          <div class="row" style="margin-bottom:0;">
+            <input id="ghr-secret-name" value="GITHUB_TOKEN" style="max-width:150px" placeholder="PAT Secret Name">
+            <input id="ghr-pat-val" type="password" style="flex:1;min-width:180px" placeholder="Optional GitHub PAT (auto-fetches token &amp; lists runners)">
+            <button type="button" class="sec" onclick="saveGhRunnerPatQuick()">💾 Save PAT</button>
+          </div>
+        </details>
         <pre id="ghr-output" style="display:none;"></pre>
         <table>
           <thead><tr><th>GitHub Runner</th><th>Status</th><th>Labels</th></tr></thead>
-          <tbody id="ghr-runners-tbody"><tr><td colspan="3">Enter owner/repo and click "List GitHub Runners" or "Launch Runner on Colab".</td></tr></tbody>
+          <tbody id="ghr-runners-tbody"><tr><td colspan="3">Pick a template, paste your GitHub Runner Token, and click Launch / Download .ipynb.</td></tr></tbody>
         </table>
       </div>
     </div>

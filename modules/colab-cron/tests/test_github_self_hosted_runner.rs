@@ -235,11 +235,68 @@ fn github_runner_token_list_launch_and_ui_markers() -> Result<(), Box<dyn Error>
     for marker in [
         "ghr-repo",
         "ghr-account",
+        "ghr-runner-token",
+        "applyGhRunnerTemplate('org_cpu')",
         "launchGhRunnerOnColab()",
         "downloadGhRunnerNotebook()",
         "listGhRepoRunners()",
     ] {
         assert!(html.contains(marker), "missing UI marker: {marker}");
     }
+    Ok(())
+}
+
+#[test]
+fn github_runner_direct_token_launch_works_without_pat_for_org() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("direct_tok")?;
+    let storage = Arc::new(FileStorageAdapter::try_new(&dir)?);
+    let svc = ColabCronService::new(
+        storage,
+        Arc::new(NoopDispatcher),
+        Arc::new(NoopDispatcher),
+        Arc::new(StaticClock(1_700_000_000)),
+    )?;
+
+    // No GITHUB_TOKEN PAT saved — pasting registration_token directly works for an Org
+    let launch_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/launch",
+            "body": json!({
+                "repo_full_name": "giauphan-kingking",
+                "runner_name": "colab-cpu-worker",
+                "labels": "self-hosted,linux,colab,cpu",
+                "gpu": "CPU",
+                "registration_token": "AXXXX_DIRECT_RUNNER_TOK_42",
+                "auto_provision": false
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(launch_resp.get("status").and_then(Value::as_u64), Some(200));
+    let body = parse_body_json(&launch_resp)?;
+    assert_eq!(
+        body["launch"]["token_expires_at"].as_str(),
+        Some("direct-token")
+    );
+    let cell = body["launch"]["bundle"]["colab_cell_snippet"]
+        .as_str()
+        .ok_or("missing cell")?;
+    assert!(cell.contains("AXXXX_DIRECT_RUNNER_TOK_42"));
+    assert!(cell.contains("https://github.com/giauphan-kingking"));
+
+    // Reject quotes/newlines in registration_token
+    let bad_tok = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/generate",
+            "body": json!({
+                "repo_full_name": "giauphan-kingking",
+                "registration_token": "bad\"token"
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(bad_tok.get("status").and_then(Value::as_u64), Some(400));
     Ok(())
 }

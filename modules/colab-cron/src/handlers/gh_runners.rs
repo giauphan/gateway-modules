@@ -54,6 +54,13 @@ fn parse_runner_spec(body: &Value) -> GitHubRunnerSpec {
         .filter(|s| !s.is_empty())
         .unwrap_or("GITHUB_TOKEN")
         .to_string();
+    let registration_token = body
+        .get("registration_token")
+        .or_else(|| body.get("runner_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     GitHubRunnerSpec {
         repo_full_name,
         runner_name,
@@ -62,6 +69,7 @@ fn parse_runner_spec(body: &Value) -> GitHubRunnerSpec {
         gpu,
         account_id,
         github_secret_name,
+        registration_token,
     }
 }
 
