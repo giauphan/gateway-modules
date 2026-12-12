@@ -2,6 +2,7 @@
 
 pub const DASHBOARD_GH_RUNNER_JS: &str = r#"
 let LAST_GH_RUNNER_BUNDLE = null;
+let LAST_GH_RUNNER_BATCH = [];
 
 const GH_RUNNER_TEMPLATES = {
   org_cpu: { repo: 'giauphan-kingking', gpu: 'CPU', labels: 'self-hosted,linux,colab,cpu', name: 'colab-cpu-worker' },
@@ -31,7 +32,8 @@ function saveGhRunnerTemplateLocal() {
       repo: (document.getElementById('ghr-repo') || {}).value || '',
       gpu: (document.getElementById('ghr-gpu') || {}).value || 'CPU',
       labels: (document.getElementById('ghr-labels') || {}).value || 'self-hosted,linux,colab,cpu',
-      name: (document.getElementById('ghr-name') || {}).value || ''
+      name: (document.getElementById('ghr-name') || {}).value || '',
+      count: Number((document.getElementById('ghr-count') || {}).value || 2) || 2
     };
     localStorage.setItem('colab_cron_ghr_template', JSON.stringify(data));
   } catch (_) {}
@@ -46,6 +48,7 @@ function restoreGhRunnerTemplateLocal() {
     if (data.gpu && document.getElementById('ghr-gpu')) document.getElementById('ghr-gpu').value = data.gpu;
     if (data.labels && document.getElementById('ghr-labels')) document.getElementById('ghr-labels').value = data.labels;
     if (data.name && document.getElementById('ghr-name')) document.getElementById('ghr-name').value = data.name;
+    if (data.count && document.getElementById('ghr-count')) document.getElementById('ghr-count').value = String(data.count);
   } catch (_) {}
 }
 
@@ -72,17 +75,13 @@ function syncGhRunnerAccountOptions(accounts) {
   const sel = document.getElementById('ghr-account');
   if (!sel || document.activeElement === sel) return;
   const current = sel.value;
-  const opts = ['<option value="">(Any / No Auto-Provision)</option>'];
+  const opts = ['<option value="">(All Logged-In Accounts — Round-Robin)</option>'];
   for (const a of (accounts || [])) {
     const label = a.email ? `${a.id} (${a.email})` : a.id;
     opts.push(`<option value="${esc(a.id)}">${esc(label)}</option>`);
   }
   sel.innerHTML = opts.join('');
-  if (current) {
-    sel.value = current;
-  } else if (accounts && accounts.length === 1) {
-    sel.value = accounts[0].id;
-  }
+  if (current) sel.value = current;
 }
 
 function readGhRunnerPayload() {
@@ -117,6 +116,59 @@ async function saveGhRunnerPatQuick() {
   } catch (e) { toast('Error: ' + e.message); }
 }
 
+function downloadNotebookObj(bundle) {
+  const blob = new Blob([JSON.stringify(bundle.notebook, null, 2)], { type: 'application/x-ipynb+json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `GitHub_Runner_${bundle.runner_name}.ipynb`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+function downloadBatchItemNotebook(idx) {
+  const item = LAST_GH_RUNNER_BATCH[idx];
+  if (!item || !item.bundle) return;
+  downloadNotebookObj(item.bundle);
+  toast(`Downloaded GitHub_Runner_${item.runner_name}.ipynb`);
+}
+
+function copyBatchItemCell(idx) {
+  const item = LAST_GH_RUNNER_BATCH[idx];
+  if (!item || !item.bundle) return;
+  copyTextWithToast(item.bundle.colab_cell_snippet, `Copied Colab cell for ${item.runner_name}`, true);
+}
+
+function downloadAllBatchNotebooks() {
+  for (const item of LAST_GH_RUNNER_BATCH) {
+    if (item && item.bundle) downloadNotebookObj(item.bundle);
+  }
+  toast(`Downloaded ${LAST_GH_RUNNER_BATCH.length} runner notebook(s)`);
+}
+
+function renderGhRunnerBatchList(batch) {
+  LAST_GH_RUNNER_BATCH = (batch && batch.launched) || [];
+  const box = document.getElementById('ghr-batch-box');
+  const sum = document.getElementById('ghr-batch-summary');
+  const tbody = document.getElementById('ghr-batch-tbody');
+  if (!box || !tbody) return;
+  if (!LAST_GH_RUNNER_BATCH.length) {
+    box.style.display = 'none';
+    return;
+  }
+  if (sum) sum.textContent = batch.summary_message || `Prepared ${LAST_GH_RUNNER_BATCH.length} runner(s)`;
+  tbody.innerHTML = LAST_GH_RUNNER_BATCH.map((item, idx) => `
+    <tr>
+      <td><b>${esc(item.runner_name)}</b><br><small>${(item.labels || []).map(esc).join(', ')}</small></td>
+      <td>${item.dispatched_task_id ? `<span class="badge b-ok">Dispatched</span> <code>${esc(item.dispatched_task_id)}</code>` : '<span class="badge b-info">Ready (.ipynb / Cell)</span>'}</td>
+      <td>
+        <button type="button" class="sec" onclick="downloadBatchItemNotebook(${idx})">⬇ .ipynb</button>
+        <button type="button" class="sec" onclick="copyBatchItemCell(${idx})">📋 Copy Cell</button>
+      </td>
+    </tr>`).join('');
+  box.style.display = 'block';
+}
+
 async function launchGhRunnerOnColab() {
   try {
     const payload = readGhRunnerPayload();
@@ -124,9 +176,21 @@ async function launchGhRunnerOnColab() {
       toast('Pick a template or enter owner/repo / org first');
       return;
     }
+    const count = Math.max(1, Math.min(16, Number((document.getElementById('ghr-count') || {}).value || 1) || 1));
+    if (count > 1) {
+      payload.count = count;
+      const res = await postJson('/github-runners/launch-batch', payload);
+      const batch = res.batch || {};
+      renderGhRunnerBatchList(batch);
+      if (batch.launched && batch.launched[0]) LAST_GH_RUNNER_BUNDLE = batch.launched[0].bundle || null;
+      toast(batch.summary_message || `Launched ${count} runners`);
+      await refreshAll();
+      return;
+    }
     const res = await postJson('/github-runners/launch', payload);
     const launch = res.launch || {};
     LAST_GH_RUNNER_BUNDLE = launch.bundle || null;
+    renderGhRunnerBatchList({ launched: launch.bundle ? [launch] : [], summary_message: launch.status_message });
     const out = document.getElementById('ghr-output');
     if (out) {
       out.style.display = 'block';

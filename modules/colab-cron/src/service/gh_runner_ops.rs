@@ -45,6 +45,14 @@ pub struct GitHubRunnerLaunchResult {
     pub bundle: GitHubRunnerBundle,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct GitHubRunnerBatchResult {
+    pub repo_full_name: String,
+    pub count: usize,
+    pub launched: Vec<GitHubRunnerLaunchResult>,
+    pub summary_message: String,
+}
+
 impl ColabCronService {
     fn resolve_github_pat(&self, raw_secret_name: &str) -> Result<String, DomainError> {
         let name_str = if raw_secret_name.trim().is_empty() {
@@ -244,6 +252,73 @@ impl ColabCronService {
             dispatched_task_id,
             status_message,
             bundle,
+        })
+    }
+
+    /// Launches `count` (`1..=16`) uniquely named GitHub Actions self-hosted runners in one click,
+    /// round-robining across all enabled logged-in Colab accounts when `spec.account_id` is omitted.
+    ///
+    /// # Errors
+    /// Returns `DomainError` if `count` is out of range, validation fails, or token lookup fails.
+    pub fn launch_github_runner_batch(
+        &self,
+        spec: &GitHubRunnerSpec,
+        count: usize,
+        auto_provision: bool,
+    ) -> Result<GitHubRunnerBatchResult, DomainError> {
+        if count == 0 || count > 16 {
+            return Err(DomainError::Validation(
+                "count must be between 1 and 16".to_string(),
+            ));
+        }
+        let repo = validate_owner_repo(&spec.repo_full_name)?;
+        let reg = if let Some(raw_tok) = spec
+            .registration_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            GitHubRegistrationToken {
+                token: validate_registration_token(raw_tok)?,
+                expires_at: "direct-token".to_string(),
+            }
+        } else {
+            self.create_github_runner_token(&repo, &spec.github_secret_name)?
+        };
+        let account_pool: Vec<String> = if let Some(ref explicit) = spec.account_id {
+            vec![explicit.clone()]
+        } else {
+            self.list_colab_accounts()?
+                .into_iter()
+                .filter(|a| a.enabled)
+                .map(|a| a.id.as_str().to_string())
+                .collect()
+        };
+        let base_name = sanitize_runner_token(
+            &spec.runner_name,
+            &format!("colab-{}", gpu_label(&spec.gpu).to_ascii_lowercase()),
+        )?;
+        let mut launched = Vec::with_capacity(count);
+        for idx in 0..count {
+            let mut item_spec = spec.clone();
+            item_spec.repo_full_name.clone_from(&repo);
+            item_spec.runner_name = format!("{base_name}-{}", idx + 1);
+            item_spec.registration_token = Some(reg.token.clone());
+            item_spec.account_id = account_pool.get(idx % account_pool.len().max(1)).cloned();
+            launched.push(self.launch_github_runner_on_colab(&item_spec, auto_provision)?);
+        }
+        let dispatched = launched
+            .iter()
+            .filter(|l| l.dispatched_task_id.is_some())
+            .count();
+        let summary_message = format!(
+            "Prepared {count} GitHub runner(s) for '{repo}' ({dispatched} auto-dispatched to online Colab workers)."
+        );
+        Ok(GitHubRunnerBatchResult {
+            repo_full_name: repo,
+            count,
+            launched,
+            summary_message,
         })
     }
 }

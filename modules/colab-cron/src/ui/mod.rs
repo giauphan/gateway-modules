@@ -368,18 +368,29 @@ const ACCOUNTS_AND_GITHUB_HTML: &str = r##"  <div class="tab-section" data-tab="
         </div>
         <div class="row">
           <input id="ghr-repo" style="flex:2;min-width:190px" placeholder="GitHub Repo (owner/repo) or Org (e.g. giauphan-kingking)" oninput="saveGhRunnerTemplateLocal()">
-          <select id="ghr-account" style="flex:1;min-width:160px"><option value="">(Any / No Auto-Provision)</option></select>
+          <select id="ghr-account" style="flex:1;min-width:160px"><option value="">(All Logged-In Accounts — Round-Robin)</option></select>
           <select id="ghr-gpu" onchange="saveGhRunnerTemplateLocal()"><option>CPU</option><option>T4</option><option>L4</option><option>A100</option><option>V100</option></select>
+          <input id="ghr-count" type="number" min="1" max="16" value="2" style="width:72px" title="Number of parallel runners (1-16)" oninput="saveGhRunnerTemplateLocal()">
         </div>
         <div class="row">
           <input id="ghr-runner-token" type="password" style="flex:2;min-width:220px" placeholder="Paste GitHub Runner Token (Settings → Actions → Runners → New runner)">
           <button type="button" class="sec" onclick="pasteGhRunnerToken()">📋 Paste</button>
         </div>
         <div class="row">
-          <button type="button" class="ok" onclick="launchGhRunnerOnColab()">🚀 Launch Runner on Colab</button>
+          <button type="button" class="ok" onclick="launchGhRunnerOnColab()">🚀 Launch Runner(s) on Colab</button>
           <button type="button" class="sec" onclick="downloadGhRunnerNotebook()">⬇ Download Ready .ipynb</button>
           <button type="button" class="sec" onclick="copyGhRunnerColabCell()">📋 Copy Ready Cell</button>
           <button type="button" class="sec" onclick="listGhRepoRunners()">↻ List Runners</button>
+        </div>
+        <div id="ghr-batch-box" style="display:none;margin-bottom:10px;">
+          <div class="row" style="margin-bottom:6px;">
+            <b style="font-size:12px;color:#34d399;" id="ghr-batch-summary"></b>
+            <button type="button" class="sec" onclick="downloadAllBatchNotebooks()">⬇ Download All .ipynb</button>
+          </div>
+          <table>
+            <thead><tr><th>Runner Name</th><th>Status</th><th>Quick Actions</th></tr></thead>
+            <tbody id="ghr-batch-tbody"></tbody>
+          </table>
         </div>
         <details class="adv-details">
           <summary>⚙ Runner Options &amp; Optional GitHub PAT (auto-fetch token)</summary>

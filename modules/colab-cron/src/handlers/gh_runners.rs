@@ -139,3 +139,24 @@ pub fn handle_gh_runner_launch(req: &Value, service: &ColabCronService) -> Value
         Err(e) => domain_error_resp(&e),
     }
 }
+
+pub fn handle_gh_runner_launch_batch(req: &Value, service: &ColabCronService) -> Value {
+    let body = match extract_request_body(req) {
+        Ok(b) => b,
+        Err(e) => return make_error_resp(400, &e),
+    };
+    let spec = parse_runner_spec(&body);
+    let count = body
+        .get("count")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(2);
+    let auto_provision = body
+        .get("auto_provision")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    match service.launch_github_runner_batch(&spec, count, auto_provision) {
+        Ok(res) => make_json_resp(200, &json!({ "status": "ok", "batch": res })),
+        Err(e) => domain_error_resp(&e),
+    }
+}
