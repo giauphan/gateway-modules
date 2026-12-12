@@ -2,6 +2,7 @@
 
 pub mod auth_config_ops;
 pub mod colab_account_ops;
+pub mod gh_runner_ops;
 pub mod github_link_ops;
 pub mod notebook_gen;
 pub mod oauth_ops;
@@ -21,8 +22,8 @@ use crate::domain::{
 };
 use crate::ports::{
     ClockPort, ClusterConfig, ClusterSnapshot, ClusterStoragePort, ColabApiPort,
-    CompletedOAuthFlow, NoopColabApiAdapter, NoopOAuthAdapter, NotificationPort, OAuthPort,
-    PendingOAuthFlow, WorkerPushDispatchPort,
+    CompletedOAuthFlow, GitHubActionsPort, NoopColabApiAdapter, NoopGitHubActionsAdapter,
+    NoopOAuthAdapter, NotificationPort, OAuthPort, PendingOAuthFlow, WorkerPushDispatchPort,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -119,6 +120,7 @@ pub struct ColabCronService {
     pub(crate) notifier: Arc<dyn NotificationPort>,
     pub(crate) colab_api: Arc<dyn ColabApiPort>,
     pub(crate) oauth: Arc<dyn OAuthPort>,
+    pub(crate) github_actions: Arc<dyn GitHubActionsPort>,
     pub(crate) clock: Arc<dyn ClockPort>,
 }
 
@@ -141,6 +143,7 @@ impl ColabCronService {
             notifier,
             colab_api: Arc::new(NoopColabApiAdapter),
             oauth: Arc::new(NoopOAuthAdapter),
+            github_actions: Arc::new(NoopGitHubActionsAdapter),
             clock,
         })
     }
@@ -154,6 +157,12 @@ impl ColabCronService {
     #[must_use]
     pub fn with_oauth(mut self, oauth: Arc<dyn OAuthPort>) -> Self {
         self.oauth = oauth;
+        self
+    }
+
+    #[must_use]
+    pub fn with_github_actions(mut self, github_actions: Arc<dyn GitHubActionsPort>) -> Self {
+        self.github_actions = github_actions;
         self
     }
 

@@ -1,0 +1,245 @@
+use colab_cron::handlers::handle_request;
+use colab_cron::ports::{ClockPort, NoopDispatcher};
+use colab_cron::service::ColabCronService;
+use colab_cron::storage::FileStorageAdapter;
+use colab_cron::transport::github_actions::LiveGitHubActionsAdapter;
+use serde_json::{json, Value};
+use std::error::Error;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+struct StaticClock(u64);
+impl ClockPort for StaticClock {
+    fn now_secs(&self) -> u64 {
+        self.0
+    }
+}
+
+fn temp_dir(label: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let dir = std::env::temp_dir().join(format!("colab_cron_ghr_{label}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn parse_body_json(resp: &Value) -> Result<Value, Box<dyn Error>> {
+    let raw = resp
+        .get("body")
+        .and_then(Value::as_str)
+        .ok_or("missing response body")?;
+    Ok(serde_json::from_str(raw)?)
+}
+
+fn spawn_mock_github_api() -> Result<String, Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+    std::thread::spawn(move || {
+        for stream_res in listener.incoming().take(10) {
+            let Ok(mut stream) = stream_res else { break };
+            let mut reader = BufReader::new(&stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).is_err() {
+                continue;
+            }
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                    break;
+                }
+            }
+            let (status, body) = if req_line
+                .starts_with("POST /repos/acme/demo/actions/runners/registration-token ")
+            {
+                (
+                    "201 Created",
+                    json!({
+                        "token": "AXXXX_MOCK_GH_REG_TOKEN_123",
+                        "expires_at": "2026-12-12T10:59:00Z"
+                    })
+                    .to_string(),
+                )
+            } else if req_line.starts_with("GET /repos/acme/demo/actions/runners ") {
+                (
+                    "200 OK",
+                    json!({
+                        "total_count": 1,
+                        "runners": [{
+                            "id": 42,
+                            "name": "colab-t4-runner",
+                            "os": "linux",
+                            "status": "online",
+                            "busy": false,
+                            "labels": [
+                                {"name": "self-hosted"},
+                                {"name": "colab"},
+                                {"name": "T4"}
+                            ]
+                        }]
+                    })
+                    .to_string(),
+                )
+            } else {
+                ("404 Not Found", json!({"message": "not found"}).to_string())
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    Ok(base_url)
+}
+
+#[test]
+fn github_runner_generate_validates_inputs_and_builds_notebook() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("generate")?;
+    let storage = Arc::new(FileStorageAdapter::try_new(&dir)?);
+    let svc = ColabCronService::new(
+        storage,
+        Arc::new(NoopDispatcher),
+        Arc::new(NoopDispatcher),
+        Arc::new(StaticClock(1_700_000_000)),
+    )?;
+
+    let ok_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/generate",
+            "body": json!({
+                "repo_full_name": "acme/demo",
+                "runner_name": "colab-t4-runner",
+                "labels": "self-hosted,colab,gpu",
+                "gpu": "T4",
+                "ephemeral": true
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(ok_resp.get("status").and_then(Value::as_u64), Some(200));
+    let body = parse_body_json(&ok_resp)?;
+    let script = body["bundle"]["runner_script"]
+        .as_str()
+        .ok_or("missing script")?;
+    assert!(script.contains("RUNNER_ALLOW_RUNASROOT=1"));
+    assert!(script.contains("https://github.com/acme/demo"));
+    assert!(script.contains("--ephemeral"));
+    assert_eq!(body["bundle"]["notebook"]["nbformat"].as_u64(), Some(4));
+
+    // Reject shell injection in repo_full_name and runner_name
+    let bad_repo = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/generate",
+            "body": json!({ "repo_full_name": "acme/demo; rm -rf /" }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(bad_repo.get("status").and_then(Value::as_u64), Some(400));
+
+    let bad_name = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/generate",
+            "body": json!({ "repo_full_name": "acme/demo", "runner_name": "$(whoami)" }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(bad_name.get("status").and_then(Value::as_u64), Some(400));
+    Ok(())
+}
+
+#[test]
+fn github_runner_token_list_launch_and_ui_markers() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("live_flow")?;
+    let mock_gh = spawn_mock_github_api()?;
+    let storage = Arc::new(FileStorageAdapter::try_new(&dir)?);
+    let gh_adapter = Arc::new(LiveGitHubActionsAdapter::new(Some(mock_gh), None));
+    let svc = ColabCronService::new(
+        storage,
+        Arc::new(NoopDispatcher),
+        Arc::new(NoopDispatcher),
+        Arc::new(StaticClock(1_700_000_000)),
+    )?
+    .with_github_actions(gh_adapter);
+
+    svc.set_secret("GITHUB_TOKEN", "ghp_mock_test_pat_999")?;
+
+    // 1. Fetch registration token
+    let tok_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/token",
+            "body": json!({ "repo_full_name": "acme/demo" }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(tok_resp.get("status").and_then(Value::as_u64), Some(200));
+    let tok_body = parse_body_json(&tok_resp)?;
+    assert_eq!(
+        tok_body["token"].as_str(),
+        Some("AXXXX_MOCK_GH_REG_TOKEN_123")
+    );
+
+    // 2. List live GitHub self-hosted runners
+    let list_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/list",
+            "body": json!({ "repo_full_name": "acme/demo" }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(list_resp.get("status").and_then(Value::as_u64), Some(200));
+    let list_body = parse_body_json(&list_resp)?;
+    assert_eq!(list_body["count"].as_u64(), Some(1));
+    assert_eq!(
+        list_body["runners"][0]["name"].as_str(),
+        Some("colab-t4-runner")
+    );
+
+    // 3. Launch runner on Colab (no online pull-worker -> returns ready notebook & token expiry)
+    let launch_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/launch",
+            "body": json!({
+                "repo_full_name": "acme/demo",
+                "runner_name": "colab-t4-runner",
+                "gpu": "T4",
+                "auto_provision": false
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(launch_resp.get("status").and_then(Value::as_u64), Some(200));
+    let launch_body = parse_body_json(&launch_resp)?;
+    assert_eq!(
+        launch_body["launch"]["token_expires_at"].as_str(),
+        Some("2026-12-12T10:59:00Z")
+    );
+    assert!(launch_body["launch"]["bundle"]["notebook"]["cells"].is_array());
+
+    // 4. Dashboard HTML renders the GitHub Self-Hosted Runner card
+    let ui_resp = handle_request(
+        &json!({ "method": "GET", "path": "/ui?tab=accounts" }),
+        &svc,
+    );
+    let html = ui_resp["body"].as_str().ok_or("missing ui html")?;
+    for marker in [
+        "ghr-repo",
+        "ghr-account",
+        "launchGhRunnerOnColab()",
+        "downloadGhRunnerNotebook()",
+        "listGhRepoRunners()",
+    ] {
+        assert!(html.contains(marker), "missing UI marker: {marker}");
+    }
+    Ok(())
+}

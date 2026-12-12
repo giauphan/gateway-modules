@@ -9,6 +9,7 @@ use colab_cron::rpc::{
 use colab_cron::service::ColabCronService;
 use colab_cron::storage::{resolve_gateway_db_path, FileStorageAdapter, SqliteClusterStorage};
 use colab_cron::transport::colab_api_client::LiveColabApiAdapter;
+use colab_cron::transport::github_actions::LiveGitHubActionsAdapter;
 use colab_cron::transport::http_client::UreqWorkerDispatcher;
 use colab_cron::transport::http_server::start_http_listener_on;
 use colab_cron::transport::oauth::LiveOAuthAdapter;
@@ -188,6 +189,10 @@ fn main() -> Result<()> {
         std::env::var("COLAB_OAUTH_TOKEN_URL").ok(),
         std::env::var("COLAB_OAUTH_USERINFO_URL").ok(),
         None,
+        proxy_url.clone(),
+    ));
+    let gh_actions_adapter = Arc::new(LiveGitHubActionsAdapter::new(
+        std::env::var("COLAB_GITHUB_API_BASE_URL").ok(),
         proxy_url,
     ));
     let clock = Arc::new(SystemClock);
@@ -195,7 +200,8 @@ fn main() -> Result<()> {
         ColabCronService::new(storage, Arc::clone(&dispatcher) as _, dispatcher, clock)
             .context("failed to initialize ColabCronService")?
             .with_colab_api(colab_api)
-            .with_oauth(oauth_adapter),
+            .with_oauth(oauth_adapter)
+            .with_github_actions(gh_actions_adapter),
     );
 
     load_optional_config_json(&base_dir, &service);

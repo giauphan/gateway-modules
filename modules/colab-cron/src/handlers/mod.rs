@@ -2,6 +2,7 @@
 
 pub mod chat;
 pub mod colab_accounts;
+pub mod gh_runners;
 pub mod oauth;
 pub mod pipelines;
 pub mod runs;
@@ -460,6 +461,30 @@ fn handle_github_link_routes(
         return Some(
             require_methods(method, &["POST", "DELETE"], clean_path)
                 .unwrap_or_else(|| colab_accounts::handle_delete_github_link(req, service)),
+        );
+    }
+    if clean_path.ends_with("/github-runners/token") {
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| gh_runners::handle_gh_runner_token(req, service)),
+        );
+    }
+    if clean_path.ends_with("/github-runners/list") {
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| gh_runners::handle_gh_runner_list(req, service)),
+        );
+    }
+    if clean_path.ends_with("/github-runners/generate") {
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| gh_runners::handle_gh_runner_generate(req, service)),
+        );
+    }
+    if clean_path.ends_with("/github-runners/launch") {
+        return Some(
+            require_methods(method, &["POST"], clean_path)
+                .unwrap_or_else(|| gh_runners::handle_gh_runner_launch(req, service)),
         );
     }
     None
