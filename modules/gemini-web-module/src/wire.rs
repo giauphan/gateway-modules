@@ -57,6 +57,67 @@ pub fn extract_wrb_json(raw: &str, expected_rpcid: &str) -> Option<Value> {
     found
 }
 
+/// Decodes a `BardFrontendService/StreamGenerate` response (`[["wrb.fr", null, "<inner_json>", ...]]`).
+pub fn decode_stream_generate_response(raw: &str, model: &str) -> ChatReply {
+    let mut conversation_id: Option<String> = None;
+    let mut response_id: Option<String> = None;
+    let mut candidate_id: Option<String> = None;
+    let mut best_text = String::new();
+
+    for_each_json_array(raw, |packets| {
+        for pkt in packets {
+            if pkt.get(0).and_then(Value::as_str) != Some("wrb.fr") {
+                continue;
+            }
+            let Some(inner_str) = pkt.get(2).and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(inner) = serde_json::from_str::<Value>(inner_str) else {
+                continue;
+            };
+            if let Some(ids) = inner.get(1).and_then(Value::as_array) {
+                if let Some(cid) = ids.first().and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    conversation_id = Some(cid.to_string());
+                }
+                if let Some(rid) = ids.get(1).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    response_id = Some(rid.to_string());
+                }
+            }
+            if let Some(cand) = inner
+                .get(4)
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_array)
+            {
+                if let Some(rcid) = cand
+                    .first()
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    candidate_id = Some(rcid.to_string());
+                }
+                if let Some(text) = cand
+                    .get(1)
+                    .and_then(Value::as_array)
+                    .and_then(|parts| parts.first())
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    best_text = text.to_string();
+                }
+            }
+        }
+    });
+
+    ChatReply {
+        text: best_text,
+        model: model.to_string(),
+        conversation_id,
+        response_id,
+        candidate_id,
+    }
+}
+
 /// Extracts the WebChannel session `SID` from a `processSession` handshake body (`[[0,["c","<sid>",...]]]`).
 pub fn parse_webchannel_sid(body: &str) -> Option<String> {
     let mut found = None;

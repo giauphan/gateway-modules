@@ -325,7 +325,10 @@ pub fn extract_bootstrap_from_app_html(html: &str) -> AppHtmlSessionInfo {
     info.email = extract_json_string_field(search_slice, "oPEP7c")
         .map(|s| sanitize_single_line(&s))
         .filter(|s| !s.is_empty());
-    info.api_key = extract_gemini_api_key_from_html(html);
+    info.api_key = extract_json_string_field(search_slice, "d2zJAe")
+        .map(|s| sanitize_single_line(&s))
+        .filter(|s| s.starts_with("AIzaSy") && s.len() == 39)
+        .or_else(|| extract_gemini_api_key_from_html(html));
     info.authenticated = info.at_token.is_some();
     info
 }

@@ -236,3 +236,72 @@ fn batchexecute_auto_refreshes_snlm0e_once_on_xsrf_failure() {
     assert_eq!(convs[0].conversation_id, "c_111");
     assert_eq!(convs[0].title, "Refreshed Chat");
 }
+
+#[test]
+fn extracts_d2zjae_api_key_from_wiz_global_data() {
+    let html = r#"<script>WIZ_global_data={"SNlM0e":"ANboWQ:123","cfb2h":"boq_test","d2zJAe":"AIzaSyAPW83vB9zFQqfpMup_cMJdELqDQkWvTho"};</script>"#;
+    let info = extract_bootstrap_from_app_html(html);
+    assert!(info.authenticated);
+    assert_eq!(
+        info.api_key.as_deref(),
+        Some("AIzaSyAPW83vB9zFQqfpMup_cMJdELqDQkWvTho")
+    );
+}
+
+struct StreamGenerateMockTransport;
+
+impl HttpTransport for StreamGenerateMockTransport {
+    fn post(
+        &self,
+        url: &str,
+        _headers: &[(String, String)],
+        body: &[u8],
+        _timeout_secs: u64,
+    ) -> Result<RawHttpResponse, DomainError> {
+        assert!(
+            url.contains("BardFrontendService/StreamGenerate"),
+            "expected StreamGenerate URL, got {url}"
+        );
+        let body_str = String::from_utf8_lossy(body);
+        assert!(body_str.contains("at=SNlM0e_live"));
+        let chunk1 = r#"[["wrb.fr",null,"[null,[\"c_sg_001\",\"r_sg_001\"],null,null,[[\"rc_sg_001\",[\"Partial\"]]]]",null,null,null,"generic"]]"#;
+        let chunk2 = r#"[["wrb.fr",null,"[null,[\"c_sg_001\",\"r_sg_001\"],null,null,[[\"rc_sg_001\",[\"Final Gemini Reply!\"]]]]",null,null,null,"generic"]]"#;
+        Ok(RawHttpResponse {
+            headers: HashMap::new(),
+            body: format!(
+                ")]}}'\n\n{}\n{}\n{}\n{}\n",
+                chunk1.len(),
+                chunk1,
+                chunk2.len(),
+                chunk2
+            ),
+        })
+    }
+
+    fn get(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+        _timeout_secs: u64,
+    ) -> Result<RawHttpResponse, DomainError> {
+        Err(DomainError::Upstream("unexpected GET".to_string()))
+    }
+}
+
+#[test]
+fn send_prompt_uses_stream_generate_when_at_token_is_configured() {
+    let client = LiveGeminiClient::with_transport(Arc::new(StreamGenerateMockTransport));
+    let cfg = GeminiConfig {
+        authuser: 0,
+        cookie: "__Secure-1PSID=abc; SAPISID=sapi".to_string(),
+        at_token: "SNlM0e_live".to_string(),
+        ..GeminiConfig::default()
+    };
+    let reply = client
+        .send_prompt(&cfg, "Hello Gemini", "gemini-4-carbon", None)
+        .expect("StreamGenerate reply");
+    assert_eq!(reply.text, "Final Gemini Reply!");
+    assert_eq!(reply.conversation_id.as_deref(), Some("c_sg_001"));
+    assert_eq!(reply.response_id.as_deref(), Some("r_sg_001"));
+    assert_eq!(reply.candidate_id.as_deref(), Some("rc_sg_001"));
+}
