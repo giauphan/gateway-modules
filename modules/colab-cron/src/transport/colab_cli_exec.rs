@@ -5,6 +5,9 @@
 //! Python bootstrap script via `colab --auth=oauth2 exec -s <session> -f <boot.py>`.
 
 use crate::domain::{ColabAccount, DomainError, GpuType};
+use crate::transport::colab_orphan_reclaim::{
+    is_allocation_refused_error, reclaim_orphan_sessions,
+};
 use crate::transport::oauth::discover_colab_cli_oauth_client;
 use serde_json::json;
 use std::fs;
@@ -167,6 +170,27 @@ fn session_exists_in_config(sessions_file: &Path, sess_slug: &str) -> bool {
             .is_some_and(|map| map.contains_key(sess_slug))
 }
 
+fn run_colab_new_with_orphan_reclaim(
+    bin: &Path,
+    home_dir: &Path,
+    sessions_arg: &str,
+    sess_slug: &str,
+    gpu: &GpuType,
+    account: &ColabAccount,
+) -> Result<(), DomainError> {
+    match run_colab_new(bin, home_dir, sessions_arg, sess_slug, gpu) {
+        Ok(()) => Ok(()),
+        Err(first_err) if is_allocation_refused_error(&first_err) => {
+            if reclaim_orphan_sessions(bin, home_dir, sessions_arg, account) > 0 {
+                run_colab_new(bin, home_dir, sessions_arg, sess_slug, gpu)
+            } else {
+                Err(first_err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn run_colab_new(
     bin: &Path,
     home_dir: &Path,
@@ -319,12 +343,19 @@ pub fn execute_script_via_colab_cli_with_bin(
         if let Ok(out) = run_colab_exec(bin, &home_dir, &sessions_arg, &sess_slug, &boot_arg) {
             Ok(format!("reused:{out}"))
         } else {
-            // Stale/pruned session: allocate a fresh VM and execute
-            run_colab_new(bin, &home_dir, &sessions_arg, &sess_slug, gpu)
-                .and_then(|()| run_colab_exec(bin, &home_dir, &sessions_arg, &sess_slug, &boot_arg))
+            // Stale/pruned session: allocate a fresh VM (auto-reclaiming [?] orphans on 412)
+            run_colab_new_with_orphan_reclaim(
+                bin,
+                &home_dir,
+                &sessions_arg,
+                &sess_slug,
+                gpu,
+                account,
+            )
+            .and_then(|()| run_colab_exec(bin, &home_dir, &sessions_arg, &sess_slug, &boot_arg))
         }
     } else {
-        run_colab_new(bin, &home_dir, &sessions_arg, &sess_slug, gpu)
+        run_colab_new_with_orphan_reclaim(bin, &home_dir, &sessions_arg, &sess_slug, gpu, account)
             .and_then(|()| run_colab_exec(bin, &home_dir, &sessions_arg, &sess_slug, &boot_arg))
     };
 
