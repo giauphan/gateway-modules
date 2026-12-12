@@ -329,9 +329,19 @@ pub(super) fn detect_heavy_media_http_response(
         }
     }
 
-    // Inspect initial body magic bytes if headers already finished in the first chunk
+    // Inspect initial body magic bytes if headers already finished in the first chunk.
+    // For Transfer-Encoding: chunked responses, strip the leading `<hex-size>\r\n` line first.
     if hdr_end < initial_chunk.len() {
-        let body = &initial_chunk[hdr_end..];
+        let raw_body = &initial_chunk[hdr_end..];
+        let body = if is_chunked_transfer_encoding(&initial_chunk[..hdr_end]) {
+            raw_body
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|nl| &raw_body[nl + 1..])
+                .unwrap_or(raw_body)
+        } else {
+            raw_body
+        };
         if body.len() >= 8 && matches!(&body[4..8], b"ftyp" | b"moof" | b"styp") {
             return Some("blocked-mp4-magic-bytes");
         }
@@ -359,17 +369,13 @@ pub(super) fn needs_first_body_probe(chunk: &[u8], method: &str) -> bool {
     if hdr_end != chunk.len() {
         return false;
     }
+    if !matches!(parse_status_token(chunk), Some("200" | "206")) {
+        return false;
+    }
     let Ok(hdr_str) = std::str::from_utf8(&chunk[..hdr_end]) else {
         return false;
     };
-    let mut lines = hdr_str.lines();
-    let Some(status_line) = lines.next() else {
-        return false;
-    };
-    if !(status_line.contains(" 200 ") || status_line.contains(" 206 ")) {
-        return false;
-    }
-    for line in lines {
+    for line in hdr_str.lines().skip(1) {
         if let Some((name, val)) = line.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") && val.trim() == "0" {
                 return false;
@@ -477,5 +483,29 @@ pub(super) fn read_bounded_response<R: Read>(
                 };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_chunked_mp4_and_hls_magic_bytes_and_empty_reason_probe() {
+        let chunked_mp4 = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\n\r\n20\r\n\x00\x00\x00\x18ftypisom";
+        assert_eq!(
+            detect_heavy_media_http_response(chunked_mp4, Some(DEFAULT_RESI_MAX_PAYLOAD_BYTES)),
+            Some("blocked-mp4-magic-bytes")
+        );
+
+        let chunked_hls = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n10\r\n#EXTM3U\n#EXT-X";
+        assert_eq!(
+            detect_heavy_media_http_response(chunked_hls, Some(DEFAULT_RESI_MAX_PAYLOAD_BYTES)),
+            Some("blocked-stream-magic-bytes")
+        );
+
+        let empty_reason_200 = b"HTTP/1.1 200\r\nContent-Type: application/octet-stream\r\n\r\n";
+        assert!(needs_first_body_probe(empty_reason_200, "GET"));
+        assert!(!needs_first_body_probe(empty_reason_200, "HEAD"));
     }
 }

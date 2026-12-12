@@ -51,6 +51,11 @@ fn strip_dynamic_username_suffixes(username: &str) -> &str {
     let mut cut = username.len();
     for marker in [
         "-sessid-",
+        "-session-",
+        "_session_",
+        "~session-",
+        "-sess-",
+        "-ttl-",
         "-cc-",
         "_cc_",
         "-country-",
@@ -64,4 +69,28 @@ fn strip_dynamic_username_suffixes(username: &str) -> &str {
         }
     }
     &username[..cut]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_same_proxy_identity_matches_session_and_ttl_suffixes() {
+        let template = UpstreamProxy::parse(
+            "socks5://resi.eco_4a51f9c944-session-{session}-ttl-300:secret@gw-us.bifrostnetwork.cc:9521",
+            Some("Bifrost"),
+            Some("JP"),
+            None,
+        )
+        .expect("parse template");
+        assert!(same_proxy_identity(
+            &template,
+            "gw-us.bifrostnetwork.cc:9521:resi.eco_4a51f9c944-session-37c046540ec6-ttl-300"
+        ));
+        assert!(!same_proxy_identity(
+            &template,
+            "gw-us.bifrostnetwork.cc:9521:other_account-session-37c046540ec6-ttl-300"
+        ));
+    }
 }

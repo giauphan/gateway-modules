@@ -220,7 +220,12 @@ impl ProxyPoolManagementPort for ProxyPool {
         let guard = self.proxies.read().ok()?;
         guard
             .iter()
-            .find(|p| p.id == id || id.starts_with(&format!("{}:", p.host)))
+            .find(|p| p.id == id || same_proxy_identity(p, id))
+            .or_else(|| {
+                guard
+                    .iter()
+                    .find(|p| id.starts_with(&format!("{}:", p.host)))
+            })
             .and_then(|p| p.pool_name.clone())
     }
 

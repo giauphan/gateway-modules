@@ -262,12 +262,18 @@ pub(super) fn select_and_dial_upstream_udp<'a>(
     None
 }
 
+/// Hard per-association UDP RX byte cap on pay-per-GB Residential pools (`4 MiB`),
+/// preventing QUIC / HTTP/3 video streams from bypassing TCP `TunnelBudgetPolicy`.
+pub(super) const RESI_UDP_MAX_RX_BYTES: u64 = 4 * 1024 * 1024;
+
 pub(super) fn spawn_upstream_udp_reader(
     up: &mut UpstreamUdpAssociation<'_>,
     client_udp: &UdpSocket,
     relay_state: &UdpRelayState,
     pool_rx: &Arc<AtomicU64>,
     local_stop: &Arc<AtomicBool>,
+    max_rx_bytes: Option<u64>,
+    budget_aborted: &Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
     if let Err(e) = up.control_tcp.set_nonblocking(true) {
         eprintln!("[proxy-guard] Warning: Failed to set upstream control TCP nonblocking: {e}");
@@ -281,6 +287,7 @@ pub(super) fn spawn_upstream_udp_reader(
     let state = relay_state.clone();
     let rx_counter = Arc::clone(pool_rx);
     let relay_stop = Arc::clone(local_stop);
+    let aborted_flag = Arc::clone(budget_aborted);
 
     Some(thread::spawn(move || {
         let mut buf = vec![0u8; UDP_MAX_DATAGRAM_BYTES];
@@ -295,8 +302,13 @@ pub(super) fn spawn_upstream_udp_reader(
                     let Some(dst_client) = target_client else {
                         continue;
                     };
+                    let next_rx = rx_counter.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+                    if max_rx_bytes.is_some_and(|cap| next_rx > cap) {
+                        aborted_flag.store(true, Ordering::Release);
+                        relay_stop.store(true, Ordering::Release);
+                        break;
+                    }
                     if cl_writer.send_to(&buf[..n], dst_client).is_ok() {
-                        rx_counter.fetch_add(n as u64, Ordering::Relaxed);
                         state
                             .last_activity_ms
                             .store(current_epoch_millis(), Ordering::Relaxed);

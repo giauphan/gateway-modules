@@ -843,3 +843,42 @@ fn test_non_pipelined_tls_client_hello_sni_blocked_at_zero_upstream_bytes() {
         "Non-pipelined TLS ClientHello to blocked SNI must be dropped before forwarding any bytes upstream"
     );
 }
+
+#[test]
+fn test_find_proxy_pool_prefers_exact_identity_on_shared_host() {
+    let dir = TestDir::new("pg_v1572_shared_host_pool");
+    let service = build_test_service(&dir);
+
+    let mut dc = UpstreamProxy::parse(
+        "socks5://dc_user:p@gw-shared.example.com:9520",
+        Some("Shared DC"),
+        Some("US"),
+        None,
+    )
+    .expect("parse dc");
+    dc.pool_name = Some("datacenter".to_string());
+    service.add_proxy(dc).expect("add dc");
+
+    let mut resi = UpstreamProxy::parse(
+        "socks5://resi_user-session-{session}-ttl-300:p@gw-shared.example.com:9521",
+        Some("Shared RESI"),
+        Some("JP"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse resi");
+    resi.pool_name = Some("residential".to_string());
+    service.add_proxy(resi).expect("add resi");
+
+    assert_eq!(
+        service
+            .find_proxy_pool("gw-shared.example.com:9521:resi_user-session-deadbeef-ttl-300")
+            .as_deref(),
+        Some("residential")
+    );
+    assert_eq!(
+        service
+            .find_proxy_pool("gw-shared.example.com:9520:dc_user")
+            .as_deref(),
+        Some("datacenter")
+    );
+}

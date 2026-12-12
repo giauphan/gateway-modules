@@ -14,6 +14,7 @@ use super::socks5_udp_codec::{
 };
 use super::socks5_udp_upstream::{
     select_and_dial_upstream_udp, spawn_upstream_udp_reader, UpstreamUdpAssociation,
+    RESI_UDP_MAX_RX_BYTES,
 };
 use super::utils::{is_private_or_restricted, resolve_cached_addrs};
 use crate::domain::{
@@ -104,6 +105,7 @@ struct ActivePoolRelay<'a> {
     tx_bytes: u64,
     rx_bytes: Arc<AtomicU64>,
     relay_stop: Arc<AtomicBool>,
+    budget_aborted: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
 }
 
@@ -194,12 +196,23 @@ impl<'a> UpstreamPoolRouter<'a> {
                 }
                 let rx_bytes = Arc::new(AtomicU64::new(0));
                 let relay_stop = Arc::new(AtomicBool::new(false));
+                let budget_aborted = Arc::new(AtomicBool::new(false));
+                let allow_heavy = self.default_query.tag.as_deref().is_some_and(|t| {
+                    matches!(
+                        t.trim().to_ascii_lowercase().as_str(),
+                        "allow_heavy" | "allowheavy" | "allow-heavy" | "unmetered"
+                    )
+                });
+                let max_rx_bytes =
+                    (assoc.is_residential && !allow_heavy).then_some(RESI_UDP_MAX_RX_BYTES);
                 let reader_thread = spawn_upstream_udp_reader(
                     &mut assoc,
                     client_udp,
                     relay_state,
                     &rx_bytes,
                     &relay_stop,
+                    max_rx_bytes,
+                    &budget_aborted,
                 );
                 self.failed_dial_at_ms.remove(&key);
                 self.relays.insert(
@@ -209,6 +222,7 @@ impl<'a> UpstreamPoolRouter<'a> {
                         tx_bytes: 0,
                         rx_bytes,
                         relay_stop,
+                        budget_aborted,
                         reader_thread,
                     },
                 );
@@ -257,6 +271,10 @@ impl<'a> UpstreamPoolRouter<'a> {
                 if relay.tx_bytes > 0 || rx > 0 {
                     service.record_upstream_transfer(&relay.assoc.pool_label, relay.tx_bytes, rx);
                 }
+                if relay.budget_aborted.load(Ordering::Acquire) {
+                    service.record_aborted_heavy_stream(10_485_760);
+                    log_udp_budget_aborted(service, &relay.assoc.pool_label, rx);
+                }
             }
         }
         default_closed
@@ -273,6 +291,10 @@ impl<'a> UpstreamPoolRouter<'a> {
             let rx = relay.rx_bytes.load(Ordering::Acquire);
             if relay.tx_bytes > 0 || rx > 0 {
                 service.record_upstream_transfer(&relay.assoc.pool_label, relay.tx_bytes, rx);
+            }
+            if relay.budget_aborted.load(Ordering::Acquire) {
+                service.record_aborted_heavy_stream(10_485_760);
+                log_udp_budget_aborted(service, &relay.assoc.pool_label, rx);
             }
         }
     }
@@ -432,6 +454,24 @@ impl DirectUdpRelay {
     }
 }
 
+fn log_udp_budget_aborted(service: &ProxyGuardService, pool_label: &str, rx_bytes: u64) {
+    service.log_request(RequestLogEntry {
+        id: format!("abort_udp_{}", current_epoch_millis()),
+        timestamp: current_utc_time_str(),
+        method: "UDP".to_string(),
+        url: "socks5://udp-associate".to_string(),
+        host: "udp-associate".to_string(),
+        action: "Aborted Heavy UDP Stream".to_string(),
+        category: "StreamBudgetGuard".to_string(),
+        reason: format!(
+            "RESI_UDP_HARD_CAP_EXCEEDED after {rx_bytes} rx bytes on RESI pool '{pool_label}'"
+        ),
+        bytes_saved: 10_485_760,
+        client_ip: None,
+        upstream_proxy: None,
+    });
+}
+
 fn log_udp_upstream_error(service: &ProxyGuardService, client_ip: Option<&str>, reason: &str) {
     service.log_request(RequestLogEntry {
         id: format!("err_udp_{}", current_epoch_millis()),
@@ -568,11 +608,12 @@ pub(super) fn handle_socks5_udp_associate(
                             &relay_state,
                             client_ip_str.as_deref(),
                         ) {
-                            if relay
-                                .assoc
-                                .udp_socket
-                                .send_to(&buf[..n], relay.assoc.relay_addr)
-                                .is_ok()
+                            if !relay.relay_stop.load(Ordering::Acquire)
+                                && relay
+                                    .assoc
+                                    .udp_socket
+                                    .send_to(&buf[..n], relay.assoc.relay_addr)
+                                    .is_ok()
                             {
                                 relay.tx_bytes = relay.tx_bytes.saturating_add(n as u64);
                             }
