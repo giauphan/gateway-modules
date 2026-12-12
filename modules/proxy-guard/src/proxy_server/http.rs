@@ -15,7 +15,7 @@ use super::utils::{
 };
 use super::ProxySlotGuard;
 use crate::domain::{
-    infer_provider_from_host, is_shared_captcha_host, CleanProxyTier, ProxyProtocol,
+    is_shared_captcha_host, resolve_effective_target_provider, CleanProxyTier, ProxyProtocol,
     ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, RuleAction, UpstreamProxy,
 };
 use crate::http_cache::{is_not_modified_response, CacheLookup, HttpResponseCache};
@@ -236,19 +236,20 @@ pub fn handle_http_request(
     let force_round_robin = attempt_query.round_robin
         || attempt_query.strategy == Some(ProxyRotationStrategy::RoundRobin);
     attempt_query.lease_affinity = !force_round_robin;
-    if attempt_query.provider.is_none() {
-        if !force_round_robin && is_shared_captcha_host(&target_host_port) {
-            attempt_query.provider = service.resolve_active_lease_provider(
-                attempt_query.client_ip.as_deref(),
-                attempt_query.session_id.as_deref(),
-            );
-        }
-        if attempt_query.provider.is_none() {
-            if let Some(inferred) = infer_provider_from_host(&target_host_port) {
-                attempt_query.provider = Some(inferred.into_owned());
-            }
-        }
+    if attempt_query.provider.is_none()
+        && !force_round_robin
+        && is_shared_captcha_host(&target_host_port)
+    {
+        attempt_query.provider = service.resolve_active_lease_provider(
+            attempt_query.client_ip.as_deref(),
+            attempt_query.session_id.as_deref(),
+        );
     }
+    attempt_query.provider = resolve_effective_target_provider(
+        attempt_query.provider.as_deref(),
+        &target_host_port,
+        &service.get_resi_allowed_providers(),
+    );
     let mut last_retryable_chunk: Option<(Vec<u8>, u64)> = None;
 
     if attempt_query.clean_tier() == CleanProxyTier::CleanStrict

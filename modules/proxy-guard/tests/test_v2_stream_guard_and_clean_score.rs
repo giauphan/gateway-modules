@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct TestDir {
     path: PathBuf,
@@ -316,10 +316,18 @@ fn test_layer3_encrypted_connect_tunnel_budget_aborts_heavy_stream_on_residentia
         "Layer-3 RESI Tunnel Guard must cut 6 MiB stream near 4 MiB ceiling, got {total_received} bytes"
     );
 
-    thread::sleep(Duration::from_millis(50));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut aborted = 0;
+    while Instant::now() < deadline {
+        aborted = service.get_metrics().aborted_heavy_streams;
+        if aborted >= 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
     let snap = service.get_metrics();
     assert!(
-        snap.aborted_heavy_streams >= 1,
+        aborted >= 1,
         "Metrics must record aborted_heavy_streams >= 1, got {}",
         snap.aborted_heavy_streams
     );
@@ -467,4 +475,250 @@ fn test_playwright_cdp_media_guard_preserves_http_disk_cache_and_threatmetrix() 
     }
     assert!(ts.contains("enableCdpMediaGuard = true"));
     assert!(py.contains("enable_cdp_media_guard: bool = True"));
+}
+
+#[test]
+fn test_resi_allowed_providers_blocks_streaming_piggyback_and_parses_cctlds_and_two_tilde_rr() {
+    use proxy_guard::domain::{
+        infer_provider_from_host, resolve_effective_target_provider, CleanProxyTier,
+    };
+    use proxy_guard::proxy_server::auth_routing::{
+        extract_proxy_query_from_headers_with_password, extract_proxy_query_from_socks5_username,
+    };
+
+    assert_eq!(
+        infer_provider_from_host("portal.bbc.gov.uk:443").as_deref(),
+        Some("bbc")
+    );
+    assert_eq!(
+        infer_provider_from_host("cs.ox.ac.uk").as_deref(),
+        Some("ox")
+    );
+    assert_eq!(
+        infer_provider_from_host("portal.hcmut.edu.vn").as_deref(),
+        Some("hcmut")
+    );
+    assert_eq!(
+        infer_provider_from_host("static.xx.fbcdn.net:443").as_deref(),
+        Some("meta")
+    );
+    assert_eq!(
+        infer_provider_from_host("rr2---sn-a5mekn6z.googlevideo.com:443").as_deref(),
+        Some("youtube")
+    );
+
+    let allowed = vec!["meta".to_string(), "sheerid".to_string()];
+    // High-bandwidth streaming host MUST NOT piggyback on a `~meta` RESI session
+    assert_eq!(
+        resolve_effective_target_provider(Some("meta"), "www.youtube.com:443", &allowed).as_deref(),
+        Some("youtube")
+    );
+    assert_eq!(
+        resolve_effective_target_provider(Some("sheerid"), "www.netflix.com:443", &allowed)
+            .as_deref(),
+        Some("netflix")
+    );
+    // Normal third-party CDN helper under `~sheerid` session keeps caller's `"sheerid"` scope
+    assert_eq!(
+        resolve_effective_target_provider(
+            Some("sheerid"),
+            "d111111abcdef8.cloudfront.net:443",
+            &allowed
+        )
+        .as_deref(),
+        Some("sheerid")
+    );
+
+    // 2-tilde `~US~rr` must activate `round_robin = true` (NOT `session_id = "rr"`)
+    let q_rr = extract_proxy_query_from_socks5_username("~US~rr");
+    assert!(q_rr.round_robin);
+    assert_eq!(q_rr.country.as_deref(), Some("US"));
+    assert_eq!(q_rr.session_id, None);
+
+    // Password containing colons must not misparse username as `<pool>:<session_id>`
+    let auth_colon_pw = base64_encode(b"~US~clean_strict:sec:ret:pw");
+    let hdr = format!(
+        "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {auth_colon_pw}\r\n\r\n"
+    );
+    let q_pw = extract_proxy_query_from_headers_with_password(&hdr, Some("sec:ret:pw"));
+    assert_eq!(q_pw.country.as_deref(), Some("US"));
+    assert_eq!(q_pw.pool, None);
+    assert_eq!(q_pw.session_id, None);
+    assert_eq!(q_pw.clean_tier(), CleanProxyTier::CleanStrict);
+}
+
+#[test]
+fn test_live_http_origin_form_chunked_hex10_and_etag_revalidation_overflow_stream_cleanly() {
+    let dir = TestDir::new("pg_v2_http_framing");
+    let service = build_test_service(&dir);
+    let mut cache_cfg = service.http_cache().config();
+    cache_cfg.enabled = true;
+    cache_cfg.max_body_bytes = 1024; // Small capture ceiling to trigger ETag revalidation overflow on 80 KiB response
+    service.configure_cache(cache_cfg);
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let up_listener = TcpListener::bind("127.0.0.1:0").expect("bind upstream");
+    let up_port = up_listener.local_addr().expect("up port").port();
+    up_listener.set_nonblocking(true).expect("nb");
+    let stop_clone = Arc::clone(&stop_flag);
+    let up_thread = thread::spawn(move || {
+        while !stop_clone.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = up_listener.accept() {
+                s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                let mut req_buf = Vec::with_capacity(2048);
+                let mut tmp = [0u8; 1024];
+                loop {
+                    match s.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&tmp[..n]);
+                            let as_str = String::from_utf8_lossy(&req_buf);
+                            if as_str.contains("/chunked-upload") {
+                                if req_buf.ends_with(b"\r\n0\r\n\r\n") {
+                                    break;
+                                }
+                            } else if as_str.contains("\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                let first_line = req_str.lines().next().unwrap_or("");
+                if req_str.contains("/origin-check") {
+                    // Upstream forward HTTP proxy requires absolute-form `GET http://...`
+                    let ok =
+                        first_line.starts_with("GET http://app.origin-test.example/origin-check ");
+                    let body = if ok { "ABS_OK" } else { "BAD_ORIGIN_FORM" };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else if req_str.contains("/chunked-upload") {
+                    let has_tail = req_str.contains("TAIL_CHUNK_OK");
+                    let body = if has_tail {
+                        "FULL_CHUNKED_OK"
+                    } else {
+                        "TRUNCATED"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else if req_str.contains("/bundle.js") {
+                    if req_str.contains("If-None-Match:") {
+                        // Changed ETag with large 80 KiB payload exceeding read_bounded_response buffer!
+                        let big_js = "A".repeat(80 * 1024);
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nETag: \"v2\"\r\nCache-Control: public, max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            big_js.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(big_js.as_bytes());
+                    } else {
+                        // Short initial cached body with max-age=0 + ETag to force revalidation on 2nd request
+                        let small_js = "console.log(1);";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nETag: \"v1\"\r\nCache-Control: public, max-age=1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{small_js}",
+                            small_js.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                    }
+                }
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let dc_proxy = UpstreamProxy::parse(
+        &format!("http://127.0.0.1:{up_port}"),
+        Some("DC-Framing"),
+        Some("US"),
+        Some(vec!["static_ip".to_string()]),
+    )
+    .expect("parse dc");
+    service.add_proxy(dc_proxy).expect("add dc");
+
+    let server = ProxyServer::new(0, None, Arc::clone(&service));
+    let shutdown = server.shutdown_handle();
+    let (_srv_handle, proxy_port) = server.start_background().expect("start proxy");
+    thread::sleep(Duration::from_millis(40));
+
+    // 1. Origin-form `GET /origin-check HTTP/1.1` -> rewritten to absolute-form for upstream HTTP proxy
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).expect("c1");
+        c.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        c.write_all(
+            b"GET /origin-check HTTP/1.1\r\nHost: app.origin-test.example\r\nConnection: close\r\n\r\n",
+        )
+        .expect("w1");
+        let mut r = String::new();
+        let _ = c.read_to_string(&mut r);
+        assert!(
+            r.contains("ABS_OK"),
+            "Origin-form must be rewritten to absolute-form: {r}"
+        );
+    }
+
+    // 2. Chunked upload with `10\r\n\r\n...` (contains `0\r\n\r\n` substring!) must NOT truncate early
+    {
+        let mut c = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).expect("c2");
+        c.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        // First chunk is 0x10 (16 bytes) starting with `\r\n` (`\r\n` + 14 bytes = 16 bytes)
+        let req = concat!(
+            "POST http://app.origin-test.example/chunked-upload HTTP/1.1\r\n",
+            "Host: app.origin-test.example\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "Connection: close\r\n\r\n",
+            "10\r\n",
+            "\r\n12345678901234\r\n",
+            "d\r\n",
+            "TAIL_CHUNK_OK\r\n",
+            "0\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).expect("w2");
+        let mut r = String::new();
+        let _ = c.read_to_string(&mut r);
+        assert!(
+            r.contains("FULL_CHUNKED_OK"),
+            "Chunked body with 10\\r\\n\\r\\n must forward completely, got: {r}"
+        );
+    }
+
+    // 3. ETag revalidation returning >64 KiB response must preserve HTTP/1.1 200 OK status line & full 80 KiB body
+    {
+        let mut c1 = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).expect("c3a");
+        c1.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        c1.write_all(
+            b"GET http://cdn.origin-test.example/bundle.js HTTP/1.1\r\nHost: cdn.origin-test.example\r\nConnection: close\r\n\r\n",
+        )
+        .expect("w3a");
+        let mut r1 = String::new();
+        let _ = c1.read_to_string(&mut r1);
+        assert!(r1.contains("console.log(1);"), "Initial fetch ok: {r1}");
+
+        thread::sleep(Duration::from_millis(1150));
+
+        let mut c2 = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).expect("c3b");
+        c2.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        c2.write_all(
+            b"GET http://cdn.origin-test.example/bundle.js HTTP/1.1\r\nHost: cdn.origin-test.example\r\nConnection: close\r\n\r\n",
+        )
+        .expect("w3b");
+        let mut r2 = Vec::new();
+        let _ = c2.read_to_end(&mut r2);
+        let r2_str = String::from_utf8_lossy(&r2);
+        assert!(
+            r2_str.starts_with("HTTP/1.1 200 OK\r\n") && r2.len() > 80 * 1024,
+            "ETag revalidation overflow must stream intact HTTP status/headers + 80 KiB body, got len={}",
+            r2.len()
+        );
+    }
+
+    shutdown.store(true, Ordering::Relaxed);
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = up_thread.join();
 }

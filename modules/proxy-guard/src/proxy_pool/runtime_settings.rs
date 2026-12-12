@@ -112,8 +112,7 @@ impl ProxyPool {
 
     pub(super) fn set_runtime_client_ip_allowlist_impl(&self, entries: Vec<String>) {
         let normalized = normalize_allowlist(entries);
-        self.allowlist_env_override
-            .store(!normalized.is_empty(), Ordering::Relaxed);
+        self.allowlist_env_override.store(true, Ordering::Relaxed);
         if let Ok(mut guard) = self.client_ip_allowlist.write() {
             *guard = normalized;
         }
@@ -136,7 +135,7 @@ impl ProxyPool {
     pub(super) fn set_runtime_resi_allowed_providers_impl(&self, entries: Vec<String>) {
         let normalized = normalize_resi_allowed_providers(entries);
         self.resi_providers_env_override
-            .store(!normalized.is_empty(), Ordering::Relaxed);
+            .store(true, Ordering::Relaxed);
         if let Ok(mut guard) = self.resi_allowed_providers.write() {
             *guard = normalized;
         }

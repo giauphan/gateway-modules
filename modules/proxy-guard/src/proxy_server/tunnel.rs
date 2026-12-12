@@ -11,7 +11,7 @@ use super::utils::{
 };
 use super::ProxySlotGuard;
 use crate::domain::{
-    infer_provider_from_host, is_shared_captcha_host, CleanProxyTier, ProxyProtocol,
+    is_shared_captcha_host, resolve_effective_target_provider, CleanProxyTier, ProxyProtocol,
     ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, RuleAction, UpstreamProxy,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
@@ -99,19 +99,18 @@ pub(super) fn open_connect_tunnel<'a>(
     let force_round_robin = resolved_query.round_robin
         || resolved_query.strategy == Some(ProxyRotationStrategy::RoundRobin);
     resolved_query.lease_affinity = !force_round_robin;
-    if resolved_query.provider.is_none() {
-        if !force_round_robin && is_shared_captcha_host(host_port) {
-            resolved_query.provider = service.resolve_active_lease_provider(
-                resolved_query.client_ip.as_deref(),
-                resolved_query.session_id.as_deref(),
-            );
-        }
-        if resolved_query.provider.is_none() {
-            if let Some(inferred) = infer_provider_from_host(host_port) {
-                resolved_query.provider = Some(inferred.into_owned());
-            }
-        }
+    if resolved_query.provider.is_none() && !force_round_robin && is_shared_captcha_host(host_port)
+    {
+        resolved_query.provider = service.resolve_active_lease_provider(
+            resolved_query.client_ip.as_deref(),
+            resolved_query.session_id.as_deref(),
+        );
     }
+    resolved_query.provider = resolve_effective_target_provider(
+        resolved_query.provider.as_deref(),
+        host_port,
+        &service.get_resi_allowed_providers(),
+    );
 
     let (upstream, leftover, pool_label, is_resi, slot_guard): (
         UpstreamStream,

@@ -18,8 +18,9 @@ pub use metrics::{
     FlowMetrics, FlowOptimizationResult, PoolTrafficStats, ProxyReportMetrics, RequestLogEntry,
 };
 pub use provider::{
-    infer_provider_from_host, is_proxy_allowed_for_resi_policy, is_resi_allowed_for_provider,
-    is_shared_captcha_host, normalize_resi_allowed_providers, parse_provider_entry,
+    infer_provider_from_host, is_high_bandwidth_streaming_provider,
+    is_proxy_allowed_for_resi_policy, is_resi_allowed_for_provider, is_shared_captcha_host,
+    normalize_resi_allowed_providers, parse_provider_entry, resolve_effective_target_provider,
     ProviderHealthRecord,
 };
 pub use proxy::{
