@@ -3,7 +3,7 @@
 use crate::domain::{DomainError, GpuType};
 use serde_json::{json, Value};
 
-pub const ACTIONS_RUNNER_VERSION: &str = "2.323.0";
+pub const ACTIONS_RUNNER_VERSION: &str = "2.339.0";
 
 pub(crate) fn validate_registration_token(raw: &str) -> Result<String, DomainError> {
     let clean = raw.trim();
@@ -95,10 +95,13 @@ RUNNER_DIR="${{RUNNER_DIR:-/content/actions-runner}}"
 mkdir -p "$RUNNER_DIR" && cd "$RUNNER_DIR"
 ARCH="$(uname -m)"
 if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then GHA_ARCH="arm64"; else GHA_ARCH="x64"; fi
-TARBALL="actions-runner-linux-${{GHA_ARCH}}-{ACTIONS_RUNNER_VERSION}.tar.gz"
-if [ ! -x "./run.sh" ]; then
-  curl -fsSL -o "$TARBALL" "https://github.com/actions/runner/releases/download/v{ACTIONS_RUNNER_VERSION}/${{TARBALL}}"
+LATEST_VER="$(curl -fsSL --max-time 10 https://api.github.com/repos/actions/runner/releases/latest 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\([^"]*\)".*/\1/p' | head -n1 || true)"
+RUNNER_VER="${{LATEST_VER:-{ACTIONS_RUNNER_VERSION}}}"
+TARBALL="actions-runner-linux-${{GHA_ARCH}}-${{RUNNER_VER}}.tar.gz"
+if [ ! -x "./run.sh" ] || [ "$(cat .runner_version 2>/dev/null || true)" != "$RUNNER_VER" ]; then
+  curl -fsSL -o "$TARBALL" "https://github.com/actions/runner/releases/download/v${{RUNNER_VER}}/${{TARBALL}}"
   tar xzf "$TARBALL" && rm -f "$TARBALL"
+  printf '%s' "$RUNNER_VER" > .runner_version
 fi
 export RUNNER_ALLOW_RUNASROOT=1
 ./config.sh --unattended --url "https://github.com/{repo}" --token "$GITHUB_RUNNER_TOKEN" --name "{runner_name}" --labels "{labels_csv}" --replace{ephem_flag}
