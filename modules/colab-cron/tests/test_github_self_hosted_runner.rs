@@ -542,3 +542,136 @@ fn saved_runner_targets_persist_in_sqlite_and_launch_all() -> Result<(), Box<dyn
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+struct MockHeadlessColabApi {
+    executed: std::sync::Mutex<Vec<(String, String, String)>>,
+}
+
+impl colab_cron::ports::ColabApiPort for MockHeadlessColabApi {
+    fn list_runtimes(
+        &self,
+        _account: &colab_cron::domain::ColabAccount,
+    ) -> Result<Vec<colab_cron::ports::ColabRuntimeInfo>, colab_cron::domain::DomainError> {
+        Ok(Vec::new())
+    }
+
+    fn create_runtime(
+        &self,
+        _account: &colab_cron::domain::ColabAccount,
+        gpu: &colab_cron::domain::GpuType,
+        request_id: &str,
+    ) -> Result<colab_cron::ports::ColabRuntimeInfo, colab_cron::domain::DomainError> {
+        Ok(colab_cron::ports::ColabRuntimeInfo {
+            name: format!("runtimes/{request_id}"),
+            state: "RUNNING".to_string(),
+            machine_type: format!("{gpu:?}"),
+            accelerator: None,
+            proxy_url: None,
+            proxy_token: None,
+        })
+    }
+
+    fn delete_runtime(
+        &self,
+        _account: &colab_cron::domain::ColabAccount,
+        _runtime_name: &str,
+    ) -> Result<(), colab_cron::domain::DomainError> {
+        Ok(())
+    }
+
+    fn check_auth_status(
+        &self,
+        _account: &colab_cron::domain::ColabAccount,
+    ) -> Result<String, colab_cron::domain::DomainError> {
+        Ok("active".to_string())
+    }
+
+    fn execute_script_on_session(
+        &self,
+        account: &colab_cron::domain::ColabAccount,
+        session_name: &str,
+        _gpu: &colab_cron::domain::GpuType,
+        python_script: &str,
+        _oauth_client: Option<(&str, &str)>,
+    ) -> Result<String, colab_cron::domain::DomainError> {
+        if let Ok(mut guard) = self.executed.lock() {
+            guard.push((
+                account.id.as_str().to_string(),
+                session_name.to_string(),
+                python_script.to_string(),
+            ));
+        }
+        Ok("STARTED pid=4242 alive=True".to_string())
+    }
+}
+
+#[test]
+fn headless_colab_cli_auto_boots_github_runner_session() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("headless_boot")?;
+    let storage = Arc::new(FileStorageAdapter::try_new(&dir)?);
+    let mock_api = Arc::new(MockHeadlessColabApi {
+        executed: std::sync::Mutex::new(Vec::new()),
+    });
+    let svc = ColabCronService::new(
+        storage,
+        Arc::new(NoopDispatcher),
+        Arc::new(NoopDispatcher),
+        Arc::new(StaticClock(1_760_000_000)),
+    )?
+    .with_colab_api(Arc::clone(&mock_api) as Arc<dyn colab_cron::ports::ColabApiPort>);
+
+    // Save a logged-in Google Colab account
+    let acct_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/accounts/upsert",
+            "body": json!({
+                "id": "acct-headless",
+                "email": "headless@example.com",
+                "access_token": "ya29.mock-oauth-token",
+                "preferred_gpu": "CPU"
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(acct_resp.get("status").and_then(Value::as_u64), Some(200));
+
+    // Launch a GitHub Actions runner with auto_provision=true (no online pull-workers)
+    let launch_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/launch",
+            "body": json!({
+                "repo_full_name": "giauphan-kingking",
+                "runner_name": "colab-auto-1",
+                "gpu": "CPU",
+                "registration_token": "AHEADLESS_TOK_99",
+                "auto_provision": true
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(launch_resp.get("status").and_then(Value::as_u64), Some(200));
+    let body = parse_body_json(&launch_resp)?;
+    assert_eq!(
+        body["launch"]["dispatched_task_id"].as_str(),
+        Some("colab-session:colab-auto-1")
+    );
+    assert!(body["launch"]["status_message"]
+        .as_str()
+        .is_some_and(|m| m.contains("Booted Colab session") && m.contains("STARTED pid=4242")));
+
+    let calls = mock_api
+        .executed
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "acct-headless");
+    assert_eq!(calls[0].1, "colab-auto-1");
+    assert!(calls[0].2.contains("AHEADLESS_TOK_99"));
+    assert!(calls[0].2.contains("nohup"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

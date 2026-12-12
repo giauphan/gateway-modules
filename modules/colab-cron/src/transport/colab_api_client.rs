@@ -222,6 +222,23 @@ impl ColabApiPort for LiveColabApiAdapter {
             }
         }
     }
+
+    fn execute_script_on_session(
+        &self,
+        account: &ColabAccount,
+        session_name: &str,
+        gpu: &GpuType,
+        python_script: &str,
+        oauth_client: Option<(&str, &str)>,
+    ) -> Result<String, DomainError> {
+        crate::transport::colab_cli_exec::execute_script_via_colab_cli(
+            account,
+            session_name,
+            gpu,
+            python_script,
+            oauth_client,
+        )
+    }
 }
 
 fn gpu_to_colab_machine_type(gpu: &GpuType) -> &'static str {
