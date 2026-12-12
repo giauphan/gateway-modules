@@ -10,7 +10,7 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const MAX_STDIN_LINE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB max per JSON-RPC frame line
+const MAX_STDIN_LINE_BYTES: usize = 32 * 1024 * 1024; // 32 MiB max per JSON-RPC frame line (supports raw HAR uploads)
 
 enum BoundedLine {
     Eof,
@@ -114,7 +114,7 @@ fn main() {
             Ok(BoundedLine::Eof) => break,
             Ok(BoundedLine::TooLong) => make_json_resp(
                 413,
-                json!({ "error": "JSON-RPC frame exceeds 4 MiB maximum line size" }),
+                json!({ "error": "JSON-RPC frame exceeds 32 MiB maximum line size" }),
             ),
             Ok(BoundedLine::Line) => match std::str::from_utf8(&line_buf) {
                 Ok(raw_str) => {
