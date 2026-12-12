@@ -99,6 +99,8 @@ struct HarAccumulator {
     batchexecute_count: usize,
     process_session_count: usize,
     detected_authuser: Option<i64>,
+    secondary_authuser: Option<i64>,
+    saw_root_gemini_path: bool,
     detected_bl: Option<String>,
     rpcids_set: BTreeSet<String>,
     models_ordered: Vec<String>,
@@ -115,6 +117,8 @@ impl HarAccumulator {
             batchexecute_count: 0,
             process_session_count: 0,
             detected_authuser: None,
+            secondary_authuser: None,
+            saw_root_gemini_path: false,
             detected_bl: None,
             rpcids_set: BTreeSet::new(),
             models_ordered: Vec::new(),
@@ -129,11 +133,19 @@ impl HarAccumulator {
         };
         let url = req.get("url").and_then(Value::as_str).unwrap_or("");
         let Some(host) = extract_gemini_host(url) else {
+            if self.secondary_authuser.is_none() && is_google_clients6_host(url) {
+                self.secondary_authuser = extract_authuser_header(req);
+            }
             return;
         };
         let is_primary = host == "gemini.google.com";
-        if is_primary && self.detected_authuser.is_none() {
-            self.detected_authuser = extract_authuser_from_path(url);
+        if is_primary {
+            if self.detected_authuser.is_none() {
+                self.detected_authuser = extract_authuser_from_path(url);
+            }
+            if is_root_gemini_app_path(url) {
+                self.saw_root_gemini_path = true;
+            }
         }
         self.extract_cookies_and_headers(req, is_primary);
 
@@ -322,6 +334,13 @@ impl HarAccumulator {
             self.cfg.sapisid = extract_sapisid_from_cookie(&self.cfg.cookie).unwrap_or_default();
         }
 
+        if self.detected_authuser.is_none() {
+            if let Some(u) = self.secondary_authuser {
+                self.detected_authuser = Some(u);
+            } else if self.saw_root_gemini_path {
+                self.detected_authuser = Some(0);
+            }
+        }
         if let Some(u) = self.detected_authuser {
             self.cfg.authuser = u;
         }
@@ -426,7 +445,7 @@ fn join_har_cookies(req: &Value) -> Option<String> {
     (!pairs.is_empty()).then(|| pairs.join("; "))
 }
 
-fn extract_gemini_host(url: &str) -> Option<String> {
+fn extract_https_host(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://")?;
     let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
     if authority.contains('@') {
@@ -437,11 +456,45 @@ fn extract_gemini_host(url: &str) -> Option<String> {
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+fn extract_gemini_host(url: &str) -> Option<String> {
+    let host = extract_https_host(url)?;
     if host == "gemini.google.com" || host == "geminiweb-pa.clients6.google.com" {
         Some(host)
     } else {
         None
     }
+}
+
+fn is_google_clients6_host(url: &str) -> bool {
+    extract_https_host(url).is_some_and(|h| h.ends_with(".clients6.google.com"))
+}
+
+fn extract_authuser_header(req: &Value) -> Option<i64> {
+    let headers = req.get("headers")?.as_array()?;
+    for h in headers {
+        let name = h.get("name").and_then(Value::as_str).unwrap_or("");
+        if name.eq_ignore_ascii_case("x-goog-authuser") {
+            let value = sanitize_header_val(h.get("value").and_then(Value::as_str).unwrap_or(""));
+            if let Ok(u) = value.parse::<i64>() {
+                return Some(u);
+            }
+        }
+    }
+    None
+}
+
+fn is_root_gemini_app_path(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let Some((_, after_host)) = rest.split_once('/') else {
+        return false;
+    };
+    let path = after_host.split(['?', '#']).next().unwrap_or("");
+    path.starts_with("_/BardChatUi/") || path == "app" || path.starts_with("app/")
 }
 
 fn decode_har_content_text(content: &Value) -> Option<String> {

@@ -8,10 +8,14 @@ use crate::domain::{
 use crate::har::parse_hnvqhb_turns;
 use crate::ports::GeminiClientPort;
 pub use crate::wire::{decode_process_session_response, decode_prompt_frame, encode_prompt_frame};
-use crate::wire::{extract_wrb_json, parse_webchannel_sid, percent_decode, url_encode};
+use crate::wire::{
+    extract_webchannel_rpc_error, extract_wrb_json, parse_webchannel_sid, percent_decode,
+    read_webchannel_stream, url_encode,
+};
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::BufReader;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -101,22 +105,45 @@ impl HttpTransport for UreqTransport {
             let safe = redact_upstream_error(&e.to_string());
             DomainError::Upstream(format!("HTTP GET failed: {safe}"))
         })?;
-        read_ureq_response(&mut resp)
+        if url.contains("TYPE=xmlhttp") {
+            read_ureq_webchannel_response(&mut resp)
+        } else {
+            read_ureq_response(&mut resp)
+        }
     }
 }
 
-fn read_ureq_response(
-    resp: &mut ureq::http::Response<ureq::Body>,
-) -> Result<RawHttpResponse, DomainError> {
+const MAX_WEBCHANNEL_STREAM_BYTES: usize = 16 * 1024 * 1024;
+
+fn collect_ureq_headers(resp: &ureq::http::Response<ureq::Body>) -> HashMap<String, String> {
     let mut headers = HashMap::new();
     for (name, val) in resp.headers() {
         if let Ok(v) = val.to_str() {
             headers.insert(name.as_str().to_ascii_lowercase(), v.to_string());
         }
     }
+    headers
+}
+
+fn read_ureq_response(
+    resp: &mut ureq::http::Response<ureq::Body>,
+) -> Result<RawHttpResponse, DomainError> {
+    let headers = collect_ureq_headers(resp);
     let body = resp.body_mut().read_to_string().map_err(|e| {
         let safe = redact_upstream_error(&e.to_string());
         DomainError::Upstream(format!("Failed reading HTTP response body: {safe}"))
+    })?;
+    Ok(RawHttpResponse { headers, body })
+}
+
+fn read_ureq_webchannel_response(
+    resp: &mut ureq::http::Response<ureq::Body>,
+) -> Result<RawHttpResponse, DomainError> {
+    let headers = collect_ureq_headers(resp);
+    let mut reader = BufReader::new(resp.body_mut().as_reader());
+    let body = read_webchannel_stream(&mut reader, MAX_WEBCHANNEL_STREAM_BYTES).map_err(|e| {
+        let safe = redact_upstream_error(&e);
+        DomainError::Upstream(format!("Failed reading WebChannel stream: {safe}"))
     })?;
     Ok(RawHttpResponse { headers, body })
 }
@@ -431,6 +458,11 @@ impl GeminiClientPort for LiveGeminiClient {
             }
         }
         if decoded.text.is_empty() {
+            if let Some(rpc_err) = extract_webchannel_rpc_error(&poll_resp.body) {
+                return Err(DomainError::Upstream(format!(
+                    "Gemini Web processSession error: {rpc_err}"
+                )));
+            }
             return Err(DomainError::Upstream(
                 "Gemini Web stream completed without a text response".to_string(),
             ));
