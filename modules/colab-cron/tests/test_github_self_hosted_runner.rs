@@ -698,11 +698,7 @@ impl colab_cron::ports::GitHubActionsPort for MockWatchdogGitHubApi {
         _github_pat: &str,
     ) -> Result<Vec<colab_cron::ports::GitHubActionsRunnerInfo>, colab_cron::domain::DomainError>
     {
-        Ok(self
-            .online_runners
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default())
+        Ok(self.online_runners.lock().map_or_default(|g| g.clone()))
     }
 }
 
