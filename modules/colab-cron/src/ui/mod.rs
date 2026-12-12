@@ -1,6 +1,7 @@
 //! Embedded Zero-CDN Dashboard UI Renderer.
 
 mod scripts;
+mod scripts_accounts;
 mod scripts_render;
 mod styles;
 
@@ -8,6 +9,7 @@ use crate::domain::PHYSICAL_TABLE_TASK;
 use crate::rpc::html_escape;
 use crate::service::ColabCronService;
 use scripts::DASHBOARD_ACTIONS_JS;
+use scripts_accounts::DASHBOARD_ACCOUNTS_JS;
 use scripts_render::DASHBOARD_RENDER_JS;
 use styles::DASHBOARD_CSS;
 
@@ -38,9 +40,9 @@ pub fn render_dashboard_html_opts(
     let head = render_head_and_header(version);
     let tasks_section = render_tasks_section();
     let body_sections = render_body_sections(&orch_placeholder);
-    let account_sections = render_accounts_and_github_sections();
+    let account_sections = ACCOUNTS_AND_GITHUB_HTML;
     format!(
-        "{head}\n{tasks_section}\n{body_sections}\n{account_sections}\n</div>\n<div class=\"toast\" id=\"toast\"></div>\n<script>const INITIAL_TAB = \"{safe_tab}\";\n{DASHBOARD_ACTIONS_JS}\n{DASHBOARD_RENDER_JS}</script>\n</body>\n</html>\n"
+        "{head}\n{tasks_section}\n{body_sections}\n{account_sections}\n</div>\n<div class=\"toast\" id=\"toast\"></div>\n<script>const INITIAL_TAB = \"{safe_tab}\";\n{DASHBOARD_ACTIONS_JS}\n{DASHBOARD_ACCOUNTS_JS}\n{DASHBOARD_RENDER_JS}</script>\n</body>\n</html>\n"
     )
 }
 
@@ -252,35 +254,101 @@ fn render_body_sections(orch_placeholder: &str) -> String {
     )
 }
 
-fn render_accounts_and_github_sections() -> &'static str {
-    r#"  <div class="tab-section" data-tab="accounts">
+const ACCOUNTS_AND_GITHUB_HTML: &str = r##"  <div class="tab-section" data-tab="accounts">
     <div class="grid-2">
       <div class="card">
-        <h2>6. Multi-Account Google Colab Logins (OAuth Login / Copy Token / COLAB_PROFILE)</h2>
-        <div class="row">
-          <input id="oauth-cid" placeholder="Google OAuth Client ID" oninput="this.dataset.dirty='1'">
-          <input id="oauth-csec" type="password" placeholder="OAuth Client Secret (optional)">
-          <button class="sec" onclick="saveOAuthConfig()">Save OAuth Config</button>
-          <button class="ok" onclick="startGoogleOAuthLogin()">🔐 Login with Google</button>
-          <button class="sec" onclick="importCliProfiles()">📥 Import colab-cli</button>
+        <h2>
+          <span>6. Multi-Account Google Colab Logins</span>
+          <span class="badge b-muted" id="oauth-status-badge">OAuth: Checking...</span>
+        </h2>
+        <div class="login-modes" role="tablist">
+          <button type="button" class="login-mode-btn active" id="login-mode-btn-oauth" onclick="switchAccountLoginMode('oauth', true)">🔐 Login with Google (Link)</button>
+          <button type="button" class="login-mode-btn" id="login-mode-btn-token" onclick="switchAccountLoginMode('token', true)">⚡ Quick Token / JSON</button>
+          <button type="button" class="login-mode-btn" id="login-mode-btn-cli" onclick="switchAccountLoginMode('cli', true)">📥 Import colab-cli</button>
         </div>
-        <div class="row">
-          <input id="acc-id" placeholder="Account ID (e.g. acct-1)">
-          <input id="acc-email" placeholder="Google Email (optional)">
-          <input id="acc-profile" placeholder="COLAB_PROFILE">
-          <select id="acc-mode"><option value="oauth_token">oauth_token (Colab API)</option><option value="colab_cli_profile">colab_cli_profile</option></select>
+
+        <div class="login-pane" id="login-pane-oauth">
+          <div class="row">
+            <button type="button" class="ok" onclick="startGoogleOAuthLogin()">🔐 Get Google Login Link</button>
+            <input id="oauth-acc-id" style="flex:1;min-width:150px" placeholder="Account ID (optional — auto from email)">
+            <select id="oauth-gpu"><option>T4</option><option>CPU</option><option>L4</option><option>A100</option><option>V100</option><option>TPU_V2</option></select>
+          </div>
+          <div id="oauth-link-box" style="display:none;border:1px solid var(--accent);border-radius:8px;padding:10px 12px;margin-bottom:10px;background:#0d1626;">
+            <div class="row" style="margin-bottom:6px;">
+              <b style="font-size:12px;color:#93c5fd;">Step 1:</b>
+              <a id="oauth-auth-link" href="#" target="_blank" rel="noopener" style="color:#60a5fa;font-weight:600;font-size:13px;">🌐 Open Google Login Link ↗</a>
+              <button type="button" class="sec" onclick="copyCurrentOAuthLink()">📋 Copy Link</button>
+            </div>
+            <div style="font-size:11px;color:var(--muted);word-break:break-all;margin-bottom:8px;"><code id="oauth-auth-url-preview"></code></div>
+            <div id="oauth-code-step" class="row" style="margin-bottom:0;">
+              <b style="font-size:12px;color:#34d399;">Step 2:</b>
+              <input id="oauth-code-input" style="flex:1;min-width:200px" placeholder="Paste authorization code from Google (or full redirect URL)">
+              <button type="button" class="sec" onclick="pasteOAuthCode()">📋 Paste</button>
+              <button type="button" class="ok" onclick="completeOAuthCodeLogin()">✅ Complete Login</button>
+            </div>
+          </div>
+          <details id="oauth-setup-details" class="adv-details">
+            <summary>⚙ Custom Google OAuth Client (optional — auto-uses colab-cli if installed)</summary>
+            <div class="helper-box">
+              <span>Custom OAuth Redirect URI: <code id="oauth-redirect-uri-preview"></code></span>
+              <button type="button" class="sec" onclick="copyOAuthRedirectUri()">Copy URI</button>
+            </div>
+            <div class="row">
+              <input id="oauth-cid" style="flex:2;min-width:220px" placeholder="Google OAuth Client ID (optional)" oninput="this.dataset.dirty='1'">
+              <input id="oauth-csec" type="password" style="flex:1;min-width:160px" placeholder="OAuth Client Secret (optional)">
+              <button type="button" class="sec" onclick="saveOAuthConfig()">Save OAuth Config</button>
+            </div>
+          </details>
         </div>
-        <div class="row">
-          <input id="acc-token" type="password" placeholder="OAuth Access Token (write-only)">
-          <select id="acc-gpu"><option>CPU</option><option>T4</option><option>L4</option><option>A100</option><option>V100</option><option>TPU_V2</option></select>
-          <select id="acc-tier"><option value="">Auto / Keep Verified Tier</option><option value="free">Free ($0) · 2-4 CPU</option><option value="pay_as_you_go">Pay As You Go · 3-5</option><option value="pro">Colab Pro · 3-5 (2-3 High-RAM)</option><option value="pro_plus">Colab Pro+ · 5-8 Bg</option></select>
+
+        <div class="login-pane hidden" id="login-pane-token">
+          <div class="helper-box">
+            <span>Paste <code>ya29...</code>, <code>Bearer ...</code>, or <code>credentials.json</code> · Get token via <code>gcloud auth print-access-token</code></span>
+            <button type="button" class="sec" onclick="copyGcloudTokenCmd()">Copy Cmd</button>
+          </div>
+          <div class="row">
+            <input id="acc-token" type="password" style="flex:2;min-width:220px" placeholder="Paste OAuth Access Token (ya29..., Bearer ..., or credentials.json)">
+            <button type="button" class="sec" onclick="pasteColabToken()">📋 Paste</button>
+            <button type="button" class="sec" onclick="toggleTokenVisibility()" title="Show/Hide Token">👁</button>
+          </div>
+          <div class="row">
+            <input id="acc-id" style="flex:1;min-width:160px" placeholder="Account ID (optional — auto)">
+            <select id="acc-gpu"><option>CPU</option><option>T4</option><option>L4</option><option>A100</option><option>V100</option><option>TPU_V2</option></select>
+            <button type="button" class="ok" onclick="saveColabAccount(true)">⚡ Save &amp; Verify</button>
+            <button type="button" class="sec" onclick="saveColabAccount(false)">Save Only</button>
+          </div>
+          <details id="acc-advanced-details" class="adv-details">
+            <summary>⚙ Advanced Options (Email, COLAB_PROFILE, Tier, Compute Units, High-RAM, Pro+)</summary>
+            <div class="row">
+              <input id="acc-email" placeholder="Google Email (optional)">
+              <input id="acc-profile" placeholder="COLAB_PROFILE (optional)">
+              <select id="acc-mode"><option value="oauth_token">oauth_token (Colab API)</option><option value="colab_cli_profile">colab_cli_profile</option></select>
+            </div>
+            <div class="row">
+              <select id="acc-tier"><option value="">Auto / Keep Verified Tier</option><option value="free">Free ($0) · 2-4 CPU</option><option value="pay_as_you_go">Pay As You Go · 3-5</option><option value="pro">Colab Pro · 3-5 (2-3 High-RAM)</option><option value="pro_plus">Colab Pro+ · 5-8 Bg</option></select>
+              <input id="acc-units" type="number" step="0.1" min="0" placeholder="Compute Units (PayG)">
+              <label style="font-size:12px;"><input id="acc-highram" type="checkbox"> High-RAM CPU</label>
+              <label style="font-size:12px;"><input id="acc-bgexec" type="checkbox"> Background Exec (Pro+)</label>
+              <button type="button" class="sec" onclick="resetAccountForm()">Clear</button>
+            </div>
+          </details>
         </div>
-        <div class="row">
-          <input id="acc-units" type="number" step="0.1" min="0" placeholder="Compute Units (PayG)">
-          <label style="font-size:12px;"><input id="acc-highram" type="checkbox"> High-RAM CPU</label>
-          <label style="font-size:12px;"><input id="acc-bgexec" type="checkbox"> Background Exec (Pro+)</label>
-          <button onclick="saveColabAccount()">Save Account</button>
+
+        <div class="login-pane hidden" id="login-pane-cli">
+          <div class="row">
+            <button type="button" class="ok" onclick="importCliProfiles()">📥 Scan &amp; Import colab-cli Profiles</button>
+          </div>
+          <div class="helper-box">
+            <span>No local profile yet? Run in your terminal, then click Scan &amp; Import:</span>
+            <code id="cli-quick-cmd">COLAB_PROFILE=acct-1 colab auth login</code>
+          </div>
+          <div class="row">
+            <input id="cli-profile-quick" value="acct-1" placeholder="Profile name (e.g. acct-1)" oninput="updateQuickCliCmd()">
+            <button type="button" class="sec" onclick="copyQuickCliCmd()">Copy Command</button>
+            <button type="button" class="sec" onclick="saveQuickCliProfile()">+ Save CLI Profile</button>
+          </div>
         </div>
+
         <table>
           <thead><tr><th>Account / Profile</th><th>Mode &amp; GPU</th><th>Tier / Runtimes</th><th>Actions</th></tr></thead>
           <tbody id="accounts-tbody"></tbody>
@@ -307,5 +375,4 @@ fn render_accounts_and_github_sections() -> &'static str {
         </table>
       </div>
     </div>
-  </div>"#
-}
+  </div>"##;

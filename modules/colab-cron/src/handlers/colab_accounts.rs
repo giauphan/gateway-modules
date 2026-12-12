@@ -19,7 +19,106 @@ pub fn handle_upsert_account(req: &Value, service: &ColabCronService) -> Value {
     }
 }
 
+/// Parsed credential fields extracted from a raw token string, `Bearer <token>`, or `credentials.json`.
+struct ParsedTokenInput {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    email: Option<String>,
+}
+
+fn clean_bearer_token(raw: &str) -> Option<String> {
+    let mut s = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if let Some(rest) = s
+        .get(..14)
+        .filter(|p| p.eq_ignore_ascii_case("authorization:"))
+        .and_then(|_| s.get(14..))
+    {
+        s = rest.trim();
+    }
+    if let Some(rest) = s
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("bearer "))
+        .and_then(|_| s.get(7..))
+    {
+        s = rest.trim();
+    }
+    let clean = s.trim_matches('"').trim_matches('\'').trim();
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
+fn parse_token_or_credentials(raw: &str) -> ParsedTokenInput {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            let access_token = val
+                .get("access_token")
+                .or_else(|| val.get("token"))
+                .and_then(Value::as_str)
+                .and_then(clean_bearer_token);
+            let refresh_token = val
+                .get("refresh_token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let email = val
+                .get("email")
+                .or_else(|| val.get("account"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            return ParsedTokenInput {
+                access_token,
+                refresh_token,
+                email,
+            };
+        }
+    }
+    ParsedTokenInput {
+        access_token: clean_bearer_token(trimmed),
+        refresh_token: None,
+        email: None,
+    }
+}
+
+fn derive_account_id(
+    email: Option<&str>,
+    colab_profile: Option<&str>,
+) -> Result<AccountId, DomainError> {
+    let seed = email
+        .and_then(|e| e.split('@').next())
+        .or(colab_profile)
+        .unwrap_or("");
+    let mut slug: String = seed
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while slug.contains("..") {
+        slug = slug.replace("..", ".");
+    }
+    let trimmed_slug = slug.trim_matches(|c| c == '.' || c == '-');
+    if !trimmed_slug.is_empty() {
+        let bounded: String = trimmed_slug.chars().take(64).collect();
+        return AccountId::parse(bounded);
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    AccountId::parse(format!("acct-{ts}"))
+}
+
 /// Parses JSON payload and registers/updates a logged-in Google Colab account.
+///
+/// Accepts raw tokens, `Bearer <token>` strings, or pasted `credentials.json` payloads,
+/// and auto-derives `id` from email/profile/timestamp when omitted or blank.
 ///
 /// # Errors
 /// Returns `DomainError` if validation or persistence fails.
@@ -27,22 +126,32 @@ pub fn upsert_account_from_json(
     body: &Value,
     service: &ColabCronService,
 ) -> Result<crate::domain::ColabAccountSummary, DomainError> {
-    let id = AccountId::parse(
-        body.get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| DomainError::Validation("missing 'id'".to_string()))?,
-    )?;
+    let raw_token_field = body
+        .get("access_token")
+        .or_else(|| body.get("credentials_json"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let parsed_tok = parse_token_or_credentials(raw_token_field);
+
     let email = body
         .get("email")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let colab_profile = body
+        .map(str::to_string)
+        .or(parsed_tok.email);
+    let raw_profile = body
         .get("colab_profile")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+
+    let id = match body.get("id").and_then(Value::as_str).map(str::trim) {
+        Some(explicit) if !explicit.is_empty() => AccountId::parse(explicit)?,
+        _ => derive_account_id(email.as_deref(), raw_profile)?,
+    };
+
+    let colab_profile = raw_profile
         .map(str::to_string)
         .or_else(|| email.clone())
         .unwrap_or_else(|| id.as_str().to_string());
@@ -50,14 +159,14 @@ pub fn upsert_account_from_json(
         Some("colab_cli_profile") => ColabAuthMode::ColabCliProfile,
         _ => ColabAuthMode::OAuthToken,
     };
-    let access_token = body
-        .get("access_token")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let access_token = parsed_tok.access_token;
     let refresh_token = body
         .get("refresh_token")
         .and_then(Value::as_str)
-        .map(str::to_string);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(parsed_tok.refresh_token);
     let subscription_tier = body
         .get("subscription_tier")
         .and_then(Value::as_str)

@@ -338,3 +338,210 @@ fn import_colab_cli_profiles_discovers_valid_and_skips_empty() -> Result<(), Box
 
     Ok(())
 }
+
+#[test]
+fn easy_login_auto_id_bearer_strip_and_json_credentials_paste() -> Result<(), Box<dyn Error>> {
+    let cli_dir = temp_dir("easy_login_cli")?;
+    let svc = build_oauth_service("easy_login_data", None, cli_dir)?;
+    svc.update_config(&json!({ "admin_api_token": "easy-admin-tok" }))?;
+
+    // 1. Pasting credentials.json with omitted id auto-derives id from email and extracts tokens
+    let creds_blob = json!({
+        "email": "Alice.Dev@gmail.com",
+        "access_token": "Bearer ya29.pasted_from_json_1",
+        "refresh_token": "1//pasted_refresh_1"
+    })
+    .to_string();
+    let upsert_json_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/accounts/upsert",
+            "body": json!({
+                "access_token": creds_blob,
+                "preferred_gpu": "T4"
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(
+        upsert_json_resp.get("status").and_then(Value::as_u64),
+        Some(200)
+    );
+    let body1 = parse_body_json(&upsert_json_resp)?;
+    assert_eq!(body1["account"]["id"].as_str(), Some("alice.dev"));
+    assert_eq!(
+        body1["account"]["email"].as_str(),
+        Some("Alice.Dev@gmail.com")
+    );
+    assert_eq!(body1["account"]["has_access_token"].as_bool(), Some(true));
+    assert_eq!(body1["account"]["has_refresh_token"].as_bool(), Some(true));
+
+    let tok1 = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/accounts/token",
+            "headers": { "x-admin-token": "easy-admin-tok" },
+            "body": json!({ "account_id": "alice.dev" }).to_string()
+        }),
+        &svc,
+    );
+    let tok1_body = parse_body_json(&tok1)?;
+    assert_eq!(
+        tok1_body["bundle"]["access_token"].as_str(),
+        Some("ya29.pasted_from_json_1")
+    );
+
+    // 2. Pasting raw "Authorization: Bearer ..." with empty id auto-generates an acct-* ID
+    let upsert_bearer_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/accounts/upsert",
+            "body": json!({
+                "id": "",
+                "access_token": "  Authorization: Bearer ya29.raw_bearer_tok  "
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(
+        upsert_bearer_resp.get("status").and_then(Value::as_u64),
+        Some(200)
+    );
+    let body2 = parse_body_json(&upsert_bearer_resp)?;
+    let generated_id = body2["account"]["id"]
+        .as_str()
+        .ok_or("missing generated account id")?;
+    assert!(generated_id.starts_with("acct-"));
+
+    let tok2 = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/accounts/token",
+            "headers": { "x-admin-token": "easy-admin-tok" },
+            "body": json!({ "account_id": generated_id }).to_string()
+        }),
+        &svc,
+    );
+    let tok2_body = parse_body_json(&tok2)?;
+    assert_eq!(
+        tok2_body["bundle"]["access_token"].as_str(),
+        Some("ya29.raw_bearer_tok")
+    );
+
+    Ok(())
+}
+
+#[test]
+fn easy_login_cli_hint_and_dashboard_ui_markers() -> Result<(), Box<dyn Error>> {
+    let cli_dir = temp_dir("easy_login_ui_cli")?;
+    let svc = build_oauth_service("easy_login_ui_data", None, cli_dir)?;
+
+    // Empty cli import returns helpful hint
+    let empty_import = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/accounts/import-cli",
+            "body": "{}"
+        }),
+        &svc,
+    );
+    assert_eq!(
+        empty_import.get("status").and_then(Value::as_u64),
+        Some(200)
+    );
+    let import_body = parse_body_json(&empty_import)?;
+    assert_eq!(import_body["count"].as_u64(), Some(0));
+    assert!(import_body["hint"]
+        .as_str()
+        .is_some_and(|h| h.contains("colab-cli")));
+
+    // Dashboard HTML renders the simplified 3-mode login switcher and keeps core input IDs
+    let ui_resp = handle_request(
+        &json!({ "method": "GET", "path": "/ui?tab=accounts" }),
+        &svc,
+    );
+    assert_eq!(ui_resp.get("status").and_then(Value::as_u64), Some(200));
+    let html = ui_resp["body"].as_str().ok_or("missing ui html")?;
+    for expected in [
+        "login-mode-btn-token",
+        "login-mode-btn-oauth",
+        "login-mode-btn-cli",
+        "pasteColabToken()",
+        "oauth-link-box",
+        "oauth-auth-link",
+        "oauth-code-input",
+        "completeOAuthCodeLogin()",
+        "oauth-redirect-uri-preview",
+        "acc-advanced-details",
+        "acc-id",
+        "acc-token",
+        "oauth-cid",
+    ] {
+        assert!(html.contains(expected), "missing UI marker: {expected}");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn oauth_remote_link_and_code_exchange_auto_derives_email_id() -> Result<(), Box<dyn Error>> {
+    let cli_dir = temp_dir("remote_oauth_cli")?;
+    let (mock_base, _) = spawn_mock_oauth_server()?;
+    let svc = build_oauth_service("remote_oauth_data", Some(&mock_base), cli_dir)?;
+    svc.update_config(&json!({
+        "oauth_client_id": "mock-remote-cid.apps.googleusercontent.com",
+        "oauth_client_secret": "mock-remote-secret"
+    }))?;
+
+    let start_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/oauth/start",
+            "body": json!({
+                "flow_mode": "remote",
+                "preferred_gpu": "T4"
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(start_resp.get("status").and_then(Value::as_u64), Some(200));
+    let start_body = parse_body_json(&start_resp)?;
+    assert_eq!(start_body["oauth"]["flow_mode"].as_str(), Some("remote"));
+    let auth_url = start_body["oauth"]["auth_url"]
+        .as_str()
+        .ok_or("missing auth_url")?;
+    let state = start_body["oauth"]["state"]
+        .as_str()
+        .ok_or("missing state")?;
+    assert!(auth_url.contains("token_usage=remote"));
+    assert!(auth_url.contains("applicationdefaultauthcode.html"));
+
+    // Simulate pasting the full redirect URL into /oauth/exchange
+    let exchange_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/oauth/exchange",
+            "body": json!({
+                "state": state,
+                "code": format!("https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=mock-remote-code-99&state={state}")
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(
+        exchange_resp.get("status").and_then(Value::as_u64),
+        Some(200)
+    );
+    let ex_body = parse_body_json(&exchange_resp)?;
+    assert_eq!(ex_body["account"]["id"].as_str(), Some("oauth.user"));
+    assert_eq!(
+        ex_body["account"]["email"].as_str(),
+        Some("oauth.user@example.com")
+    );
+    assert_eq!(ex_body["account"]["has_access_token"].as_bool(), Some(true));
+    assert_eq!(
+        ex_body["account"]["has_refresh_token"].as_bool(),
+        Some(true)
+    );
+    Ok(())
+}

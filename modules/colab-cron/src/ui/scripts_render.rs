@@ -4,6 +4,13 @@ pub const DASHBOARD_RENDER_JS: &str = r#"
 window.addEventListener('message', (ev) => {
   if (ev.origin !== window.location.origin) return;
   if (ev.data && ev.data.type === 'colab_oauth_done') {
+    if (PENDING_OAUTH_FLOW_MODE === 'popup') {
+      const box = document.getElementById('oauth-link-box');
+      if (box) box.style.display = 'none';
+      PENDING_OAUTH_STATE = '';
+      PENDING_OAUTH_URL = '';
+      PENDING_OAUTH_FLOW_MODE = '';
+    }
     toast(`Connected Google account ${ev.data.account_id}`);
     refreshAll();
   }
@@ -75,10 +82,14 @@ function badgeClass(st) {
   return 'b-muted';
 }
 
-function syncOAuthConfigInputs(cfg) {
-  if (!cfg) return;
+function syncOAuthConfigInputs(cfgRes) {
+  if (!cfgRes) return;
+  const cfg = cfgRes.config || cfgRes;
   const cidEl = document.getElementById('oauth-cid');
   const csecEl = document.getElementById('oauth-csec');
+  const oauthReady = Boolean(cfgRes.oauth_ready) || Boolean(cfg.oauth_client_id && String(cfg.oauth_client_id).trim());
+  const oauthSource = cfgRes.oauth_source || (cfg.oauth_client_id ? 'custom' : 'none');
+  OAUTH_CONFIGURED = oauthReady;
   if (cidEl && document.activeElement !== cidEl && !cidEl.dataset.dirty) {
     cidEl.value = cfg.oauth_client_id || '';
   }
@@ -87,6 +98,27 @@ function syncOAuthConfigInputs(cfg) {
       ? 'OAuth Client Secret (stored — leave blank to keep)'
       : 'OAuth Client Secret (optional)';
   }
+  const badge = document.getElementById('oauth-status-badge');
+  if (badge) {
+    if (oauthSource === 'colab_cli') {
+      badge.textContent = '✓ Ready (colab-cli OAuth)';
+      badge.className = 'badge b-ok';
+    } else if (oauthReady) {
+      badge.textContent = '✓ Ready (Custom OAuth)';
+      badge.className = 'badge b-ok';
+    } else {
+      badge.textContent = 'Quick Token Mode';
+      badge.className = 'badge b-info';
+    }
+  }
+  const setupDetails = document.getElementById('oauth-setup-details');
+  if (setupDetails && !setupDetails.dataset.userToggled) {
+    setupDetails.open = !oauthReady;
+  }
+  if (!ACCOUNT_MODE_USER_SELECTED) {
+    switchAccountLoginMode(oauthReady ? 'oauth' : 'token', false);
+  }
+  syncOAuthRedirectUri();
 }
 
 function syncTaskPipelineOptions(pipelines) {
@@ -143,7 +175,7 @@ async function refreshAll() {
     ]);
     const authBanner = document.getElementById('auth-banner');
     if (authBanner) authBanner.style.display = 'none';
-    syncOAuthConfigInputs(cfgRes.config);
+    syncOAuthConfigInputs(cfgRes);
     syncTaskPipelineOptions(pRes.pipelines);
     renderTasksTable(tRes.tasks);
 
@@ -203,12 +235,14 @@ async function refreshAll() {
 
     document.getElementById('secrets-list').textContent = sRes.secrets.map(s => `${s.name} (len=${s.value_length})`).join(', ') || '(none)';
 
-    document.getElementById('accounts-tbody').innerHTML = aRes.accounts.map(a => `
+    LAST_ACCOUNTS = aRes.accounts || [];
+    document.getElementById('accounts-tbody').innerHTML = LAST_ACCOUNTS.map(a => `
       <tr>
-        <td><b>${esc(a.id)}</b><br><small>${esc(a.email || a.colab_profile)}</small></td>
+        <td><b>${esc(a.id)}</b>${a.has_access_token ? ' <span class="badge b-ok">Token</span>' : ''}<br><small>${esc(a.email || a.colab_profile)}</small></td>
         <td>${esc(a.auth_mode)} · <span class="badge b-info">${esc(a.preferred_gpu)}</span></td>
         <td>${esc(a.subscription_tier)} (${a.session_policy ? `${esc(a.session_policy.active_sessions)}/${esc(a.session_policy.max_sessions)} sess` : `${esc((a.active_runtime_names || []).length)} rt`})${a.session_policy?.high_ram ? ' · <span class="badge b-warn">High-RAM</span>' : ''}${a.session_policy?.background_execution_enabled ? ' · <span class="badge b-ok">BgExec</span>' : ''}${a.compute_units != null ? ` · <small>${esc(a.compute_units)}u</small>` : ''}</td>
         <td>
+          <button class="sec" onclick="editColabAccount('${escJs(a.id)}')">Edit</button>
           <button class="sec" onclick="verifyAccount('${escJs(a.id)}')">Verify</button>
           <button class="ok" onclick="provisionRuntime('${escJs(a.id)}')">Provision</button>
           <button class="sec" onclick="copyAccountToken('${escJs(a.id)}')">Copy Token</button>
@@ -216,7 +250,7 @@ async function refreshAll() {
           ${a.has_refresh_token ? `<button class="sec" onclick="refreshAccountToken('${escJs(a.id)}')">Refresh</button>` : ''}
           <button class="danger" onclick="deleteAccount('${escJs(a.id)}')">Del</button>
         </td>
-      </tr>`).join('') || '<tr><td colspan="4">No Google Colab accounts configured.</td></tr>';
+      </tr>`).join('') || '<tr><td colspan="4">No Google Colab accounts yet — paste a token or click Login with Google above.</td></tr>';
 
     document.getElementById('gh-links-tbody').innerHTML = gRes.github_links.map(g => `
       <tr>
@@ -239,7 +273,16 @@ async function refreshAll() {
   if (tokEl) {
     try { tokEl.value = sessionStorage.getItem('colab_cron_admin_token') || ''; } catch (_) {}
   }
+  const setupSummary = document.querySelector('#oauth-setup-details > summary');
+  if (setupSummary) {
+    setupSummary.addEventListener('click', () => {
+      const d = document.getElementById('oauth-setup-details');
+      if (d) d.dataset.userToggled = '1';
+    });
+  }
 })();
+syncOAuthRedirectUri();
+updateQuickCliCmd();
 switchColabTab(typeof INITIAL_TAB === 'string' ? INITIAL_TAB : 'all');
 loadPreset('rust_ci');
 previewBootstrap();
