@@ -112,15 +112,29 @@ fn build_storage(base_dir: &std::path::Path) -> Result<Arc<dyn ClusterStoragePor
     Ok(Arc::new(file))
 }
 
-fn load_optional_config_json(base_dir: &std::path::Path, service: &ColabCronService) {
+fn read_optional_config_json(base_dir: &std::path::Path) -> Option<Value> {
     let path = base_dir.join("config.json");
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-            if let Err(e) = service.update_config(&val) {
-                eprintln!("[colab-cron] Warning: failed to apply config.json: {e}");
-            }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(val) => Some(val),
+        Err(e) => {
+            eprintln!("[colab-cron] Warning: failed to parse config.json: {e}");
+            None
         }
     }
+}
+
+fn resolve_effective_proxy_url(
+    env_proxy: Option<&str>,
+    config_proxy: Option<&str>,
+    persisted_proxy: Option<&str>,
+) -> Option<String> {
+    [env_proxy, config_proxy, persisted_proxy]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|candidate| !candidate.is_empty())
+        .map(str::to_string)
 }
 
 fn process_stdin_loop(service: &ColabCronService) {
@@ -176,9 +190,27 @@ fn main() -> Result<()> {
     let base_dir = resolve_base_dir();
     let storage = build_storage(&base_dir)?;
 
+    let config_json = read_optional_config_json(&base_dir);
+    let persisted_proxy = match storage.load_snapshot() {
+        Ok(snapshot) => Some(snapshot.config.proxy_url),
+        Err(e) => {
+            eprintln!("[colab-cron] Warning: failed to load persisted config for proxy_url: {e}");
+            None
+        }
+    };
+    let env_proxy = std::env::var("COLAB_CRON_PROXY_URL").ok();
+    let config_proxy = config_json
+        .as_ref()
+        .and_then(|val| val.get("proxy_url"))
+        .and_then(Value::as_str);
+
     let allow_priv = std::env::var("COLAB_CRON_ALLOW_PRIVATE")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let proxy_url = std::env::var("COLAB_CRON_PROXY_URL").ok();
+    let proxy_url = resolve_effective_proxy_url(
+        env_proxy.as_deref(),
+        config_proxy,
+        persisted_proxy.as_deref(),
+    );
 
     let dispatcher = Arc::new(UreqWorkerDispatcher::new(allow_priv, proxy_url.clone()));
     let colab_api = Arc::new(LiveColabApiAdapter::new(
@@ -204,7 +236,11 @@ fn main() -> Result<()> {
             .with_github_actions(gh_actions_adapter),
     );
 
-    load_optional_config_json(&base_dir, &service);
+    if let Some(ref config_val) = config_json {
+        if let Err(e) = service.update_config(config_val) {
+            eprintln!("[colab-cron] Warning: failed to apply config.json: {e}");
+        }
+    }
     let cfg = service.get_config().unwrap_or_default();
 
     let effective_host = cli.http_host.unwrap_or(cfg.http_bind_host);
@@ -255,4 +291,71 @@ fn main() -> Result<()> {
         eprintln!("[colab-cron] Warning: scheduler thread join error: {e:?}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_effective_proxy_url;
+
+    #[test]
+    fn resolve_effective_proxy_url_env_overrides_config_and_persisted() {
+        let resolved = resolve_effective_proxy_url(
+            Some("http://env-proxy:8080"),
+            Some("http://config-proxy:8080"),
+            Some("http://persisted-proxy:8080"),
+        );
+        assert_eq!(resolved.as_deref(), Some("http://env-proxy:8080"));
+    }
+
+    #[test]
+    fn resolve_effective_proxy_url_falls_back_to_config_json() {
+        let resolved = resolve_effective_proxy_url(
+            None,
+            Some("http://config-proxy:8080"),
+            Some("http://persisted-proxy:8080"),
+        );
+        assert_eq!(resolved.as_deref(), Some("http://config-proxy:8080"));
+    }
+
+    #[test]
+    fn resolve_effective_proxy_url_falls_back_to_persisted_config() {
+        let resolved = resolve_effective_proxy_url(None, None, Some("http://persisted-proxy:8080"));
+        assert_eq!(resolved.as_deref(), Some("http://persisted-proxy:8080"));
+    }
+
+    #[test]
+    fn resolve_effective_proxy_url_trims_and_skips_empty_values() {
+        assert_eq!(
+            resolve_effective_proxy_url(
+                Some("  http://env-proxy:8080 \n"),
+                Some("http://config-proxy:8080"),
+                Some("http://persisted-proxy:8080"),
+            )
+            .as_deref(),
+            Some("http://env-proxy:8080")
+        );
+        assert_eq!(
+            resolve_effective_proxy_url(
+                Some("   "),
+                Some("  http://config-proxy:8080\t"),
+                Some("http://persisted-proxy:8080"),
+            )
+            .as_deref(),
+            Some("http://config-proxy:8080")
+        );
+        assert_eq!(
+            resolve_effective_proxy_url(
+                Some(""),
+                Some(" \t\n "),
+                Some(" http://persisted-proxy:8080 "),
+            )
+            .as_deref(),
+            Some("http://persisted-proxy:8080")
+        );
+        assert_eq!(
+            resolve_effective_proxy_url(Some(""), Some("   "), Some("\n\t")),
+            None
+        );
+        assert_eq!(resolve_effective_proxy_url(None, None, None), None);
+    }
 }

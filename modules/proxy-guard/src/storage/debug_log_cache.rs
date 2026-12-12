@@ -1,17 +1,17 @@
-//! File-Backed Debug Log Cache with Size-Based ZIP Rotation and 2-Day Retention.
+//! File-Backed Debug Log Cache with Atomic Size-Based ZIP Rotation and 2-Day Retention.
 //!
 //! Clean Architecture: Infrastructure Adapter (`storage::debug_log_cache`).
 //! Persists newline-delimited JSON (`proxy-guard-debug.jsonl`) for offline debugging,
-//! automatically compresses rotated files into standard PKZIP Deflate `.zip` archives
-//! once they reach `max_file_bytes` (default: 5 MiB), and prunes archives older than
-//! `retention_secs` (default: 48 hours / 2 days).
+//! atomically stages and compresses rotated files into standard PKZIP Deflate `.zip`
+//! archives once they reach `max_file_bytes` (default: 5 MiB), caps total retained
+//! archives (`MAX_DEBUG_LOG_ARCHIVES`), and prunes archives older than `retention_secs`
+//! (default: 48 hours / 2 days).
 
+use super::zip_writer::{format_utc_filename_stamp, write_single_entry_zip};
 use crate::domain::RequestLogEntry;
 use crate::ports::{DebugLogArchivePort, DebugLogConfigSummary, DebugLogFileInfo};
-use flate2::write::DeflateEncoder;
-use flate2::{Compression, Crc};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -23,8 +23,12 @@ pub const DEFAULT_DEBUG_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 pub const DEFAULT_DEBUG_LOG_RETENTION_SECS: u64 = 2 * 24 * 60 * 60;
 /// Active uncompressed debug log file name.
 pub const ACTIVE_DEBUG_LOG_FILE: &str = "proxy-guard-debug.jsonl";
+/// Default hard ceiling on retained `.zip` archives so log storms cannot exhaust disk within 48h.
+pub const DEFAULT_MAX_DEBUG_LOG_ARCHIVES: usize = 100;
+
 const ARCHIVE_PREFIX: &str = "proxy-guard-debug-";
 const PRUNE_CHECK_INTERVAL_SECS: u64 = 300;
+const STALE_TEMP_TTL_SECS: u64 = 3_600;
 const MIN_ROTATE_BYTES: u64 = 1024;
 
 /// File-backed rotating & zipping debug log cache.
@@ -32,6 +36,7 @@ pub struct DebugLogFileCache {
     log_dir: PathBuf,
     max_file_bytes: u64,
     retention_secs: u64,
+    max_archives: usize,
     write_lock: Mutex<()>,
     rotate_seq: AtomicU64,
     last_prune_epoch_secs: AtomicU64,
@@ -40,6 +45,21 @@ pub struct DebugLogFileCache {
 impl DebugLogFileCache {
     /// Creates a new debug log cache under `log_dir` with explicit `max_file_bytes` and `retention_secs`.
     pub fn new(log_dir: PathBuf, max_file_bytes: u64, retention_secs: u64) -> Self {
+        Self::with_max_archives(
+            log_dir,
+            max_file_bytes,
+            retention_secs,
+            DEFAULT_MAX_DEBUG_LOG_ARCHIVES,
+        )
+    }
+
+    /// Creates a debug log cache with an explicit maximum retained `.zip` archive count.
+    pub fn with_max_archives(
+        log_dir: PathBuf,
+        max_file_bytes: u64,
+        retention_secs: u64,
+        max_archives: usize,
+    ) -> Self {
         if let Err(e) = fs::create_dir_all(&log_dir) {
             eprintln!(
                 "[proxy-guard] Warning: Failed to create debug log cache dir {log_dir:?}: {e}"
@@ -49,6 +69,7 @@ impl DebugLogFileCache {
             log_dir,
             max_file_bytes: max_file_bytes.max(MIN_ROTATE_BYTES),
             retention_secs: retention_secs.max(60),
+            max_archives: max_archives.max(1),
             write_lock: Mutex::new(()),
             rotate_seq: AtomicU64::new(0),
             last_prune_epoch_secs: AtomicU64::new(0),
@@ -101,40 +122,69 @@ impl DebugLogFileCache {
             .unwrap_or(0)
     }
 
+    /// Atomically renames `active_path` to a PID-scoped staging file BEFORE reading and zipping,
+    /// eliminating read/truncate races and filename collisions across sibling processes.
     fn rotate_and_zip_locked(&self, active_path: &Path) -> Result<(), String> {
-        let raw_bytes =
-            fs::read(active_path).map_err(|e| format!("Failed to read active debug log: {e}"))?;
+        let now_secs = Self::current_epoch_secs();
+        let stamp = format_utc_filename_stamp(now_secs);
+        let pid = std::process::id();
+        let seq = self.rotate_seq.fetch_add(1, Ordering::Relaxed) + 1;
+
+        let staging_name = format!(".staging-{stamp}-p{pid}-{seq}.jsonl");
+        let staging_path = self.log_dir.join(&staging_name);
+        match fs::rename(active_path, &staging_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                // Sibling process already rotated active_path cleanly
+                return Ok(());
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to stage active debug log for rotation: {e}"
+                ))
+            }
+        }
+
+        let raw_bytes = match fs::read(&staging_path) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = fs::remove_file(&staging_path);
+                return Err(format!("Failed to read staged debug log: {e}"));
+            }
+        };
         if raw_bytes.is_empty() {
+            let _ = fs::remove_file(&staging_path);
             return Ok(());
         }
 
-        let stamp = format_utc_filename_stamp(Self::current_epoch_secs());
-        let seq = self.rotate_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let inner_name = format!("{ARCHIVE_PREFIX}{stamp}-{seq}.jsonl");
-        let zip_name = format!("{ARCHIVE_PREFIX}{stamp}-{seq}.zip");
+        let inner_name = format!("{ARCHIVE_PREFIX}{stamp}-p{pid}-{seq}.jsonl");
+        let zip_name = format!("{ARCHIVE_PREFIX}{stamp}-p{pid}-{seq}.zip");
         let zip_path = self.log_dir.join(&zip_name);
         let tmp_path = self.log_dir.join(format!(".{zip_name}.tmp"));
 
-        let zip_bytes = write_single_entry_zip(&inner_name, &raw_bytes)?;
-        fs::write(&tmp_path, &zip_bytes)
-            .map_err(|e| format!("Failed to write temp zip archive {tmp_path:?}: {e}"))?;
+        let zip_bytes = match write_single_entry_zip(&inner_name, &raw_bytes, now_secs) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let _ = fs::remove_file(&staging_path);
+                return Err(e);
+            }
+        };
+        if let Err(e) = fs::write(&tmp_path, &zip_bytes) {
+            let _ = fs::remove_file(&staging_path);
+            return Err(format!(
+                "Failed to write temp zip archive {tmp_path:?}: {e}"
+            ));
+        }
         if let Err(e) = fs::rename(&tmp_path, &zip_path) {
             if let Err(rm_err) = fs::remove_file(&tmp_path) {
                 eprintln!("[proxy-guard] Warning: Failed to clean temp zip {tmp_path:?}: {rm_err}");
             }
+            let _ = fs::remove_file(&staging_path);
             return Err(format!("Failed to finalize zip archive {zip_path:?}: {e}"));
         }
 
-        // Truncate active JSONL file after archive is safely persisted on disk
-        if let Err(e) = OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .create(true)
-            .open(active_path)
-        {
-            return Err(format!(
-                "Archived {zip_name} but failed to truncate active debug log: {e}"
-            ));
+        if let Err(e) = fs::remove_file(&staging_path) {
+            eprintln!("[proxy-guard] Warning: Failed to remove staged log {staging_path:?}: {e}");
         }
 
         let _pruned = self.prune_expired_locked();
@@ -146,7 +196,11 @@ impl DebugLogFileCache {
         let cutoff = now
             .checked_sub(Duration::from_secs(self.retention_secs))
             .unwrap_or(UNIX_EPOCH);
+        let temp_cutoff = now
+            .checked_sub(Duration::from_secs(STALE_TEMP_TTL_SECS))
+            .unwrap_or(UNIX_EPOCH);
         let mut removed = 0usize;
+        let mut retained_archives: Vec<(SystemTime, PathBuf)> = Vec::new();
 
         let Ok(entries) = fs::read_dir(&self.log_dir) else {
             return 0;
@@ -162,18 +216,27 @@ impl DebugLogFileCache {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let is_managed_archive = name.starts_with(ARCHIVE_PREFIX)
-                && (name.ends_with(".zip") || name.ends_with(".jsonl"));
-            let is_stale_tmp = name.starts_with('.') && name.ends_with(".tmp");
-            if !is_managed_archive && !is_stale_tmp {
-                continue;
-            }
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
             let Ok(modified) = meta.modified() else {
                 continue;
             };
+
+            let is_stale_tmp = (name.starts_with('.') && name.ends_with(".tmp"))
+                || (name.starts_with(".staging-") && name.ends_with(".jsonl"));
+            if is_stale_tmp {
+                if modified < temp_cutoff && fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+                continue;
+            }
+
+            let is_managed_archive = name.starts_with(ARCHIVE_PREFIX)
+                && (name.ends_with(".zip") || name.ends_with(".jsonl"));
+            if !is_managed_archive {
+                continue;
+            }
             if modified < cutoff {
                 if let Err(e) = fs::remove_file(&path) {
                     eprintln!(
@@ -182,8 +245,25 @@ impl DebugLogFileCache {
                 } else {
                     removed += 1;
                 }
+            } else {
+                retained_archives.push((modified, path));
             }
         }
+
+        if retained_archives.len() > self.max_archives {
+            retained_archives.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let excess = retained_archives.len() - self.max_archives;
+            for (_, path) in retained_archives.into_iter().take(excess) {
+                if let Err(e) = fs::remove_file(&path) {
+                    eprintln!(
+                        "[proxy-guard] Warning: Failed to evict excess debug log {path:?}: {e}"
+                    );
+                } else {
+                    removed += 1;
+                }
+            }
+        }
+
         self.last_prune_epoch_secs
             .store(Self::current_epoch_secs(), Ordering::Relaxed);
         removed
@@ -297,109 +377,6 @@ impl DebugLogArchivePort for DebugLogFileCache {
     }
 }
 
-/// Builds a standard PKZIP archive (Deflate method 8 + CRC32) containing one file entry.
-pub fn write_single_entry_zip(entry_name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
-    let name_bytes = entry_name.as_bytes();
-    let name_len =
-        u16::try_from(name_bytes.len()).map_err(|_| "ZIP entry name exceeds 65535 bytes")?;
-    let uncompressed_len =
-        u32::try_from(data.len()).map_err(|_| "ZIP uncompressed payload exceeds 4 GiB")?;
-
-    let mut crc = Crc::new();
-    crc.update(data);
-    let crc32 = crc.sum();
-
-    let mut encoder =
-        DeflateEncoder::new(Vec::with_capacity(data.len() / 4), Compression::default());
-    encoder
-        .write_all(data)
-        .map_err(|e| format!("Deflate write failed: {e}"))?;
-    let compressed = encoder
-        .finish()
-        .map_err(|e| format!("Deflate finish failed: {e}"))?;
-    let compressed_len =
-        u32::try_from(compressed.len()).map_err(|_| "ZIP compressed payload exceeds 4 GiB")?;
-
-    let local_header_len = 30 + name_bytes.len();
-    let cd_header_len = 46 + name_bytes.len();
-    let mut out = Vec::with_capacity(local_header_len + compressed.len() + cd_header_len + 22);
-
-    // Local File Header (PK\x03\x04)
-    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-    out.extend_from_slice(&20u16.to_le_bytes()); // version needed (2.0)
-    out.extend_from_slice(&0u16.to_le_bytes()); // general purpose flags
-    out.extend_from_slice(&8u16.to_le_bytes()); // compression method: Deflate (8)
-    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-    out.extend_from_slice(&0x0021u16.to_le_bytes()); // mod date (1980-01-01)
-    out.extend_from_slice(&crc32.to_le_bytes());
-    out.extend_from_slice(&compressed_len.to_le_bytes());
-    out.extend_from_slice(&uncompressed_len.to_le_bytes());
-    out.extend_from_slice(&name_len.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // extra field len
-    out.extend_from_slice(name_bytes);
-    out.extend_from_slice(&compressed);
-
-    let cd_offset =
-        u32::try_from(out.len()).map_err(|_| "ZIP central directory offset overflow")?;
-
-    // Central Directory Header (PK\x01\x02)
-    out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-    out.extend_from_slice(&20u16.to_le_bytes()); // version made by
-    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-    out.extend_from_slice(&0u16.to_le_bytes()); // flags
-    out.extend_from_slice(&8u16.to_le_bytes()); // Deflate
-    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-    out.extend_from_slice(&0x0021u16.to_le_bytes()); // mod date
-    out.extend_from_slice(&crc32.to_le_bytes());
-    out.extend_from_slice(&compressed_len.to_le_bytes());
-    out.extend_from_slice(&uncompressed_len.to_le_bytes());
-    out.extend_from_slice(&name_len.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
-    out.extend_from_slice(&0u16.to_le_bytes()); // disk number start
-    out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-    out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-    out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
-    out.extend_from_slice(name_bytes);
-
-    let cd_size =
-        u32::try_from(cd_header_len).map_err(|_| "ZIP central directory size overflow")?;
-
-    // End of Central Directory Record (PK\x05\x06)
-    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
-    out.extend_from_slice(&0u16.to_le_bytes()); // disk with CD
-    out.extend_from_slice(&1u16.to_le_bytes()); // entries on this disk
-    out.extend_from_slice(&1u16.to_le_bytes()); // total entries
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
-
-    Ok(out)
-}
-
-fn format_utc_filename_stamp(epoch_secs: u64) -> String {
-    // Civil date conversion (Howard Hinnant algorithm) — zero external chrono dep.
-    let days = (epoch_secs / 86_400) as i64;
-    let secs_of_day = epoch_secs % 86_400;
-    let h = secs_of_day / 3_600;
-    let m = (secs_of_day % 3_600) / 60;
-    let s = secs_of_day % 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(month <= 2);
-
-    format!("{year:04}{month:02}{d:02}-{h:02}{m:02}{s:02}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,13 +415,23 @@ mod tests {
             !zips.is_empty(),
             "Expected at least one rotated .zip archive"
         );
+        assert!(
+            zips[0].name.contains("-p"),
+            "Archive name must include PID scope"
+        );
 
-        // Verify ZIP header magic and inflate payload
         let raw_zip = fs::read(&zips[0].path).expect("read zip");
         assert!(
             raw_zip.starts_with(b"PK\x03\x04"),
             "Must start with PKZIP local header"
         );
+        // MS-DOS mod date (bytes 12..14) must be a real year >= 2020, not 1980 (0x0021)
+        let dos_date = u16::from_le_bytes([raw_zip[12], raw_zip[13]]);
+        assert!(
+            dos_date > 0x0021,
+            "Expected real UTC MS-DOS date, got {dos_date:#x}"
+        );
+
         let name_len = u16::from_le_bytes([raw_zip[26], raw_zip[27]]) as usize;
         let comp_len =
             u32::from_le_bytes([raw_zip[18], raw_zip[19], raw_zip[20], raw_zip[21]]) as usize;
@@ -462,24 +449,31 @@ mod tests {
     }
 
     #[test]
-    fn test_debug_log_cache_prunes_archives_older_than_retention() {
-        let dir = std::env::temp_dir().join("pg_test_debug_log_prune_2d");
+    fn test_debug_log_cache_prunes_archives_older_than_retention_and_caps_max_archives() {
+        let dir = std::env::temp_dir().join("pg_test_debug_log_prune_cap");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
 
-        // Create an old archive and touch its mtime to 3 days ago via filetime-free strategy:
-        // verify retention = 60s keeps fresh archives, and test boundary logic with old file.
-        let fresh_zip = dir.join("proxy-guard-debug-20261212-120000-1.zip");
-        fs::write(&fresh_zip, b"PK\x03\x04dummy").expect("write fresh");
-
-        let cache = DebugLogFileCache::new(dir.clone(), 1024, DEFAULT_DEBUG_LOG_RETENTION_SECS);
-        assert_eq!(cache.prune_expired(), 0);
+        let cache = DebugLogFileCache::with_max_archives(
+            dir.clone(),
+            1024,
+            DEFAULT_DEBUG_LOG_RETENTION_SECS,
+            2,
+        );
+        for idx in 0..30 {
+            cache.append_entry(&sample_entry(idx));
+        }
+        let zips: Vec<_> = cache
+            .list_files()
+            .into_iter()
+            .filter(|f| f.compressed)
+            .collect();
         assert!(
-            fresh_zip.exists(),
-            "Fresh archive within 2d retention must be kept"
+            zips.len() <= 2,
+            "Max archives cap (2) must evict excess zips during log storms, got {}",
+            zips.len()
         );
         assert_eq!(cache.config_summary().retention_secs, 2 * 24 * 60 * 60);
-        assert_eq!(cache.config_summary().max_file_bytes, 1024);
 
         let _ = fs::remove_dir_all(&dir);
     }

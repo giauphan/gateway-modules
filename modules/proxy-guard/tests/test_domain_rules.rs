@@ -498,10 +498,62 @@ fn test_v1_17_0_normalized_zero_alloc_rule_matching_and_mixed_case_whitelist() {
     assert_eq!(d_pool.method, "CONNECT");
 
     let d_wl = engine.evaluate("https://sub.api.trusted.example.com/pixel.png", "GET", None);
-    assert_eq!(d_wl.action, RuleAction::ForwardUpstream);
+    // P0-2: Whitelist skips blocking rules while still respecting DefaultRoute::Direct (0 GB paid proxy)
+    assert_eq!(d_wl.action, RuleAction::BypassDirect);
 
     let d_block = engine.evaluate("https://WWW.GOOGLE-ANALYTICS.COM/Analytics.JS", "GET", None);
     assert!(d_block.is_blocked());
+}
+
+#[test]
+fn test_p0_2_bypass_direct_beats_wildcard_route_pool_and_survives_whitelist() {
+    use proxy_guard::domain::{DefaultRoute, PatternType, Rule, RuleCategory};
+
+    let wildcard_resi = Rule::new(
+        "pool-sheerid-wildcard",
+        "SheerID Wildcard RESI",
+        RuleCategory::Custom,
+        PatternType::DomainSuffix,
+        "sheerid.com",
+        RuleAction::RoutePool("residential".to_string()),
+        130,
+        "Route SheerID wildcard to residential",
+    );
+    let mut rules = RulesEngine::builtin_rules();
+    rules.push(wildcard_resi);
+
+    // Whitelist sheerid.com too — more-specific BypassDirect CDN subdomains must STILL go Direct
+    let engine = RulesEngine::with_default_route(
+        rules,
+        vec!["sheerid.com".to_string()],
+        DefaultRoute::ForwardUpstream,
+    );
+
+    let static_cdn = engine.evaluate("https://content.sheerid.com/static/app.js", "GET", None);
+    assert_eq!(
+        static_cdn.action,
+        RuleAction::BypassDirect,
+        "More-specific BypassDirect (content.sheerid.com) must override wildcard RoutePool (sheerid.com)"
+    );
+
+    let api_call = engine.evaluate("https://services.sheerid.com/rest/v2/verify", "POST", None);
+    assert_eq!(api_call.target_pool(), Some("residential"));
+
+    // Newly added public static CDNs go Direct
+    for url in [
+        "https://ajax.googleapis.com/ajax/libs/jquery/3.7.1/jquery.min.js",
+        "https://code.jquery.com/jquery-3.7.1.min.js",
+        "https://avatars.githubusercontent.com/u/1?v=4",
+        "https://abs.twimg.com/responsive-web/client-web/main.js",
+        "https://i.ytimg.com/vi/abc/hqdefault.jpg",
+    ] {
+        let dec = engine.evaluate(url, "GET", None);
+        assert_eq!(
+            dec.action,
+            RuleAction::BypassDirect,
+            "Expected BypassDirect for public static CDN {url}"
+        );
+    }
 }
 
 #[test]

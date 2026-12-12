@@ -11,6 +11,7 @@ use crate::handlers::proxy_lease::{
     apply_server_protocol, build_module_proxy_credentials, build_module_proxy_json,
     force_http_bridge_scheme, parse_bool_flag, resolve_module_proxy_endpoint,
 };
+use crate::handlers::proxy_pool::{is_interceptor_reachable, parse_explicit_interceptor};
 use crate::ports::ProxyPoolManagementPort;
 use crate::service::ProxyGuardService;
 use serde_json::{json, Value};
@@ -50,7 +51,9 @@ pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardSer
             }
         };
         if switch_rr && !added_ids.is_empty() {
-            let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
+            if let Err(err) = service.set_strategy(ProxyRotationStrategy::RoundRobin) {
+                eprintln!("[proxy-guard] failed to switch strategy to round_robin: {err}");
+            }
         }
 
         make_mcp_success(&json!({
@@ -64,7 +67,11 @@ pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardSer
             Ok(items) if items.len() > 1 => match service.add_proxies_batch(items) {
                 Ok(added_ids) => {
                     if switch_rr && !added_ids.is_empty() {
-                        let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
+                        if let Err(err) = service.set_strategy(ProxyRotationStrategy::RoundRobin) {
+                            eprintln!(
+                                "[proxy-guard] failed to switch strategy to round_robin: {err}"
+                            );
+                        }
                     }
                     make_mcp_success(&json!({
                         "status": "success",
@@ -84,7 +91,13 @@ pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardSer
                     match service.add_proxy(p) {
                         Ok(id) => {
                             if switch_rr {
-                                let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
+                                if let Err(err) =
+                                    service.set_strategy(ProxyRotationStrategy::RoundRobin)
+                                {
+                                    eprintln!(
+                                        "[proxy-guard] failed to switch strategy to round_robin: {err}"
+                                    );
+                                }
                             }
                             make_mcp_success(&json!({
                                 "status": "success",
@@ -196,18 +209,7 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
         .get("mask_credentials")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let use_interceptor = arguments
-        .get("mode")
-        .and_then(|v| v.as_str())
-        .is_some_and(|m| {
-            m.eq_ignore_ascii_case("intercept")
-                || m.eq_ignore_ascii_case("guard")
-                || m.eq_ignore_ascii_case("optimized")
-        })
-        || arguments
-            .get("interceptor")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+    let explicit_interceptor = parse_explicit_interceptor(arguments);
 
     match service.select_proxy(&query) {
         Some(proxy) => {
@@ -222,6 +224,10 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
             let detected_ip = service.get_detected_public_ip();
             let (_, _, raw_server) =
                 resolve_module_proxy_endpoint(None, listener_port, detected_ip.as_deref(), false);
+            let interceptor_reachable =
+                is_interceptor_reachable(listener_port, query.client_ip.as_deref(), &raw_server);
+            let use_interceptor = explicit_interceptor
+                .unwrap_or_else(|| proxy.is_residential_product() && interceptor_reachable);
             let interceptor_server = if use_interceptor {
                 apply_server_protocol(arguments, raw_server)
             } else {
@@ -243,14 +249,20 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
                 "x".to_string()
             };
             let auto_socks5_http_bridge = !use_interceptor
+                && explicit_interceptor != Some(false)
                 && proxy.protocol == ProxyProtocol::Socks5
                 && proxy.auth.is_some()
-                && listener_port > 0;
+                && interceptor_reachable;
             if use_interceptor || auto_socks5_http_bridge {
                 playwright_cfg.server = force_http_bridge_scheme(&interceptor_server);
                 playwright_cfg.username = Some(module_username.clone());
                 playwright_cfg.password = Some(resolved_password);
             }
+            let playwright_socks5_bridged = auto_socks5_http_bridge
+                || (use_interceptor
+                    && proxy.protocol == ProxyProtocol::Socks5
+                    && proxy.auth.is_some()
+                    && playwright_cfg.server.starts_with("http://"));
             let applied_strategy = if query.round_robin {
                 ProxyRotationStrategy::RoundRobin.as_str()
             } else if query.dynamic_clean {
@@ -260,21 +272,32 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
                     .unwrap_or_else(|| service.get_strategy())
                     .as_str()
             };
+            let module_proxy = build_module_proxy_json(
+                &interceptor_server,
+                listener_port,
+                &module_username,
+                &module_password,
+                password_required,
+            );
+            let curl_target = if use_interceptor {
+                module_proxy
+                    .get("http_proxy")
+                    .or_else(|| module_proxy.get("url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(output_proxy.url.as_str())
+            } else {
+                output_proxy.url.as_str()
+            };
+            let curl_arg = format!("-x {curl_target}");
             make_mcp_success(&json!({
                 "status": "success",
                 "strategy_applied": applied_strategy,
-                "playwright_socks5_bridged": auto_socks5_http_bridge,
+                "playwright_socks5_bridged": playwright_socks5_bridged,
                 "proxy": output_proxy,
                 "playwright_config": playwright_cfg,
                 "interceptor_server": interceptor_server,
-                "module_proxy": build_module_proxy_json(
-                    &interceptor_server,
-                    listener_port,
-                    &module_username,
-                    &module_password,
-                    password_required,
-                ),
-                "curl_arg": format!("-x {}", output_proxy.url)
+                "module_proxy": module_proxy,
+                "curl_arg": curl_arg
             }))
         }
         None => {

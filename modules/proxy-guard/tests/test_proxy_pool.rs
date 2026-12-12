@@ -512,8 +512,23 @@ fn test_config_json_sync_and_country_autodetection() {
     let body: serde_json::Value = serde_json::from_str(resp["body"].as_str().unwrap()).unwrap();
     assert_eq!(body["status"], "ok");
     assert_eq!(body["proxy"]["country"], "VN");
+    // P0-3: Residential proxy defaults to local :3128 interceptor in playwright_config
+    assert_eq!(body["playwright_config"]["server"], "http://127.0.0.1:3128");
+    assert_eq!(body["proxy"]["host"], "pr.oxylabs.io");
+    assert_eq!(body["proxy"]["port"], 7777);
+
+    // Explicit mode=direct opts out of :3128 interceptor and returns raw upstream server
+    let direct_req = json!({
+        "method": "POST",
+        "path": "/proxies/next",
+        "body": { "country": "VN", "mode": "direct" }
+    });
+    let direct_resp = handle_request(direct_req, &service);
+    assert_eq!(direct_resp["status"], 200);
+    let direct_body: serde_json::Value =
+        serde_json::from_str(direct_resp["body"].as_str().unwrap()).unwrap();
     assert_eq!(
-        body["playwright_config"]["server"],
+        direct_body["playwright_config"]["server"],
         "http://pr.oxylabs.io:7777"
     );
 
@@ -589,9 +604,11 @@ fn test_dynamic_country_adaptation_and_shared_endpoint() {
     assert_eq!(body["status"], "ok");
     assert_eq!(body["proxy"]["country"], "US");
     assert_eq!(
-        body["playwright_config"]["username"],
+        body["proxy"]["auth"]["username"],
         "customer-resi_test01-cc-us"
     );
+    // P0-3: Residential proxy routes playwright_config through local :3128 interceptor by default
+    assert_eq!(body["playwright_config"]["server"], "http://127.0.0.1:3128");
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
@@ -784,10 +801,14 @@ fn test_inline_country_acronym_formats_and_uniqueness() {
     assert_eq!(res_resp["status"], 200);
     let res_body: serde_json::Value =
         serde_json::from_str(res_resp["body"].as_str().unwrap()).unwrap();
-    let sticky_user = res_body["playwright_config"]["username"].as_str().unwrap();
+    let sticky_user = res_body["proxy"]["auth"]["username"].as_str().unwrap();
     assert!(sticky_user.contains("-sessid-"));
     assert!(sticky_user.ends_with("-sesstime-10"));
     assert!(!sticky_user.contains('@'));
+    assert_eq!(
+        res_body["playwright_config"]["server"],
+        "http://127.0.0.1:3128"
+    );
 
     // POST /proxies/report increments failure_count for lowest_failures routing
     let proxy_id = res_body["proxy"]["id"].as_str().unwrap().to_string();

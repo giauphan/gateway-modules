@@ -57,9 +57,7 @@ pub(crate) fn infer_proxy_tier_tag(host: &str, username: Option<&str>) -> Option
     if h.starts_with("dc.") || u.starts_with("user-dc") || u.contains("-dc_") || u.contains("_dc_")
     {
         Some("datacenter")
-    } else if h.starts_with("pr.")
-        || h.contains("gw.rayobyte")
-        || h.contains("residential.rayobyte")
+    } else if super::proxy_types::is_residential_provider_host(&h)
         || (is_rayobyte_host(&h) && !h.starts_with("dc."))
         || u.starts_with("customer-")
         || u.contains("resi")

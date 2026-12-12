@@ -467,4 +467,42 @@ mod tests {
         let url = "/p?id=1&utm_source=x&utm_campaign=y&fbclid=z&gclid=w";
         assert_eq!(count_stripped_params(url), 4);
     }
+
+    #[test]
+    fn test_optimize_strips_all_internal_routing_headers() {
+        let raw = concat!(
+            "GET /api/data HTTP/1.1\r\n",
+            "Host: example.com\r\n",
+            "X-Proxy-Provider: meta\r\n",
+            "X-Target-Provider: muse\r\n",
+            "X-Service-Provider: domain\r\n",
+            "X-Proxy-Tier: clean_strict\r\n",
+            "X-Clean-Tier: clean_prefer\r\n",
+            "X-Proxy-Dynamic-Clean: true\r\n",
+            "X-Proxy-Clean: 1\r\n",
+            "X-Proxy-Round-Robin: true\r\n",
+            "X-Proxy-RR: 1\r\n",
+            "X-Proxy-Round_Robin: yes\r\n",
+            "X-Custom-App-Header: keep-me\r\n\r\n"
+        );
+        let optimized = optimize_request_headers(raw.as_bytes());
+        let s = std::str::from_utf8(&optimized)
+            .expect("utf8 headers")
+            .to_ascii_lowercase();
+        for leaked in [
+            "x-proxy-provider",
+            "x-target-provider",
+            "x-service-provider",
+            "x-proxy-tier",
+            "x-clean-tier",
+            "x-proxy-dynamic-clean",
+            "x-proxy-clean",
+            "x-proxy-round-robin",
+            "x-proxy-rr",
+            "x-proxy-round_robin",
+        ] {
+            assert!(!s.contains(leaked), "internal header leaked: {leaked}");
+        }
+        assert!(s.contains("x-custom-app-header: keep-me"));
+    }
 }

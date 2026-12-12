@@ -34,6 +34,9 @@ pub fn extract_proxy_query_from_headers_with_password(
                         if routing.country.is_some() && query.country.is_none() {
                             query.country = routing.country;
                         }
+                        if routing.tag.is_some() && query.tag.is_none() {
+                            query.tag = routing.tag;
+                        }
                         if routing.session_id.is_some() {
                             auth_session = routing.session_id;
                         }
@@ -115,12 +118,34 @@ pub fn extract_proxy_query_from_headers_with_password(
 struct ProxyAuthRouting {
     pool: Option<String>,
     country: Option<String>,
+    tag: Option<String>,
     session_id: Option<String>,
     provider: Option<String>,
     preferred_id: Option<String>,
     dynamic_clean: bool,
     round_robin: bool,
     clean_tier: CleanProxyTier,
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix_lower: &str) -> Option<&'a str> {
+    if s.len() < prefix_lower.len() {
+        return None;
+    }
+    let head = s.as_bytes().get(..prefix_lower.len())?;
+    if head.eq_ignore_ascii_case(prefix_lower.as_bytes()) && s.is_char_boundary(prefix_lower.len())
+    {
+        Some(&s[prefix_lower.len()..])
+    } else {
+        None
+    }
+}
+
+fn parse_heavy_tag_token(tok: &str) -> Option<&'static str> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "allow_heavy" | "allowheavy" | "allow-heavy" => Some("allow_heavy"),
+        "unmetered" => Some("unmetered"),
+        _ => None,
+    }
 }
 
 fn unescape_proxy_id(raw_id: &str) -> String {
@@ -175,21 +200,35 @@ fn parse_prefixed_cc_provider(rest: &str) -> Option<(String, Option<String>)> {
 
 fn parse_tilde_routing(username: &str) -> ProxyAuthRouting {
     let mut core = username.trim();
+    let mut tag: Option<String> = None;
     let mut dynamic_clean = false;
     let mut round_robin = false;
     let mut clean_tier = CleanProxyTier::Standard;
 
-    // Recognize trailing `~clean`, `~clean_strict`, `~clean_prefer`, or `~rr` / `~round_robin`
-    // regardless of tilde count (fixing 1- and 2-tilde forms such as `~US~rr` and `~US~clean`).
-    if let Some((prefix, last)) = core.rsplit_once('~') {
-        if let Some(tier) = parse_clean_suffix_token(last) {
-            core = prefix;
-            dynamic_clean = true;
-            clean_tier = tier;
-        } else if is_round_robin_token(last) {
+    // Recognize trailing `~clean`, `~clean_strict`, `~clean_prefer`, `~rr` / `~round_robin`,
+    // and `~allow_heavy` / `~unmetered` regardless of tilde count.
+    while let Some((prefix, last)) = core.rsplit_once('~') {
+        if !dynamic_clean {
+            if let Some(tier) = parse_clean_suffix_token(last) {
+                core = prefix;
+                dynamic_clean = true;
+                clean_tier = tier;
+                continue;
+            }
+        }
+        if !round_robin && is_round_robin_token(last) {
             core = prefix;
             round_robin = true;
+            continue;
         }
+        if tag.is_none() {
+            if let Some(heavy_tag) = parse_heavy_tag_token(last) {
+                core = prefix;
+                tag = Some(heavy_tag.to_string());
+                continue;
+            }
+        }
+        break;
     }
 
     let parts: Vec<&str> = core.split('~').map(str::trim).collect();
@@ -198,6 +237,7 @@ fn parse_tilde_routing(username: &str) -> ProxyAuthRouting {
         ["", cc] if is_two_letter_cc(cc) => ProxyAuthRouting {
             pool: None,
             country: Some(cc.to_ascii_uppercase()),
+            tag,
             session_id: None,
             provider: None,
             preferred_id: None,
@@ -209,6 +249,7 @@ fn parse_tilde_routing(username: &str) -> ProxyAuthRouting {
         [cc, sess] if is_two_letter_cc(cc) => ProxyAuthRouting {
             pool: None,
             country: Some(cc.to_ascii_uppercase()),
+            tag,
             session_id: (!sess.is_empty()).then(|| (*sess).to_string()),
             provider: None,
             preferred_id: None,
@@ -220,6 +261,7 @@ fn parse_tilde_routing(username: &str) -> ProxyAuthRouting {
         [pool, cc] if !pool.is_empty() && is_two_letter_cc(cc) => ProxyAuthRouting {
             pool: Some((*pool).to_string()),
             country: Some(cc.to_ascii_uppercase()),
+            tag,
             session_id: None,
             provider: None,
             preferred_id: None,
@@ -231,6 +273,7 @@ fn parse_tilde_routing(username: &str) -> ProxyAuthRouting {
         [pool, sess] => ProxyAuthRouting {
             pool: (!pool.is_empty()).then(|| (*pool).to_string()),
             country: None,
+            tag,
             session_id: (!sess.is_empty()).then(|| (*sess).to_string()),
             provider: None,
             preferred_id: None,
@@ -242,6 +285,7 @@ fn parse_tilde_routing(username: &str) -> ProxyAuthRouting {
         [pool, cc, sess] => ProxyAuthRouting {
             pool: (!pool.is_empty()).then(|| (*pool).to_string()),
             country: is_two_letter_cc(cc).then(|| cc.to_ascii_uppercase()),
+            tag,
             session_id: (!sess.is_empty()).then(|| (*sess).to_string()),
             provider: None,
             preferred_id: None,
@@ -256,6 +300,7 @@ fn parse_tilde_routing(username: &str) -> ProxyAuthRouting {
             ProxyAuthRouting {
                 pool: (!pool.is_empty()).then(|| (*pool).to_string()),
                 country: is_two_letter_cc(cc).then(|| cc.to_ascii_uppercase()),
+                tag,
                 session_id: (!sess_joined.is_empty()).then_some(sess_joined),
                 provider: (!prov.is_empty()).then(|| prov.to_ascii_lowercase()),
                 preferred_id: None,
@@ -268,6 +313,7 @@ fn parse_tilde_routing(username: &str) -> ProxyAuthRouting {
             if is_two_letter_cc(single) {
                 ProxyAuthRouting {
                     country: Some(single.to_ascii_uppercase()),
+                    tag,
                     dynamic_clean,
                     round_robin,
                     clean_tier,
@@ -275,6 +321,7 @@ fn parse_tilde_routing(username: &str) -> ProxyAuthRouting {
                 }
             } else {
                 ProxyAuthRouting {
+                    tag,
                     session_id: (!single.is_empty()).then(|| (*single).to_string()),
                     dynamic_clean,
                     round_robin,
@@ -284,6 +331,7 @@ fn parse_tilde_routing(username: &str) -> ProxyAuthRouting {
             }
         }
         _ => ProxyAuthRouting {
+            tag,
             dynamic_clean,
             round_robin,
             clean_tier,
@@ -317,7 +365,7 @@ fn parse_username_routing(username: &str) -> Option<ProxyAuthRouting> {
         return None;
     }
 
-    if let Some(after_id) = username.strip_prefix("id-") {
+    if let Some(after_id) = strip_prefix_ignore_ascii_case(username, "id-") {
         let unescaped = unescape_proxy_id(after_id.trim());
         if !unescaped.is_empty() {
             return Some(ProxyAuthRouting {
@@ -358,11 +406,10 @@ fn parse_username_routing(username: &str) -> Option<ProxyAuthRouting> {
         }
     }
 
-    if let Some(rest) = username
-        .strip_prefix("rr-")
-        .or_else(|| username.strip_prefix("round_robin-"))
-        .or_else(|| username.strip_prefix("roundrobin-"))
-        .or_else(|| username.strip_prefix("round-robin-"))
+    if let Some(rest) = strip_prefix_ignore_ascii_case(username, "rr-")
+        .or_else(|| strip_prefix_ignore_ascii_case(username, "round_robin-"))
+        .or_else(|| strip_prefix_ignore_ascii_case(username, "roundrobin-"))
+        .or_else(|| strip_prefix_ignore_ascii_case(username, "round-robin-"))
     {
         if let Some((cc, prov)) = parse_prefixed_cc_provider(rest) {
             return Some(ProxyAuthRouting {
@@ -374,9 +421,8 @@ fn parse_username_routing(username: &str) -> Option<ProxyAuthRouting> {
         }
     }
 
-    if let Some(rest) = username
-        .strip_prefix("cc-")
-        .or_else(|| username.strip_prefix("country-"))
+    if let Some(rest) = strip_prefix_ignore_ascii_case(username, "cc-")
+        .or_else(|| strip_prefix_ignore_ascii_case(username, "country-"))
     {
         if let Some((cc, prov)) = parse_prefixed_cc_provider(rest) {
             return Some(ProxyAuthRouting {
@@ -387,9 +433,8 @@ fn parse_username_routing(username: &str) -> Option<ProxyAuthRouting> {
         }
     }
 
-    if let Some(prov) = username
-        .strip_prefix("provider-")
-        .or_else(|| username.strip_prefix("prov-"))
+    if let Some(prov) = strip_prefix_ignore_ascii_case(username, "provider-")
+        .or_else(|| strip_prefix_ignore_ascii_case(username, "prov-"))
     {
         let prov_trimmed = prov.trim();
         if !prov_trimmed.is_empty() {
@@ -400,11 +445,21 @@ fn parse_username_routing(username: &str) -> Option<ProxyAuthRouting> {
         }
     }
 
-    if let Some(rest) = username.strip_prefix("session-") {
+    if let Some(rest) = strip_prefix_ignore_ascii_case(username, "session-") {
         let trimmed_rest = rest.trim();
         if !trimmed_rest.is_empty() {
             return Some(ProxyAuthRouting {
                 session_id: Some(trimmed_rest.to_string()),
+                ..Default::default()
+            });
+        }
+    }
+
+    if let Some(rest) = strip_prefix_ignore_ascii_case(username, "tag-") {
+        let tag_trimmed = rest.trim();
+        if !tag_trimmed.is_empty() {
+            return Some(ProxyAuthRouting {
+                tag: Some(tag_trimmed.to_string()),
                 ..Default::default()
             });
         }
@@ -435,6 +490,7 @@ pub fn extract_proxy_query_from_socks5_username(username: &str) -> ProxySelectio
     let mut q = ProxySelectionQuery {
         pool: routing.pool,
         country: routing.country,
+        tag: routing.tag,
         session_id: routing.session_id,
         provider: routing.provider,
         preferred_id: routing.preferred_id,
@@ -484,7 +540,7 @@ fn parse_proxy_auth_routing_with_password(
         return None;
     }
 
-    if let Some(after_id) = user_part.strip_prefix("id-") {
+    if let Some(after_id) = strip_prefix_ignore_ascii_case(user_part, "id-") {
         let unescaped = unescape_proxy_id(after_id.trim());
         if !unescaped.is_empty() {
             return Some(ProxyAuthRouting {
@@ -573,4 +629,66 @@ pub fn verify_proxy_auth_header(header_str: &str, expected_password: &str) -> bo
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy_server::utils::base64_encode;
+
+    #[test]
+    fn test_case_insensitive_prefixes_and_tag_routing() {
+        // Case-insensitive prefixes for SOCKS5
+        let q_cc = extract_proxy_query_from_socks5_username("CC-US");
+        assert_eq!(q_cc.country.as_deref(), Some("US"));
+        assert_eq!(q_cc.session_id, None);
+
+        let q_country = extract_proxy_query_from_socks5_username("COUNTRY-jp-Meta");
+        assert_eq!(q_country.country.as_deref(), Some("JP"));
+        assert_eq!(q_country.provider.as_deref(), Some("meta"));
+
+        let q_rr = extract_proxy_query_from_socks5_username("RR-DE");
+        assert!(q_rr.round_robin);
+        assert_eq!(q_rr.country.as_deref(), Some("DE"));
+
+        let q_prov = extract_proxy_query_from_socks5_username("PROVIDER-Domain");
+        assert_eq!(q_prov.provider.as_deref(), Some("domain"));
+
+        let q_sess = extract_proxy_query_from_socks5_username("SESSION-Worker42");
+        assert_eq!(q_sess.session_id.as_deref(), Some("Worker42"));
+
+        let q_id = extract_proxy_query_from_socks5_username("ID-proxy.example:443:u1");
+        assert_eq!(q_id.preferred_id.as_deref(), Some("proxy.example:443:u1"));
+
+        let q_tag = extract_proxy_query_from_socks5_username("TAG-allow_heavy");
+        assert_eq!(q_tag.tag.as_deref(), Some("allow_heavy"));
+        assert_eq!(q_tag.session_id, None);
+
+        // Trailing ~allow_heavy and ~unmetered in tilde syntax (HTTP + SOCKS5)
+        let q_tilde_heavy =
+            extract_proxy_query_from_socks5_username("residential~US~sess1~allow_heavy");
+        assert_eq!(q_tilde_heavy.pool.as_deref(), Some("residential"));
+        assert_eq!(q_tilde_heavy.country.as_deref(), Some("US"));
+        assert_eq!(q_tilde_heavy.session_id.as_deref(), Some("sess1"));
+        assert_eq!(q_tilde_heavy.tag.as_deref(), Some("allow_heavy"));
+
+        let b64_unmetered = base64_encode(b"residential~US~sess2~clean~unmetered:pw");
+        let q_http = extract_proxy_query_from_headers(&format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {b64_unmetered}\r\n\r\n"
+        ));
+        assert_eq!(q_http.pool.as_deref(), Some("residential"));
+        assert_eq!(q_http.country.as_deref(), Some("US"));
+        assert_eq!(q_http.session_id.as_deref(), Some("sess2"));
+        assert!(q_http.dynamic_clean);
+        assert_eq!(q_http.tag.as_deref(), Some("unmetered"));
+
+        let b64_id_upper = base64_encode(b"ID-host.example:443:u1:secret");
+        let q_http_id = extract_proxy_query_from_headers(&format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {b64_id_upper}\r\n\r\n"
+        ));
+        assert_eq!(
+            q_http_id.preferred_id.as_deref(),
+            Some("host.example:443:u1")
+        );
+    }
 }

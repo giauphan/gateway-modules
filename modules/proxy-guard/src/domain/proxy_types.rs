@@ -264,6 +264,65 @@ pub enum ProxyProductTier {
     Other,
 }
 
+/// Canonical single source of truth for classifying whether a pool name or tag denotes
+/// a pay-per-GB Residential / Mobile proxy tier.
+pub fn is_residential_pool_or_tag(label: &str) -> bool {
+    let low = label.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    low == "residential"
+        || low == "resi"
+        || low == "mobile"
+        || low.contains("residential")
+        || low.starts_with("resi_")
+        || low.starts_with("resi-")
+        || low.ends_with("_resi")
+        || low.ends_with("-resi")
+        || low.contains("_resi_")
+        || low.contains("-resi-")
+        || low.starts_with("mobile_")
+        || low.starts_with("mobile-")
+        || low.ends_with("_mobile")
+        || low.ends_with("-mobile")
+        || matches!(
+            low.as_str(),
+            "bifrost"
+                | "dataimpulse"
+                | "brightdata"
+                | "smartproxy"
+                | "decodo"
+                | "soax"
+                | "netnut"
+                | "evomi"
+                | "iproyal"
+        )
+}
+
+/// Canonical single source of truth for identifying known Residential / Mobile upstream gateways.
+pub fn is_residential_provider_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() || h.starts_with("dc.") {
+        return false;
+    }
+    h.starts_with("pr.")
+        || h.contains("pr.oxylabs")
+        || h.contains("bifrostnetwork")
+        || h.contains("dataimpulse")
+        || h.contains("evomi")
+        || h.contains("iproyal")
+        || h.contains("superproxy.io")
+        || h.contains("luminati.io")
+        || h.contains("smartproxy.com")
+        || h.contains("decodo.com")
+        || h.contains("soax.com")
+        || h.contains("netnut.io")
+        || h.contains("gw.rayobyte")
+        || h.contains("residential.rayobyte")
+        || h.ends_with(".rayobyte.com")
+        || h.contains("resi.")
+}
+
 impl super::UpstreamProxy {
     /// Returns `true` when this proxy is explicitly classified as a Datacenter / Cloud Hosting proxy.
     pub fn is_datacenter_product(&self) -> bool {
@@ -292,29 +351,12 @@ impl super::UpstreamProxy {
         if self.is_datacenter_product() {
             return false;
         }
-        let pool_match = self.pool_name.as_deref().is_some_and(|p| {
-            let low = p.trim().to_ascii_lowercase();
-            low == "residential" || low == "resi" || low == "mobile" || low.contains("residential")
-        });
-        let tag_match = self.tags.iter().any(|t| {
-            let low = t.trim().to_ascii_lowercase();
-            low == "residential"
-                || low == "resi"
-                || low == "mobile"
-                || low.contains("residential")
-                || low == "bifrost"
-                || low == "dataimpulse"
-        });
-        let host_low = self.host.to_ascii_lowercase();
-        let host_match = host_low.contains("pr.oxylabs")
-            || host_low.contains("bifrostnetwork")
-            || host_low.contains("dataimpulse")
-            || host_low.contains("evomi")
-            || host_low.contains("iproyal")
-            || host_low.contains("gw.rayobyte")
-            || host_low.contains("residential.rayobyte")
-            || (host_low.ends_with(".rayobyte.com") && !host_low.starts_with("dc."))
-            || host_low.contains("resi.");
+        let pool_match = self
+            .pool_name
+            .as_deref()
+            .is_some_and(is_residential_pool_or_tag);
+        let tag_match = self.tags.iter().any(|t| is_residential_pool_or_tag(t));
+        let host_match = is_residential_provider_host(&self.host);
         let sticky_match = self.sticky_session.as_ref().is_some_and(|s| s.enabled);
         pool_match || tag_match || host_match || sticky_match
     }

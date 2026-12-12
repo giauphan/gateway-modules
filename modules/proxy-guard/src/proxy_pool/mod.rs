@@ -305,6 +305,23 @@ impl ProxyPoolManagementPort for ProxyPool {
             .and_then(|pref_id| {
                 guard.iter().find_map(|p| {
                     let eligible = (p.id == pref_id || same_proxy_identity(p, pref_id))
+                        && query
+                            .pool
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_none_or(|pool| p.matches_pool(pool))
+                        && query
+                            .tag
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_none_or(|tag| {
+                                matches!(
+                                    tag.to_ascii_lowercase().as_str(),
+                                    "allow_heavy" | "allowheavy" | "allow-heavy" | "unmetered"
+                                ) || p.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
+                            })
                         && p.enabled
                         && !p.has_malformed_auth_username()
                         && !p.is_auth_quarantined(now_secs)

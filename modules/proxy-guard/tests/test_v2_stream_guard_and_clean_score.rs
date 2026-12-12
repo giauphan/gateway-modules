@@ -767,30 +767,40 @@ fn test_non_pipelined_tls_client_hello_sni_blocked_at_zero_upstream_bytes() {
     let dir = TestDir::new("pg_v1571_sni_non_pipelined");
     let service = build_test_service(&dir);
 
+    let upstream_accepted = Arc::new(AtomicUsize::new(0));
     let upstream_received_after_connect = Arc::new(AtomicUsize::new(0));
+    let up_acc_clone = Arc::clone(&upstream_accepted);
     let up_rx_clone = Arc::clone(&upstream_received_after_connect);
+    let up_stop = Arc::new(AtomicBool::new(false));
+    let up_stop_clone = Arc::clone(&up_stop);
     let up_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
     let up_port = up_listener.local_addr().expect("up addr").port();
+    up_listener.set_nonblocking(true).expect("nb");
 
     let up_thread = thread::spawn(move || {
-        if let Ok((mut stream, _)) = up_listener.accept() {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut hdr = Vec::new();
-            let mut tmp = [0u8; 512];
-            while let Ok(n) = stream.read(&mut tmp) {
-                if n == 0 {
-                    break;
+        while !up_stop_clone.load(Ordering::Relaxed) {
+            if let Ok((mut stream, _)) = up_listener.accept() {
+                up_acc_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut hdr = Vec::new();
+                let mut tmp = [0u8; 512];
+                while let Ok(n) = stream.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    hdr.extend_from_slice(&tmp[..n]);
+                    if hdr.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
                 }
-                hdr.extend_from_slice(&tmp[..n]);
-                if hdr.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
+                let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                let _ = stream.flush();
+                let mut post_buf = [0u8; 1024];
+                if let Ok(n) = stream.read(&mut post_buf) {
+                    up_rx_clone.fetch_add(n, Ordering::SeqCst);
                 }
-            }
-            let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
-            let _ = stream.flush();
-            let mut post_buf = [0u8; 1024];
-            if let Ok(n) = stream.read(&mut post_buf) {
-                up_rx_clone.fetch_add(n, Ordering::SeqCst);
+            } else {
+                thread::sleep(Duration::from_millis(10));
             }
         }
     });
@@ -809,7 +819,7 @@ fn test_non_pipelined_tls_client_hello_sni_blocked_at_zero_upstream_bytes() {
     let shutdown = server.shutdown_handle();
     let (srv_handle, proxy_port) = server.start_background().expect("start proxy");
 
-    // 1. Send plain CONNECT to raw IP (NO pipelined ClientHello, like real Chromium/Firefox)
+    // 1. Send plain CONNECT to raw IP (NO pipelined ClientHello) + split ClientHello across 2 TCP writes (PQ-TLS fragmentation!)
     let mut client = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).expect("connect");
     client.set_read_timeout(Some(Duration::from_secs(3))).ok();
     client
@@ -824,23 +834,111 @@ fn test_non_pipelined_tls_client_hello_sni_blocked_at_zero_upstream_bytes() {
         "Expected 200, got: {resp_str}"
     );
 
-    // 2. Now send non-pipelined TLS ClientHello targeting blocked video CDN `googlevideo.com`
+    // Split TLS ClientHello in half so SNI extension lands in the 2nd TCP segment
     let client_hello = build_tls_client_hello_with_sni("r1---sn-test.googlevideo.com");
-    client.write_all(&client_hello).expect("send client hello");
+    let mid = client_hello.len() / 2;
+    client
+        .write_all(&client_hello[..mid])
+        .expect("send client hello part 1");
+    let _ = client.flush();
+    thread::sleep(Duration::from_millis(20));
+    client
+        .write_all(&client_hello[mid..])
+        .expect("send client hello part 2");
     let _ = client.flush();
 
-    // Proxy Guard must close the tunnel without forwarding the ClientHello to upstream
     let mut eof_buf = [0u8; 64];
     let _ = client.read(&mut eof_buf);
 
+    up_stop.store(true, Ordering::Relaxed);
     let _ = up_thread.join();
     shutdown.store(true, Ordering::Relaxed);
     let _ = srv_handle.join();
 
     assert_eq!(
+        upstream_accepted.load(Ordering::SeqCst),
+        0,
+        "P0-4: Raw-IP blocked SNI must be rejected BEFORE dialing any upstream RESI socket"
+    );
+    assert_eq!(
         upstream_received_after_connect.load(Ordering::SeqCst),
         0,
-        "Non-pipelined TLS ClientHello to blocked SNI must be dropped before forwarding any bytes upstream"
+        "Fragmented TLS ClientHello to blocked SNI must forward 0 bytes upstream"
+    );
+}
+
+#[test]
+fn test_p0_1_preferred_id_cannot_override_route_pool_and_p0_5_unified_resi_detection() {
+    use proxy_guard::domain::{
+        is_residential_pool_or_tag, is_residential_provider_host, ProxySelectionQuery,
+    };
+
+    // P0-5: Unified residential detection across pool names, tags, and major providers
+    for pool in [
+        "residential",
+        "resi",
+        "resi_us",
+        "us-resi",
+        "mobile",
+        "mobile_jp",
+        "brightdata",
+        "smartproxy",
+        "decodo",
+        "soax",
+        "netnut",
+    ] {
+        assert!(
+            is_residential_pool_or_tag(pool),
+            "Expected residential pool/tag classification for '{pool}'"
+        );
+    }
+    for host in [
+        "brd.superproxy.io",
+        "gate.smartproxy.com",
+        "gate.decodo.com",
+        "proxy.soax.com",
+        "gw.netnut.io",
+        "gw-us.bifrostnetwork.cc",
+    ] {
+        assert!(
+            is_residential_provider_host(host),
+            "Expected residential provider host classification for '{host}'"
+        );
+    }
+
+    // P0-1: preferred_id pointing to a RESI proxy must NEVER satisfy a RoutePool("static_isp") query
+    let dir = TestDir::new("pg_v1590_p0_1_preferred_pool");
+    let service = build_test_service(&dir);
+
+    let mut resi = UpstreamProxy::parse(
+        "http://resi_u:p@gw-us.bifrostnetwork.cc:9521",
+        Some("RESI"),
+        Some("US"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse resi");
+    resi.pool_name = Some("residential".to_string());
+    let resi_id = service.add_proxy(resi).expect("add resi");
+
+    let mut isp = UpstreamProxy::parse(
+        "http://isp_u:p@isp.example.com:8080",
+        Some("Static ISP"),
+        Some("US"),
+        Some(vec!["static_isp".to_string()]),
+    )
+    .expect("parse isp");
+    isp.pool_name = Some("static_isp".to_string());
+    let isp_id = service.add_proxy(isp).expect("add isp");
+
+    let q = ProxySelectionQuery {
+        pool: Some("static_isp".to_string()),
+        preferred_id: Some(resi_id),
+        ..Default::default()
+    };
+    let selected = service.select_proxy(&q).expect("select static_isp proxy");
+    assert_eq!(
+        selected.id, isp_id,
+        "P0-1: preferred_id belonging to 'residential' must NOT bypass pool='static_isp'"
     );
 }
 

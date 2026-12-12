@@ -1,0 +1,133 @@
+use super::*;
+use proxy_guard::storage::FileStorageAdapter;
+
+fn make_test_service(dir: &std::path::Path, strategy: ProxyRotationStrategy) -> ProxyGuardService {
+    let storage = Arc::new(FileStorageAdapter::new(dir));
+    let pool = Arc::new(ProxyPool::new(Arc::clone(&storage) as Arc<_>, strategy));
+    ProxyGuardService::new(Arc::clone(&storage) as Arc<_>, storage, pool, 3.5)
+}
+
+#[test]
+fn test_cli_round_robin_flag_forces_round_robin_over_config() {
+    let args = vec![
+        "proxy-guard".to_string(),
+        "--strategy".to_string(),
+        "sticky_session".to_string(),
+        "--round-robin".to_string(),
+    ];
+    let cfg = parse_cli_and_env(&args)
+        .expect("parse args")
+        .expect("config");
+    assert!(cfg.round_robin);
+    assert_eq!(cfg.configured_strategy.as_deref(), Some("round_robin"));
+
+    let args_alias = vec!["proxy-guard".to_string(), "--round-robin-proxy".to_string()];
+    let cfg_alias = parse_cli_and_env(&args_alias)
+        .expect("parse alias")
+        .expect("cfg");
+    assert!(cfg_alias.round_robin);
+    assert_eq!(
+        cfg_alias.configured_strategy.as_deref(),
+        Some("round_robin")
+    );
+
+    let temp_dir = std::env::temp_dir().join(format!("pg_cli_rr_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("mkdir");
+    std::fs::write(
+        temp_dir.join("config.json"),
+        r#"{"rotation_strategy":"sticky_session"}"#,
+    )
+    .expect("write config.json");
+
+    let svc = make_test_service(&temp_dir, ProxyRotationStrategy::StickySession);
+    let _ = init_proxies(
+        &svc,
+        Vec::new(),
+        cfg.configured_strategy,
+        cfg.round_robin,
+        None,
+        None,
+        &temp_dir,
+    );
+    assert_eq!(svc.get_strategy(), ProxyRotationStrategy::RoundRobin);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_cli_and_config_resi_allowed_providers_override() {
+    let args = vec![
+        "proxy-guard".to_string(),
+        "--resi-allowed-providers".to_string(),
+        " Meta, domain ,META ".to_string(),
+    ];
+    let cfg = parse_cli_and_env(&args)
+        .expect("parse args")
+        .expect("config");
+    assert_eq!(
+        cfg.resi_allowed_providers,
+        Some(vec!["meta".to_string(), "domain".to_string()])
+    );
+
+    let temp_dir = std::env::temp_dir().join(format!("pg_cli_resi_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("mkdir");
+    std::fs::write(
+        temp_dir.join("config.json"),
+        r#"{"resi_allowed_providers":["Muse","domain"]}"#,
+    )
+    .expect("write config.json");
+
+    let svc = make_test_service(&temp_dir, ProxyRotationStrategy::RoundRobin);
+    let _ = init_proxies(&svc, Vec::new(), None, false, None, None, &temp_dir);
+    assert_eq!(
+        svc.get_resi_allowed_providers(),
+        vec!["muse".to_string(), "domain".to_string()]
+    );
+    let _ = init_proxies(
+        &svc,
+        Vec::new(),
+        None,
+        false,
+        None,
+        cfg.resi_allowed_providers,
+        &temp_dir,
+    );
+    assert_eq!(
+        svc.get_resi_allowed_providers(),
+        vec!["meta".to_string(), "domain".to_string()]
+    );
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_init_proxies_preserves_dashboard_default_route_until_config_changes() {
+    let temp_dir = std::env::temp_dir().join(format!("pg_cfg_route_sync_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("mkdir");
+    std::fs::write(
+        temp_dir.join("config.json"),
+        r#"{"default_route":"direct"}"#,
+    )
+    .expect("cfg");
+    let svc1 = make_test_service(&temp_dir, ProxyRotationStrategy::RoundRobin);
+    let _ = init_proxies(&svc1, Vec::new(), None, false, None, None, &temp_dir);
+    assert_eq!(svc1.get_default_route(), DefaultRoute::Direct);
+    svc1.set_default_route(DefaultRoute::ForwardUpstream)
+        .expect("dashboard update");
+    let svc2 = make_test_service(&temp_dir, ProxyRotationStrategy::RoundRobin);
+    let _ = init_proxies(&svc2, Vec::new(), None, false, None, None, &temp_dir);
+    assert_eq!(svc2.get_default_route(), DefaultRoute::ForwardUpstream);
+    std::fs::write(
+        temp_dir.join("config.json"),
+        r#"{"default_route":"pool:residential"}"#,
+    )
+    .expect("cfg2");
+    let svc3 = make_test_service(&temp_dir, ProxyRotationStrategy::RoundRobin);
+    let _ = init_proxies(&svc3, Vec::new(), None, false, None, None, &temp_dir);
+    assert_eq!(
+        svc3.get_default_route(),
+        DefaultRoute::Pool("residential".to_string())
+    );
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

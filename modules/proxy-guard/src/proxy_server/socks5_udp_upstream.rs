@@ -9,11 +9,12 @@ use super::socks5::{
 use super::socks5_udp_codec::{
     current_epoch_millis, normalize_ip, UdpRelayState, UDP_MAX_DATAGRAM_BYTES, UDP_POLL_INTERVAL,
 };
+use super::upstream_stream::deduct_quota_buckets;
 use super::utils::{is_private_or_restricted, resolve_cached_addrs, try_connect_socket};
 use super::ProxySlotGuard;
-use crate::domain::{ProxyProtocol, ProxySelectionQuery, UpstreamProxy};
-use crate::ports::ProxyPoolManagementPort;
-use crate::service::ProxyGuardService;
+use crate::domain::{ProxyProtocol, ProxySelectionQuery, RequestLogEntry, UpstreamProxy};
+use crate::ports::{MetricsPort, ProxyPoolManagementPort};
+use crate::service::{current_utc_time_str, ProxyGuardService};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream, UdpSocket,
@@ -262,9 +263,164 @@ pub(super) fn select_and_dial_upstream_udp<'a>(
     None
 }
 
-/// Hard per-association UDP RX byte cap on pay-per-GB Residential pools (`4 MiB`),
-/// preventing QUIC / HTTP/3 video streams from bypassing TCP `TunnelBudgetPolicy`.
+/// Hard per-association UDP RX/TX byte caps on pay-per-GB Residential pools (`4 MiB`),
+/// preventing QUIC / HTTP/3 video streams and uploads from bypassing TCP `TunnelBudgetPolicy`.
 pub(super) const RESI_UDP_MAX_RX_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const RESI_UDP_MAX_TX_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(super) struct UdpResiBudget {
+    pub max_rx_bytes: u64,
+    pub session_quota: Option<Arc<AtomicU64>>,
+    pub ip_quota: Option<Arc<AtomicU64>>,
+}
+
+/// Detects RFC 9000 / RFC 9369 QUIC Long-Header handshakes on UDP port 443 so residential
+/// proxies drop HTTP/3 QUIC (forcing browsers to fall back to HTTPS TCP with SNI/BypassDirect)
+/// without breaking non-QUIC UDP/443 probes.
+pub(super) fn is_quic_udp_443(target_port: u16, payload: &[u8]) -> bool {
+    if target_port != 443 || payload.len() < 7 || (payload[0] & 0x80) == 0 {
+        return false;
+    }
+    let version = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+    let is_known_quic_version = version == 0x0000_0001 // QUIC v1 (RFC 9000)
+        || version == 0x6b33_43cf // QUIC v2 (RFC 9369)
+        || (version & 0xffff_ff00) == 0xff00_0000 // IETF QUIC drafts
+        || (version & 0x0f0f_0f0f) == 0x0a0a_0a0a; // QUIC GREASE version
+    let is_padded_initial = payload.len() >= 1200 && (payload[0] & 0x40) != 0;
+    is_known_quic_version || is_padded_initial
+}
+
+pub(super) struct ActivePoolRelay<'a> {
+    pub assoc: UpstreamUdpAssociation<'a>,
+    pub tx_bytes: u64,
+    pub rx_bytes: Arc<AtomicU64>,
+    pub relay_stop: Arc<AtomicBool>,
+    pub budget_aborted: Arc<AtomicBool>,
+    pub max_tx_bytes: Option<u64>,
+    pub session_quota: Option<Arc<AtomicU64>>,
+    pub ip_quota: Option<Arc<AtomicU64>>,
+    pub reader_thread: Option<JoinHandle<()>>,
+}
+
+impl ActivePoolRelay<'_> {
+    pub(super) fn send_outbound_datagram(&mut self, packet: &[u8]) {
+        if self.relay_stop.load(Ordering::Acquire) {
+            return;
+        }
+        let delta = packet.len() as u64;
+        let next_tx = self.tx_bytes.saturating_add(delta);
+        if self.max_tx_bytes.is_some_and(|cap| next_tx > cap)
+            || deduct_quota_buckets(self.session_quota.as_ref(), self.ip_quota.as_ref(), delta)
+                .is_err()
+        {
+            self.budget_aborted.store(true, Ordering::Release);
+            self.relay_stop.store(true, Ordering::Release);
+            return;
+        }
+        if self
+            .assoc
+            .udp_socket
+            .send_to(packet, self.assoc.relay_addr)
+            .is_ok()
+        {
+            self.tx_bytes = next_tx;
+        }
+    }
+
+    pub(super) fn finish_and_record(
+        mut self,
+        service: &ProxyGuardService,
+        client_ip: Option<&str>,
+    ) {
+        self.relay_stop.store(true, Ordering::Release);
+        if let Some(handle) = self.reader_thread.take() {
+            if let Err(e) = handle.join() {
+                eprintln!("[proxy-guard] Warning: Upstream UDP relay thread panicked: {e:?}");
+            }
+        }
+        let rx = self.rx_bytes.load(Ordering::Acquire);
+        if self.tx_bytes > 0 || rx > 0 {
+            service.record_upstream_transfer(&self.assoc.pool_label, self.tx_bytes, rx);
+        }
+        if self.budget_aborted.load(Ordering::Acquire) {
+            service.record_aborted_heavy_stream(10_485_760);
+            log_udp_budget_aborted(
+                service,
+                &self.assoc.pool_label,
+                rx,
+                self.tx_bytes,
+                client_ip,
+            );
+        }
+    }
+}
+
+pub(super) fn log_udp_budget_aborted(
+    service: &ProxyGuardService,
+    pool_label: &str,
+    rx_bytes: u64,
+    tx_bytes: u64,
+    client_ip: Option<&str>,
+) {
+    service.log_request(RequestLogEntry {
+        id: format!("abort_udp_{}", current_epoch_millis()),
+        timestamp: current_utc_time_str(),
+        method: "UDP".to_string(),
+        url: "socks5://udp-associate".to_string(),
+        host: "udp-associate".to_string(),
+        action: "Aborted Heavy UDP Stream".to_string(),
+        category: "StreamBudgetGuard".to_string(),
+        reason: format!(
+            "RESI_UDP_BUDGET_EXCEEDED after {rx_bytes} rx / {tx_bytes} tx bytes on RESI pool '{pool_label}'"
+        ),
+        bytes_saved: 10_485_760,
+        client_ip: client_ip.map(str::to_string),
+        upstream_proxy: None,
+    });
+}
+
+pub(super) fn log_udp_quic_blocked(
+    service: &ProxyGuardService,
+    client_ip: Option<&str>,
+    host_port: &str,
+    pool_label: &str,
+) {
+    service.log_request(RequestLogEntry {
+        id: format!("block_quic_{}", current_epoch_millis()),
+        timestamp: current_utc_time_str(),
+        method: "UDP".to_string(),
+        url: format!("quic://{host_port}/"),
+        host: host_port.to_string(),
+        action: "Blocked QUIC (TCP Fallback)".to_string(),
+        category: "QuicGuard".to_string(),
+        reason: format!(
+            "Dropped UDP/443 QUIC handshake on RESI pool '{pool_label}' to enforce HTTPS TCP SNI/BypassDirect"
+        ),
+        bytes_saved: 0,
+        client_ip: client_ip.map(str::to_string),
+        upstream_proxy: None,
+    });
+}
+
+pub(super) fn log_udp_upstream_error(
+    service: &ProxyGuardService,
+    client_ip: Option<&str>,
+    reason: &str,
+) {
+    service.log_request(RequestLogEntry {
+        id: format!("err_udp_{}", current_epoch_millis()),
+        timestamp: current_utc_time_str(),
+        method: "UDP".to_string(),
+        url: "socks5://udp-associate".to_string(),
+        host: "udp-associate".to_string(),
+        action: "Upstream Failed (502)".to_string(),
+        category: "ProxyError".to_string(),
+        reason: reason.to_string(),
+        bytes_saved: 0,
+        client_ip: client_ip.map(str::to_string),
+        upstream_proxy: None,
+    });
+}
 
 pub(super) fn spawn_upstream_udp_reader(
     up: &mut UpstreamUdpAssociation<'_>,
@@ -272,7 +428,7 @@ pub(super) fn spawn_upstream_udp_reader(
     relay_state: &UdpRelayState,
     pool_rx: &Arc<AtomicU64>,
     local_stop: &Arc<AtomicBool>,
-    max_rx_bytes: Option<u64>,
+    resi_budget: Option<UdpResiBudget>,
     budget_aborted: &Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
     if let Err(e) = up.control_tcp.set_nonblocking(true) {
@@ -303,10 +459,19 @@ pub(super) fn spawn_upstream_udp_reader(
                         continue;
                     };
                     let next_rx = rx_counter.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
-                    if max_rx_bytes.is_some_and(|cap| next_rx > cap) {
-                        aborted_flag.store(true, Ordering::Release);
-                        relay_stop.store(true, Ordering::Release);
-                        break;
+                    if let Some(ref budget) = resi_budget {
+                        if next_rx > budget.max_rx_bytes
+                            || deduct_quota_buckets(
+                                budget.session_quota.as_ref(),
+                                budget.ip_quota.as_ref(),
+                                n as u64,
+                            )
+                            .is_err()
+                        {
+                            aborted_flag.store(true, Ordering::Release);
+                            relay_stop.store(true, Ordering::Release);
+                            break;
+                        }
                     }
                     if cl_writer.send_to(&buf[..n], dst_client).is_ok() {
                         state

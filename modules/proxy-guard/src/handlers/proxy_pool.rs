@@ -85,7 +85,9 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         };
 
         if switch_to_round_robin && !added_ids.is_empty() {
-            let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
+            if let Err(err) = service.set_strategy(ProxyRotationStrategy::RoundRobin) {
+                eprintln!("[proxy-guard] failed to switch strategy to round_robin: {err}");
+            }
         }
 
         return make_json_resp(
@@ -103,7 +105,9 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         Ok(items) if items.len() > 1 => match service.add_proxies_batch(items) {
             Ok(added_ids) => {
                 if switch_to_round_robin && !added_ids.is_empty() {
-                    let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
+                    if let Err(err) = service.set_strategy(ProxyRotationStrategy::RoundRobin) {
+                        eprintln!("[proxy-guard] failed to switch strategy to round_robin: {err}");
+                    }
                 }
                 let first_id = added_ids.first().cloned().unwrap_or_default();
                 make_json_resp(
@@ -128,7 +132,13 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
                 match service.add_proxy(proxy) {
                     Ok(id) => {
                         if switch_to_round_robin {
-                            let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
+                            if let Err(err) =
+                                service.set_strategy(ProxyRotationStrategy::RoundRobin)
+                            {
+                                eprintln!(
+                                    "[proxy-guard] failed to switch strategy to round_robin: {err}"
+                                );
+                            }
                         }
                         make_json_resp(
                             200,
@@ -238,16 +248,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
     };
     query.set_clean_tier(effective_clean_tier);
 
-    let use_interceptor = query_val
-        .get("mode")
-        .and_then(|v| v.as_str())
-        .map(|m| {
-            m.eq_ignore_ascii_case("intercept")
-                || m.eq_ignore_ascii_case("guard")
-                || m.eq_ignore_ascii_case("optimized")
-        })
-        .or_else(|| query_val.get("interceptor").and_then(|v| v.as_bool()))
-        .unwrap_or(false);
+    let explicit_interceptor = parse_explicit_interceptor(query_val);
 
     let mask_credentials = query_val
         .get("mask_credentials")
@@ -296,26 +297,26 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 "x"
             };
 
-            let client_is_remote = query.client_ip.as_deref().is_some_and(|ip| {
-                let trimmed = ip.trim();
-                !trimmed.is_empty()
-                    && trimmed != "127.0.0.1"
-                    && trimmed != "::1"
-                    && !trimmed.eq_ignore_ascii_case("localhost")
-            });
-            let bridge_is_loopback = interceptor_server.contains("://127.0.0.1")
-                || interceptor_server.contains("://localhost")
-                || interceptor_server.contains("://[::1]");
+            let interceptor_reachable = is_interceptor_reachable(
+                listener_port,
+                query.client_ip.as_deref(),
+                &interceptor_server,
+            );
+            // Default residential leases through Proxy Guard's bandwidth-saving interceptor
+            // when the listener is enabled and reachable, unless the caller explicitly opted out
+            // (`mode=direct` / `mode=direct-proxy` / `mode=raw` or `interceptor=false`).
+            let use_interceptor = explicit_interceptor
+                .unwrap_or_else(|| proxy.is_residential_product() && interceptor_reachable);
 
             // Playwright / Camoufox / Firefox / Chromium do not support authenticated `socks5://` proxies.
             // Automatically bridge `playwright_config` through Proxy Guard's local HTTP→SOCKS5 interceptor
             // when the selected upstream proxy is authenticated SOCKS5, the local listener is enabled,
             // AND the resolved bridge endpoint is actually reachable by the caller (not 127.0.0.1 for a remote worker).
             let auto_socks5_http_bridge = !use_interceptor
+                && explicit_interceptor != Some(false)
                 && proxy.protocol == ProxyProtocol::Socks5
                 && proxy.auth.is_some()
-                && listener_port > 0
-                && !(client_is_remote && bridge_is_loopback);
+                && interceptor_reachable;
 
             if use_interceptor {
                 playwright_cfg.server.clone_from(&interceptor_server);
@@ -330,6 +331,11 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                     auth_password.as_deref().unwrap_or("x").to_string()
                 });
             }
+            let playwright_socks5_bridged = auto_socks5_http_bridge
+                || (use_interceptor
+                    && proxy.protocol == ProxyProtocol::Socks5
+                    && proxy.auth.is_some()
+                    && playwright_cfg.server.starts_with("http://"));
 
             let pool_label = proxy
                 .pool_name
@@ -381,7 +387,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                     "strategy_applied": applied_strategy,
                     "clean_score": clean_score,
                     "clean_tier": effective_clean_tier.as_str(),
-                    "playwright_socks5_bridged": auto_socks5_http_bridge,
+                    "playwright_socks5_bridged": playwright_socks5_bridged,
                     "proxy": output_proxy,
                     "playwright_config": playwright_cfg,
                     "interceptor_server": interceptor_server,
@@ -457,6 +463,57 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             }
         }
     }
+}
+
+pub(crate) fn parse_explicit_interceptor(val: &Value) -> Option<bool> {
+    if let Some(mode) = val.get("mode").and_then(|v| v.as_str()).map(str::trim) {
+        if mode.eq_ignore_ascii_case("intercept")
+            || mode.eq_ignore_ascii_case("guard")
+            || mode.eq_ignore_ascii_case("optimized")
+        {
+            return Some(true);
+        }
+        if mode.eq_ignore_ascii_case("direct")
+            || mode.eq_ignore_ascii_case("direct-proxy")
+            || mode.eq_ignore_ascii_case("raw")
+        {
+            return Some(false);
+        }
+    }
+    if let Some(flag) = val.get("interceptor") {
+        if let Some(b) = flag.as_bool() {
+            return Some(b);
+        }
+        if let Some(s) = flag.as_str() {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => return Some(true),
+                "0" | "false" | "no" | "off" => return Some(false),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn is_interceptor_reachable(
+    listener_port: u16,
+    client_ip: Option<&str>,
+    interceptor_server: &str,
+) -> bool {
+    if listener_port == 0 {
+        return false;
+    }
+    let client_is_remote = client_ip.is_some_and(|ip| {
+        let trimmed = ip.trim();
+        !trimmed.is_empty()
+            && trimmed != "127.0.0.1"
+            && trimmed != "::1"
+            && !trimmed.eq_ignore_ascii_case("localhost")
+    });
+    let bridge_is_loopback = interceptor_server.contains("://127.0.0.1")
+        || interceptor_server.contains("://localhost")
+        || interceptor_server.contains("://[::1]");
+    !(client_is_remote && bridge_is_loopback)
 }
 
 fn parse_exclude_ids(val: &Value) -> Vec<String> {

@@ -218,9 +218,16 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let resolved_pool = explicit_pool.unwrap_or_else(|| {
-        service
-            .find_proxy_pool(id)
-            .unwrap_or_else(|| "direct-proxy".to_string())
+        service.find_proxy_pool(id).unwrap_or_else(|| {
+            let host_part = id.split(':').next().unwrap_or(id);
+            if crate::domain::is_residential_provider_host(host_part)
+                || id.to_ascii_lowercase().contains("resi")
+            {
+                "residential".to_string()
+            } else {
+                "direct-proxy".to_string()
+            }
+        })
     });
     let report_metrics = ProxyReportMetrics {
         pool_key: resolved_pool,

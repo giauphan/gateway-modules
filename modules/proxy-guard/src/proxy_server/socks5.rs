@@ -6,7 +6,11 @@
 
 use super::socks5_udp::handle_socks5_udp_associate;
 use super::socks5_udp_codec::UdpClientEndpointHint;
-use super::tunnel::{open_connect_tunnel, splice_established_tunnel, TunnelOpenError};
+use super::tunnel::{
+    complete_deferred_raw_ip_tunnel, open_connect_tunnel, splice_established_tunnel,
+    TunnelOpenError,
+};
+use super::upstream_stream::should_defer_raw_ip_sni_dial;
 use super::utils::{constant_time_eq, extract_proxy_query_from_socks5_username};
 use crate::domain::{ProxyAuth, ProxySelectionQuery};
 use crate::ports::ProxyPoolManagementPort;
@@ -353,6 +357,27 @@ pub fn handle_socks5_client(
             );
         }
         Socks5Command::Connect(host_port) => {
+            if should_defer_raw_ip_sni_dial(&host_port) {
+                if let Err(e) = client.set_nodelay(true) {
+                    eprintln!(
+                        "[proxy-guard] Warning: Failed to set TCP_NODELAY on SOCKS5 client: {e}"
+                    );
+                }
+                if !send_socks5_reply(client, REP_SUCCEEDED) {
+                    return;
+                }
+                complete_deferred_raw_ip_tunnel(
+                    client,
+                    &host_port,
+                    &[],
+                    client_ip.as_deref(),
+                    service,
+                    &proxy_query,
+                    fallback_upstream.as_deref(),
+                );
+                return;
+            }
+
             let tunnel = match open_connect_tunnel(
                 client_ip.as_deref(),
                 &host_port,

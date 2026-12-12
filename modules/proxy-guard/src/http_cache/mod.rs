@@ -10,8 +10,9 @@ mod headers;
 pub use headers::is_not_modified_response;
 use headers::{
     extract_request_cache_scope, has_auth_or_cookie_header, has_sensitive_path,
-    host_matches_domain, is_cacheable_status, is_never_cache_host, parse_response_cache_headers,
-    request_has_no_store, resolve_ttl_secs,
+    host_matches_domain, is_cacheable_status, is_never_cache_host,
+    normalize_cached_response_connection_close, parse_response_cache_headers, request_has_no_store,
+    resolve_ttl_secs,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -322,11 +323,12 @@ impl HttpResponseCache {
             evict_to_limit(&mut state.entries, max_entries.saturating_sub(1));
         }
 
+        let normalized_raw = normalize_cached_response_connection_close(header_str, body_bytes);
         state.entries.insert(
             key.to_string(),
             CacheEntry {
                 response: CachedHttpResponse {
-                    raw_response: Arc::new(raw_response.to_vec()),
+                    raw_response: Arc::new(normalized_raw),
                     etag,
                     expires_at: Instant::now() + Duration::from_secs(ttl_secs),
                 },
@@ -430,9 +432,26 @@ mod tests {
         }
         assert_eq!(cache.len(), 4);
 
+        let expected = b"HTTP/1.1 200 OK\r\nCache-Control: public, max-age=60\r\nETag: \"v1\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
         match cache.lookup("GET:https://example.com/0") {
-            CacheLookup::Hit(hit) => assert_eq!(&*hit.raw_response, body),
+            CacheLookup::Hit(hit) => assert_eq!(&*hit.raw_response, expected),
             other => panic!("expected cache hit, got {other:?}"),
+        }
+
+        let keep_alive_resp = b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nCache-Control: public, max-age=60\r\nContent-Length: 4\r\n\r\ntest";
+        assert!(cache.store(
+            "GET:https://example.com/ka",
+            "https://example.com/ka",
+            keep_alive_resp
+        ));
+        match cache.lookup("GET:https://example.com/ka") {
+            CacheLookup::Hit(hit) => {
+                let s = std::str::from_utf8(&hit.raw_response).expect("utf8");
+                assert!(s.contains("Connection: close\r\n"));
+                assert!(!s.to_ascii_lowercase().contains("keep-alive"));
+                assert!(s.ends_with("\r\n\r\ntest"));
+            }
+            other => panic!("expected keep-alive hit, got {other:?}"),
         }
 
         cache.update_config(HttpCacheConfig {
@@ -442,7 +461,7 @@ mod tests {
         });
         assert_eq!(cache.len(), 2);
         assert!(matches!(
-            cache.lookup("GET:https://example.com/0"),
+            cache.lookup("GET:https://example.com/ka"),
             CacheLookup::Hit(_)
         ));
     }

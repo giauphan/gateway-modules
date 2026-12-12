@@ -7,11 +7,116 @@ use crate::domain::FilterDecision;
 use crate::mock_factory::MockFactory;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 const HTTP_STREAM_BUF_SIZE: usize = 32 * 1024;
 
 /// Default maximum HTTP/CONNECT response payload allowed on pay-per-GB Residential pools (`4 MiB`).
 pub(super) const DEFAULT_RESI_MAX_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum initial HTTP response header bytes read in a loop before Layer-2 inspection (`16 KiB`).
+pub(super) const MAX_INITIAL_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
+
+pub(super) enum RequestBodyForwardError {
+    Io,
+    BodyCapExceeded(u64),
+}
+
+fn deduct_single_quota(bucket: &AtomicU64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let mut cur = bucket.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(delta);
+        match bucket.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+pub(super) struct ResiQuotas {
+    session: Option<Arc<AtomicU64>>,
+    ip: Option<Arc<AtomicU64>>,
+}
+
+impl ResiQuotas {
+    pub(super) fn new(session: Option<Arc<AtomicU64>>, ip: Option<Arc<AtomicU64>>) -> Self {
+        Self { session, ip }
+    }
+
+    pub(super) fn deduct(&self, bytes: u64) {
+        if let Some(ref q) = self.session {
+            deduct_single_quota(q, bytes);
+        }
+        if let Some(ref q) = self.ip {
+            deduct_single_quota(q, bytes);
+        }
+    }
+
+    pub(super) fn check_pre_forward(
+        &self,
+        header_bytes: &[u8],
+        body_prefix: &[u8],
+        max_body_bytes: u64,
+    ) -> Option<&'static str> {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|q| q.load(Ordering::Relaxed) == 0)
+        {
+            return Some("resi-session-quota-exhausted");
+        }
+        if self
+            .ip
+            .as_ref()
+            .is_some_and(|q| q.load(Ordering::Relaxed) == 0)
+        {
+            return Some("resi-ip-quota-exhausted");
+        }
+        let declared_len = parse_content_length(header_bytes).unwrap_or(0) as u64;
+        if declared_len > max_body_bytes || (body_prefix.len() as u64) > max_body_bytes {
+            return Some("resi-request-body-exceeded");
+        }
+        None
+    }
+
+    pub(super) fn effective_pipe_cap(
+        &self,
+        max_resi_rx: Option<u64>,
+        bytes_tx: u64,
+    ) -> Option<u64> {
+        let mut cap = max_resi_rx?;
+        if let Some(ref q) = self.session {
+            cap = cap.min(q.load(Ordering::Relaxed).saturating_sub(bytes_tx));
+        }
+        if let Some(ref q) = self.ip {
+            cap = cap.min(q.load(Ordering::Relaxed).saturating_sub(bytes_tx));
+        }
+        Some(cap)
+    }
+}
+
+/// Reads initial upstream HTTP response bytes in a loop up to 16 KiB until the header
+/// terminator (`\r\n\r\n` or `\n\n`) is found (or EOF / I/O error).
+pub(super) fn read_initial_response_headers<R: Read>(upstream: &mut R) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    while buf.len() < MAX_INITIAL_RESPONSE_HEADER_BYTES {
+        let to_read = (MAX_INITIAL_RESPONSE_HEADER_BYTES - buf.len()).min(chunk.len());
+        match upstream.read(&mut chunk[..to_read]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if find_header_end(&buf).is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    buf
+}
 
 pub(super) enum BoundedResponseRead {
     Complete(Vec<u8>),
@@ -172,10 +277,14 @@ fn forward_chunked_body<W: Write>(
     client: &mut TcpStream,
     upstream: &mut W,
     body_prefix: &[u8],
-) -> Result<u64, ()> {
+    max_body_bytes: Option<u64>,
+) -> Result<u64, RequestBodyForwardError> {
     let mut tracker = ChunkedBodyTracker::new();
     let mut streamed = body_prefix.len() as u64;
-    if tracker.feed(body_prefix)? {
+    if tracker
+        .feed(body_prefix)
+        .map_err(|()| RequestBodyForwardError::Io)?
+    {
         return Ok(streamed);
     }
 
@@ -183,13 +292,20 @@ fn forward_chunked_body<W: Write>(
     loop {
         match client.read(&mut chunk_buf) {
             Ok(0) => break,
-            Err(_) => return Err(()),
+            Err(_) => return Err(RequestBodyForwardError::Io),
             Ok(n) => {
-                if upstream.write_all(&chunk_buf[..n]).is_err() {
-                    return Err(());
+                let next_total = streamed.saturating_add(n as u64);
+                if max_body_bytes.is_some_and(|cap| next_total > cap) {
+                    return Err(RequestBodyForwardError::BodyCapExceeded(streamed));
                 }
-                streamed = streamed.saturating_add(n as u64);
-                if tracker.feed(&chunk_buf[..n])? {
+                if upstream.write_all(&chunk_buf[..n]).is_err() {
+                    return Err(RequestBodyForwardError::Io);
+                }
+                streamed = next_total;
+                if tracker
+                    .feed(&chunk_buf[..n])
+                    .map_err(|()| RequestBodyForwardError::Io)?
+                {
                     break;
                 }
             }
@@ -203,19 +319,24 @@ fn forward_content_length_body<W: Write>(
     upstream: &mut W,
     prefix_len: usize,
     remaining_bytes: usize,
-) -> Result<u64, ()> {
+    max_body_bytes: Option<u64>,
+) -> Result<u64, RequestBodyForwardError> {
     let mut remaining = remaining_bytes;
     let mut total = prefix_len as u64;
     let mut buf = [0u8; HTTP_STREAM_BUF_SIZE];
     while remaining > 0 {
         let to_read = remaining.min(buf.len());
         match client.read(&mut buf[..to_read]) {
-            Ok(0) | Err(_) => return Err(()),
+            Ok(0) | Err(_) => return Err(RequestBodyForwardError::Io),
             Ok(n) => {
-                if upstream.write_all(&buf[..n]).is_err() {
-                    return Err(());
+                let next_total = total.saturating_add(n as u64);
+                if max_body_bytes.is_some_and(|cap| next_total > cap) {
+                    return Err(RequestBodyForwardError::BodyCapExceeded(total));
                 }
-                total = total.saturating_add(n as u64);
+                if upstream.write_all(&buf[..n]).is_err() {
+                    return Err(RequestBodyForwardError::Io);
+                }
+                total = next_total;
                 remaining -= n;
             }
         }
@@ -230,23 +351,29 @@ pub(super) fn forward_request_body<W: Write>(
     upstream: &mut W,
     header_bytes: &[u8],
     body_prefix: &[u8],
-) -> Result<u64, ()> {
+    max_body_bytes: Option<u64>,
+) -> Result<u64, RequestBodyForwardError> {
+    let prefix_len = body_prefix.len() as u64;
+    if max_body_bytes.is_some_and(|cap| prefix_len > cap) {
+        return Err(RequestBodyForwardError::BodyCapExceeded(0));
+    }
     if !body_prefix.is_empty() && upstream.write_all(body_prefix).is_err() {
-        return Err(());
+        return Err(RequestBodyForwardError::Io);
     }
 
     let content_len = parse_content_length(header_bytes).unwrap_or(0);
     if is_chunked_transfer_encoding(header_bytes) {
-        forward_chunked_body(client, upstream, body_prefix)
+        forward_chunked_body(client, upstream, body_prefix, max_body_bytes)
     } else if body_prefix.len() < content_len {
         forward_content_length_body(
             client,
             upstream,
             body_prefix.len(),
             content_len - body_prefix.len(),
+            max_body_bytes,
         )
     } else {
-        Ok(body_prefix.len() as u64)
+        Ok(prefix_len)
     }
 }
 
@@ -278,15 +405,50 @@ pub(super) fn detect_http_rate_limit_status(chunk: &[u8]) -> Option<u16> {
     }
 }
 
+fn detect_media_magic_bytes(body: &[u8]) -> Option<&'static str> {
+    if body.len() >= 8 && matches!(&body[4..8], b"ftyp" | b"moof" | b"styp") {
+        return Some("blocked-mp4-magic-bytes");
+    }
+    if body.starts_with(b"\x1A\x45\xDF\xA3") {
+        return Some("blocked-webm-mkv-magic-bytes");
+    }
+    if body.starts_with(b"FLV\x01") || body.starts_with(b"#EXTM3U") {
+        return Some("blocked-stream-magic-bytes");
+    }
+    if body.starts_with(b"OggS") || body.starts_with(b"ID3") {
+        return Some("blocked-audio-magic-bytes");
+    }
+    if body.len() >= 189 && body[0] == 0x47 && body[188] == 0x47 {
+        return Some("blocked-mpegts-magic-bytes");
+    }
+    None
+}
+
+fn sniff_gzip_prefix(body: &[u8]) -> Vec<u8> {
+    let mut decoder = flate2::read::GzDecoder::new(body);
+    let mut out = Vec::with_capacity(256);
+    let mut tmp = [0u8; 256];
+    while out.len() < 256 {
+        let remaining = 256 - out.len();
+        match decoder.read(&mut tmp[..remaining]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => out.extend_from_slice(&tmp[..n]),
+        }
+    }
+    out
+}
+
 /// Layer-2 Response Media & Heavy-Payload Guard:
-/// Inspects upstream HTTP response headers (`Content-Type`, `Content-Length`, `Content-Range`)
-/// and initial body magic bytes (`ftyp`/`moof` ISO-BMFF MP4, WebM/MKV EBML, FLV, `#EXTM3U` HLS)
+/// Inspects upstream HTTP response headers (`Content-Type`, `Content-Length`, `Content-Range`,
+/// `Content-Encoding`) and initial body magic bytes (`ftyp`/`moof`/`styp` ISO-BMFF MP4, WebM/MKV
+/// EBML, FLV, `#EXTM3U` HLS, `OggS`, `ID3`, MPEG-TS `0x47`, including gzip-compressed payloads)
 /// before piping expensive pay-per-GB Residential bytes to the client.
 pub(super) fn detect_heavy_media_http_response(
     initial_chunk: &[u8],
     max_body_bytes: Option<u64>,
 ) -> Option<&'static str> {
     let hdr_end = find_header_end(initial_chunk).unwrap_or(initial_chunk.len());
+    let mut is_gzip = false;
     if let Ok(hdr_str) = std::str::from_utf8(&initial_chunk[..hdr_end]) {
         for line in hdr_str.lines().skip(1) {
             let Some((name, val)) = line.split_once(':') else {
@@ -300,13 +462,21 @@ pub(super) fn detect_heavy_media_http_response(
                     || mime.starts_with("audio/")
                     || matches!(
                         mime,
-                        "application/vnd.apple.mpegurl"
+                        "application/mp4"
+                            | "application/vnd.apple.mpegurl"
                             | "application/x-mpegurl"
                             | "audio/mpegurl"
                             | "application/dash+xml"
                     )
                 {
                     return Some("blocked-video-audio-mime");
+                }
+            } else if n_low == "content-encoding" {
+                if v_low
+                    .split(',')
+                    .any(|tok| matches!(tok.trim(), "gzip" | "x-gzip"))
+                {
+                    is_gzip = true;
                 }
             } else if let Some(cap) = max_body_bytes {
                 if n_low == "content-length" {
@@ -342,14 +512,13 @@ pub(super) fn detect_heavy_media_http_response(
         } else {
             raw_body
         };
-        if body.len() >= 8 && matches!(&body[4..8], b"ftyp" | b"moof" | b"styp") {
-            return Some("blocked-mp4-magic-bytes");
-        }
-        if body.starts_with(b"\x1A\x45\xDF\xA3") {
-            return Some("blocked-webm-mkv-magic-bytes");
-        }
-        if body.starts_with(b"FLV\x01") || body.starts_with(b"#EXTM3U") {
-            return Some("blocked-stream-magic-bytes");
+        if is_gzip && body.starts_with(b"\x1f\x8b") {
+            let decompressed = sniff_gzip_prefix(body);
+            if let Some(reason) = detect_media_magic_bytes(&decompressed) {
+                return Some(reason);
+            }
+        } else if let Some(reason) = detect_media_magic_bytes(body) {
+            return Some(reason);
         }
     }
 
@@ -507,5 +676,68 @@ mod tests {
         let empty_reason_200 = b"HTTP/1.1 200\r\nContent-Type: application/octet-stream\r\n\r\n";
         assert!(needs_first_body_probe(empty_reason_200, "GET"));
         assert!(!needs_first_body_probe(empty_reason_200, "HEAD"));
+    }
+
+    #[test]
+    fn test_app_mp4_audio_mpegts_gzip_magic_and_large_header_loop() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Cursor;
+
+        // 1. application/mp4 MIME blocked
+        let app_mp4 = b"HTTP/1.1 200 OK\r\nContent-Type: application/mp4\r\n\r\n";
+        assert_eq!(
+            detect_heavy_media_http_response(app_mp4, Some(DEFAULT_RESI_MAX_PAYLOAD_BYTES)),
+            Some("blocked-video-audio-mime")
+        );
+
+        // 2. Uncompressed OggS, ID3, MPEG-TS
+        let ogg = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\nOggS\x00\x02";
+        assert_eq!(
+            detect_heavy_media_http_response(ogg, Some(DEFAULT_RESI_MAX_PAYLOAD_BYTES)),
+            Some("blocked-audio-magic-bytes")
+        );
+        let id3 = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\nID3\x03\x00";
+        assert_eq!(
+            detect_heavy_media_http_response(id3, Some(DEFAULT_RESI_MAX_PAYLOAD_BYTES)),
+            Some("blocked-audio-magic-bytes")
+        );
+        let mut mpegts =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n".to_vec();
+        let mut ts_body = vec![0u8; 200];
+        ts_body[0] = 0x47;
+        ts_body[188] = 0x47;
+        mpegts.extend_from_slice(&ts_body);
+        assert_eq!(
+            detect_heavy_media_http_response(&mpegts, Some(DEFAULT_RESI_MAX_PAYLOAD_BYTES)),
+            Some("blocked-mpegts-magic-bytes")
+        );
+
+        // 3. Gzip-compressed #EXTM3U detected via bounded 256-byte GzDecoder sniff
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nseg0.ts\n")
+            .expect("write gzip");
+        let gz_hls = enc.finish().expect("finish gzip");
+        let mut gz_resp =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: GZip\r\n\r\n"
+                .to_vec();
+        gz_resp.extend_from_slice(&gz_hls);
+        assert_eq!(
+            detect_heavy_media_http_response(&gz_resp, Some(DEFAULT_RESI_MAX_PAYLOAD_BYTES)),
+            Some("blocked-stream-magic-bytes")
+        );
+
+        // 4. Large >4 KiB headers read in full loop up to 16 KiB so Content-Type is not bypassed
+        let padding = "x".repeat(5000);
+        let large_hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Security-Policy: {padding}\r\nContent-Type: video/mp4\r\n\r\nbody"
+        );
+        let mut cursor = Cursor::new(large_hdr.as_bytes());
+        let initial = read_initial_response_headers(&mut cursor);
+        assert!(initial.len() > 5000);
+        assert_eq!(
+            detect_heavy_media_http_response(&initial, Some(DEFAULT_RESI_MAX_PAYLOAD_BYTES)),
+            Some("blocked-video-audio-mime")
+        );
     }
 }

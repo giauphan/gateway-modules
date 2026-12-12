@@ -1,0 +1,221 @@
+//! HTTP Header Rewriting, Upstream Dialing, and Failover Helpers.
+//!
+//! Clean Architecture: Infrastructure Adapter Submodule (`proxy_server::http_dial`).
+
+use super::upstream_stream::UpstreamStream;
+use super::utils::{
+    base64_encode, perform_socks5_connect, split_host_port, try_connect_socket,
+    try_connect_target_socket,
+};
+use super::ProxySlotGuard;
+use crate::domain::{ProxyProtocol, ProxySelectionQuery, UpstreamProxy};
+use crate::ports::ProxyPoolManagementPort;
+use crate::request_optimizer::optimize_request_headers_for_target;
+use crate::service::ProxyGuardService;
+
+pub(super) const MAX_HTTP_FAILOVER_ATTEMPTS: usize = 5;
+
+fn ensure_absolute_form_for_http_proxy(headers: &[u8], target: &str) -> Vec<u8> {
+    let Ok(s) = std::str::from_utf8(headers) else {
+        return headers.to_vec();
+    };
+    let Some((req_line, rest)) = s.split_once("\r\n") else {
+        return headers.to_vec();
+    };
+    let mut parts = req_line.splitn(3, ' ');
+    let (Some(method), Some(raw_uri), Some(version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return headers.to_vec();
+    };
+    if raw_uri.starts_with('/') && (target.starts_with("http://") || target.starts_with("https://"))
+    {
+        format!("{method} {target} {version}\r\n{rest}").into_bytes()
+    } else {
+        headers.to_vec()
+    }
+}
+
+pub(super) fn strip_header_case_insensitive(headers: Vec<u8>, name_lower: &str) -> Vec<u8> {
+    let Ok(s) = std::str::from_utf8(&headers) else {
+        return headers;
+    };
+    let mut out = String::with_capacity(s.len());
+    for (idx, line) in s.split("\r\n").enumerate() {
+        if idx > 0 {
+            if let Some((k, _)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case(name_lower) {
+                    continue;
+                }
+            }
+        }
+        if !out.is_empty() {
+            out.push_str("\r\n");
+        }
+        out.push_str(line);
+    }
+    out.into_bytes()
+}
+
+pub(super) fn build_upstream_request_headers(
+    headers: &[u8],
+    target: &str,
+    proxy_opt: Option<&UpstreamProxy>,
+) -> Vec<u8> {
+    let via_http_proxy = matches!(
+        proxy_opt.map(|p| p.protocol),
+        Some(ProxyProtocol::Http | ProxyProtocol::Https)
+    );
+    let prepared = if via_http_proxy {
+        ensure_absolute_form_for_http_proxy(headers, target)
+    } else {
+        headers.to_vec()
+    };
+    let mut optimized = optimize_request_headers_for_target(&prepared, via_http_proxy);
+    if let Some(a) = proxy_opt
+        .filter(|p| matches!(p.protocol, ProxyProtocol::Http | ProxyProtocol::Https))
+        .and_then(|p| p.auth.as_ref())
+    {
+        let creds = format!("{}:{}", a.username, a.password);
+        let auth_line = format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            base64_encode(creds.as_bytes())
+        );
+        optimized = inject_header_before_end(optimized, &auth_line);
+    }
+    optimized
+}
+
+pub(super) fn inject_header_before_end(headers: Vec<u8>, header_line: &str) -> Vec<u8> {
+    if headers.ends_with(b"\r\n\r\n") {
+        let mut out = Vec::with_capacity(headers.len() + header_line.len());
+        out.extend_from_slice(&headers[..headers.len() - 2]);
+        out.extend_from_slice(header_line.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        return out;
+    }
+    if headers.ends_with(b"\n\n") {
+        let clean = header_line.trim_end_matches(['\r', '\n']);
+        let mut out = Vec::with_capacity(headers.len() + clean.len() + 1);
+        out.extend_from_slice(&headers[..headers.len() - 1]);
+        out.extend_from_slice(clean.as_bytes());
+        out.extend_from_slice(b"\n\n");
+        return out;
+    }
+    headers
+}
+
+pub(super) fn record_http_upstream_failure(
+    service: &ProxyGuardService,
+    proxy_id: &str,
+    query: &ProxySelectionQuery,
+    reason: &str,
+) {
+    if let Some(ref prov) = query.provider {
+        if let Some(ref cip) = query.client_ip {
+            service.record_proxy_client_failure(proxy_id, cip, Some(prov), Some(reason));
+        }
+        service.record_provider_proxy_outcome(proxy_id, prov, false);
+        service.invalidate_client_provider_lease(
+            query.client_ip.as_deref(),
+            query.session_id.as_deref(),
+            prov,
+        );
+    } else {
+        service.record_proxy_failure_with_reason(proxy_id, Some(reason));
+    }
+}
+
+pub(super) fn record_http_rate_limit(
+    service: &ProxyGuardService,
+    proxy_id: &str,
+    code: u16,
+    query: &ProxySelectionQuery,
+) {
+    if let Some(ref prov) = query.provider {
+        service.record_provider_rate_limit_cooldown(proxy_id, prov);
+        service.invalidate_client_provider_lease(
+            query.client_ip.as_deref(),
+            query.session_id.as_deref(),
+            prov,
+        );
+    } else {
+        service.record_proxy_rate_limit_cooldown(
+            proxy_id,
+            code,
+            Some(&format!("HTTP {code} rate-limit / anti-bot block")),
+        );
+    }
+}
+
+/// Dials strictly from the requested named pool (fail-closed) with per-proxy concurrency slot checks.
+pub(super) fn dial_named_pool_upstream<'a>(
+    service: &'a ProxyGuardService,
+    query: &ProxySelectionQuery,
+    target_host_port: &str,
+) -> Option<(UpstreamStream, UpstreamProxy, ProxySlotGuard<'a>)> {
+    let mut local_query = query.clone();
+    for _ in 0..MAX_HTTP_FAILOVER_ATTEMPTS {
+        let proxy = service.select_proxy(&local_query)?;
+        let Some(slot_guard) = ProxySlotGuard::try_acquire(service, &proxy.id) else {
+            local_query.exclude_ids.push(proxy.id.clone());
+            continue;
+        };
+        match try_dial_proxy(&proxy, target_host_port) {
+            Ok(stream) => return Some((stream, proxy, slot_guard)),
+            Err(reason) => {
+                drop(slot_guard);
+                record_http_upstream_failure(service, &proxy.id, &local_query, &reason);
+                local_query.exclude_ids.push(proxy.id.clone());
+            }
+        }
+    }
+    None
+}
+
+fn try_dial_proxy(proxy: &UpstreamProxy, target_host_port: &str) -> Result<UpstreamStream, String> {
+    let addr = format!("{}:{}", proxy.host, proxy.port);
+    let stream =
+        try_connect_socket(&addr).ok_or_else(|| "Upstream proxy TCP dial failed".to_string())?;
+    match proxy.protocol {
+        ProxyProtocol::Socks5 => {
+            let (th, port_num) = split_host_port(target_host_port, 80);
+            perform_socks5_connect(stream, th, port_num, proxy.auth.as_ref())
+                .map(UpstreamStream::Plain)
+                .ok_or_else(|| "Upstream SOCKS5 handshake failed".to_string())
+        }
+        ProxyProtocol::Https => UpstreamStream::connect_tls(stream, &proxy.host),
+        ProxyProtocol::Http => Ok(UpstreamStream::Plain(stream)),
+    }
+}
+
+/// Connects to upstream with multi-proxy selection, concurrency slot limiting, and automatic failover retry.
+pub(super) fn dial_upstream<'a>(
+    service: &'a ProxyGuardService,
+    query: &ProxySelectionQuery,
+    fallback_url: Option<&str>,
+    target_host_port: &str,
+) -> Option<(
+    UpstreamStream,
+    Option<UpstreamProxy>,
+    Option<ProxySlotGuard<'a>>,
+)> {
+    if let Some((stream, proxy, slot_guard)) =
+        dial_named_pool_upstream(service, query, target_host_port)
+    {
+        return Some((stream, Some(proxy), Some(slot_guard)));
+    }
+
+    if !service.has_proxies() {
+        if let Some(up) = fallback_url {
+            if let Ok(parsed) = UpstreamProxy::parse(up, None, None, None) {
+                if let Ok(stream) = try_dial_proxy(&parsed, target_host_port) {
+                    return Some((stream, Some(parsed), None));
+                }
+            }
+        }
+
+        return try_connect_target_socket(target_host_port)
+            .map(|s| (UpstreamStream::Plain(s), None, None));
+    }
+    None
+}

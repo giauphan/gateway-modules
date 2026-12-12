@@ -18,6 +18,12 @@ pub struct RulesEngine {
     pool_exact_best: HashMap<String, usize>,
     pool_suffix_best: HashMap<String, usize>,
     pool_non_domain_indices: Vec<usize>,
+    block_exact_best: HashMap<String, usize>,
+    block_suffix_best: HashMap<String, usize>,
+    direct_exact_best: HashMap<String, usize>,
+    direct_suffix_best: HashMap<String, usize>,
+    direct_extension_best: HashMap<String, usize>,
+    direct_non_domain_indices: Vec<usize>,
     exact_best: HashMap<String, usize>,
     suffix_best: HashMap<String, usize>,
     extension_best: HashMap<String, usize>,
@@ -60,6 +66,12 @@ impl RulesEngine {
         let mut pool_exact_best = HashMap::new();
         let mut pool_suffix_best = HashMap::new();
         let mut pool_non_domain_indices = Vec::new();
+        let mut block_exact_best = HashMap::new();
+        let mut block_suffix_best = HashMap::new();
+        let mut direct_exact_best = HashMap::new();
+        let mut direct_suffix_best = HashMap::new();
+        let mut direct_extension_best = HashMap::new();
+        let mut direct_non_domain_indices = Vec::new();
         let mut exact_best = HashMap::new();
         let mut suffix_best = HashMap::new();
         let mut extension_best = HashMap::new();
@@ -70,35 +82,62 @@ impl RulesEngine {
                 continue;
             }
             let is_pool_rule = matches!(rule.action, RuleAction::RoutePool(_));
+            let is_block_rule = rule.action.is_blocked();
+            let is_direct_rule = matches!(rule.action, RuleAction::BypassDirect);
             match rule.pattern_type {
                 PatternType::ExactDomain if !rule.pattern.is_empty() => {
-                    let key = rule.pattern.trim_end_matches('.').to_string();
-                    exact_best.entry(key.clone()).or_insert(idx);
-                    if is_pool_rule {
-                        pool_exact_best.entry(key).or_insert(idx);
+                    let key = rule.pattern.trim_end_matches('.');
+                    if !exact_best.contains_key(key) {
+                        exact_best.insert(key.to_string(), idx);
+                    }
+                    if is_pool_rule && !pool_exact_best.contains_key(key) {
+                        pool_exact_best.insert(key.to_string(), idx);
+                    }
+                    if is_block_rule && !block_exact_best.contains_key(key) {
+                        block_exact_best.insert(key.to_string(), idx);
+                    }
+                    if is_direct_rule && !direct_exact_best.contains_key(key) {
+                        direct_exact_best.insert(key.to_string(), idx);
                     }
                 }
                 PatternType::DomainSuffix
                     if !rule.pattern.is_empty() && !rule.pattern.starts_with('.') =>
                 {
-                    let key = rule.pattern.trim_end_matches('.').to_string();
-                    suffix_best.entry(key.clone()).or_insert(idx);
-                    if is_pool_rule {
-                        pool_suffix_best.entry(key).or_insert(idx);
+                    let key = rule.pattern.trim_end_matches('.');
+                    if !suffix_best.contains_key(key) {
+                        suffix_best.insert(key.to_string(), idx);
+                    }
+                    if is_pool_rule && !pool_suffix_best.contains_key(key) {
+                        pool_suffix_best.insert(key.to_string(), idx);
+                    }
+                    if is_block_rule && !block_suffix_best.contains_key(key) {
+                        block_suffix_best.insert(key.to_string(), idx);
+                    }
+                    if is_direct_rule && !direct_suffix_best.contains_key(key) {
+                        direct_suffix_best.insert(key.to_string(), idx);
                     }
                 }
                 PatternType::Extension
                     if rule.pattern.starts_with('.') && !rule.pattern[1..].contains('.') =>
                 {
-                    extension_best.entry(rule.pattern.clone()).or_insert(idx);
+                    if !extension_best.contains_key(rule.pattern.as_str()) {
+                        extension_best.insert(rule.pattern.clone(), idx);
+                    }
                     if is_pool_rule {
                         pool_non_domain_indices.push(idx);
+                    }
+                    if is_direct_rule && !direct_extension_best.contains_key(rule.pattern.as_str())
+                    {
+                        direct_extension_best.insert(rule.pattern.clone(), idx);
                     }
                 }
                 _ => {
                     non_domain_indices.push(idx);
                     if is_pool_rule {
                         pool_non_domain_indices.push(idx);
+                    }
+                    if is_direct_rule {
+                        direct_non_domain_indices.push(idx);
                     }
                 }
             }
@@ -115,6 +154,12 @@ impl RulesEngine {
             pool_exact_best,
             pool_suffix_best,
             pool_non_domain_indices,
+            block_exact_best,
+            block_suffix_best,
+            direct_exact_best,
+            direct_suffix_best,
+            direct_extension_best,
+            direct_non_domain_indices,
             exact_best,
             suffix_best,
             extension_best,
@@ -220,60 +265,134 @@ impl RulesEngine {
         min_option(bound, other_idx)
     }
 
-    /// Finds the highest-precedence HeavyMedia/Font or explicit sub-path/extension blocking rule
-    /// that must still block wasteful downloads (`.mp4`, `.webm`, `.m3u8`, `.woff2`, `/segment/`,
-    /// `favicon.ico`, etc.) even when the parent domain is routed to a named pool like `residential`.
-    fn find_media_or_specific_block_override(
+    fn best_direct_rule_index(
+        &self,
+        lower_host: &str,
+        lower_url: &str,
+        lower_path: &str,
+    ) -> Option<usize> {
+        let dom_idx = Self::best_domain_index(
+            lower_host,
+            &self.direct_exact_best,
+            &self.direct_suffix_best,
+        );
+        let ext_idx = if !self.direct_extension_best.is_empty() {
+            extract_dotted_extension(lower_path)
+                .and_then(|ext| self.direct_extension_best.get(ext).copied())
+        } else {
+            None
+        };
+        let bound = min_option(dom_idx, ext_idx);
+        let other_idx = self.find_first_matching(
+            &self.direct_non_domain_indices,
+            bound,
+            lower_host,
+            lower_url,
+            lower_path,
+        );
+        min_option(bound, other_idx)
+    }
+
+    fn best_specific_domain_override_index(
         &self,
         pool_rule: &Rule,
+        lower_host: &str,
+        exact_map: &HashMap<String, usize>,
+        suffix_map: &HashMap<String, usize>,
+    ) -> Option<usize> {
+        let is_more_specific = |idx: usize| -> bool {
+            self.rules.get(idx).is_some_and(|dom_rule| {
+                dom_rule.pattern.len() > pool_rule.pattern.len()
+                    || dom_rule.priority > pool_rule.priority
+            })
+        };
+        let mut best = exact_map
+            .get(lower_host)
+            .copied()
+            .filter(|&idx| is_more_specific(idx));
+        if !suffix_map.is_empty() && !lower_host.is_empty() {
+            let mut candidate = lower_host;
+            loop {
+                if let Some(&idx) = suffix_map.get(candidate) {
+                    if is_more_specific(idx) {
+                        best = Some(best.map_or(idx, |prev| prev.min(idx)));
+                    }
+                }
+                match candidate.find('.') {
+                    Some(dot_pos) => candidate = &candidate[dot_pos + 1..],
+                    None => break,
+                }
+            }
+        }
+        best
+    }
+
+    /// Finds the highest-precedence HeavyMedia/Font or explicit sub-path/extension blocking rule
+    /// (when `!host_whitelisted`), or a more-specific `BypassDirect` subdomain override under a
+    /// wildcard `DomainSuffix` pool rule (which fires even when the parent domain is whitelisted).
+    fn find_specific_block_or_direct_override(
+        &self,
+        pool_rule: &Rule,
+        host_whitelisted: bool,
         lower_host: &str,
         lower_url: &str,
         lower_path: &str,
     ) -> Option<&Rule> {
-        // 1. Check extension-based media/font/bloat blocks (.mp4, .webm, .m3u8, .woff2, .js.map, ...)
-        let mut best_block_idx: Option<usize> = None;
-        if let Some(ext) = extract_dotted_extension(lower_path) {
-            if let Some(&idx) = self.extension_best.get(ext) {
+        let mut best_override_idx: Option<usize> = None;
+
+        if !host_whitelisted {
+            // 1. Check extension-based media/font/bloat blocks (.mp4, .webm, .m3u8, .woff2, .js.map, ...)
+            if let Some(ext) = extract_dotted_extension(lower_path) {
+                if let Some(&idx) = self.extension_best.get(ext) {
+                    if let Some(r) = self.rules.get(idx) {
+                        if r.action.is_blocked() {
+                            best_override_idx = Some(idx);
+                        }
+                    }
+                }
+            }
+            // 2. Check URL/path/regex media/font/waste blocking rules (/segment/, /videoplayback, scontent, ...)
+            for &idx in &self.non_domain_indices {
+                if let Some(cur_best) = best_override_idx {
+                    if idx >= cur_best {
+                        break;
+                    }
+                }
                 if let Some(r) = self.rules.get(idx) {
-                    if r.action.is_blocked() {
-                        best_block_idx = Some(idx);
+                    if r.action.is_blocked()
+                        && (matches!(r.category, RuleCategory::HeavyMedia | RuleCategory::Font)
+                            || r.priority >= pool_rule.priority)
+                        && r.matches_normalized(lower_host, lower_url, lower_path)
+                    {
+                        best_override_idx = Some(idx);
+                        break;
                     }
                 }
             }
         }
-        // 2. Check URL/path/regex media/font/waste blocking rules (/segment/, /videoplayback, scontent, ...)
-        for &idx in &self.non_domain_indices {
-            if let Some(cur_best) = best_block_idx {
-                if idx >= cur_best {
-                    break;
-                }
-            }
-            if let Some(r) = self.rules.get(idx) {
-                if r.action.is_blocked()
-                    && (matches!(r.category, RuleCategory::HeavyMedia | RuleCategory::Font)
-                        || r.priority >= pool_rule.priority)
-                    && r.matches_normalized(lower_host, lower_url, lower_path)
-                {
-                    best_block_idx = Some(idx);
-                    break;
-                }
-            }
-        }
-        // 3. Check more-specific blocked subdomains under a wildcard pool suffix (e.g. video.domain.example under *.domain.example)
+
+        // 3. Under a wildcard DomainSuffix pool rule, allow more-specific blocked subdomains
+        //    (when !host_whitelisted) and more-specific BypassDirect subdomains (even if whitelisted).
         if pool_rule.pattern_type == PatternType::DomainSuffix {
-            if let Some(dom_idx) =
-                Self::best_domain_index(lower_host, &self.exact_best, &self.suffix_best)
-            {
-                if let Some(dom_rule) = self.rules.get(dom_idx) {
-                    let more_specific_subdomain = dom_rule.pattern.len() > pool_rule.pattern.len()
-                        || dom_rule.priority > pool_rule.priority;
-                    if dom_rule.action.is_blocked() && more_specific_subdomain {
-                        best_block_idx = min_option(best_block_idx, Some(dom_idx));
-                    }
-                }
+            if !host_whitelisted {
+                let block_dom_idx = self.best_specific_domain_override_index(
+                    pool_rule,
+                    lower_host,
+                    &self.block_exact_best,
+                    &self.block_suffix_best,
+                );
+                best_override_idx = min_option(best_override_idx, block_dom_idx);
             }
+            let direct_dom_idx = self.best_specific_domain_override_index(
+                pool_rule,
+                lower_host,
+                &self.direct_exact_best,
+                &self.direct_suffix_best,
+            );
+            best_override_idx = min_option(best_override_idx, direct_dom_idx);
         }
-        best_block_idx.and_then(|idx| self.rules.get(idx))
+
+        best_override_idx.and_then(|idx| self.rules.get(idx))
     }
 
     fn build_rule_decision(
@@ -335,7 +454,9 @@ impl RulesEngine {
         let host_whitelisted = self.is_whitelisted(&lower_host);
 
         // 1. Explicit user-defined Pool split-routing rules take precedence over generic whitelist,
-        //    EXCEPT heavy media/video/font/extension blocks still fire unless the host is whitelisted!
+        //    EXCEPT heavy media/video/font/extension blocks still fire unless the host is whitelisted,
+        //    and more-specific BypassDirect subdomain rules override wildcard DomainSuffix pools
+        //    even when the parent domain is whitelisted.
         let pool_dom_idx =
             Self::best_domain_index(&lower_host, &self.pool_exact_best, &self.pool_suffix_best);
         let pool_other_idx = self.find_first_matching(
@@ -347,20 +468,19 @@ impl RulesEngine {
         );
         if let Some(best_idx) = min_option(pool_dom_idx, pool_other_idx) {
             if let Some(pool_rule) = self.rules.get(best_idx) {
-                if !host_whitelisted {
-                    if let Some(block_rule) = self.find_media_or_specific_block_override(
-                        pool_rule,
-                        &lower_host,
-                        &lower_url,
-                        lower_path,
-                    ) {
-                        return Self::build_rule_decision(
-                            block_rule,
-                            clean_url,
-                            method_upper,
-                            resource_type,
-                        );
-                    }
+                if let Some(override_rule) = self.find_specific_block_or_direct_override(
+                    pool_rule,
+                    host_whitelisted,
+                    &lower_host,
+                    &lower_url,
+                    lower_path,
+                ) {
+                    return Self::build_rule_decision(
+                        override_rule,
+                        clean_url,
+                        method_upper,
+                        resource_type,
+                    );
                 }
                 return FilterDecision {
                     url: clean_url.to_string(),
@@ -379,18 +499,53 @@ impl RulesEngine {
             }
         }
 
-        // 2. Whitelist check (overrides all blocking rules; entries pre-normalized to lowercase)
+        // 2. Whitelist check (overrides blocking rules without short-circuiting BypassDirect or DefaultRoute::Direct)
         if host_whitelisted {
-            return FilterDecision {
-                url: clean_url.to_string(),
-                method: method_upper,
-                resource_type,
-                action: RuleAction::ForwardUpstream,
-                matched_rule_id: None,
-                category: None,
-                estimated_bytes_saved: 0,
-                mock: None,
-                reason: format!("Host '{lower_host}' is explicitly whitelisted"),
+            if let Some(direct_idx) =
+                self.best_direct_rule_index(&lower_host, &lower_url, lower_path)
+            {
+                if let Some(rule) = self.rules.get(direct_idx) {
+                    return Self::build_rule_decision(rule, clean_url, method_upper, resource_type);
+                }
+            }
+            return match &self.default_route {
+                DefaultRoute::Direct => FilterDecision {
+                    url: clean_url.to_string(),
+                    method: method_upper,
+                    resource_type,
+                    action: RuleAction::BypassDirect,
+                    matched_rule_id: None,
+                    category: None,
+                    estimated_bytes_saved: resource_type.typical_byte_size(),
+                    mock: None,
+                    reason: format!(
+                        "Host '{lower_host}' is explicitly whitelisted; default route: Direct (bypass paid upstream proxy)"
+                    ),
+                },
+                DefaultRoute::Pool(pool) => FilterDecision {
+                    url: clean_url.to_string(),
+                    method: method_upper,
+                    resource_type,
+                    action: RuleAction::RoutePool(pool.clone()),
+                    matched_rule_id: None,
+                    category: None,
+                    estimated_bytes_saved: 0,
+                    mock: None,
+                    reason: format!(
+                        "Host '{lower_host}' is explicitly whitelisted; default route: Pool '{pool}'"
+                    ),
+                },
+                DefaultRoute::ForwardUpstream => FilterDecision {
+                    url: clean_url.to_string(),
+                    method: method_upper,
+                    resource_type,
+                    action: RuleAction::ForwardUpstream,
+                    matched_rule_id: None,
+                    category: None,
+                    estimated_bytes_saved: 0,
+                    mock: None,
+                    reason: format!("Host '{lower_host}' is explicitly whitelisted"),
+                },
             };
         }
 

@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-guard"
-version = "1.58.0"
+version = "1.59.0"
 dependencies = [
  "flate2",
  "rusqlite",

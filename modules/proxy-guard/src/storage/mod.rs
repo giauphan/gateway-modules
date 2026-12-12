@@ -7,6 +7,7 @@ mod config_sync;
 pub mod debug_log_cache;
 mod io;
 pub mod sqlite_db;
+mod zip_writer;
 
 pub use debug_log_cache::{
     DebugLogFileCache, DEFAULT_DEBUG_LOG_MAX_BYTES, DEFAULT_DEBUG_LOG_RETENTION_SECS,

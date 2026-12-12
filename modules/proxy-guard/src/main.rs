@@ -50,26 +50,20 @@ fn parse_cli_and_env(args: &[String]) -> Result<Option<CliConfig>, ()> {
         return Ok(None);
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!(
-            "Proxy Guard & Traffic Optimizer v{}",
+        print!(
+            concat!(
+                "Proxy Guard & Traffic Optimizer v{}\n",
+                "Usage: proxy-guard [options]\n",
+                "Options:\n",
+                "  -V, --version               Print version information\n",
+                "  -h, --help                  Print help information\n",
+                "  --proxy-port <PORT>         Run background HTTP/CONNECT intercepting proxy on port\n",
+                "  --upstream <URL>            Forward allowed traffic to upstream paid proxy\n",
+                "  --strategy <STRATEGY>       Set rotation strategy (round_robin, sticky_session, lowest_failures, random, dynamic_clean)\n",
+                "  --round-robin               Force round-robin proxy rotation instead of keeping a sticky/leased proxy (alias: --round-robin-proxy)\n",
+                "  --resi-allowed-providers <LIST>  Comma-separated fixed providers allowed to use RESI proxies\n"
+            ),
             env!("CARGO_PKG_VERSION")
-        );
-        println!("Usage: proxy-guard [options]");
-        println!("Options:");
-        println!("  -V, --version               Print version information");
-        println!("  -h, --help                  Print help information");
-        println!(
-            "  --proxy-port <PORT>         Run background HTTP/CONNECT intercepting proxy on port"
-        );
-        println!("  --upstream <URL>            Forward allowed traffic to upstream paid proxy");
-        println!(
-            "  --strategy <STRATEGY>       Set rotation strategy (round_robin, sticky_session, lowest_failures, random, dynamic_clean)"
-        );
-        println!(
-            "  --round-robin               Force round-robin proxy rotation instead of keeping a sticky/leased proxy (alias: --round-robin-proxy)"
-        );
-        println!(
-            "  --resi-allowed-providers <LIST>  Comma-separated fixed providers allowed to use RESI proxies"
         );
         return Ok(None);
     }
@@ -148,6 +142,39 @@ fn resolve_base_dir() -> PathBuf {
                 cur
             }
         })
+}
+
+fn parse_allowlist_tokens<'a>(
+    tokens: impl IntoIterator<Item = &'a str>,
+    source: &str,
+) -> Vec<String> {
+    let mut entries = Vec::new();
+    for raw in tokens {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            match parse_and_validate_ip_allowlist_entry(trimmed) {
+                Ok(norm) => entries.push(norm),
+                Err(e) => eprintln!("[proxy-guard] Warning: Ignoring invalid {source} entry: {e}"),
+            }
+        }
+    }
+    entries
+}
+
+fn config_routing_fingerprint(val: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let payload = json!({
+        "routing_rules": val.get("routing_rules"),
+        "default_route": val.get("default_route"),
+    });
+    let digest = Sha256::digest(payload.to_string().as_bytes());
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(digest.len() * 2);
+    for &b in digest.as_slice() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn init_proxies(
@@ -296,40 +323,69 @@ fn init_proxies(
                             }
                         }
                     }
-                    // Domain split-routing rules (`pool` / `direct` / `reject`)
-                    if let Some(arr) = val.get("routing_rules").and_then(|v| v.as_array()) {
-                        for item in arr {
-                            let domain = item.get("domain").and_then(|v| v.as_str()).unwrap_or("");
-                            let action = item.get("action").and_then(|v| v.as_str()).unwrap_or("");
-                            let name = item.get("name").and_then(|v| v.as_str());
-                            if domain.is_empty() {
-                                continue;
-                            }
-                            match action.to_ascii_lowercase().as_str() {
-                                "reject" | "block" => {
-                                    let _ = service.add_blocked_domain(domain, name);
+                    // Domain split-routing rules (`pool` / `direct` / `reject`) & `default_route`:
+                    // Only apply when config.json routing content changed so runtime/dashboard edits survive restarts.
+                    let sync_hash_path =
+                        base_dir.join(".state").join("config_routing_sync_hash.txt");
+                    let routing_hash = config_routing_fingerprint(&val);
+                    let routing_changed = std::fs::read_to_string(&sync_hash_path)
+                        .map(|prev| prev.trim() != routing_hash)
+                        .unwrap_or(true);
+                    if routing_changed {
+                        let mut applied_ok = true;
+                        if let Some(arr) = val.get("routing_rules").and_then(|v| v.as_array()) {
+                            for item in arr {
+                                let domain =
+                                    item.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+                                let action =
+                                    item.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                                let name = item.get("name").and_then(|v| v.as_str());
+                                if domain.is_empty() {
+                                    continue;
                                 }
-                                "direct" | "bypass_direct" => {
-                                    let _ = service.add_direct_bypass_domain(domain, name);
-                                }
-                                "pool" | "route_pool" => {
-                                    if let Some(pool) = item.get("pool").and_then(|v| v.as_str()) {
-                                        let _ = service.add_pool_route_domain(domain, pool, name);
+                                let res = match action.to_ascii_lowercase().as_str() {
+                                    "reject" | "block" => service.add_blocked_domain(domain, name),
+                                    "direct" | "bypass_direct" => {
+                                        service.add_direct_bypass_domain(domain, name)
                                     }
+                                    "pool" | "route_pool" => {
+                                        if let Some(pool) =
+                                            item.get("pool").and_then(|v| v.as_str())
+                                        {
+                                            service.add_pool_route_domain(domain, pool, name)
+                                        } else {
+                                            Ok(())
+                                        }
+                                    }
+                                    _ => Ok(()),
+                                };
+                                if let Err(e) = res {
+                                    eprintln!("[proxy-guard] Warning: Failed to apply routing_rule for '{domain}' from config.json: {e}");
+                                    applied_ok = false;
                                 }
-                                _ => {}
                             }
                         }
-                    }
-                    if let Some(dr_val) = val.get("default_route") {
-                        match DefaultRoute::from_json_value(dr_val) {
-                            Ok(route) => {
-                                if let Err(e) = service.set_default_route(route) {
-                                    eprintln!("[proxy-guard] Warning: Failed to apply default_route from config.json: {e}");
+                        if let Some(dr_val) = val.get("default_route") {
+                            match DefaultRoute::from_json_value(dr_val) {
+                                Ok(route) => {
+                                    if let Err(e) = service.set_default_route(route) {
+                                        eprintln!("[proxy-guard] Warning: Failed to apply default_route from config.json: {e}");
+                                        applied_ok = false;
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("[proxy-guard] Warning: Ignoring invalid default_route in config.json: {e}");
                                 }
                             }
-                            Err(e) => {
-                                eprintln!("[proxy-guard] Warning: Ignoring invalid default_route in config.json: {e}");
+                        }
+                        if applied_ok {
+                            if let Some(parent) = sync_hash_path.parent() {
+                                if let Err(e) = std::fs::create_dir_all(parent) {
+                                    eprintln!("[proxy-guard] Warning: Failed to create state dir for config hash: {e}");
+                                }
+                            }
+                            if let Err(e) = std::fs::write(&sync_hash_path, &routing_hash) {
+                                eprintln!("[proxy-guard] Warning: Failed to persist config routing sync hash: {e}");
                             }
                         }
                     }
@@ -340,34 +396,19 @@ fn init_proxies(
                         }
                     }
                     if let Some(allow_val) = val.get("client_ip_allowlist") {
-                        let mut entries = Vec::new();
-                        if let Some(arr) = allow_val.as_array() {
-                            for item in arr {
-                                if let Some(raw) = item.as_str() {
-                                    let trimmed = raw.trim();
-                                    if !trimmed.is_empty() {
-                                        match parse_and_validate_ip_allowlist_entry(trimmed) {
-                                            Ok(norm) => entries.push(norm),
-                                            Err(e) => eprintln!(
-                                                "[proxy-guard] Warning: Ignoring invalid client_ip_allowlist entry in config.json: {e}"
-                                            ),
-                                        }
-                                    }
-                                }
-                            }
+                        let entries = if let Some(arr) = allow_val.as_array() {
+                            parse_allowlist_tokens(
+                                arr.iter().filter_map(Value::as_str),
+                                "client_ip_allowlist in config.json",
+                            )
                         } else if let Some(raw_str) = allow_val.as_str() {
-                            for token in raw_str.split([',', '\n', ';']) {
-                                let trimmed = token.trim();
-                                if !trimmed.is_empty() {
-                                    match parse_and_validate_ip_allowlist_entry(trimmed) {
-                                        Ok(norm) => entries.push(norm),
-                                        Err(e) => eprintln!(
-                                            "[proxy-guard] Warning: Ignoring invalid client_ip_allowlist entry in config.json: {e}"
-                                        ),
-                                    }
-                                }
-                            }
-                        }
+                            parse_allowlist_tokens(
+                                raw_str.split([',', '\n', ';']),
+                                "client_ip_allowlist in config.json",
+                            )
+                        } else {
+                            Vec::new()
+                        };
                         service.set_runtime_client_ip_allowlist(entries);
                     }
                     if let Some(max_conc) =
@@ -437,18 +478,10 @@ fn init_proxies(
     }
 
     if let Ok(env_allow) = std::env::var("PROXY_GUARD_CLIENT_IP_ALLOWLIST") {
-        let mut entries = Vec::new();
-        for token in env_allow.split([',', '\n', ';']) {
-            let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                match parse_and_validate_ip_allowlist_entry(trimmed) {
-                    Ok(norm) => entries.push(norm),
-                    Err(e) => eprintln!(
-                        "[proxy-guard] Warning: Ignoring invalid PROXY_GUARD_CLIENT_IP_ALLOWLIST entry: {e}"
-                    ),
-                }
-            }
-        }
+        let entries = parse_allowlist_tokens(
+            env_allow.split([',', '\n', ';']),
+            "PROXY_GUARD_CLIENT_IP_ALLOWLIST",
+        );
         if !entries.is_empty() {
             service.set_runtime_client_ip_allowlist(entries);
         }
@@ -572,32 +605,24 @@ fn main() {
     };
 
     let base_dir = resolve_base_dir();
+    let sqlite_opt = resolve_gateway_db_path(&base_dir).and_then(|db_path| {
+        GatewaySqliteStorage::open(&db_path, &base_dir)
+            .map_err(|e| {
+                eprintln!("[proxy-guard] Warning: Falling back to file storage (SQLite open {db_path:?} failed: {e})");
+            })
+            .ok()
+            .map(Arc::new)
+    });
     let (rule_repo, metrics_repo, proxy_storage): (
         Arc<dyn RuleRepositoryPort>,
         Arc<dyn MetricsStoragePort>,
         Arc<dyn ProxyPoolStoragePort>,
-    ) = if let Some(db_path) = resolve_gateway_db_path(&base_dir) {
-        match GatewaySqliteStorage::open(&db_path, &base_dir) {
-            Ok(sqlite_storage) => {
-                let shared = Arc::new(sqlite_storage);
-                (
-                    Arc::clone(&shared) as Arc<dyn RuleRepositoryPort>,
-                    Arc::clone(&shared) as Arc<dyn MetricsStoragePort>,
-                    shared as Arc<dyn ProxyPoolStoragePort>,
-                )
-            }
-            Err(e) => {
-                eprintln!(
-                    "[proxy-guard] Warning: Falling back to file storage (SQLite open {db_path:?} failed: {e})"
-                );
-                let file_storage = Arc::new(FileStorageAdapter::new(&base_dir));
-                (
-                    Arc::clone(&file_storage) as Arc<dyn RuleRepositoryPort>,
-                    Arc::clone(&file_storage) as Arc<dyn MetricsStoragePort>,
-                    file_storage as Arc<dyn ProxyPoolStoragePort>,
-                )
-            }
-        }
+    ) = if let Some(shared) = sqlite_opt {
+        (
+            Arc::clone(&shared) as Arc<dyn RuleRepositoryPort>,
+            Arc::clone(&shared) as Arc<dyn MetricsStoragePort>,
+            shared as Arc<dyn ProxyPoolStoragePort>,
+        )
     } else {
         let file_storage = Arc::new(FileStorageAdapter::new(&base_dir));
         (
@@ -640,127 +665,4 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use proxy_guard::storage::FileStorageAdapter;
-
-    #[test]
-    fn test_cli_round_robin_flag_forces_round_robin_over_config() {
-        let args = vec![
-            "proxy-guard".to_string(),
-            "--strategy".to_string(),
-            "sticky_session".to_string(),
-            "--round-robin".to_string(),
-        ];
-        let cfg = parse_cli_and_env(&args)
-            .expect("parse args")
-            .expect("config");
-        assert!(cfg.round_robin);
-        assert_eq!(cfg.configured_strategy.as_deref(), Some("round_robin"));
-
-        let args_alias = vec!["proxy-guard".to_string(), "--round-robin-proxy".to_string()];
-        let cfg_alias = parse_cli_and_env(&args_alias)
-            .expect("parse alias args")
-            .expect("config alias");
-        assert!(cfg_alias.round_robin);
-        assert_eq!(
-            cfg_alias.configured_strategy.as_deref(),
-            Some("round_robin")
-        );
-
-        let temp_dir = std::env::temp_dir().join(format!(
-            "pg_cli_round_robin_override_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).expect("mkdir");
-        std::fs::write(
-            temp_dir.join("config.json"),
-            r#"{"rotation_strategy":"sticky_session"}"#,
-        )
-        .expect("write config.json");
-
-        let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
-        let pool = Arc::new(ProxyPool::new(
-            Arc::clone(&storage) as Arc<_>,
-            ProxyRotationStrategy::StickySession,
-        ));
-        let svc = ProxyGuardService::new(
-            Arc::clone(&storage) as Arc<_>,
-            Arc::clone(&storage) as Arc<_>,
-            pool,
-            3.5,
-        );
-        let _ = init_proxies(
-            &svc,
-            Vec::new(),
-            cfg.configured_strategy,
-            cfg.round_robin,
-            None,
-            None,
-            &temp_dir,
-        );
-        assert_eq!(svc.get_strategy(), ProxyRotationStrategy::RoundRobin);
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn test_cli_and_config_resi_allowed_providers_override() {
-        let args = vec![
-            "proxy-guard".to_string(),
-            "--resi-allowed-providers".to_string(),
-            " Meta, domain ,META ".to_string(),
-        ];
-        let cfg = parse_cli_and_env(&args)
-            .expect("parse args")
-            .expect("config");
-        assert_eq!(
-            cfg.resi_allowed_providers,
-            Some(vec!["meta".to_string(), "domain".to_string()])
-        );
-
-        let temp_dir =
-            std::env::temp_dir().join(format!("pg_cli_resi_providers_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).expect("mkdir");
-        std::fs::write(
-            temp_dir.join("config.json"),
-            r#"{"resi_allowed_providers":["Muse","domain"]}"#,
-        )
-        .expect("write config.json");
-
-        let storage = Arc::new(FileStorageAdapter::new(&temp_dir));
-        let pool = Arc::new(ProxyPool::new(
-            Arc::clone(&storage) as Arc<_>,
-            ProxyRotationStrategy::RoundRobin,
-        ));
-        let svc = ProxyGuardService::new(
-            Arc::clone(&storage) as Arc<_>,
-            Arc::clone(&storage) as Arc<_>,
-            pool,
-            3.5,
-        );
-        let _ = init_proxies(&svc, Vec::new(), None, false, None, None, &temp_dir);
-        assert_eq!(
-            svc.get_resi_allowed_providers(),
-            vec!["muse".to_string(), "domain".to_string()]
-        );
-
-        let _ = init_proxies(
-            &svc,
-            Vec::new(),
-            None,
-            false,
-            None,
-            cfg.resi_allowed_providers,
-            &temp_dir,
-        );
-        assert_eq!(
-            svc.get_resi_allowed_providers(),
-            vec!["meta".to_string(), "domain".to_string()]
-        );
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-}
+mod main_tests;

@@ -290,3 +290,50 @@ pub fn is_not_modified_response(raw_response: &[u8]) -> bool {
     };
     proto.starts_with("HTTP/") && matches!(parts.next(), Some("304"))
 }
+
+/// Normalizes stored HTTP response headers so cached hits always advertise `Connection: close`
+/// (rewriting `Connection: keep-alive` or inserting `Connection: close` when missing) so
+/// Keep-Alive clients never stall or fail when the proxy closes the socket after serving a hit.
+pub(super) fn normalize_cached_response_connection_close(
+    header_str: &str,
+    body_bytes: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(header_str.len() + body_bytes.len() + 24);
+    let mut lines = header_str.lines();
+    if let Some(status_line) = lines.next() {
+        out.extend_from_slice(status_line.trim_end_matches('\r').as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+
+    let mut emitted_connection = false;
+    for line in lines {
+        let trimmed_cr = line.trim_end_matches('\r');
+        if trimmed_cr.is_empty() {
+            break;
+        }
+        if let Some((name, _)) = trimmed_cr.split_once(':') {
+            let name_trimmed = name.trim();
+            if name_trimmed.eq_ignore_ascii_case("connection") {
+                if !emitted_connection {
+                    out.extend_from_slice(b"Connection: close\r\n");
+                    emitted_connection = true;
+                }
+                continue;
+            }
+            if name_trimmed.eq_ignore_ascii_case("keep-alive")
+                || name_trimmed.eq_ignore_ascii_case("proxy-connection")
+            {
+                continue;
+            }
+        }
+        out.extend_from_slice(trimmed_cr.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+
+    if !emitted_connection {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body_bytes);
+    out
+}

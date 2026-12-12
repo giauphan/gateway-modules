@@ -54,8 +54,7 @@ pub struct ProxyReportMetrics {
 impl ProxyReportMetrics {
     /// Returns `true` when this report targets a pay-per-GB residential pool.
     pub fn is_residential_pool(&self) -> bool {
-        let low = self.pool_key.trim().to_ascii_lowercase();
-        low == "residential" || low == "resi" || low.contains("residential")
+        super::proxy_types::is_residential_pool_or_tag(&self.pool_key)
     }
 
     /// Returns the effective metered upstream bytes consumed (explicit `upstream_bytes_used` or `bytes_tx + bytes_rx`).

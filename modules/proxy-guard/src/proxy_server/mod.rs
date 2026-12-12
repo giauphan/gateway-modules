@@ -6,6 +6,7 @@
 
 pub mod auth_routing;
 pub mod http;
+mod http_dial;
 mod http_stream;
 pub mod probe;
 pub mod socks5;

@@ -13,16 +13,17 @@ use super::socks5_udp_codec::{
     UdpRelayState, UDP_MAX_DATAGRAM_BYTES, UDP_POLL_INTERVAL,
 };
 use super::socks5_udp_upstream::{
-    select_and_dial_upstream_udp, spawn_upstream_udp_reader, UpstreamUdpAssociation,
-    RESI_UDP_MAX_RX_BYTES,
+    is_quic_udp_443, log_udp_quic_blocked, log_udp_upstream_error, select_and_dial_upstream_udp,
+    spawn_upstream_udp_reader, ActivePoolRelay, UdpResiBudget, RESI_UDP_MAX_RX_BYTES,
+    RESI_UDP_MAX_TX_BYTES,
 };
 use super::utils::{is_private_or_restricted, resolve_cached_addrs};
 use crate::domain::{
-    is_resi_allowed_for_provider, resolve_effective_target_provider, DefaultRoute,
-    ProxySelectionQuery, RequestLogEntry, RuleAction,
+    is_resi_allowed_for_provider, is_residential_pool_or_tag, resolve_effective_target_provider,
+    DefaultRoute, ProxySelectionQuery, RuleAction,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
-use crate::service::{current_utc_time_str, ProxyGuardService};
+use crate::service::ProxyGuardService;
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream, UdpSocket};
@@ -100,32 +101,94 @@ impl RelayKey {
     }
 }
 
-struct ActivePoolRelay<'a> {
-    assoc: UpstreamUdpAssociation<'a>,
-    tx_bytes: u64,
-    rx_bytes: Arc<AtomicU64>,
-    relay_stop: Arc<AtomicBool>,
-    budget_aborted: Arc<AtomicBool>,
-    reader_thread: Option<JoinHandle<()>>,
-}
-
 struct UpstreamPoolRouter<'a> {
     default_key: RelayKey,
     default_query: ProxySelectionQuery,
+    client_ip: Option<String>,
     relays: HashMap<RelayKey, ActivePoolRelay<'a>>,
     failed_dial_at_ms: HashMap<RelayKey, u64>,
     logged_missing_error: bool,
+    logged_quic_block: bool,
 }
 
 impl<'a> UpstreamPoolRouter<'a> {
-    fn new(default_query: ProxySelectionQuery) -> Self {
+    fn new(default_query: ProxySelectionQuery, client_ip: Option<String>) -> Self {
         let default_key = RelayKey::new(default_query.pool.as_deref(), RelayScope::Default);
         Self {
             default_key,
             default_query,
+            client_ip,
             relays: HashMap::with_capacity(2),
             failed_dial_at_ms: HashMap::with_capacity(2),
             logged_missing_error: false,
+            logged_quic_block: false,
+        }
+    }
+
+    fn allow_heavy(&self) -> bool {
+        self.default_query.tag.as_deref().is_some_and(|t| {
+            matches!(
+                t.trim().to_ascii_lowercase().as_str(),
+                "allow_heavy" | "allowheavy" | "allow-heavy" | "unmetered"
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_outbound_datagram(
+        &mut self,
+        pool_key: Option<&str>,
+        host_port: &str,
+        target_port: u16,
+        payload: &[u8],
+        raw_packet: &[u8],
+        service: &'a ProxyGuardService,
+        fallback_upstream: Option<&str>,
+        client_udp: &UdpSocket,
+        relay_state: &UdpRelayState,
+        client_ip: Option<&str>,
+    ) {
+        let allow_heavy = self.allow_heavy();
+        let is_quic = !allow_heavy && is_quic_udp_443(target_port, payload);
+        let effective_pool = pool_key
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .or(self.default_query.pool.as_deref());
+        if is_quic && effective_pool.is_some_and(is_residential_pool_or_tag) {
+            if !self.logged_quic_block {
+                self.logged_quic_block = true;
+                log_udp_quic_blocked(
+                    service,
+                    client_ip,
+                    host_port,
+                    effective_pool.unwrap_or("residential"),
+                );
+            }
+            return;
+        }
+        let blocked_pool = if let Some(relay) = self.get_or_dial(
+            pool_key,
+            host_port,
+            service,
+            fallback_upstream,
+            client_udp,
+            relay_state,
+            client_ip,
+        ) {
+            if is_quic && relay.assoc.is_residential {
+                Some(relay.assoc.pool_label.clone())
+            } else {
+                relay.send_outbound_datagram(raw_packet);
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(pool_label) = blocked_pool {
+            if !self.logged_quic_block {
+                self.logged_quic_block = true;
+                log_udp_quic_blocked(service, client_ip, host_port, &pool_label);
+            }
         }
     }
 
@@ -182,6 +245,14 @@ impl<'a> UpstreamPoolRouter<'a> {
             let mut pool_query = self.default_query.clone();
             if let Some(explicit_pool) = pool_key.map(str::trim).filter(|p| !p.is_empty()) {
                 pool_query.pool = Some(explicit_pool.to_string());
+                pool_query.lease_affinity = false;
+                if pool_query.preferred_id.as_deref().is_some_and(|pid| {
+                    !service
+                        .find_proxy_pool(pid)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(explicit_pool))
+                }) {
+                    pool_query.preferred_id = None;
+                }
             }
             pool_query.provider = provider;
             if let Some(mut assoc) =
@@ -197,21 +268,30 @@ impl<'a> UpstreamPoolRouter<'a> {
                 let rx_bytes = Arc::new(AtomicU64::new(0));
                 let relay_stop = Arc::new(AtomicBool::new(false));
                 let budget_aborted = Arc::new(AtomicBool::new(false));
-                let allow_heavy = self.default_query.tag.as_deref().is_some_and(|t| {
-                    matches!(
-                        t.trim().to_ascii_lowercase().as_str(),
-                        "allow_heavy" | "allowheavy" | "allow-heavy" | "unmetered"
-                    )
-                });
-                let max_rx_bytes =
-                    (assoc.is_residential && !allow_heavy).then_some(RESI_UDP_MAX_RX_BYTES);
+                let allow_heavy = self.allow_heavy();
+                let (resi_budget, max_tx_bytes, session_quota, ip_quota) =
+                    if assoc.is_residential && !allow_heavy {
+                        let sq = service.resi_session_quota_bucket(
+                            self.default_query.session_id.as_deref(),
+                            client_ip,
+                        );
+                        let iq = service.resi_ip_quota_bucket(client_ip);
+                        let budget = UdpResiBudget {
+                            max_rx_bytes: RESI_UDP_MAX_RX_BYTES,
+                            session_quota: Some(Arc::clone(&sq)),
+                            ip_quota: iq.clone(),
+                        };
+                        (Some(budget), Some(RESI_UDP_MAX_TX_BYTES), Some(sq), iq)
+                    } else {
+                        (None, None, None, None)
+                    };
                 let reader_thread = spawn_upstream_udp_reader(
                     &mut assoc,
                     client_udp,
                     relay_state,
                     &rx_bytes,
                     &relay_stop,
-                    max_rx_bytes,
+                    resi_budget,
                     &budget_aborted,
                 );
                 self.failed_dial_at_ms.remove(&key);
@@ -223,6 +303,9 @@ impl<'a> UpstreamPoolRouter<'a> {
                         rx_bytes,
                         relay_stop,
                         budget_aborted,
+                        max_tx_bytes,
+                        session_quota,
+                        ip_quota,
                         reader_thread,
                     },
                 );
@@ -258,44 +341,17 @@ impl<'a> UpstreamPoolRouter<'a> {
             .iter()
             .any(|k| k.same_pool(&self.default_key) && k.is_default_scope());
         for k in closed_keys {
-            if let Some(mut relay) = self.relays.remove(&k) {
-                relay.relay_stop.store(true, Ordering::Release);
-                if let Some(handle) = relay.reader_thread.take() {
-                    if let Err(e) = handle.join() {
-                        eprintln!(
-                            "[proxy-guard] Warning: Upstream UDP relay thread panicked: {e:?}"
-                        );
-                    }
-                }
-                let rx = relay.rx_bytes.load(Ordering::Acquire);
-                if relay.tx_bytes > 0 || rx > 0 {
-                    service.record_upstream_transfer(&relay.assoc.pool_label, relay.tx_bytes, rx);
-                }
-                if relay.budget_aborted.load(Ordering::Acquire) {
-                    service.record_aborted_heavy_stream(10_485_760);
-                    log_udp_budget_aborted(service, &relay.assoc.pool_label, rx);
-                }
+            if let Some(relay) = self.relays.remove(&k) {
+                relay.finish_and_record(service, self.client_ip.as_deref());
             }
         }
         default_closed
     }
 
     fn finish_and_record(self, service: &ProxyGuardService) {
+        let client_ip = self.client_ip;
         for (_, relay) in self.relays {
-            relay.relay_stop.store(true, Ordering::Release);
-            if let Some(handle) = relay.reader_thread {
-                if let Err(e) = handle.join() {
-                    eprintln!("[proxy-guard] Warning: Upstream UDP relay thread panicked: {e:?}");
-                }
-            }
-            let rx = relay.rx_bytes.load(Ordering::Acquire);
-            if relay.tx_bytes > 0 || rx > 0 {
-                service.record_upstream_transfer(&relay.assoc.pool_label, relay.tx_bytes, rx);
-            }
-            if relay.budget_aborted.load(Ordering::Acquire) {
-                service.record_aborted_heavy_stream(10_485_760);
-                log_udp_budget_aborted(service, &relay.assoc.pool_label, rx);
-            }
+            relay.finish_and_record(service, client_ip.as_deref());
         }
     }
 }
@@ -454,40 +510,6 @@ impl DirectUdpRelay {
     }
 }
 
-fn log_udp_budget_aborted(service: &ProxyGuardService, pool_label: &str, rx_bytes: u64) {
-    service.log_request(RequestLogEntry {
-        id: format!("abort_udp_{}", current_epoch_millis()),
-        timestamp: current_utc_time_str(),
-        method: "UDP".to_string(),
-        url: "socks5://udp-associate".to_string(),
-        host: "udp-associate".to_string(),
-        action: "Aborted Heavy UDP Stream".to_string(),
-        category: "StreamBudgetGuard".to_string(),
-        reason: format!(
-            "RESI_UDP_HARD_CAP_EXCEEDED after {rx_bytes} rx bytes on RESI pool '{pool_label}'"
-        ),
-        bytes_saved: 10_485_760,
-        client_ip: None,
-        upstream_proxy: None,
-    });
-}
-
-fn log_udp_upstream_error(service: &ProxyGuardService, client_ip: Option<&str>, reason: &str) {
-    service.log_request(RequestLogEntry {
-        id: format!("err_udp_{}", current_epoch_millis()),
-        timestamp: current_utc_time_str(),
-        method: "UDP".to_string(),
-        url: "socks5://udp-associate".to_string(),
-        host: "udp-associate".to_string(),
-        action: "Upstream Failed (502)".to_string(),
-        category: "ProxyError".to_string(),
-        reason: reason.to_string(),
-        bytes_saved: 0,
-        client_ip: client_ip.map(str::to_string),
-        upstream_proxy: None,
-    });
-}
-
 /// Handles an inbound SOCKS5 `CMD_UDP_ASSOCIATE` (`0x03`) association until the TCP control socket closes or times out.
 pub(super) fn handle_socks5_udp_associate(
     client_tcp: &mut TcpStream,
@@ -543,12 +565,12 @@ pub(super) fn handle_socks5_udp_associate(
         last_activity_ms: Arc::new(AtomicU64::new(current_epoch_millis())),
     };
 
-    let mut upstream_router = UpstreamPoolRouter::new(effective_query);
+    let mut upstream_router = UpstreamPoolRouter::new(effective_query, client_ip_str.clone());
     let mut direct_relay = DirectUdpRelay::new();
     let mut buf = vec![0u8; UDP_MAX_DATAGRAM_BYTES];
 
     loop {
-        let _ = upstream_router.any_control_closed(service);
+        let _default_closed = upstream_router.any_control_closed(service);
         if relay_state.stop_flag.load(Ordering::Acquire) || is_tcp_control_closed(client_tcp) {
             break;
         }
@@ -599,46 +621,33 @@ pub(super) fn handle_socks5_udp_associate(
                         );
                     }
                     RuleAction::RoutePool(ref pool_name) => {
-                        if let Some(relay) = upstream_router.get_or_dial(
+                        upstream_router.forward_outbound_datagram(
                             Some(pool_name),
                             &host_port,
+                            parsed.target_port,
+                            parsed.payload,
+                            &buf[..n],
                             service,
                             fallback_upstream,
                             &client_udp,
                             &relay_state,
                             client_ip_str.as_deref(),
-                        ) {
-                            if !relay.relay_stop.load(Ordering::Acquire)
-                                && relay
-                                    .assoc
-                                    .udp_socket
-                                    .send_to(&buf[..n], relay.assoc.relay_addr)
-                                    .is_ok()
-                            {
-                                relay.tx_bytes = relay.tx_bytes.saturating_add(n as u64);
-                            }
-                        }
+                        );
                     }
                     _ if has_proxies || fallback_upstream.is_some() => {
                         if !direct_allowed_by_default {
-                            if let Some(relay) = upstream_router.get_or_dial(
+                            upstream_router.forward_outbound_datagram(
                                 None,
                                 &host_port,
+                                parsed.target_port,
+                                parsed.payload,
+                                &buf[..n],
                                 service,
                                 fallback_upstream,
                                 &client_udp,
                                 &relay_state,
                                 client_ip_str.as_deref(),
-                            ) {
-                                if relay
-                                    .assoc
-                                    .udp_socket
-                                    .send_to(&buf[..n], relay.assoc.relay_addr)
-                                    .is_ok()
-                                {
-                                    relay.tx_bytes = relay.tx_bytes.saturating_add(n as u64);
-                                }
-                            }
+                            );
                         } else {
                             direct_relay.send_ssrf_checked(
                                 &host_port,

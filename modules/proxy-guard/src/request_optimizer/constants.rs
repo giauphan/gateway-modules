@@ -97,6 +97,16 @@ pub static STRIPPED_REQUEST_HEADERS: &[&str] = &[
     "x-proxy-id",
     "x-proxy-strategy",
     "x-proxy-rotation-strategy",
+    "x-proxy-provider",
+    "x-target-provider",
+    "x-service-provider",
+    "x-proxy-tier",
+    "x-clean-tier",
+    "x-proxy-dynamic-clean",
+    "x-proxy-clean",
+    "x-proxy-round-robin",
+    "x-proxy-rr",
+    "x-proxy-round_robin",
     // No referrer sent - reduces analytics triggering
     "referer",
     // Privacy / tracking headers

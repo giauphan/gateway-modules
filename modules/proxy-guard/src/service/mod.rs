@@ -37,10 +37,19 @@ fn current_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Strips rotating sticky-session tokens (`-session-<id>`, `_session_<id>`, `~session-<id>`,
-/// `-sess-<id>`) so cross-session duplicate reports for the same proxy family map to one key.
+const SESSION_TOKEN_MARKERS: &[&str] = &[
+    "-session-",
+    "_session_",
+    "~session-",
+    "-sess-",
+    "-sessid-",
+    "_sid.",
+];
+
+/// Strips rotating sticky-session tokens (`-session-`, `_session_`, `~session-`, `-sess-`,
+/// `-sessid-`, `_sid.`) so cross-session duplicate reports for the same proxy family map to one key.
 fn canonical_proxy_family(proxy_id_lower: &str) -> String {
-    for marker in ["-session-", "_session_", "~session-", "-sess-"] {
+    for marker in SESSION_TOKEN_MARKERS {
         if let Some(pos) = proxy_id_lower.find(marker) {
             let after_marker = &proxy_id_lower[pos + marker.len()..];
             let token_end = after_marker
@@ -81,6 +90,7 @@ pub struct ProxyGuardService {
     last_daemon_rules_sync_secs: AtomicU64,
     next_req_seq: AtomicU64,
     resi_session_quotas: Mutex<std::collections::HashMap<String, (u64, Arc<AtomicU64>)>>,
+    resi_ip_quotas: Mutex<std::collections::HashMap<String, (u64, Arc<AtomicU64>)>>,
     session_report_watermarks: Mutex<std::collections::HashMap<String, (u64, ProxyReportMetrics)>>,
     recent_report_signatures: Mutex<std::collections::HashMap<String, u64>>,
 }
@@ -161,6 +171,7 @@ impl ProxyGuardService {
             last_daemon_rules_sync_secs: AtomicU64::new(current_epoch_secs()),
             next_req_seq: AtomicU64::new(initial_req_seq),
             resi_session_quotas: Mutex::new(std::collections::HashMap::new()),
+            resi_ip_quotas: Mutex::new(std::collections::HashMap::new()),
             session_report_watermarks: Mutex::new(std::collections::HashMap::new()),
             recent_report_signatures: Mutex::new(std::collections::HashMap::new()),
         }
@@ -344,6 +355,38 @@ impl ProxyGuardService {
         Arc::new(AtomicU64::new(RESI_QUOTA_BYTES_PER_WINDOW))
     }
 
+    /// Acquires (or refreshes every 60s) a rolling 50 MiB/min per-IP ceiling bucket for RESI traffic
+    /// so rotating `session_id` values cannot mint unbounded residential bandwidth quota.
+    pub fn resi_ip_quota_bucket(&self, client_ip: Option<&str>) -> Option<Arc<AtomicU64>> {
+        const RESI_IP_QUOTA_WINDOW_SECS: u64 = 60;
+        const RESI_IP_QUOTA_BYTES_PER_WINDOW: u64 = 50 * 1024 * 1024; // 50 MiB/min per client IP
+        let ip = client_ip.map(str::trim).filter(|s| !s.is_empty())?;
+        let key = format!("ip:{ip}");
+        let window_id = current_epoch_secs() / RESI_IP_QUOTA_WINDOW_SECS;
+        if let Ok(mut map) = self.resi_ip_quotas.lock() {
+            if map.len() >= 4096 && !map.contains_key(&key) {
+                map.retain(|_, (w, _)| *w == window_id);
+                if map.len() >= 4096 {
+                    map.clear();
+                }
+            }
+            let entry = map.entry(key).or_insert_with(|| {
+                (
+                    window_id,
+                    Arc::new(AtomicU64::new(RESI_IP_QUOTA_BYTES_PER_WINDOW)),
+                )
+            });
+            if entry.0 != window_id {
+                entry.0 = window_id;
+                entry
+                    .1
+                    .store(RESI_IP_QUOTA_BYTES_PER_WINDOW, Ordering::Relaxed);
+            }
+            return Some(Arc::clone(&entry.1));
+        }
+        Some(Arc::new(AtomicU64::new(RESI_IP_QUOTA_BYTES_PER_WINDOW)))
+    }
+
     /// Attaches a file-backed rotating/zipping debug log archive to this service.
     pub fn with_debug_log_archive(mut self, archive: Arc<dyn DebugLogArchivePort>) -> Self {
         self.debug_log_archive = archive;
@@ -386,19 +429,20 @@ impl ProxyGuardService {
         const MAX_WATERMARK_ENTRIES: usize = 512;
 
         let id_low = proxy_id.to_ascii_lowercase();
-        let has_session_token = id_low.contains("-session-")
-            || id_low.contains("_session_")
-            || id_low.contains("~session-")
-            || id_low.contains("-sess-");
+        let has_session_token = SESSION_TOKEN_MARKERS.iter().any(|m| id_low.contains(m));
         if !(explicit_cumulative || session_id.is_some() || has_session_token) {
             return (report, false);
         }
 
         let now = current_epoch_secs();
-        if report.has_any_counters() {
+        let significant_for_cross_session = report.bytes_saved >= 1024 * 1024
+            || report.blocked_requests >= 50
+            || report.forwarded_requests >= 50
+            || report.effective_upstream_bytes() >= 1024 * 1024;
+        if report.has_any_counters() && significant_for_cross_session {
             let family = canonical_proxy_family(&id_low);
             let sig = format!(
-                "{family}|{}|{}|{}|{}|{}|{}|{}",
+                "{family}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
                 report.bytes_saved,
                 report.blocked_requests,
                 report.forwarded_requests,
@@ -406,6 +450,8 @@ impl ProxyGuardService {
                 report.upstream_bytes_used,
                 report.bytes_tx,
                 report.bytes_rx,
+                report.cache_hits,
+                report.cache_bytes_saved,
             );
             if let Ok(mut sigs) = self.recent_report_signatures.lock() {
                 if sigs.len() >= MAX_WATERMARK_ENTRIES {
@@ -651,5 +697,22 @@ impl Drop for ProxyGuardService {
                 eprintln!("[proxy-guard] Warning: Failed to flush request logs on shutdown: {e}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_canonical_proxy_family_strips_sessid_and_sid_markers() {
+        assert_eq!(
+            canonical_proxy_family("gw.example.com:8000:user-sessid-abc123-country-us"),
+            "gw.example.com:8000:user-country-us"
+        );
+        assert_eq!(
+            canonical_proxy_family("gw.dataimpulse.com:823:di_user_cr.us_sid.deadbeef_ttl.10m"),
+            "gw.dataimpulse.com:823:di_user_cr.us_ttl.10m"
+        );
     }
 }
