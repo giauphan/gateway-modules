@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from dataclasses import dataclass, field
+import http.cookiejar
 import ipaddress
 import json
 import os
@@ -668,18 +669,32 @@ class _BaseHybridCamoufoxSession:
         self.circuit_breaker.record_outcome(host_key, self.proxy_id, status)
         return status
 
-    def _make_raw_spec(self, url: str, **kwargs: Any) -> Dict[str, Any]:
+    def _make_raw_spec_and_etag(
+        self, url: str, **kwargs: Any
+    ) -> Tuple[Dict[str, Any], Optional[Tuple[str, str, Any]]]:
         method = str(kwargs.get("method", "GET")).upper()
+        validated_entry: Optional[Tuple[str, str, Any]] = None
         if self.config.enable_in_page_etag_cache and method == "GET":
             cached_entry = self._etag_cache.get(url)
             if cached_entry is not None:
                 etag_val = cached_entry[0]
                 hdrs = dict(kwargs.get("headers") or {})
-                if not any(k.lower() == "if-none-match" for k in hdrs):
+                existing_inm = next(
+                    (str(v) for k, v in hdrs.items() if k.lower() == "if-none-match"),
+                    None,
+                )
+                if existing_inm is None:
                     hdrs["If-None-Match"] = etag_val
                     kwargs = dict(kwargs)
                     kwargs["headers"] = hdrs
-        return _build_fetch_eval_spec(url, cfg=self.config, **kwargs)
+                    validated_entry = cached_entry
+                elif _if_none_match_matches_etag(existing_inm, etag_val):
+                    validated_entry = cached_entry
+        return _build_fetch_eval_spec(url, cfg=self.config, **kwargs), validated_entry
+
+    def _make_raw_spec(self, url: str, **kwargs: Any) -> Dict[str, Any]:
+        spec, _ = self._make_raw_spec_and_etag(url, **kwargs)
+        return spec
 
     def _make_upload_spec(
         self,
@@ -715,6 +730,7 @@ class _BaseHybridCamoufoxSession:
         target_url: str,
         *,
         method: str = "GET",
+        validated_etag_entry: Optional[Tuple[str, str, Any]] = None,
     ) -> InPageFetchResult:
         res = _parse_in_page_fetch_payload(
             raw,
@@ -724,14 +740,18 @@ class _BaseHybridCamoufoxSession:
             soft_ban_detector=self.soft_ban_detector,
         )
         if self.config.enable_in_page_etag_cache and method.upper() == "GET":
-            if res.status == 304 and target_url in self._etag_cache:
-                _, prev_text, prev_json = self._etag_cache[target_url]
-                res.text = prev_text
-                res.json_data = prev_json
-                res.ok = True
-                if self.stats is not None:
-                    self.stats.etag_revalidations += 1
-                    self.stats.cache_bytes_saved += len(prev_text.encode("utf-8"))
+            if res.status == 304 and validated_etag_entry is not None:
+                resp_etag = res.headers.get("etag", "").strip()
+                if not resp_etag or _normalize_weak_etag(resp_etag) == _normalize_weak_etag(
+                    validated_etag_entry[0]
+                ):
+                    _, prev_text, prev_json = validated_etag_entry
+                    res.text = prev_text
+                    res.json_data = prev_json
+                    res.ok = True
+                    if self.stats is not None:
+                        self.stats.etag_revalidations += 1
+                        self.stats.cache_bytes_saved += len(prev_text.encode("utf-8"))
             elif res.status == 200:
                 etag = res.headers.get("etag", "").strip()
                 if etag:
@@ -820,11 +840,12 @@ class SyncHybridCamoufoxSession(_BaseHybridCamoufoxSession):
 
     def fetch_raw(self, url: str, **kwargs: Any) -> InPageFetchResult:
         method = str(kwargs.get("method", "GET")).upper()
-        spec = self._make_raw_spec(url, **kwargs)
+        spec, validated_entry = self._make_raw_spec_and_etag(url, **kwargs)
         return self._ingest_eval_result(
             self.page.evaluate(IN_PAGE_FETCH_EVAL_JS, spec),
             url,
             method=method,
+            validated_etag_entry=validated_entry,
         )
 
     def export_curl_cffi_handoff(self) -> "CurlCffiHandoffBundle":
@@ -941,9 +962,14 @@ class AsyncHybridCamoufoxSession(_BaseHybridCamoufoxSession):
 
     async def fetch_raw(self, url: str, **kwargs: Any) -> InPageFetchResult:
         method = str(kwargs.get("method", "GET")).upper()
-        spec = self._make_raw_spec(url, **kwargs)
+        spec, validated_entry = self._make_raw_spec_and_etag(url, **kwargs)
         raw = await self.page.evaluate(IN_PAGE_FETCH_EVAL_JS, spec)
-        return self._ingest_eval_result(raw, url, method=method)
+        return self._ingest_eval_result(
+            raw,
+            url,
+            method=method,
+            validated_etag_entry=validated_entry,
+        )
 
     async def export_curl_cffi_handoff(self) -> "CurlCffiHandoffBundle":
         """
@@ -1160,19 +1186,24 @@ class CurlCffiHandoffBundle:
             matched[name] = val
         return matched
 
-    def default_request_headers(self, *, extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    def default_request_headers(
+        self,
+        *,
+        target_url: Optional[str] = None,
+        extra: Optional[Mapping[str, str]] = None,
+    ) -> Dict[str, str]:
         hdrs: Dict[str, str] = {
             "User-Agent": self.user_agent,
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": self.accept_language or "en-US,en;q=0.9",
             "Accept-Encoding": "zstd, br, gzip, deflate",
         }
-        if self.origin_url:
+        if self.origin_url and target_url and _is_same_origin(self.origin_url, target_url):
             parts = urllib.parse.urlsplit(self.origin_url)
             if parts.scheme and parts.netloc:
                 hdrs.setdefault("Origin", f"{parts.scheme}://{parts.netloc}")
                 hdrs.setdefault("Referer", self.origin_url)
-        hdrs.update(self.csrf_headers)
+            hdrs.update(self.csrf_headers)
         if extra:
             hdrs.update(dict(extra))
         return hdrs
@@ -1315,21 +1346,143 @@ async def export_curl_cffi_handoff_async(
     )
 
 
+def _normalize_weak_etag(token: str) -> str:
+    t = token.strip()
+    if t.startswith(("W/", "w/")):
+        t = t[2:].strip()
+    return t
+
+
+def _if_none_match_matches_etag(inm_header: str, cached_etag: str) -> bool:
+    target = _normalize_weak_etag(cached_etag)
+    if not target:
+        return False
+    for part in inm_header.split(","):
+        p = part.strip()
+        if not p or p == "*":
+            continue
+        if _normalize_weak_etag(p) == target:
+            return True
+    return False
+
+
+def _effective_port(parts: urllib.parse.SplitResult) -> Optional[int]:
+    if parts.port is not None:
+        return parts.port
+    scheme = (parts.scheme or "").lower()
+    if scheme == "https":
+        return 443
+    if scheme == "http":
+        return 80
+    return None
+
+
+def _is_same_origin(origin_url: str, target_url: str) -> bool:
+    if not origin_url or not target_url:
+        return False
+    try:
+        orig = urllib.parse.urlsplit(origin_url)
+        targ = urllib.parse.urlsplit(target_url)
+    except ValueError:
+        return False
+    if not (orig.scheme and orig.hostname and targ.scheme and targ.hostname):
+        return False
+    return (
+        orig.scheme.lower() == targ.scheme.lower()
+        and orig.hostname.lower().rstrip(".") == targ.hostname.lower().rstrip(".")
+        and _effective_port(orig) == _effective_port(targ)
+    )
+
+
+def _is_impersonate_error(exc: Exception) -> bool:
+    cls_name = type(exc).__name__.lower()
+    if "impersonat" in cls_name:
+        return True
+    msg = str(exc).lower()
+    return "impersonat" in msg and (
+        "not support" in msg or "unsupported" in msg or "invalid" in msg or "unknown" in msg
+    )
+
+
 def _populate_curl_cffi_cookies(jar: Any, cookies: Sequence[Mapping[str, Any]]) -> None:
+    now = time.time()
     for c in cookies:
         name = str(c.get("name") or "").strip()
         if not name:
             continue
+        exp_raw = c.get("expires", -1)
+        try:
+            exp = float(exp_raw) if exp_raw is not None else -1.0
+        except (TypeError, ValueError):
+            exp = -1.0
+        if exp > 0 and exp <= now:
+            continue
         val = str(c.get("value") or "")
         domain = str(c.get("domain") or "").strip()
         path = str(c.get("path") or "/")
+        secure = bool(c.get("secure"))
+        expires_int: Optional[int] = int(exp) if exp > 0 else None
+        underlying = getattr(jar, "jar", None)
+        if underlying is not None and hasattr(underlying, "set_cookie"):
+            cookie_obj = http.cookiejar.Cookie(
+                version=0,
+                name=name,
+                value=val,
+                port=None,
+                port_specified=False,
+                domain=domain,
+                domain_specified=bool(domain),
+                domain_initial_dot=domain.startswith("."),
+                path=path,
+                path_specified=bool(path),
+                secure=secure,
+                expires=expires_int,
+                discard=(expires_int is None),
+                comment=None,
+                comment_url=None,
+                rest={},
+                rfc2109=False,
+            )
+            underlying.set_cookie(cookie_obj)
+            continue
+        if not hasattr(jar, "set"):
+            jar[name] = val
+            continue
         try:
             if domain:
-                jar.set(name, val, domain=domain, path=path)
+                jar.set(name, val, domain=domain, path=path, secure=secure)
             else:
-                jar.set(name, val, path=path)
+                jar.set(name, val, path=path, secure=secure)
         except TypeError:
-            jar[name] = val
+            try:
+                if domain:
+                    jar.set(name, val, domain=domain, path=path)
+                else:
+                    jar.set(name, val, path=path)
+            except TypeError:
+                jar[name] = val
+
+
+def _open_session_from_candidates(
+    session_cls: Any,
+    candidates: Sequence[str],
+    start_index: int,
+    proxies: Optional[Dict[str, str]],
+    headers: Dict[str, str],
+) -> Tuple[Any, str, int]:
+    last_err: Optional[Exception] = None
+    for idx in range(start_index, len(candidates)):
+        imp = candidates[idx]
+        try:
+            sess = session_cls(impersonate=imp, proxies=proxies, headers=headers)
+            return sess, imp, idx
+        except Exception as exc:
+            last_err = exc
+    if last_err is not None:
+        raise HybridFlowError(
+            f"None of the Firefox impersonation profiles {list(candidates)} are supported by curl_cffi: {last_err}"
+        ) from last_err
+    raise HybridFlowError("Empty impersonate_candidates list")
 
 
 def _select_supported_curl_cffi_session(
@@ -1338,18 +1491,8 @@ def _select_supported_curl_cffi_session(
     proxies: Optional[Dict[str, str]],
     headers: Dict[str, str],
 ) -> Tuple[Any, str]:
-    last_err: Optional[Exception] = None
-    for imp in candidates:
-        try:
-            sess = session_cls(impersonate=imp, proxies=proxies, headers=headers)
-            return sess, imp
-        except Exception as exc:
-            last_err = exc
-    if last_err is not None:
-        raise HybridFlowError(
-            f"None of the Firefox impersonation profiles {list(candidates)} are supported by curl_cffi: {last_err}"
-        ) from last_err
-    raise HybridFlowError("Empty impersonate_candidates list")
+    sess, imp, _ = _open_session_from_candidates(session_cls, candidates, 0, proxies, headers)
+    return sess, imp
 
 
 class _BaseCurlCffiHandoffRunner:
@@ -1376,16 +1519,36 @@ class _BaseCurlCffiHandoffRunner:
     def mark_succeeded(self) -> None:
         self._succeeded = True
 
+    def _prepare_headers_and_etag(
+        self,
+        method: str,
+        url: str,
+        headers: Optional[Mapping[str, str]],
+    ) -> Tuple[Dict[str, str], Optional[Tuple[str, str, Any]]]:
+        merged = self.bundle.default_request_headers(target_url=url, extra=headers)
+        validated_entry: Optional[Tuple[str, str, Any]] = None
+        if method.upper() == "GET":
+            cached_entry = self._etag_cache.get(url)
+            if cached_entry is not None:
+                etag_val = cached_entry[0]
+                existing_inm = next(
+                    (str(v) for k, v in merged.items() if k.lower() == "if-none-match"),
+                    None,
+                )
+                if existing_inm is None:
+                    merged["If-None-Match"] = etag_val
+                    validated_entry = cached_entry
+                elif _if_none_match_matches_etag(existing_inm, etag_val):
+                    validated_entry = cached_entry
+        return merged, validated_entry
+
     def _prepare_headers(
         self,
         method: str,
         url: str,
         headers: Optional[Mapping[str, str]],
     ) -> Dict[str, str]:
-        merged = self.bundle.default_request_headers(extra=headers)
-        if method.upper() == "GET" and url in self._etag_cache:
-            if not any(k.lower() == "if-none-match" for k in merged):
-                merged["If-None-Match"] = self._etag_cache[url][0]
+        merged, _ = self._prepare_headers_and_etag(method, url, headers)
         return merged
 
     def _ingest_curl_response(
@@ -1394,6 +1557,8 @@ class _BaseCurlCffiHandoffRunner:
         target_url: str,
         resp: Any,
         elapsed_ms: float,
+        *,
+        validated_etag_entry: Optional[Tuple[str, str, Any]] = None,
     ) -> InPageFetchResult:
         status = int(getattr(resp, "status_code", 0) or 0)
         raw_hdrs = getattr(resp, "headers", None) or {}
@@ -1409,12 +1574,18 @@ class _BaseCurlCffiHandoffRunner:
             )
 
         parsed_json: Any = None
-        if method.upper() == "GET" and status == 304 and target_url in self._etag_cache:
-            _, prev_text, prev_json = self._etag_cache[target_url]
-            text = prev_text
-            parsed_json = prev_json
-            self.etag_revalidations += 1
-        else:
+        restored_304 = False
+        if method.upper() == "GET" and status == 304 and validated_etag_entry is not None:
+            resp_etag = hdrs.get("etag", "").strip()
+            if not resp_etag or _normalize_weak_etag(resp_etag) == _normalize_weak_etag(
+                validated_etag_entry[0]
+            ):
+                _, prev_text, prev_json = validated_etag_entry
+                text = prev_text
+                parsed_json = prev_json
+                self.etag_revalidations += 1
+                restored_304 = True
+        if not restored_304:
             ctype = hdrs.get("content-type", "").lower()
             if text and ("json" in ctype or text[:1] in ("{", "[")):
                 try:
@@ -1491,6 +1662,10 @@ class CurlCffiHandoffRunner(_BaseCurlCffiHandoffRunner):
     ) -> None:
         super().__init__(bundle, circuit_breaker=circuit_breaker, session_factory=session_factory)
         self._session: Any = None
+        self._resolved_session_cls: Any = None
+        self._proxies: Optional[Dict[str, str]] = None
+        self._base_headers: Dict[str, str] = {}
+        self._candidate_index: int = 0
 
     def __enter__(self) -> "CurlCffiHandoffRunner":
         if self.bundle.is_expired():
@@ -1500,17 +1675,21 @@ class CurlCffiHandoffRunner(_BaseCurlCffiHandoffRunner):
             from curl_cffi.requests import Session as CurlSession
 
             sess_cls = CurlSession
-        proxies = (
+        self._resolved_session_cls = sess_cls
+        self._proxies = (
             {"http": self.bundle.proxy_url, "https": self.bundle.proxy_url}
             if self.bundle.proxy_url
             else None
         )
-        base_hdrs = self.bundle.default_request_headers()
-        self._session, self.selected_impersonate = _select_supported_curl_cffi_session(
-            sess_cls,
-            self.bundle.impersonate_candidates,
-            proxies,
-            base_hdrs,
+        self._base_headers = self.bundle.default_request_headers()
+        self._session, self.selected_impersonate, self._candidate_index = (
+            _open_session_from_candidates(
+                sess_cls,
+                self.bundle.impersonate_candidates,
+                0,
+                self._proxies,
+                self._base_headers,
+            )
         )
         _populate_curl_cffi_cookies(self._session.cookies, self.bundle.cookies)
         return self
@@ -1525,18 +1704,51 @@ class CurlCffiHandoffRunner(_BaseCurlCffiHandoffRunner):
         data: Any = None,
         timeout_secs: float = 20.0,
     ) -> InPageFetchResult:
-        req_hdrs = self._prepare_headers(method, url, headers)
-        started = time.perf_counter()
-        resp = self._session.request(
-            method.upper(),
-            url,
-            headers=req_hdrs,
-            json=json_body,
-            data=data,
-            timeout=timeout_secs,
-        )
+        req_hdrs, validated_entry = self._prepare_headers_and_etag(method, url, headers)
+        while True:
+            started = time.perf_counter()
+            try:
+                resp = self._session.request(
+                    method.upper(),
+                    url,
+                    headers=req_hdrs,
+                    json=json_body,
+                    data=data,
+                    timeout=timeout_secs,
+                )
+                break
+            except Exception as exc:
+                if self.requests_made == 0 and _is_impersonate_error(exc):
+                    if self._session is not None and hasattr(self._session, "close"):
+                        try:
+                            self._session.close()
+                        except Exception:
+                            pass
+                    next_idx = self._candidate_index + 1
+                    if next_idx < len(self.bundle.impersonate_candidates):
+                        self._session, self.selected_impersonate, self._candidate_index = (
+                            _open_session_from_candidates(
+                                self._resolved_session_cls,
+                                self.bundle.impersonate_candidates,
+                                next_idx,
+                                self._proxies,
+                                self._base_headers,
+                            )
+                        )
+                        _populate_curl_cffi_cookies(self._session.cookies, self.bundle.cookies)
+                        continue
+                    raise HybridFlowError(
+                        f"None of the Firefox impersonation profiles {list(self.bundle.impersonate_candidates)} are supported by curl_cffi: {exc}"
+                    ) from exc
+                raise
         elapsed_ms = (time.perf_counter() - started) * 1000.0
-        return self._ingest_curl_response(method, url, resp, elapsed_ms)
+        return self._ingest_curl_response(
+            method,
+            url,
+            resp,
+            elapsed_ms,
+            validated_etag_entry=validated_entry,
+        )
 
     def get_json(
         self,
@@ -1588,6 +1800,10 @@ class AsyncCurlCffiHandoffRunner(_BaseCurlCffiHandoffRunner):
     ) -> None:
         super().__init__(bundle, circuit_breaker=circuit_breaker, session_factory=session_factory)
         self._session: Any = None
+        self._resolved_session_cls: Any = None
+        self._proxies: Optional[Dict[str, str]] = None
+        self._base_headers: Dict[str, str] = {}
+        self._candidate_index: int = 0
 
     async def __aenter__(self) -> "AsyncCurlCffiHandoffRunner":
         if self.bundle.is_expired():
@@ -1597,17 +1813,21 @@ class AsyncCurlCffiHandoffRunner(_BaseCurlCffiHandoffRunner):
             from curl_cffi.requests import AsyncSession as AsyncCurlSession
 
             sess_cls = AsyncCurlSession
-        proxies = (
+        self._resolved_session_cls = sess_cls
+        self._proxies = (
             {"http": self.bundle.proxy_url, "https": self.bundle.proxy_url}
             if self.bundle.proxy_url
             else None
         )
-        base_hdrs = self.bundle.default_request_headers()
-        self._session, self.selected_impersonate = _select_supported_curl_cffi_session(
-            sess_cls,
-            self.bundle.impersonate_candidates,
-            proxies,
-            base_hdrs,
+        self._base_headers = self.bundle.default_request_headers()
+        self._session, self.selected_impersonate, self._candidate_index = (
+            _open_session_from_candidates(
+                sess_cls,
+                self.bundle.impersonate_candidates,
+                0,
+                self._proxies,
+                self._base_headers,
+            )
         )
         _populate_curl_cffi_cookies(self._session.cookies, self.bundle.cookies)
         return self
@@ -1622,18 +1842,53 @@ class AsyncCurlCffiHandoffRunner(_BaseCurlCffiHandoffRunner):
         data: Any = None,
         timeout_secs: float = 20.0,
     ) -> InPageFetchResult:
-        req_hdrs = self._prepare_headers(method, url, headers)
-        started = time.perf_counter()
-        resp = await self._session.request(
-            method.upper(),
-            url,
-            headers=req_hdrs,
-            json=json_body,
-            data=data,
-            timeout=timeout_secs,
-        )
+        req_hdrs, validated_entry = self._prepare_headers_and_etag(method, url, headers)
+        while True:
+            started = time.perf_counter()
+            try:
+                resp = await self._session.request(
+                    method.upper(),
+                    url,
+                    headers=req_hdrs,
+                    json=json_body,
+                    data=data,
+                    timeout=timeout_secs,
+                )
+                break
+            except Exception as exc:
+                if self.requests_made == 0 and _is_impersonate_error(exc):
+                    if self._session is not None and hasattr(self._session, "close"):
+                        try:
+                            res_close = self._session.close()
+                            if asyncio.iscoroutine(res_close):
+                                await res_close
+                        except Exception:
+                            pass
+                    next_idx = self._candidate_index + 1
+                    if next_idx < len(self.bundle.impersonate_candidates):
+                        self._session, self.selected_impersonate, self._candidate_index = (
+                            _open_session_from_candidates(
+                                self._resolved_session_cls,
+                                self.bundle.impersonate_candidates,
+                                next_idx,
+                                self._proxies,
+                                self._base_headers,
+                            )
+                        )
+                        _populate_curl_cffi_cookies(self._session.cookies, self.bundle.cookies)
+                        continue
+                    raise HybridFlowError(
+                        f"None of the Firefox impersonation profiles {list(self.bundle.impersonate_candidates)} are supported by curl_cffi: {exc}"
+                    ) from exc
+                raise
         elapsed_ms = (time.perf_counter() - started) * 1000.0
-        return self._ingest_curl_response(method, url, resp, elapsed_ms)
+        return self._ingest_curl_response(
+            method,
+            url,
+            resp,
+            elapsed_ms,
+            validated_etag_entry=validated_entry,
+        )
 
     async def get_json(
         self,

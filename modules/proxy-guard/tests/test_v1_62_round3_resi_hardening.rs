@@ -159,6 +159,37 @@ fn r3_1_http_cache_isolates_zstd_br_from_gzip_only_clients_and_rejects_unsafe_va
         req_br_only
     ));
 
+    // Multi-line Content-Encoding and x-gzip alias checks
+    let multi_ce_resp = b"HTTP/1.1 200 OK\r\nContent-Encoding: x-gzip\r\nContent-Encoding: br\r\nContent-Length: 2\r\n\r\nok";
+    assert!(is_cached_response_encoding_compatible(
+        multi_ce_resp,
+        req_br_only
+    ));
+    assert!(!is_cached_response_encoding_compatible(
+        multi_ce_resp,
+        req_gzip
+    ));
+
+    // Explicit identity rejection (`identity;q=0` or `*;q=0`)
+    let plain_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let req_no_identity =
+        b"GET /x HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip, identity;q=0\r\n\r\n";
+    let req_star_zero =
+        b"GET /x HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip, *;q=0\r\n\r\n";
+    let req_star_zero_id_ok = b"GET /x HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip, *;q=0, identity;q=0.5\r\n\r\n";
+    assert!(!is_cached_response_encoding_compatible(
+        plain_resp,
+        req_no_identity
+    ));
+    assert!(!is_cached_response_encoding_compatible(
+        plain_resp,
+        req_star_zero
+    ));
+    assert!(is_cached_response_encoding_compatible(
+        plain_resp,
+        req_star_zero_id_ok
+    ));
+
     // Vary safety: Vary: Accept-Encoding is allowed, Vary: Origin / User-Agent is rejected
     let cache = HttpResponseCache::new(HttpCacheConfig {
         enabled: true,
@@ -540,14 +571,21 @@ fn r3_6_chat_widgets_blocked_and_scripts_include_r3_guards_and_curl_cffi_handoff
         );
     }
 
-    // Critical safety: challenges.cloudflare.com, online-metrix.net, and app.launchdarkly.com stay unblocked!
+    // Critical safety: challenges.cloudflare.com, online-metrix.net, app.launchdarkly.com,
+    // and Crisp dashboard/sign-in (app.crisp.chat / crisp.chat) stay unblocked!
     for safe_url in [
         "https://challenges.cloudflare.com/turnstile/v0/api.js",
         "https://h.online-metrix.net/fp/tags.js",
         "https://app.launchdarkly.com/sdk/evalx/env/contexts/user",
+        "https://app.crisp.chat/login",
+        "https://crisp.chat/",
     ] {
         let dec = engine.evaluate(safe_url, "GET", None);
-        assert_eq!(dec.action, RuleAction::ForwardUpstream);
+        assert_eq!(
+            dec.action,
+            RuleAction::ForwardUpstream,
+            "safe URL blocked: {safe_url}"
+        );
     }
 
     let dir = TempDirGuard::new("r3_6_scripts");
@@ -574,6 +612,13 @@ fn r3_6_chat_widgets_blocked_and_scripts_include_r3_guards_and_curl_cffi_handoff
                 script.contains(needle),
                 "{target} missing R3 guard: {needle}"
             );
+        }
+        if target == "playwright_py" {
+            assert!(script.contains("all_headers()"));
+            assert!(script.contains("fulfilled_ids"));
+        } else {
+            assert!(script.contains("allHeaders()"));
+            assert!(script.contains("locallyFulfilled"));
         }
     }
 
@@ -608,10 +653,159 @@ fn r3_6_chat_widgets_blocked_and_scripts_include_r3_guards_and_curl_cffi_handoff
         "build_authenticated_proxy_guard_url",
         "FIREFOX_CURL_CFFI_IMPERSONATE_CANDIDATES",
         "enable_in_page_etag_cache",
+        "_is_same_origin",
+        "_is_impersonate_error",
+        "_if_none_match_matches_etag",
+        "http.cookiejar",
     ] {
         assert!(
             hybrid.contains(needle),
             "camoufox_hybrid_py missing R3/curl_cffi symbol: {needle}"
         );
     }
+}
+
+#[test]
+fn r3_5_review_fixes_credential_aware_proxy_test_and_407_alias_invalidation() {
+    let dir = TempDirGuard::new("r3_5_cred_407");
+    let service = build_service(&dir);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind cred/407 mock proxy");
+    let up_port = listener.local_addr().expect("addr").port();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let force_407 = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let force_407_c = Arc::clone(&force_407);
+
+    let up_h = thread::spawn(move || {
+        while !stop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut sock, _)) => {
+                    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut decoded_user = String::new();
+                    for line in req.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("proxy-authorization") {
+                                if let Some(b64) = v.trim().strip_prefix("Basic ") {
+                                    if let Some(raw) = base64_decode(b64.trim()) {
+                                        decoded_user = String::from_utf8_lossy(&raw).to_string();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if force_407_c.load(Ordering::SeqCst) {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = sock.flush();
+                        continue;
+                    }
+                    let ip_body = if decoded_user.starts_with("userB") {
+                        r#"{"ip":"203.0.113.22"}"#
+                    } else {
+                        r#"{"ip":"203.0.113.11"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        ip_body.len(),
+                        ip_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                    let _ = sock.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Two distinct accounts sharing the exact same host:port
+    let mut proxy_a = UpstreamProxy::parse(
+        &format!("http://userA-session-init:pw@127.0.0.1:{up_port}"),
+        Some("AccountA"),
+        Some("US"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse proxy A");
+    proxy_a.pool_name = Some("residential".to_string());
+    let _id_a = service.add_proxy(proxy_a).expect("add proxy A");
+
+    let mut proxy_b = UpstreamProxy::parse(
+        &format!("http://userB-session-init:pw@127.0.0.1:{up_port}"),
+        Some("AccountB"),
+        Some("US"),
+        Some(vec!["residential".to_string()]),
+    )
+    .expect("parse proxy B");
+    proxy_b.pool_name = Some("residential".to_string());
+    let id_b = service.add_proxy(proxy_b).expect("add proxy B");
+
+    // 1. Probing a materialized alias of AccountB MUST match AccountB (not AccountA on same host:port!)
+    let alias_b = format!("127.0.0.1:{up_port}:userB-session-oldtok");
+    let resp_b = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/test",
+            "body": {
+                "id": alias_b,
+                "session_id": "sess-407-check",
+                "target_url": "http://api.ipify.org?format=json",
+                "timeout_secs": 5
+            }
+        }),
+        &service,
+    );
+    assert_eq!(resp_b["status"], 200);
+    let body_b = parse_body(&resp_b);
+    assert_eq!(
+        body_b["result"]["exit_ip"], "203.0.113.22",
+        "credential-aware alias resolution must hit userB, not userA: {body_b}"
+    );
+    assert_eq!(
+        service
+            .get_cached_proxy_exit_ip(&id_b, Some("sess-407-check"))
+            .as_deref(),
+        Some("203.0.113.22")
+    );
+
+    // 2. Now force HTTP 407 on upstream -> ExitIpCache must be invalidated for BOTH base & materialized ids
+    force_407.store(true, Ordering::SeqCst);
+    let resp_407 = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/proxies/test",
+            "body": {
+                "id": alias_b,
+                "session_id": "sess-407-check",
+                "target_url": "http://api.ipify.org?format=json",
+                "timeout_secs": 5
+            }
+        }),
+        &service,
+    );
+    assert_eq!(resp_407["status"], 200);
+    let body_407 = parse_body(&resp_407);
+    assert_eq!(body_407["result"]["auth_error"], true);
+    assert!(
+        service
+            .get_cached_proxy_exit_ip(&id_b, Some("sess-407-check"))
+            .is_none(),
+        "407 must invalidate cached exit IP for base proxy id"
+    );
+    assert!(
+        service
+            .get_cached_proxy_exit_ip(&alias_b, Some("sess-407-check"))
+            .is_none(),
+        "407 must invalidate cached exit IP for requested alias id"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = up_h.join();
 }

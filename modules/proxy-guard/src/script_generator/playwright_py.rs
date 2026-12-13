@@ -306,6 +306,7 @@ def _attach_fallback_route_blocker(
     cache_root = Path(asset_cache_dir) if asset_cache_dir else None
     if cache_root:
         cache_root.mkdir(parents=True, exist_ok=True)
+    fulfilled_ids: set[int] = set()
 
     def handle_route(route):
         req = route.request
@@ -318,6 +319,7 @@ def _attach_fallback_route_blocker(
             return
         if block_bloat:
             if any(host == d or host.endswith("." + d) for d in FALLBACK_STUB_SCRIPTS):
+                fulfilled_ids.add(id(req))
                 route.fulfill(status=200, content_type="application/javascript", body="window.dataLayer=window.dataLayer||[];window.gtag=function(){};")
                 return
             if (
@@ -343,6 +345,7 @@ def _attach_fallback_route_blocker(
                     if float(meta.get("expiresAtMs", 0)) > time.time() * 1000:
                         raw = cache_file.read_bytes()
                         if raw:
+                            fulfilled_ids.add(id(req))
                             route.fulfill(status=200, headers=meta.get("headers") or {"content-type": ctype}, body=raw)
                             return
             except Exception:
@@ -354,6 +357,9 @@ def _attach_fallback_route_blocker(
             return
         try:
             req = resp.request
+            if id(req) in fulfilled_ids:
+                fulfilled_ids.discard(id(req))
+                return
             if req.method != "GET":
                 return
             clean_url = resp.url.lower().split("?")[0]
@@ -365,7 +371,8 @@ def _attach_fallback_route_blocker(
             raw_req_hdrs = req.all_headers() if hasattr(req, "all_headers") else req.headers
             if any(k.lower() in ("authorization", "cookie") and v for k, v in raw_req_hdrs.items()):
                 return
-            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            raw_resp_hdrs = resp.all_headers() if hasattr(resp, "all_headers") else resp.headers
+            hdrs = {k.lower(): v for k, v in raw_resp_hdrs.items()}
             ttl_secs = _parse_freshness_secs(hdrs)
             if ttl_secs <= 0:
                 return

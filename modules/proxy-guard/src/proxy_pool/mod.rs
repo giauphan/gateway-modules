@@ -28,9 +28,8 @@ use crate::domain::{
     UpstreamProxyUpdate,
 };
 use crate::ports::{ProxyPoolManagementPort, ProxyPoolStoragePort};
-use identity::{
-    now_epoch_secs, same_proxy_identity, AUTH_407_QUARANTINE_TTL_SECS, UNHEALTHY_FAILURE_THRESHOLD,
-};
+pub(crate) use identity::same_proxy_identity;
+use identity::{now_epoch_secs, AUTH_407_QUARANTINE_TTL_SECS, UNHEALTHY_FAILURE_THRESHOLD};
 use runtime_settings::normalize_allowlist;
 use selection::{
     filter_candidates, is_proxy_saturated, select_fallback_candidate, CandidateFilterContext,

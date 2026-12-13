@@ -20,7 +20,7 @@ pub(super) fn now_epoch_secs() -> u64 {
 /// Returns true if `proxy` refers to the same underlying upstream account as `candidate_id`,
 /// even when `candidate_id` has dynamic country (`-cc-jp`, `-country-US`) or sticky (`-sessid-...`)
 /// suffixes appended.
-pub(super) fn same_proxy_identity(proxy: &UpstreamProxy, candidate_id: &str) -> bool {
+pub(crate) fn same_proxy_identity(proxy: &UpstreamProxy, candidate_id: &str) -> bool {
     let trimmed = candidate_id.trim();
     if trimmed.is_empty() {
         return false;

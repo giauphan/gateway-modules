@@ -345,6 +345,7 @@ async function attachFallbackRouteBlocker(
   cfg: { blockBloat: boolean; assetCacheDir?: string }
 ): Promise<void> {
   if (cfg.assetCacheDir) await fs.promises.mkdir(cfg.assetCacheDir, { recursive: true });
+  const locallyFulfilled = new WeakSet<object>();
 
   const routePattern = cfg.blockBloat
     ? '**/*'
@@ -361,6 +362,7 @@ async function attachFallbackRouteBlocker(
     }
     if (cfg.blockBloat) {
       if (FALLBACK_STUB_SCRIPTS.some((d) => host === d || host.endsWith('.' + d))) {
+        locallyFulfilled.add(req);
         return route.fulfill({ status: 200, contentType: 'application/javascript', body: 'window.dataLayer=window.dataLayer||[];window.gtag=function(){};' });
       }
       if (
@@ -388,6 +390,7 @@ async function attachFallbackRouteBlocker(
         if (typeof meta?.expiresAtMs === 'number' && Date.now() < meta.expiresAtMs) {
           const cachedBody = await fs.promises.readFile(cacheFile);
           if (cachedBody.length > 0) {
+            locallyFulfilled.add(req);
             return route.fulfill({ status: 200, headers: meta.headers || { 'content-type': guessContentType(cleanUrl) }, body: cachedBody });
           }
         }
@@ -402,21 +405,22 @@ async function attachFallbackRouteBlocker(
     const cacheDir = cfg.assetCacheDir;
     context.on('response', async (resp) => {
       try {
-        if (resp.status() !== 200 || resp.request().method() !== 'GET') return;
+        const req = resp.request();
+        if (locallyFulfilled.has(req) || resp.status() !== 200 || req.method() !== 'GET') return;
         const url = resp.url();
         const cleanUrl = url.toLowerCase().split('?')[0];
         const host = new URL(url).hostname.toLowerCase();
         if (NEVER_CACHE_DOMAINS.some((d) => host === d || host.endsWith('.' + d))) return;
         if (!isCacheableAssetUrl(host, cleanUrl)) return;
-        const req = resp.request();
         const rawReqHdrs = typeof req.allHeaders === 'function' ? await req.allHeaders() : req.headers();
         const hasCreds = Object.keys(rawReqHdrs).some((k) => {
           const lk = k.toLowerCase();
           return (lk === 'authorization' || lk === 'cookie') && Boolean(rawReqHdrs[k]);
         });
         if (hasCreds) return;
+        const rawRespHdrs = typeof resp.allHeaders === 'function' ? await resp.allHeaders() : resp.headers();
         const hdrs: Record<string, string> = {};
-        for (const [k, v] of Object.entries(resp.headers())) hdrs[k.toLowerCase()] = v;
+        for (const [k, v] of Object.entries(rawRespHdrs)) hdrs[k.toLowerCase()] = v;
         const ttlMs = parseFreshnessMs(hdrs);
         if (ttlMs <= 0) return;
         const body = await resp.body();

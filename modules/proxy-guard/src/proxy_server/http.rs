@@ -568,6 +568,12 @@ pub fn handle_http_request(
                     if is_not_modified_response(&resp_bytes) {
                         let served = cache
                             .refresh_not_modified(key, &canonical_target)
+                            .filter(|e| {
+                                crate::http_cache::is_cached_response_encoding_compatible(
+                                    &e.raw_response,
+                                    header_bytes,
+                                )
+                            })
                             .map(|e| e.raw_response)
                             .unwrap_or_else(|| cached_raw.clone());
                         let _ = client.write_all(&served);

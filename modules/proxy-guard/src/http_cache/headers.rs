@@ -177,21 +177,28 @@ pub fn is_cached_response_encoding_compatible(
     let Ok(resp_hdr_str) = std::str::from_utf8(&cached_raw_response[..header_end]) else {
         return false;
     };
-    let mut content_encoding: Option<String> = None;
+    let mut resp_codings: Vec<String> = Vec::new();
     for line in resp_hdr_str.lines().skip(1) {
         if let Some((name, val)) = line.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-encoding") {
-                let ce = val.trim().to_ascii_lowercase();
-                if !ce.is_empty() && ce != "identity" {
-                    content_encoding = Some(ce);
-                    break;
+                for raw in val.split(',') {
+                    let ce = raw.trim().to_ascii_lowercase();
+                    if !ce.is_empty() && ce != "identity" {
+                        let norm = if ce == "x-gzip" {
+                            "gzip".to_string()
+                        } else if ce == "x-compress" {
+                            "compress".to_string()
+                        } else {
+                            ce
+                        };
+                        if !resp_codings.contains(&norm) {
+                            resp_codings.push(norm);
+                        }
+                    }
                 }
             }
         }
     }
-    let Some(ce) = content_encoding else {
-        return true;
-    };
     let Ok(req_str) = std::str::from_utf8(request_headers) else {
         return false;
     };
@@ -203,19 +210,34 @@ pub fn is_cached_response_encoding_compatible(
             }
         }
     }
+    if resp_codings.is_empty() {
+        if ae_lines.is_empty() {
+            return true;
+        }
+        let mut identity_accepted = false;
+        let mut identity_rejected = false;
+        let mut wildcard_rejected = false;
+        for raw in &ae_lines {
+            for item in raw.split(',') {
+                let (c_raw, params) = item.trim().split_once(';').unwrap_or((item.trim(), ""));
+                let c_norm = c_raw.trim().to_ascii_lowercase();
+                if c_norm == "identity" {
+                    if is_zero_qvalue(params) {
+                        identity_rejected = true;
+                    } else {
+                        identity_accepted = true;
+                    }
+                } else if c_norm == "*" && is_zero_qvalue(params) {
+                    wildcard_rejected = true;
+                }
+            }
+        }
+        return !identity_rejected && (!wildcard_rejected || identity_accepted);
+    }
     if ae_lines.is_empty() {
         return false;
     }
-    for codec_needed in ce
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "identity")
-    {
-        let needed = if codec_needed == "x-gzip" {
-            "gzip"
-        } else {
-            codec_needed
-        };
+    for needed in &resp_codings {
         let mut matched = false;
         let mut explicitly_rejected = false;
         let mut wildcard_allowed = false;
@@ -224,9 +246,10 @@ pub fn is_cached_response_encoding_compatible(
                 let (c_raw, params) = item.trim().split_once(';').unwrap_or((item.trim(), ""));
                 let c_norm = match c_raw.trim().to_ascii_lowercase().as_str() {
                     "x-gzip" => "gzip".to_string(),
+                    "x-compress" => "compress".to_string(),
                     other => other.to_string(),
                 };
-                if c_norm == needed {
+                if c_norm == *needed {
                     if is_zero_qvalue(params) {
                         explicitly_rejected = true;
                     } else {

@@ -197,15 +197,17 @@ fn resolve_proxy_for_test_id(
     if let Some(exact) = proxies.iter().find(|p| p.id == requested_id) {
         return Some(exact.clone());
     }
-    let req_prefix = requested_id
-        .splitn(3, ':')
-        .take(2)
-        .collect::<Vec<_>>()
-        .join(":");
-    if req_prefix.contains(':') {
+    if let Some(by_identity) = proxies
+        .iter()
+        .find(|p| crate::proxy_pool::same_proxy_identity(p, requested_id))
+    {
+        return Some(by_identity.clone());
+    }
+    // Only fall back to bare `host:port` when the requested ID carries no credential component.
+    if requested_id.splitn(3, ':').nth(2).is_none() {
         if let Some(by_host_port) = proxies
             .into_iter()
-            .find(|p| format!("{}:{}", p.host, p.port).eq_ignore_ascii_case(&req_prefix))
+            .find(|p| format!("{}:{}", p.host, p.port).eq_ignore_ascii_case(requested_id))
         {
             return Some(by_host_port);
         }
@@ -283,6 +285,9 @@ fn record_test_health_and_log(
     } else if result.auth_error {
         service.record_proxy_auth_failure_with_reason(&proxy.id, result.error.as_deref());
         service.invalidate_proxy_exit_ip(&proxy.id, None);
+        if let Some(alias) = probed_alias_id.filter(|a| *a != proxy.id) {
+            service.invalidate_proxy_exit_ip(alias, None);
+        }
     } else {
         service.record_proxy_failure_with_reason(&proxy.id, result.error.as_deref());
     }
@@ -472,7 +477,9 @@ pub fn execute_proxy_test_report(
         if let Some(req_id) =
             requested_id_opt.filter(|r| *r != health_proxy.id && *r != probe_proxy.id)
         {
-            if let Some(ip) = result.exit_ip.as_ref().filter(|_| result.ok) {
+            if result.auth_error {
+                service.invalidate_proxy_exit_ip(req_id, None);
+            } else if let Some(ip) = result.exit_ip.as_ref().filter(|_| result.ok) {
                 let explicit_sid = body
                     .get("session_id")
                     .and_then(|v| v.as_str())
