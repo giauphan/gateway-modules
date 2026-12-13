@@ -177,9 +177,22 @@ impl ColabCronService {
         effective_spec.registration_token = Some(reg.token.clone());
         let bundle = self.generate_github_runner_bundle(&effective_spec)?;
 
+        // Check if an online Colab pull-worker is already connected
+        let has_online_worker = self.list_workers().is_ok_and(|ws| {
+            ws.iter().any(|w| {
+                matches!(
+                    w.status,
+                    crate::domain::WorkerStatus::Online | crate::domain::WorkerStatus::Busy
+                )
+            })
+        });
+
+        // Only invoke legacy v1beta runtime provisioning when dispatching to an online pull-worker.
+        // Consumer Google Colab accounts boot directly via headless `google-colab-cli`; calling
+        // legacy v1beta `create_runtime` on them fails and poisons `cooldown_until` for 5 minutes.
         let mut provisioned_runtime = None;
         let mut provision_note = String::new();
-        if auto_provision {
+        if auto_provision && has_online_worker {
             if let Some(ref acc_id) = spec.account_id {
                 if !acc_id.trim().is_empty() {
                     match self.provision_runtime_for_account(acc_id, Some(spec.gpu.clone())) {
@@ -197,16 +210,6 @@ impl ColabCronService {
                 }
             }
         }
-
-        // Dispatch immediately to an online Colab pull-worker if one is connected
-        let has_online_worker = self.list_workers().is_ok_and(|ws| {
-            ws.iter().any(|w| {
-                matches!(
-                    w.status,
-                    crate::domain::WorkerStatus::Online | crate::domain::WorkerStatus::Busy
-                )
-            })
-        });
 
         let mut dispatched_task_id = None;
         let status_message = if has_online_worker {
