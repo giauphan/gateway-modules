@@ -78,9 +78,16 @@ fn is_lock_stale(path: &Path, now: u64) -> bool {
     let Ok(raw) = fs::read_to_string(path) else {
         return false;
     };
-    let Some((_, ts_str)) = raw.trim().split_once(':') else {
+    let Some((pid_str, ts_str)) = raw.trim().split_once(':') else {
         return true;
     };
+    let Ok(pid) = pid_str.parse::<u32>() else {
+        return true;
+    };
+    #[cfg(target_os = "linux")]
+    if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
+        return true;
+    }
     let Ok(ts) = ts_str.parse::<u64>() else {
         return true;
     };
@@ -147,7 +154,14 @@ impl ColabCronService {
     ) -> Result<RunnerKeepAliveReport, DomainError> {
         let now = self.now();
         let Some(_lease) = KeepAliveLease::try_acquire(self.storage.lock_dir(), now) else {
-            return Ok(RunnerKeepAliveReport::default());
+            let mut skipped = RunnerKeepAliveReport::default();
+            if force {
+                skipped.errors.push(
+                    "another keep-alive cycle is already in progress; retry in a few seconds"
+                        .to_string(),
+                );
+            }
+            return Ok(skipped);
         };
 
         self.sync_from_storage();
