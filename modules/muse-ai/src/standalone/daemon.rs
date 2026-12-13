@@ -16,7 +16,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -366,6 +366,17 @@ struct DaemonRuntimeCtx {
     bind_addr: String,
     stop_flag: Arc<AtomicBool>,
     last_activity: Arc<AtomicU64>,
+    in_flight_rpcs: Arc<AtomicUsize>,
+}
+
+struct InFlightRpcGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for InFlightRpcGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn spawn_daemon_idle_watchdog(ctx: Arc<DaemonRuntimeCtx>) {
@@ -377,7 +388,10 @@ fn spawn_daemon_idle_watchdog(ctx: Arc<DaemonRuntimeCtx>) {
                 thread::sleep(Duration::from_secs(2));
                 let idle_for =
                     now_epoch_secs().saturating_sub(ctx.last_activity.load(Ordering::Acquire));
-                if idle_for >= idle_ttl && ctx.service.is_idle() {
+                if idle_for >= idle_ttl
+                    && ctx.in_flight_rpcs.load(Ordering::Acquire) == 0
+                    && ctx.service.is_idle()
+                {
                     remove_daemon_info_if_token(&ctx.base_dir, &ctx.token);
                     ctx.stop_flag.store(true, Ordering::Release);
                     let _ = TcpStream::connect(&ctx.bind_addr);
@@ -398,6 +412,10 @@ fn dispatch_daemon_connection(
     let worker_slot = Arc::clone(&slot);
     let worker_ctx = Arc::clone(ctx);
     let enqueued = worker_pool.enqueue(move || {
+        worker_ctx.in_flight_rpcs.fetch_add(1, Ordering::AcqRel);
+        let _rpc_guard = InFlightRpcGuard {
+            counter: Arc::clone(&worker_ctx.in_flight_rpcs),
+        };
         let taken = worker_slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -450,6 +468,7 @@ pub fn run_daemon_worker(base_dir: PathBuf, service: Arc<MuseStandaloneService>)
         bind_addr,
         stop_flag: Arc::new(AtomicBool::new(false)),
         last_activity: Arc::new(AtomicU64::new(now_epoch_secs())),
+        in_flight_rpcs: Arc::new(AtomicUsize::new(0)),
     });
     let worker_pool = MuseJobQueue::new_recoverable(DAEMON_WORKERS, DAEMON_QUEUE_DEPTH);
     spawn_daemon_idle_watchdog(Arc::clone(&ctx));
@@ -464,6 +483,7 @@ pub fn run_daemon_worker(base_dir: PathBuf, service: Arc<MuseStandaloneService>)
     }
 
     remove_daemon_info_if_token(&ctx.base_dir, &ctx.token);
+    let _ = worker_pool.wait_until_idle(Duration::from_secs(5));
     let _ = crate::providers::museai::webhook::wait_for_webhooks_idle(Duration::from_secs(2));
     Ok(())
 }
