@@ -1,0 +1,519 @@
+//! HTTPS CONNECT Upstream Dialing, Handshake, and Multi-Hop Failover.
+//!
+//! Clean Architecture: Interface Adapters / Infrastructure Layer (`proxy_server`).
+//! Evaluates Proxy Guard routing rules and establishes upstream HTTP/HTTPS/SOCKS5 or direct
+//! tunnels with multi-hop failover and concurrency slot guarding.
+
+use super::upstream_stream::UpstreamStream;
+use super::utils::{
+    base64_encode, find_header_end, perform_socks5_connect, split_host_port, try_connect_socket,
+    try_connect_target_socket,
+};
+use super::ProxySlotGuard;
+use crate::domain::{
+    is_explicit_non_resi_pool, is_residential_pool_or_tag, is_shared_captcha_host,
+    resolve_effective_target_provider, resolve_route_pool_target, CleanProxyTier, ProxyAuth,
+    ProxyProtocol, ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, RuleAction,
+    UpstreamProxy,
+};
+use crate::ports::{MetricsPort, ProxyPoolManagementPort};
+use crate::service::{current_utc_time_str, ProxyGuardService};
+use std::borrow::Cow;
+use std::io::{Read, Write};
+
+pub(super) struct EstablishedTunnel<'a> {
+    pub upstream: UpstreamStream,
+    pub leftover: Vec<u8>,
+    pub pool_label: String,
+    pub host_port: String,
+    pub is_residential: bool,
+    pub allow_heavy: bool,
+    pub session_id: Option<String>,
+    pub client_ip: Option<String>,
+    _slot_guard: Option<ProxySlotGuard<'a>>,
+}
+
+pub(super) enum TunnelOpenError {
+    Blocked,
+    NoCleanProxy,
+    UpstreamFailed,
+}
+
+fn query_allows_heavy_payload(query: &ProxySelectionQuery) -> bool {
+    query.tag.as_deref().is_some_and(|t| {
+        matches!(
+            t.trim().to_ascii_lowercase().as_str(),
+            "allow_heavy" | "allowheavy" | "allow-heavy" | "unmetered"
+        )
+    })
+}
+
+fn log_connect_error(
+    service: &ProxyGuardService,
+    id: String,
+    host_port: &str,
+    reason: String,
+    client_ip: Option<&str>,
+) {
+    service.log_request(RequestLogEntry {
+        id,
+        timestamp: current_utc_time_str(),
+        method: "CONNECT".to_string(),
+        url: format!("https://{host_port}/"),
+        host: host_port.to_string(),
+        action: "Upstream Failed (502)".to_string(),
+        category: "ProxyError".to_string(),
+        reason,
+        bytes_saved: 0,
+        client_ip: client_ip.map(str::to_string),
+        upstream_proxy: None,
+    });
+}
+
+/// Evaluates Proxy Guard rules and establishes an upstream (or SSRF-protected direct) tunnel.
+pub(super) fn open_connect_tunnel<'a>(
+    client_ip: Option<&str>,
+    host_port: &str,
+    service: &'a ProxyGuardService,
+    query: &ProxySelectionQuery,
+    fallback_upstream: Option<&str>,
+) -> Result<EstablishedTunnel<'a>, TunnelOpenError> {
+    open_connect_tunnel_with_eval(
+        client_ip,
+        host_port,
+        host_port,
+        false,
+        service,
+        query,
+        fallback_upstream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn open_connect_tunnel_with_eval<'a>(
+    client_ip: Option<&str>,
+    direct_host_port: &str,
+    eval_host_port: &str,
+    reject_unverified_resi: bool,
+    service: &'a ProxyGuardService,
+    query: &ProxySelectionQuery,
+    fallback_upstream: Option<&str>,
+) -> Result<EstablishedTunnel<'a>, TunnelOpenError> {
+    let fake_url = format!("https://{eval_host_port}/");
+    let decision = service.evaluate_url_for_live_proxy(&fake_url, "CONNECT", None, client_ip);
+    if decision.is_blocked() {
+        return Err(TunnelOpenError::Blocked);
+    }
+
+    let mut resolved_query = query.clone();
+    if resolved_query.client_ip.is_none() {
+        resolved_query.client_ip = client_ip.map(str::to_string);
+    }
+    let client_requested_non_resi = is_explicit_non_resi_pool(resolved_query.pool.as_deref());
+    let mut allow_heavy = query_allows_heavy_payload(&resolved_query);
+    let forbid_resi = reject_unverified_resi && !allow_heavy;
+    let force_round_robin = resolved_query.round_robin
+        || resolved_query.strategy == Some(ProxyRotationStrategy::RoundRobin);
+    resolved_query.lease_affinity = !force_round_robin;
+    if resolved_query.provider.is_none()
+        && !force_round_robin
+        && is_shared_captcha_host(eval_host_port)
+    {
+        resolved_query.provider = service.resolve_active_lease_provider(
+            resolved_query.client_ip.as_deref(),
+            resolved_query.session_id.as_deref(),
+        );
+    }
+    resolved_query.provider = resolve_effective_target_provider(
+        resolved_query.provider.as_deref(),
+        eval_host_port,
+        &service.get_resi_allowed_providers(),
+    );
+
+    let log_err =
+        |id: String, msg: String| log_connect_error(service, id, eval_host_port, msg, client_ip);
+    let (upstream, leftover, pool_label, is_resi, slot_guard) = match &decision.action {
+        RuleAction::BypassDirect => match try_connect_target_socket(direct_host_port) {
+            Some(s) => (
+                UpstreamStream::Plain(s),
+                Vec::new(),
+                "direct".to_string(),
+                false,
+                None,
+            ),
+            None => {
+                log_err(
+                    format!("err_connect_{direct_host_port}"),
+                    format!("Direct CONNECT failed to {direct_host_port}"),
+                );
+                return Err(TunnelOpenError::UpstreamFailed);
+            }
+        },
+        RuleAction::RoutePool(pool_name) => {
+            let (effective_pool, rule_forced_resi) =
+                resolve_route_pool_target(resolved_query.pool.as_deref(), pool_name);
+            let effective_forbid_resi = forbid_resi || (reject_unverified_resi && rule_forced_resi);
+            if effective_forbid_resi && is_residential_pool_or_tag(&effective_pool) {
+                return Err(TunnelOpenError::Blocked);
+            }
+            let mut pool_query = resolved_query.clone();
+            pool_query.pool = Some(effective_pool.clone());
+            if pool_query.preferred_id.as_deref().is_some_and(|pid| {
+                !service
+                    .find_proxy_pool(pid)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&effective_pool))
+            }) {
+                pool_query.preferred_id = None;
+            }
+            if pool_query.clean_tier() == CleanProxyTier::CleanStrict
+                && service.select_proxy(&pool_query).is_none()
+            {
+                log_err(
+                    format!("err_clean_{effective_pool}"),
+                    format!(
+                        "No clean proxy (CleanScore >= 85) available in pool '{effective_pool}'"
+                    ),
+                );
+                return Err(TunnelOpenError::NoCleanProxy);
+            }
+            match dial_named_pool_connect_tunnel(
+                service,
+                &pool_query,
+                eval_host_port,
+                effective_forbid_resi,
+            ) {
+                Some((s, l, is_r, guard)) => {
+                    let final_is_resi = is_r || is_residential_pool_or_tag(&effective_pool);
+                    if final_is_resi && (rule_forced_resi || client_requested_non_resi) {
+                        allow_heavy = false;
+                    }
+                    (s, l, effective_pool, final_is_resi, Some(guard))
+                }
+                None if effective_forbid_resi => return Err(TunnelOpenError::Blocked),
+                None => {
+                    log_err(
+                        format!("err_connect_{effective_pool}"),
+                        format!("All CONNECT upstream proxies in pool '{effective_pool}' failed or quarantined"),
+                    );
+                    return Err(TunnelOpenError::UpstreamFailed);
+                }
+            }
+        }
+        _ => {
+            let label = resolved_query
+                .pool
+                .clone()
+                .unwrap_or_else(|| "default".to_string());
+            if forbid_resi && is_residential_pool_or_tag(&label) {
+                return Err(TunnelOpenError::Blocked);
+            }
+            if resolved_query.clean_tier() == CleanProxyTier::CleanStrict
+                && service.has_proxies()
+                && service.select_proxy(&resolved_query).is_none()
+            {
+                log_err(
+                    format!("err_clean_{eval_host_port}"),
+                    format!("No clean proxy (CleanScore >= 85) available for {eval_host_port}"),
+                );
+                return Err(TunnelOpenError::NoCleanProxy);
+            }
+            match dial_connect_tunnel(
+                service,
+                &resolved_query,
+                fallback_upstream,
+                eval_host_port,
+                forbid_resi,
+            ) {
+                Some((s, l, is_r, guard)) => (
+                    s,
+                    l,
+                    label.clone(),
+                    is_r || is_residential_pool_or_tag(&label),
+                    guard,
+                ),
+                None if forbid_resi => return Err(TunnelOpenError::Blocked),
+                None => {
+                    log_err(
+                        format!("err_connect_{eval_host_port}"),
+                        format!(
+                            "Upstream CONNECT tunnel failed for {eval_host_port} (pool={label})"
+                        ),
+                    );
+                    return Err(TunnelOpenError::UpstreamFailed);
+                }
+            }
+        }
+    };
+
+    if is_resi && client_requested_non_resi {
+        allow_heavy = false;
+    }
+
+    Ok(EstablishedTunnel {
+        upstream,
+        leftover,
+        pool_label,
+        host_port: eval_host_port.to_string(),
+        is_residential: is_resi,
+        allow_heavy,
+        session_id: resolved_query.effective_session_id().map(str::to_string),
+        client_ip: resolved_query.client_ip.clone(),
+        _slot_guard: slot_guard,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConnectError {
+    Auth407,
+    TlsFailed(String),
+    Other,
+}
+
+const MAX_CONNECT_FAILOVER_ATTEMPTS: usize = 5;
+
+fn perform_connect_handshake(
+    mut stream: UpstreamStream,
+    host_port: &str,
+    auth: Option<&ProxyAuth>,
+) -> Result<(UpstreamStream, Vec<u8>), ConnectError> {
+    let auth_hdr = auth.map_or_else(String::new, |a| {
+        let creds = format!("{}:{}", a.username, a.password);
+        format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            base64_encode(creds.as_bytes())
+        )
+    });
+
+    let connect_req =
+        format!("CONNECT {host_port} HTTP/1.1\r\nHost: {host_port}\r\n{auth_hdr}\r\n");
+    if stream
+        .write_all(connect_req.as_bytes())
+        .and_then(|()| stream.flush())
+        .is_err()
+    {
+        return Err(ConnectError::Other);
+    }
+
+    let mut resp_header_buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 512];
+    let mut total_consumed = 0usize;
+    loop {
+        while find_header_end(&resp_header_buf).is_none() {
+            if total_consumed.saturating_add(resp_header_buf.len()) >= 16384 {
+                return Err(ConnectError::Other);
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return Err(ConnectError::Other),
+                Ok(n) => resp_header_buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let resp_end = find_header_end(&resp_header_buf).ok_or(ConnectError::Other)?;
+        let header_str = String::from_utf8_lossy(&resp_header_buf[..resp_end]);
+        let mut status_parts = header_str.lines().next().unwrap_or("").split_whitespace();
+        let proto = status_parts.next().unwrap_or("");
+        let status_code = status_parts.next().unwrap_or("");
+        if !proto.starts_with("HTTP/") {
+            return Err(ConnectError::Other);
+        }
+        let is_1xx = status_code.len() == 3
+            && status_code.starts_with('1')
+            && status_code.bytes().all(|b| b.is_ascii_digit());
+        if is_1xx {
+            total_consumed = total_consumed.saturating_add(resp_end);
+            resp_header_buf.drain(..resp_end);
+            continue;
+        }
+        if status_code == "407" {
+            return Err(ConnectError::Auth407);
+        }
+        let is_2xx = status_code.len() == 3
+            && status_code.starts_with('2')
+            && status_code.bytes().all(|b| b.is_ascii_digit());
+        if is_2xx {
+            return Ok((stream, resp_header_buf[resp_end..].to_vec()));
+        }
+        return Err(ConnectError::Other);
+    }
+}
+
+fn try_dial_connect_proxy(
+    proxy: &UpstreamProxy,
+    host_port: &str,
+) -> Result<(UpstreamStream, Vec<u8>), ConnectError> {
+    let addr = format!("{}:{}", proxy.host, proxy.port);
+    let stream = try_connect_socket(&addr).ok_or(ConnectError::Other)?;
+    match proxy.protocol {
+        ProxyProtocol::Socks5 => {
+            let (th, port_num) = split_host_port(host_port, 443);
+            perform_socks5_connect(stream, th, port_num, proxy.auth.as_ref())
+                .map(|s| (UpstreamStream::Plain(s), Vec::new()))
+                .ok_or(ConnectError::Other)
+        }
+        ProxyProtocol::Https => {
+            let tls_stream = UpstreamStream::connect_tls(stream, &proxy.host)
+                .map_err(ConnectError::TlsFailed)?;
+            perform_connect_handshake(tls_stream, host_port, proxy.auth.as_ref())
+        }
+        ProxyProtocol::Http => perform_connect_handshake(
+            UpstreamStream::Plain(stream),
+            host_port,
+            proxy.auth.as_ref(),
+        ),
+    }
+}
+
+fn record_connect_failure(
+    service: &ProxyGuardService,
+    proxy_id: &str,
+    err: ConnectError,
+    query: &ProxySelectionQuery,
+) {
+    match err {
+        ConnectError::Auth407 => service.record_proxy_auth_failure_with_reason(
+            proxy_id,
+            Some("HTTP 407 Proxy Authentication Required (CONNECT)"),
+        ),
+        other => {
+            let reason = match other {
+                ConnectError::TlsFailed(msg) => Cow::Owned(msg),
+                ConnectError::Other | ConnectError::Auth407 => {
+                    Cow::Borrowed("Upstream CONNECT tunnel dial/handshake failed")
+                }
+            };
+            if let Some(ref prov) = query.provider {
+                if let Some(ref cip) = query.client_ip {
+                    service.record_proxy_client_failure(proxy_id, cip, Some(prov), Some(&reason));
+                }
+                service.record_provider_proxy_outcome(proxy_id, prov, false);
+            } else {
+                service.record_proxy_failure_with_reason(proxy_id, Some(&reason));
+            }
+        }
+    }
+    if let Some(ref prov) = query.provider {
+        service.invalidate_client_provider_lease(
+            query.client_ip.as_deref(),
+            query.session_id.as_deref(),
+            prov,
+        );
+    }
+}
+
+/// Dials strictly through the configured proxy pool with multi-hop failover.
+fn dial_named_pool_connect_tunnel<'a>(
+    service: &'a ProxyGuardService,
+    query: &ProxySelectionQuery,
+    host_port: &str,
+    forbid_resi: bool,
+) -> Option<(UpstreamStream, Vec<u8>, bool, ProxySlotGuard<'a>)> {
+    let mut attempt_query = query.clone();
+    let mut current = service.select_proxy(&attempt_query)?;
+
+    for _ in 0..MAX_CONNECT_FAILOVER_ATTEMPTS {
+        if forbid_resi && current.is_residential_product() {
+            attempt_query.exclude_ids.push(current.id.clone());
+            current = service.select_fallback(&current.id, &attempt_query)?;
+            continue;
+        }
+        let Some(slot_guard) = ProxySlotGuard::try_acquire(service, &current.id) else {
+            attempt_query.exclude_ids.push(current.id.clone());
+            current = service.select_fallback(&current.id, &attempt_query)?;
+            continue;
+        };
+        match try_dial_connect_proxy(&current, host_port) {
+            Ok((stream, leftover)) => {
+                service.record_proxy_result(&current.id, true);
+                if let Some(ref prov) = attempt_query.provider {
+                    service.record_provider_proxy_outcome(&current.id, prov, true);
+                }
+                return Some((
+                    stream,
+                    leftover,
+                    current.is_residential_product(),
+                    slot_guard,
+                ));
+            }
+            Err(err) => {
+                drop(slot_guard);
+                record_connect_failure(service, &current.id, err, &attempt_query);
+                attempt_query.exclude_ids.push(current.id.clone());
+                current = service.select_fallback(&current.id, &attempt_query)?;
+            }
+        }
+    }
+    None
+}
+
+fn dial_connect_tunnel<'a>(
+    service: &'a ProxyGuardService,
+    query: &ProxySelectionQuery,
+    fallback_url: Option<&str>,
+    host_port: &str,
+    forbid_resi: bool,
+) -> Option<(UpstreamStream, Vec<u8>, bool, Option<ProxySlotGuard<'a>>)> {
+    // 1. Try pool proxy selection with multi-hop failover across all remaining healthy proxies
+    if let Some((stream, leftover, is_resi, guard)) =
+        dial_named_pool_connect_tunnel(service, query, host_port, forbid_resi)
+    {
+        return Some((stream, leftover, is_resi, Some(guard)));
+    }
+
+    // 2. Try static fallback CLI proxy ONLY when no pool proxies are configured
+    if !service.has_proxies() {
+        if let Some(up) = fallback_url {
+            if let Ok(parsed) = UpstreamProxy::parse(up, None, None, None) {
+                if forbid_resi && parsed.is_residential_product() {
+                    return None;
+                }
+                if let Ok((s, leftover)) = try_dial_connect_proxy(&parsed, host_port) {
+                    return Some((s, leftover, parsed.is_residential_product(), None));
+                }
+            }
+        }
+        // 3. Direct connection to target with SSRF protection (only when pool is empty)
+        return try_connect_target_socket(host_port)
+            .map(|s| (UpstreamStream::Plain(s), Vec::new(), false, None));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+
+    fn run_mock_connect_handshake(raw_response: &'static [u8]) -> Result<Vec<u8>, ConnectError> {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 512];
+            let _ = sock.read(&mut req);
+            sock.write_all(raw_response).expect("write");
+            sock.flush().expect("flush");
+        });
+        let client = TcpStream::connect(addr).expect("connect");
+        let res = perform_connect_handshake(UpstreamStream::Plain(client), "example.com:443", None)
+            .map(|(_, leftover)| leftover);
+        let _ = handle.join();
+        res
+    }
+
+    #[test]
+    fn test_connect_handshake_consumes_1xx_and_accepts_any_2xx() {
+        let leftover = run_mock_connect_handshake(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a.js>\r\n\r\nHTTP/1.1 200 Connection Established\r\n\r\nTLSBYTES",
+        )
+        .expect("103 then 200 must succeed");
+        assert_eq!(leftover, b"TLSBYTES");
+
+        let leftover_204 =
+            run_mock_connect_handshake(b"HTTP/1.1 204 No Content\r\n\r\nNEXT").expect("204 ok");
+        assert_eq!(leftover_204, b"NEXT");
+
+        let err_407 = run_mock_connect_handshake(
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(err_407, Err(ConnectError::Auth407));
+    }
+}

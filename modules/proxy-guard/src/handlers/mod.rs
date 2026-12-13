@@ -11,6 +11,7 @@ pub mod proxy_pool;
 pub mod proxy_range;
 pub mod proxy_report;
 pub mod proxy_test;
+mod proxy_test_batch;
 pub mod rules;
 pub mod stats;
 mod tools_schema;
