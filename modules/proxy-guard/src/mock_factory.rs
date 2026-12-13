@@ -48,10 +48,10 @@ window.Sentry = window.Sentry || { captureException: function(){}, captureMessag
 window.DD_RUM = window.DD_RUM || { init: function(){}, addAction: function(){} };
 "#;
 
-    /// Anti-bot-safe 56-byte Service Worker no-op stub: preserves `navigator.serviceWorker`
-    /// registration without downloading Workbox/PWA precache chunks.
-    pub const SERVICE_WORKER_NOOP_STUB_JS: &str =
-        "self.addEventListener('install',()=>self.skipWaiting());";
+    /// Anti-bot-safe Service Worker no-op stub: resolves `navigator.serviceWorker.register()`
+    /// and `navigator.serviceWorker.ready` immediately (`skipWaiting` + `clients.claim`)
+    /// without downloading Workbox/PWA precache chunks.
+    pub const SERVICE_WORKER_NOOP_STUB_JS: &str = "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));";
 
     /// Synthesizes a mock response for a given action and URL.
     pub fn create_mock(action: &RuleAction, url: &str) -> Option<MockPayload> {
@@ -69,7 +69,7 @@ window.DD_RUM = window.DD_RUM || { init: function(){}, addAction: function(){} }
                         Self::ERROR_TRACKER_STUB_JS
                     } else if lower.contains("/sw.js")
                         || lower.contains("/service-worker.js")
-                        || lower.contains("/workbox-")
+                        || (lower.contains("/workbox-") && !lower.contains("/workbox-window"))
                         || lower.contains("/ngsw-worker.js")
                         || lower.contains("/firebase-messaging-sw.js")
                     {

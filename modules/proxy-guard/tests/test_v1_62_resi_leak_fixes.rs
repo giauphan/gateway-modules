@@ -67,7 +67,12 @@ fn build_service(dir: &TempDirGuard) -> Arc<ProxyGuardService> {
 
 fn spawn_mock_http_proxy(
     response: &'static [u8],
-) -> (u16, Arc<AtomicUsize>, Arc<AtomicBool>, thread::JoinHandle<()>) {
+) -> (
+    u16,
+    Arc<AtomicUsize>,
+    Arc<AtomicBool>,
+    thread::JoinHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream proxy");
     let port = listener.local_addr().expect("mock local_addr").port();
     listener
@@ -156,15 +161,23 @@ fn leak2_route_pool_preserves_client_non_resi_pool_and_locks_allow_heavy() {
         b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
     );
 
-    let mut static_proxy =
-        UpstreamProxy::parse(&format!("http://127.0.0.1:{static_port}"), Some("Static"), Some("US"), None)
-            .expect("parse static proxy");
+    let mut static_proxy = UpstreamProxy::parse(
+        &format!("http://127.0.0.1:{static_port}"),
+        Some("Static"),
+        Some("US"),
+        None,
+    )
+    .expect("parse static proxy");
     static_proxy.pool_name = Some("static_ip".to_string());
     service.add_proxy(static_proxy).expect("add static");
 
-    let mut resi_proxy =
-        UpstreamProxy::parse(&format!("http://127.0.0.1:{resi_port}"), Some("Resi"), Some("US"), None)
-            .expect("parse resi proxy");
+    let mut resi_proxy = UpstreamProxy::parse(
+        &format!("http://127.0.0.1:{resi_port}"),
+        Some("Resi"),
+        Some("US"),
+        None,
+    )
+    .expect("parse resi proxy");
     resi_proxy.pool_name = Some("residential".to_string());
     service.add_proxy(resi_proxy).expect("add resi");
 
@@ -239,7 +252,10 @@ fn leak3_and_leak4_rules_block_modern_rum_stub_sw_and_bypass_ocsp() {
         "https://cdn.pendo.io/agent/static/key/pendo.js",
     ] {
         let d = engine.evaluate(url, "GET", None);
-        assert!(d.is_blocked(), "LEAK-3 expected blocked RUM/replay URL: {url}");
+        assert!(
+            d.is_blocked(),
+            "LEAK-3 expected blocked RUM/replay URL: {url}"
+        );
     }
 
     // Critical anti-bot safety: challenges.cloudflare.com MUST stay ForwardUpstream!
@@ -267,11 +283,32 @@ fn leak3_and_leak4_rules_block_modern_rum_stub_sw_and_bypass_ocsp() {
         let mock = MockFactory::create_mock(&d.action, sw_url).expect("SW mock payload");
         assert_eq!(mock.status, 200);
         assert!(
-            mock.body.contains("self.skipWaiting()"),
-            "SW stub must contain skipWaiting(): {}",
+            mock.body.contains("self.skipWaiting()") && mock.body.contains("self.clients.claim()"),
+            "SW stub must contain skipWaiting() and clients.claim(): {}",
             mock.body
         );
     }
+
+    // Live :3128 HTTP check: Service Worker MockScript returns Service-Worker-Allowed: / header
+    let dir_sw = TempDirGuard::new("leak3_sw_header");
+    let svc_sw = build_service(&dir_sw);
+    let srv_sw = ProxyServer::new(0, None, Arc::clone(&svc_sw));
+    let shut_sw = srv_sw.shutdown_handle();
+    let (h_sw, port_sw) = srv_sw
+        .start_background()
+        .expect("start sw header test server");
+    let sw_http = send_http_via_proxy(
+        port_sw,
+        "GET http://pwa.example.com/service-worker.js HTTP/1.1\r\nHost: pwa.example.com\r\n\r\n",
+    );
+    assert!(
+        sw_http.contains("HTTP/1.1 200 OK")
+            && sw_http.contains("Service-Worker-Allowed: /")
+            && sw_http.contains("self.clients.claim()"),
+        "LEAK-3 live HTTP SW stub must include Service-Worker-Allowed: / and clients.claim(): {sw_http}"
+    );
+    shut_sw.store(true, Ordering::Relaxed);
+    let _ = h_sw.join();
 
     // LEAK-4: OCSP / CRL CA responders route BypassDirect (0 RESI bytes)
     for ocsp_url in [
@@ -324,9 +361,15 @@ fn leak3_and_leak4_rules_block_modern_rum_stub_sw_and_bypass_ocsp() {
     .expect("write legacy rules");
     let storage = FileStorageAdapter::new(&dir.path);
     let loaded = storage.load_rules();
-    let ph = loaded.iter().find(|r| r.id == "posthog").expect("posthog rule");
+    let ph = loaded
+        .iter()
+        .find(|r| r.id == "posthog")
+        .expect("posthog rule");
     assert_eq!(ph.pattern, "posthog.com");
-    let sw = loaded.iter().find(|r| r.id == "service-worker").expect("sw rule");
+    let sw = loaded
+        .iter()
+        .find(|r| r.id == "service-worker")
+        .expect("sw rule");
     assert_eq!(sw.action, RuleAction::MockScript);
 }
 
@@ -659,20 +702,23 @@ fn leak1_3_4_generated_client_scripts_include_dual_tier_sw_stub_prefs_and_cdns()
     let dir = TempDirGuard::new("leak134_scripts");
     let svc = build_service(&dir);
 
-    let camoufox = svc.generate_client_script("camoufox_py").expect("camoufox_py");
+    let camoufox = svc
+        .generate_client_script("camoufox_py")
+        .expect("camoufox_py");
     for needle in [
-        "ContextEphemeralRamCache",
-        "SERVICE_WORKER_NOOP_STUB_BYTES",
-        "SCOPED_SERVICE_WORKER_ROUTE_RE",
-        "CONTENT_HASHED_STATIC_BUNDLE_RE",
-        "validate_ephemeral_response",
-        "has_public_or_immutable_cache_control",
-        "ProxyLeaseInfo",
-        "lease_proxy_guard_session",
-        "should_retry_after_http_status",
-        "in_page_fetch_sync",
-        "in_page_fetch_async",
+        "EphemeralContextAssetCache",
+        "SERVICE_WORKER_NOOP_STUB_JS",
+        "SERVICE_WORKER_PATH_RE",
+        "IMMUTABLE_BUNDLE_PATH_RE",
+        "parse_cookie_safe_shared_ttl_secs",
+        "parse_private_context_ttl_secs",
+        "refresh_ttl",
+        "_mark_locally_fulfilled",
+        "_context_cache_key",
+        "lease_proxy_guard_interceptor",
+        "report_proxy_guard_session",
         "network.http.http3.enable",
+        "security.OCSP.enabled",
         "media.preload.default",
         "media.preload.auto",
         "app.normandy.enabled",
@@ -682,6 +728,25 @@ fn leak1_3_4_generated_client_scripts_include_dual_tier_sw_stub_prefs_and_cdns()
         assert!(
             camoufox.contains(needle),
             "camoufox_py missing expected v1.62.0 symbol/pref: {needle}"
+        );
+    }
+
+    let hybrid = svc
+        .generate_client_script("camoufox_hybrid_py")
+        .expect("camoufox_hybrid_py");
+    for needle in [
+        "StickyExitIpCache",
+        "Consecutive403CircuitBreaker",
+        "HybridBootstrapConfig",
+        "SyncHybridCamoufoxSession",
+        "AsyncHybridCamoufoxSession",
+        "IN_PAGE_FETCH_EVAL_JS",
+        "build_camoufox_launch_kwargs",
+        "from camoufox_shared_bundle_cache import",
+    ] {
+        assert!(
+            hybrid.contains(needle),
+            "camoufox_hybrid_py missing expected v1.62.0 symbol: {needle}"
         );
     }
 

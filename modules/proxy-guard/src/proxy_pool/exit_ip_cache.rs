@@ -59,7 +59,9 @@ impl ExitIpCache {
         }
         let tok = norm_session_key(session_token);
         let now = now_epoch_secs();
-        let ttl = ttl_secs.unwrap_or(DEFAULT_EXIT_IP_CACHE_TTL_SECS).clamp(30, 86_400);
+        let ttl = ttl_secs
+            .unwrap_or(DEFAULT_EXIT_IP_CACHE_TTL_SECS)
+            .clamp(30, 86_400);
         let key = (pid, tok);
 
         if let Ok(mut map) = self.entries.write() {

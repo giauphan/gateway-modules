@@ -182,7 +182,9 @@ fn open_connect_tunnel_with_eval<'a>(
             {
                 log_err(
                     format!("err_clean_{effective_pool}"),
-                    format!("No clean proxy (CleanScore >= 85) available in pool '{effective_pool}'"),
+                    format!(
+                        "No clean proxy (CleanScore >= 85) available in pool '{effective_pool}'"
+                    ),
                 );
                 return Err(TunnelOpenError::NoCleanProxy);
             }
@@ -191,8 +193,7 @@ fn open_connect_tunnel_with_eval<'a>(
                 &pool_query,
                 eval_host_port,
                 effective_forbid_resi,
-            )
-            {
+            ) {
                 Some((s, l, is_r, guard)) => {
                     let final_is_resi = is_r || is_residential_pool_or_tag(&effective_pool);
                     if final_is_resi && (rule_forced_resi || client_requested_non_resi) {
@@ -426,9 +427,7 @@ pub(super) fn splice_established_tunnel(
     total_rx = total_rx.saturating_add(spliced_rx);
     service.record_upstream_transfer(&tunnel.pool_label, total_tx, total_rx);
     if let Some(reason) = abort_reason {
-        let cap_rx = budget_policy
-            .as_ref()
-            .map_or(0, |p| p.hard_cap_rx_bytes);
+        let cap_rx = budget_policy.as_ref().map_or(0, |p| p.hard_cap_rx_bytes);
         record_tunnel_abort(
             service,
             &tunnel.host_port,

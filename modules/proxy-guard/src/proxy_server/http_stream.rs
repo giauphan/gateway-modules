@@ -124,10 +124,16 @@ pub(super) fn send_blocked_response(client: &mut TcpStream, decision: &FilterDec
             let _ = client.write_all(resp.as_bytes());
             let _ = client.write_all(gif_bytes);
         } else {
+            let extra_headers = if mock.body == MockFactory::SERVICE_WORKER_NOOP_STUB_JS {
+                "Service-Worker-Allowed: /\r\nCache-Control: no-store\r\n"
+            } else {
+                ""
+            };
             let resp = format!(
-                "HTTP/1.1 {} OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {} OK\r\nContent-Type: {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                 mock.status,
                 mock.content_type,
+                extra_headers,
                 mock.body.len(),
                 mock.body
             );
@@ -594,7 +600,8 @@ pub(super) fn pipe_response_with_prefix<R: Read>(
         }
         total_rx = initial_chunk.len() as u64;
         let cap_exceeded = max_rx_bytes.is_some_and(|cap| total_rx > cap);
-        let quota_exceeded = !cap_exceeded && live_quotas.is_some_and(|q| !q.try_deduct_live(total_rx));
+        let quota_exceeded =
+            !cap_exceeded && live_quotas.is_some_and(|q| !q.try_deduct_live(total_rx));
         if cap_exceeded || quota_exceeded {
             let reason = if quota_exceeded {
                 "resi-session-quota-exhausted"

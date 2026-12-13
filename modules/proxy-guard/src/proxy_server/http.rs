@@ -405,8 +405,8 @@ pub fn handle_http_request(
             .as_ref()
             .is_some_and(UpstreamProxy::is_residential_product)
             || crate::domain::is_residential_pool_or_tag(&pool_label);
-        let allow_heavy =
-            base_allow_heavy && !(routed_is_resi && (rule_forced_resi || client_requested_non_resi));
+        let allow_heavy = base_allow_heavy
+            && !(routed_is_resi && (rule_forced_resi || client_requested_non_resi));
         let is_resi_route = !allow_heavy && routed_is_resi;
         let max_resi_rx = is_resi_route.then_some(DEFAULT_RESI_MAX_PAYLOAD_BYTES);
         let resi_quotas = ResiQuotas::new(

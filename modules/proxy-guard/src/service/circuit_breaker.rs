@@ -74,7 +74,9 @@ impl Provider403CircuitBreaker {
             return (1, false);
         };
         if map.len() >= MAX_TRACKER_ENTRIES && !map.contains_key(&key) {
-            map.retain(|_, v| now.saturating_sub(v.updated_at_epoch_secs) <= CIRCUIT_BREAKER_TTL_SECS);
+            map.retain(|_, v| {
+                now.saturating_sub(v.updated_at_epoch_secs) <= CIRCUIT_BREAKER_TTL_SECS
+            });
             if map.len() >= MAX_TRACKER_ENTRIES {
                 map.clear();
             }
@@ -91,7 +93,10 @@ impl Provider403CircuitBreaker {
         entry.consecutive_count = entry.consecutive_count.saturating_add(1);
         if let Some(pid) = proxy_id.map(str::trim).filter(|s| !s.is_empty()) {
             if entry.distinct_proxy_ids.len() < 8
-                && !entry.distinct_proxy_ids.iter().any(|existing| existing == pid)
+                && !entry
+                    .distinct_proxy_ids
+                    .iter()
+                    .any(|existing| existing == pid)
             {
                 entry.distinct_proxy_ids.push(pid.to_string());
             }
@@ -134,8 +139,14 @@ mod tests {
     #[test]
     fn test_consecutive_403_fail_fast_triggers_on_second_403_and_resets_on_success() {
         let cb = Provider403CircuitBreaker::new();
-        assert_eq!(cb.record_403(Some("sheerid"), Some("w1"), Some("ip1")), (1, false));
-        assert_eq!(cb.record_403(Some("sheerid"), Some("w1"), Some("ip2")), (2, true));
+        assert_eq!(
+            cb.record_403(Some("sheerid"), Some("w1"), Some("ip1")),
+            (1, false)
+        );
+        assert_eq!(
+            cb.record_403(Some("sheerid"), Some("w1"), Some("ip2")),
+            (2, true)
+        );
         assert_eq!(cb.consecutive_count(Some("sheerid"), Some("w1")), 2);
         // Independent worker/provider is unaffected
         assert_eq!(cb.consecutive_count(Some("sheerid"), Some("w2")), 0);

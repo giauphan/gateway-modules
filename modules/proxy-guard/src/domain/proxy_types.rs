@@ -330,10 +330,7 @@ pub fn is_explicit_non_resi_pool(pool: Option<&str>) -> bool {
 ///   unmetered/media workers are never silently redirected onto pay-per-GB residential bandwidth.
 /// - Returns `(effective_pool, rule_forced_residential)` where `rule_forced_residential` is `true`
 ///   if the rule redirected an unspecified/non-RESI client query onto a residential pool.
-pub fn resolve_route_pool_target(
-    client_pool: Option<&str>,
-    rule_pool: &str,
-) -> (String, bool) {
+pub fn resolve_route_pool_target(client_pool: Option<&str>, rule_pool: &str) -> (String, bool) {
     let trimmed_client = client_pool
         .map(str::trim)
         .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("default"));

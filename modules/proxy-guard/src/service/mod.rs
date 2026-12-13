@@ -574,8 +574,12 @@ impl FlowOptimizerPort for ProxyGuardService {
             "camoufox_py" | "camoufox" | "camoufox-py" | "camoufox_shared_cache" => {
                 Ok(ScriptGenerator::camoufox_py())
             }
+            "camoufox_hybrid_py"
+            | "camoufox_hybrid"
+            | "camoufox-hybrid"
+            | "camoufox_hybrid_bootstrap" => Ok(ScriptGenerator::camoufox_hybrid_py()),
             _ => Err(format!(
-                "Unsupported script target '{target}'. Supported: playwright_ts, playwright_py, camoufox_py, puppeteer_ts, mitmproxy_py"
+                "Unsupported script target '{target}'. Supported: playwright_ts, playwright_py, camoufox_py, camoufox_hybrid_py, puppeteer_ts, mitmproxy_py"
             )),
         }
     }
