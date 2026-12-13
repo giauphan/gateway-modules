@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 pub(super) const MAX_STICKY_SESSIONS: usize = 10_000;
-pub(super) const DEFAULT_STICKY_TTL_SECS: u64 = 600;
+pub(super) const DEFAULT_STICKY_TTL_SECS: u64 = 900;
 
 #[derive(Debug, Clone)]
 pub(super) struct StickyAssignment {

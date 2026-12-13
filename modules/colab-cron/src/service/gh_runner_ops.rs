@@ -347,14 +347,47 @@ impl ColabCronService {
         let oauth_ref = oauth_pair
             .as_ref()
             .map(|(cid, csec)| (cid.as_str(), csec.as_str()));
-        let exec_out = self.colab_api.execute_script_on_session(
+        let exec_res = self.colab_api.execute_script_on_session(
             &account,
             &bundle.runner_name,
             &spec.gpu,
             &boot_py,
             oauth_ref,
-        )?;
+        );
+        // Always sync back any refreshed OAuth access_token written by `colab-cli` or orphan
+        // reclaimer into ClusterState/SQLite so sessions stay alive across 60-minute expiries (`BUG-5`).
+        self.sync_refreshed_account_token(&account);
+        let exec_out = exec_res?;
         Ok((account.id.as_str().to_string(), exec_out))
+    }
+
+    pub(crate) fn sync_refreshed_account_token(&self, account: &crate::domain::ColabAccount) {
+        let Some(fresh_token) = self.colab_api.read_refreshed_access_token(account) else {
+            return;
+        };
+        let now = self.now();
+        let target_id = account.id.clone();
+        let expected_access = account.access_token.clone();
+        let expected_refresh = account.refresh_token.clone();
+        if let Err(e) = self.mutate_and_persist(|state| {
+            if let Some(acct) = state.colab_accounts.iter_mut().find(|a| a.id == target_id) {
+                // CAS guard: only update if no concurrent re-login replaced credentials meanwhile.
+                if acct.access_token == expected_access
+                    && acct.refresh_token == expected_refresh
+                    && acct.access_token.as_deref() != Some(fresh_token.as_str())
+                {
+                    acct.access_token = Some(fresh_token);
+                    acct.updated_at = now;
+                    return Ok(((), true));
+                }
+            }
+            Ok(((), false))
+        }) {
+            eprintln!(
+                "colab-cron: warning: failed to persist refreshed OAuth token for '{}': {e}",
+                account.id
+            );
+        }
     }
 
     /// Launches `count` (`1..=16`) uniquely named GitHub Actions self-hosted runners in one click,

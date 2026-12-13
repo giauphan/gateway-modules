@@ -5,8 +5,11 @@
 
 mod management;
 mod pool_delegate;
+pub mod quota;
 mod report_dedup;
 mod telemetry;
+
+pub use quota::SlidingQuotaBucket;
 
 use crate::domain::{
     DefaultRoute, FilterDecision, FlowMetrics, FlowOptimizationResult, FlowRequestDto,
@@ -63,8 +66,8 @@ pub struct ProxyGuardService {
     last_cache_epoch: AtomicU64,
     last_daemon_rules_sync_secs: AtomicU64,
     next_req_seq: AtomicU64,
-    resi_session_quotas: Mutex<std::collections::HashMap<String, (u64, Arc<AtomicU64>)>>,
-    resi_ip_quotas: Mutex<std::collections::HashMap<String, (u64, Arc<AtomicU64>)>>,
+    resi_session_quotas: Mutex<std::collections::HashMap<String, Arc<SlidingQuotaBucket>>>,
+    resi_ip_quotas: Mutex<std::collections::HashMap<String, Arc<SlidingQuotaBucket>>>,
     session_report_watermarks: Mutex<std::collections::HashMap<String, (u64, ProxyReportMetrics)>>,
     family_report_watermarks:
         Mutex<std::collections::HashMap<String, Vec<(u64, ProxyReportMetrics)>>>,
@@ -287,15 +290,12 @@ pub fn current_utc_time_str() -> String {
 }
 
 impl ProxyGuardService {
-    /// Evaluates a request URL and records the originating `client_ip` (if known) in live logs.
-    /// Acquires (or refreshes every 60s) a rolling 25 MiB/min bandwidth quota bucket for a RESI session/client.
+    /// Acquires a rolling 60s sliding-window 25 MiB bandwidth quota bucket for a RESI session/client.
     pub fn resi_session_quota_bucket(
         &self,
         session_id: Option<&str>,
         client_ip: Option<&str>,
-    ) -> Arc<AtomicU64> {
-        const RESI_QUOTA_WINDOW_SECS: u64 = 60;
-        const RESI_QUOTA_BYTES_PER_WINDOW: u64 = 25 * 1024 * 1024; // 25 MiB/min per session
+    ) -> Arc<SlidingQuotaBucket> {
         let key = session_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -307,61 +307,41 @@ impl ProxyGuardService {
                     .map(|ip| format!("ip:{ip}"))
             })
             .unwrap_or_else(|| "global:default".to_string());
-        let window_id = current_epoch_secs() / RESI_QUOTA_WINDOW_SECS;
         if let Ok(mut map) = self.resi_session_quotas.lock() {
             if map.len() >= 4096 && !map.contains_key(&key) {
-                map.retain(|_, (w, _)| *w == window_id);
+                map.retain(|_, bucket| !bucket.is_idle());
                 if map.len() >= 4096 {
                     map.clear();
                 }
             }
             let entry = map.entry(key).or_insert_with(|| {
-                (
-                    window_id,
-                    Arc::new(AtomicU64::new(RESI_QUOTA_BYTES_PER_WINDOW)),
-                )
+                Arc::new(SlidingQuotaBucket::new(quota::RESI_SESSION_QUOTA_BYTES))
             });
-            if entry.0 != window_id {
-                entry.0 = window_id;
-                entry
-                    .1
-                    .store(RESI_QUOTA_BYTES_PER_WINDOW, Ordering::Relaxed);
-            }
-            return Arc::clone(&entry.1);
+            return Arc::clone(entry);
         }
-        Arc::new(AtomicU64::new(RESI_QUOTA_BYTES_PER_WINDOW))
+        Arc::new(SlidingQuotaBucket::new(quota::RESI_SESSION_QUOTA_BYTES))
     }
 
-    /// Acquires (or refreshes every 60s) a rolling 50 MiB/min per-IP ceiling bucket for RESI traffic
+    /// Acquires a rolling 60s sliding-window 50 MiB per-IP ceiling bucket for RESI traffic
     /// so rotating `session_id` values cannot mint unbounded residential bandwidth quota.
-    pub fn resi_ip_quota_bucket(&self, client_ip: Option<&str>) -> Option<Arc<AtomicU64>> {
-        const RESI_IP_QUOTA_WINDOW_SECS: u64 = 60;
-        const RESI_IP_QUOTA_BYTES_PER_WINDOW: u64 = 50 * 1024 * 1024; // 50 MiB/min per client IP
+    pub fn resi_ip_quota_bucket(&self, client_ip: Option<&str>) -> Option<Arc<SlidingQuotaBucket>> {
         let ip = client_ip.map(str::trim).filter(|s| !s.is_empty())?;
         let key = format!("ip:{ip}");
-        let window_id = current_epoch_secs() / RESI_IP_QUOTA_WINDOW_SECS;
         if let Ok(mut map) = self.resi_ip_quotas.lock() {
             if map.len() >= 4096 && !map.contains_key(&key) {
-                map.retain(|_, (w, _)| *w == window_id);
+                map.retain(|_, bucket| !bucket.is_idle());
                 if map.len() >= 4096 {
                     map.clear();
                 }
             }
-            let entry = map.entry(key).or_insert_with(|| {
-                (
-                    window_id,
-                    Arc::new(AtomicU64::new(RESI_IP_QUOTA_BYTES_PER_WINDOW)),
-                )
-            });
-            if entry.0 != window_id {
-                entry.0 = window_id;
-                entry
-                    .1
-                    .store(RESI_IP_QUOTA_BYTES_PER_WINDOW, Ordering::Relaxed);
-            }
-            return Some(Arc::clone(&entry.1));
+            let entry = map
+                .entry(key)
+                .or_insert_with(|| Arc::new(SlidingQuotaBucket::new(quota::RESI_IP_QUOTA_BYTES)));
+            return Some(Arc::clone(entry));
         }
-        Some(Arc::new(AtomicU64::new(RESI_IP_QUOTA_BYTES_PER_WINDOW)))
+        Some(Arc::new(SlidingQuotaBucket::new(
+            quota::RESI_IP_QUOTA_BYTES,
+        )))
     }
 
     /// Attaches a file-backed rotating/zipping debug log archive to this service.
@@ -559,8 +539,11 @@ impl FlowOptimizerPort for ProxyGuardService {
             "mitmproxy_py" | "mitmproxy" | "mitmproxy-addon" => {
                 Ok(ScriptGenerator::mitmproxy_py())
             }
+            "camoufox_py" | "camoufox" | "camoufox-py" | "camoufox_shared_cache" => {
+                Ok(ScriptGenerator::camoufox_py())
+            }
             _ => Err(format!(
-                "Unsupported script target '{target}'. Supported: playwright_ts, playwright_py, puppeteer_ts, mitmproxy_py"
+                "Unsupported script target '{target}'. Supported: playwright_ts, playwright_py, camoufox_py, puppeteer_ts, mitmproxy_py"
             )),
         }
     }

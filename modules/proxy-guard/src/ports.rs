@@ -147,6 +147,16 @@ pub trait RuleRepositoryPort: Send + Sync {
         Ok(())
     }
 
+    /// Loads IDs of built-in rules explicitly deleted by the user so they are not re-inserted.
+    fn load_tombstoned_builtin_rules(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Persists IDs of built-in rules explicitly deleted by the user.
+    fn save_tombstoned_builtin_rules(&self, _ids: &[String]) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Optional `(rules_epoch, cache_epoch)` monotonicity tokens for zero-copy reload skipping.
     fn state_epochs(&self) -> Option<(u64, u64)> {
         None

@@ -6,6 +6,8 @@
 
 mod interceptors;
 mod playwright;
+mod playwright_py;
+mod playwright_ts;
 
 pub struct ScriptGenerator;
 
@@ -30,5 +32,11 @@ impl ScriptGenerator {
     /// Generates mitmproxy Python addon script.
     pub fn mitmproxy_py() -> String {
         interceptors::mitmproxy_py()
+    }
+
+    /// Generates the Zero-MITM Camoufox / Playwright Shared Cross-Worker Bundle Cache &
+    /// Selective Decorative Image Guard Python module (Layers 1, 3, 4).
+    pub fn camoufox_py() -> String {
+        include_str!("camoufox_shared_bundle_cache.py").to_string()
     }
 }

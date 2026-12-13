@@ -201,6 +201,16 @@ impl RuleManagementPort for ProxyGuardService {
         if rules.len() == before {
             return Ok(false);
         }
+        let is_builtin = crate::rules_engine::RulesEngine::builtin_rules()
+            .iter()
+            .any(|b| b.id == clean_id);
+        if is_builtin {
+            let mut tombstones = self.rule_repo.load_tombstoned_builtin_rules();
+            if !tombstones.iter().any(|t| t == clean_id) {
+                tombstones.push(clean_id.to_string());
+                self.rule_repo.save_tombstoned_builtin_rules(&tombstones)?;
+            }
+        }
         self.rule_repo.save_rules(&rules)?;
         self.rebuild_engine_locked();
         Ok(true)

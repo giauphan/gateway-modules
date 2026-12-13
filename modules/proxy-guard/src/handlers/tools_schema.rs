@@ -51,7 +51,7 @@ pub(super) fn get_mcp_tools_list() -> Value {
                 "properties": {
                     "target": {
                         "type": "string",
-                        "enum": ["playwright_ts", "playwright_py", "puppeteer_ts", "mitmproxy_py"],
+                        "enum": ["playwright_ts", "playwright_py", "camoufox_py", "puppeteer_ts", "mitmproxy_py"],
                         "description": "Target framework"
                     }
                 },

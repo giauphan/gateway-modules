@@ -93,17 +93,18 @@ fn test_optimize_forces_gzip_encoding() {
 }
 
 #[test]
-fn test_optimize_replaces_brotli_with_gzip() {
+fn test_optimize_preserves_zstd_and_brotli_encoding() {
     let raw =
         b"GET / HTTP/1.1\r\nHost: shop.com\r\nAccept-Encoding: br, zstd, gzip, deflate\r\n\r\n";
     let optimized = optimize_request_headers(raw);
     let s = std::str::from_utf8(&optimized).unwrap();
-    // Should normalize to gzip only
-    assert!(s.contains("Accept-Encoding: gzip, deflate"));
+    // Preserves zstd and br codecs (saves 20-32% wire bytes vs forcing gzip fallback; BUG-2)
+    assert!(
+        s.contains("Accept-Encoding: zstd, br, gzip, deflate\r\n"),
+        "expected zstd, br, gzip, deflate preserved, got: {s}"
+    );
     // Should not have duplicate Accept-Encoding
     assert_eq!(s.matches("Accept-Encoding").count(), 1);
-    // brotli (br) should be dropped since brotli requires extra CPU to decompress
-    // but most importantly Content-Length/chunking mismatches are avoided
 }
 
 #[test]

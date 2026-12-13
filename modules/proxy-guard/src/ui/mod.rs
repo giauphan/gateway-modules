@@ -502,7 +502,7 @@ pub fn render_dashboard_html_with_context(
         <input type="checkbox" id="proxyStickyEnabled" style="width:auto;margin:0;"> Sticky / Dynamic Template
       </label>
       {add_sticky_template_select}
-      <input type="number" id="proxyStickyTtl" min="60" max="86400" value="300" placeholder="TTL (s)" style="max-width:110px;">
+      <input type="number" id="proxyStickyTtl" min="60" max="86400" value="900" placeholder="TTL (s)" style="max-width:110px;">
     </div>
     <button class="btn" onclick="submitMultiProxy()">Add Bulk Proxies to Pool</button>
   </section>

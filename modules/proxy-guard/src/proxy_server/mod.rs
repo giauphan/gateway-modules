@@ -14,6 +14,8 @@ pub mod socks5;
 pub mod socks5_udp;
 mod socks5_udp_codec;
 mod socks5_udp_upstream;
+mod splice;
+mod splice_tls;
 pub mod tunnel;
 pub mod upstream_stream;
 pub mod utils;

@@ -268,6 +268,12 @@ pub trait ColabApiPort: Send + Sync {
     ) -> Result<(usize, usize, Vec<String>), DomainError> {
         Ok((0, 0, Vec::new()))
     }
+
+    /// Reads back a refreshed OAuth `access_token` persisted on disk by `colab-cli` or orphan
+    /// reclaim when it differs from `account.access_token` (`BUG-5`).
+    fn read_refreshed_access_token(&self, _account: &ColabAccount) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

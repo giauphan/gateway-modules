@@ -90,6 +90,8 @@ impl ColabCronService {
                 }
                 Err(e) => report.errors.push(format!("{}: {e}", acct.id)),
             }
+            // Persist any OAuth access_token refreshed by `colab sessions` or 401 unassign retry (`BUG-5`).
+            self.sync_refreshed_account_token(acct);
         }
 
         // Revalidate GitHub runner statuses right before deleting offline Colab-owned registrations

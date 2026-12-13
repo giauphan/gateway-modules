@@ -5,22 +5,22 @@
 //! in both the local `:3128` HTTP/CONNECT interceptor and the live proxy probe with
 //! zero OpenSSL or external `curl` dependencies.
 
+use crate::service::SlidingQuotaBucket;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::thread;
 use std::time::{Duration, Instant};
 
-const TLS_SPLICE_BUF_SIZE: usize = 32 * 1024;
-const TLS_SPLICE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-const TLS_WRITE_RETRY_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const TLS_SPLICE_BUF_SIZE: usize = 32 * 1024;
+pub(super) const TLS_SPLICE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub use super::sni_peek::is_raw_ip_host_port;
-pub(super) use super::sni_peek::{
-    peek_tls_client_hello, should_defer_raw_ip_sni_dial, HelloFeedResult, TlsClientHelloBuffer,
-};
+pub(super) use super::sni_peek::{peek_tls_client_hello, should_defer_raw_ip_sni_dial};
+pub(super) use super::splice::bidirectional_splice_with_policy;
+pub use super::splice::{bidirectional_splice, bidirectional_splice_with_budget};
+pub(super) use super::splice_tls::bidirectional_splice_tls_with_policy;
+pub use super::splice_tls::{bidirectional_splice_tls, bidirectional_splice_tls_with_budget};
 
 pub(super) fn shutdown_tcp_quiet(stream: &TcpStream, how: Shutdown) {
     if let Err(e) = stream.shutdown(how) {
@@ -44,37 +44,23 @@ pub(super) fn flush_tcp_quiet(stream: &mut TcpStream) {
     }
 }
 
-fn deduct_atomic_quota(quota: &AtomicU64, delta: u64) -> bool {
-    if delta == 0 {
-        return quota.load(Ordering::Relaxed) == 0;
-    }
-    let mut cur = quota.load(Ordering::Relaxed);
-    loop {
-        let next = cur.saturating_sub(delta);
-        match quota.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return cur <= delta,
-            Err(actual) => cur = actual,
-        }
-    }
-}
-
-/// Deducts `delta` bytes from both optional session and per-IP rolling quota buckets without
-/// double-charging if both references alias the same `Arc<AtomicU64>`.
+/// Deducts `delta` bytes from both optional session and per-IP rolling sliding-window quota buckets
+/// without double-charging if both references alias the same `Arc<SlidingQuotaBucket>`.
 pub(super) fn deduct_quota_buckets(
-    session_quota: Option<&Arc<AtomicU64>>,
-    ip_quota: Option<&Arc<AtomicU64>>,
+    session_quota: Option<&Arc<SlidingQuotaBucket>>,
+    ip_quota: Option<&Arc<SlidingQuotaBucket>>,
     delta: u64,
 ) -> Result<(), &'static str> {
     let mut session_exhausted = false;
     if let Some(quota) = session_quota {
-        if deduct_atomic_quota(quota, delta) {
+        if quota.deduct(delta) {
             session_exhausted = true;
         }
     }
     let mut ip_exhausted = false;
     if let Some(quota) = ip_quota {
         let same_bucket = session_quota.is_some_and(|sq| Arc::ptr_eq(sq, quota));
-        if !same_bucket && deduct_atomic_quota(quota, delta) {
+        if !same_bucket && quota.deduct(delta) {
             ip_exhausted = true;
         }
     }
@@ -219,59 +205,6 @@ impl Write for UpstreamStream {
     }
 }
 
-fn write_all_nonblocking_tcp(writer: &mut TcpStream, data: &[u8]) -> io::Result<()> {
-    let mut offset = 0usize;
-    let deadline = Instant::now() + TLS_WRITE_RETRY_TIMEOUT;
-    while offset < data.len() {
-        match writer.write(&data[offset..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    ErrorKind::WriteZero,
-                    "write zero during nonblocking splice",
-                ));
-            }
-            Ok(n) => offset += n,
-            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        ErrorKind::TimedOut,
-                        "write timeout during splice",
-                    ));
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-fn flush_tls_writes(conn: &mut ClientConnection, sock: &mut TcpStream) -> io::Result<bool> {
-    let mut wrote_any = false;
-    let deadline = Instant::now() + TLS_WRITE_RETRY_TIMEOUT;
-    while conn.wants_write() {
-        match conn.write_tls(sock) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    ErrorKind::WriteZero,
-                    "TLS socket closed during write_tls",
-                ));
-            }
-            Ok(_) => wrote_any = true,
-            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(ErrorKind::TimedOut, "TLS write_tls timeout"));
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(wrote_any)
-}
-
 /// Layer-3 Non-MITM Encrypted Stream Guard Policy for Residential (`RESI`) Tunnels.
 /// Preserves 100% of client JA3/JA4 TLS fingerprints while terminating runaway video/heavy
 /// downloads and uploads via per-tunnel RX/TX ceilings, sustained rate detection, and dual quotas.
@@ -282,12 +215,12 @@ pub struct TunnelBudgetPolicy {
     pub sustained_rate_bps: u64,
     pub sustained_min_rx_bytes: u64,
     pub sustained_windows_limit: u8,
-    pub session_quota_remaining: Option<Arc<AtomicU64>>,
-    pub ip_quota_remaining: Option<Arc<AtomicU64>>,
+    pub session_quota_remaining: Option<Arc<SlidingQuotaBucket>>,
+    pub ip_quota_remaining: Option<Arc<SlidingQuotaBucket>>,
 }
 
 impl TunnelBudgetPolicy {
-    pub fn residential_default(session_quota: Option<Arc<AtomicU64>>) -> Self {
+    pub fn residential_default(session_quota: Option<Arc<SlidingQuotaBucket>>) -> Self {
         Self {
             hard_cap_rx_bytes: 4 * 1024 * 1024, // 4 MiB per CONNECT tunnel RX on RESI
             hard_cap_tx_bytes: 4 * 1024 * 1024, // 4 MiB per CONNECT tunnel TX on RESI
@@ -299,7 +232,7 @@ impl TunnelBudgetPolicy {
         }
     }
 
-    pub fn with_ip_quota(mut self, ip_quota: Option<Arc<AtomicU64>>) -> Self {
+    pub fn with_ip_quota(mut self, ip_quota: Option<Arc<SlidingQuotaBucket>>) -> Self {
         self.ip_quota_remaining = ip_quota;
         self
     }
@@ -347,373 +280,4 @@ impl TunnelBudgetPolicy {
             delta_rx,
         )
     }
-}
-
-fn write_tls_client_payload(
-    upstream: &mut StreamOwned<ClientConnection, TcpStream>,
-    data: &[u8],
-) -> bool {
-    let mut written = 0usize;
-    while written < data.len() {
-        match upstream.conn.writer().write(&data[written..]) {
-            Ok(0) => return false,
-            Ok(k) => written += k,
-            Err(_) => return false,
-        }
-    }
-    flush_tls_writes(&mut upstream.conn, &mut upstream.sock).is_ok()
-}
-
-pub fn bidirectional_splice_tls(
-    client: &mut TcpStream,
-    upstream: &mut StreamOwned<ClientConnection, TcpStream>,
-) -> (u64, u64) {
-    let (tx, rx, _) = bidirectional_splice_tls_with_budget(client, upstream, None);
-    (tx, rx)
-}
-
-pub fn bidirectional_splice_tls_with_budget(
-    client: &mut TcpStream,
-    upstream: &mut StreamOwned<ClientConnection, TcpStream>,
-    budget: Option<&TunnelBudgetPolicy>,
-) -> (u64, u64, Option<&'static str>) {
-    bidirectional_splice_tls_with_policy(client, upstream, budget, None)
-}
-
-pub(super) fn bidirectional_splice_tls_with_policy(
-    client: &mut TcpStream,
-    upstream: &mut StreamOwned<ClientConnection, TcpStream>,
-    budget: Option<&TunnelBudgetPolicy>,
-    sni_blocker: Option<&(dyn Fn(&str) -> bool + Sync)>,
-) -> (u64, u64, Option<&'static str>) {
-    if let Err(e) = client.set_nonblocking(true) {
-        eprintln!("[proxy-guard] Warning: Failed to set client nonblocking: {e}");
-    }
-    if let Err(e) = upstream.get_ref().set_nonblocking(true) {
-        eprintln!("[proxy-guard] Warning: Failed to set upstream TLS nonblocking: {e}");
-    }
-
-    let mut client_buf = [0u8; TLS_SPLICE_BUF_SIZE];
-    let mut upstream_buf = [0u8; TLS_SPLICE_BUF_SIZE];
-    let mut tx_bytes = 0u64;
-    let mut rx_bytes = 0u64;
-    let mut client_eof = false;
-    let mut upstream_eof = false;
-    let mut last_activity = Instant::now();
-    let mut abort_reason: Option<&'static str> = None;
-    let mut win_started = Instant::now();
-    let mut win_rx = 0u64;
-    let mut streak = 0u8;
-    let mut hello_buf = TlsClientHelloBuffer::new();
-
-    while !(client_eof && upstream_eof) {
-        let mut did_work = false;
-
-        if !client_eof {
-            match client.read(&mut client_buf) {
-                Ok(0) => {
-                    client_eof = true;
-                    match hello_buf.finish_and_check(sni_blocker) {
-                        HelloFeedResult::Blocked => {
-                            shutdown_tcp_quiet(client, Shutdown::Both);
-                            shutdown_tcp_quiet(&upstream.sock, Shutdown::Both);
-                            break;
-                        }
-                        HelloFeedResult::Forward(tail) => {
-                            let next_tx = tx_bytes.saturating_add(tail.len() as u64);
-                            if let Some(pol) = budget {
-                                if let Err(reason) = pol.account_tx(tail.len() as u64, next_tx) {
-                                    abort_reason = Some(reason);
-                                    shutdown_tcp_quiet(client, Shutdown::Both);
-                                    shutdown_tcp_quiet(&upstream.sock, Shutdown::Both);
-                                    break;
-                                }
-                            }
-                            if !write_tls_client_payload(upstream, &tail) {
-                                break;
-                            }
-                            tx_bytes = next_tx;
-                        }
-                        HelloFeedResult::Buffering => {}
-                    }
-                    // Flush any queued TLS records without prematurely sending close_notify
-                    // while the upstream response may still be streaming back to the client.
-                    if flush_tls_writes(&mut upstream.conn, &mut upstream.sock).is_err() {
-                        break;
-                    }
-                    did_work = true;
-                }
-                Ok(n) => {
-                    match hello_buf.feed(&client_buf[..n], sni_blocker) {
-                        HelloFeedResult::Buffering => {}
-                        HelloFeedResult::Blocked => {
-                            shutdown_tcp_quiet(client, Shutdown::Both);
-                            shutdown_tcp_quiet(&upstream.sock, Shutdown::Both);
-                            break;
-                        }
-                        HelloFeedResult::Forward(data) => {
-                            let next_tx = tx_bytes.saturating_add(data.len() as u64);
-                            if let Some(pol) = budget {
-                                if let Err(reason) = pol.account_tx(data.len() as u64, next_tx) {
-                                    abort_reason = Some(reason);
-                                    shutdown_tcp_quiet(client, Shutdown::Both);
-                                    shutdown_tcp_quiet(&upstream.sock, Shutdown::Both);
-                                    break;
-                                }
-                            }
-                            if !write_tls_client_payload(upstream, &data) {
-                                break;
-                            }
-                            tx_bytes = next_tx;
-                        }
-                    }
-                    last_activity = Instant::now();
-                    did_work = true;
-                }
-                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(ref e) if e.kind() == ErrorKind::Interrupted => {
-                    did_work = true;
-                }
-                Err(_) => break,
-            }
-        }
-
-        if upstream.conn.wants_write() {
-            match upstream.conn.write_tls(&mut upstream.sock) {
-                Ok(n) if n > 0 => {
-                    last_activity = Instant::now();
-                    did_work = true;
-                }
-                Ok(_) => {}
-                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(ref e) if e.kind() == ErrorKind::Interrupted => {
-                    did_work = true;
-                }
-                Err(_) => break,
-            }
-        }
-
-        if !upstream_eof {
-            if upstream.conn.wants_read() {
-                match upstream.conn.read_tls(&mut upstream.sock) {
-                    Ok(0) => {
-                        upstream_eof = true;
-                        did_work = true;
-                    }
-                    Ok(_) => {
-                        if upstream.conn.process_new_packets().is_err() {
-                            break;
-                        }
-                        last_activity = Instant::now();
-                        did_work = true;
-                    }
-                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {}
-                    Err(ref e) if e.kind() == ErrorKind::Interrupted => {
-                        did_work = true;
-                    }
-                    Err(_) => break,
-                }
-            }
-
-            loop {
-                match upstream.conn.reader().read(&mut upstream_buf) {
-                    Ok(0) => {
-                        if upstream_eof {
-                            flush_tcp_quiet(client);
-                            shutdown_tcp_quiet(client, Shutdown::Write);
-                        }
-                        break;
-                    }
-                    Ok(n) => {
-                        rx_bytes = rx_bytes.saturating_add(n as u64);
-                        if let Some(pol) = budget {
-                            if let Err(reason) = pol.account_rx(
-                                n as u64,
-                                rx_bytes,
-                                &mut win_started,
-                                &mut win_rx,
-                                &mut streak,
-                            ) {
-                                abort_reason = Some(reason);
-                                upstream_eof = true;
-                                client_eof = true;
-                                shutdown_tcp_quiet(client, Shutdown::Both);
-                                shutdown_tcp_quiet(&upstream.sock, Shutdown::Both);
-                                break;
-                            }
-                        }
-                        if write_all_nonblocking_tcp(client, &upstream_buf[..n]).is_err() {
-                            upstream_eof = true;
-                            client_eof = true;
-                            break;
-                        }
-                        last_activity = Instant::now();
-                        did_work = true;
-                    }
-                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        upstream_eof = true;
-                        flush_tcp_quiet(client);
-                        shutdown_tcp_quiet(client, Shutdown::Write);
-                        break;
-                    }
-                }
-            }
-        }
-
-        if !did_work {
-            if last_activity.elapsed() >= TLS_SPLICE_IDLE_TIMEOUT {
-                break;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    if let Err(e) = client.set_nonblocking(false) {
-        eprintln!("[proxy-guard] Warning: Failed to restore client blocking mode: {e}");
-    }
-    if let Err(e) = upstream.get_ref().set_nonblocking(false) {
-        eprintln!("[proxy-guard] Warning: Failed to restore upstream blocking mode: {e}");
-    }
-    (tx_bytes, rx_bytes, abort_reason)
-}
-
-const SPLICE_BUF_SIZE: usize = 32 * 1024;
-
-/// Splices two TCP streams bidirectionally without TLS termination, returning `(bytes_a_to_b, bytes_b_to_a)`.
-pub fn bidirectional_splice(stream_a: &mut TcpStream, stream_b: &mut TcpStream) -> (u64, u64) {
-    let (tx, rx, _) = bidirectional_splice_with_budget(stream_a, stream_b, None);
-    (tx, rx)
-}
-
-pub fn bidirectional_splice_with_budget(
-    stream_a: &mut TcpStream,
-    stream_b: &mut TcpStream,
-    budget: Option<&TunnelBudgetPolicy>,
-) -> (u64, u64, Option<&'static str>) {
-    bidirectional_splice_with_policy(stream_a, stream_b, budget, None)
-}
-
-fn splice_tx_half(
-    mut a_reader: TcpStream,
-    mut b_writer: TcpStream,
-    budget: Option<&TunnelBudgetPolicy>,
-    sni_blocker: Option<&(dyn Fn(&str) -> bool + Sync)>,
-) -> (u64, Option<&'static str>) {
-    let mut buf = [0u8; SPLICE_BUF_SIZE];
-    let mut tx_bytes = 0u64;
-    let mut hello_buf = TlsClientHelloBuffer::new();
-    let mut send = |data: &[u8], tx: &mut u64| -> Result<(), Option<&'static str>> {
-        let next = tx.saturating_add(data.len() as u64);
-        if let Some(pol) = budget {
-            pol.account_tx(data.len() as u64, next).map_err(Some)?;
-        }
-        b_writer.write_all(data).map_err(|_| None)?;
-        *tx = next;
-        Ok(())
-    };
-    loop {
-        match a_reader.read(&mut buf) {
-            Ok(0) => {
-                if let HelloFeedResult::Forward(tail) = hello_buf.finish_and_check(sni_blocker) {
-                    if let Err(Some(reason)) = send(&tail, &mut tx_bytes) {
-                        shutdown_tcp_quiet(&a_reader, Shutdown::Both);
-                        shutdown_tcp_quiet(&b_writer, Shutdown::Both);
-                        return (tx_bytes, Some(reason));
-                    }
-                }
-                shutdown_tcp_quiet(&b_writer, Shutdown::Write);
-                return (tx_bytes, None);
-            }
-            Err(_) => {
-                shutdown_tcp_quiet(&b_writer, Shutdown::Both);
-                return (tx_bytes, None);
-            }
-            Ok(n) => match hello_buf.feed(&buf[..n], sni_blocker) {
-                HelloFeedResult::Buffering => {}
-                HelloFeedResult::Blocked => {
-                    shutdown_tcp_quiet(&a_reader, Shutdown::Both);
-                    shutdown_tcp_quiet(&b_writer, Shutdown::Both);
-                    return (tx_bytes, None);
-                }
-                HelloFeedResult::Forward(data) => {
-                    if let Err(reason) = send(&data, &mut tx_bytes) {
-                        shutdown_tcp_quiet(&a_reader, Shutdown::Both);
-                        if reason.is_some() {
-                            shutdown_tcp_quiet(&b_writer, Shutdown::Both);
-                        }
-                        return (tx_bytes, reason);
-                    }
-                }
-            },
-        }
-    }
-}
-
-pub(super) fn bidirectional_splice_with_policy(
-    stream_a: &mut TcpStream,
-    stream_b: &mut TcpStream,
-    budget: Option<&TunnelBudgetPolicy>,
-    sni_blocker: Option<&(dyn Fn(&str) -> bool + Sync)>,
-) -> (u64, u64, Option<&'static str>) {
-    let (Ok(a_reader), Ok(b_writer), Ok(mut a_writer), Ok(mut b_reader)) = (
-        stream_a.try_clone(),
-        stream_b.try_clone(),
-        stream_a.try_clone(),
-        stream_b.try_clone(),
-    ) else {
-        return (0, 0, None);
-    };
-
-    let mut rx_bytes = 0u64;
-    let mut abort_reason: Option<&'static str> = None;
-
-    let (tx_bytes, tx_abort) = thread::scope(|scope| {
-        let t1 = scope.spawn(move || splice_tx_half(a_reader, b_writer, budget, sni_blocker));
-
-        let mut buf = [0u8; SPLICE_BUF_SIZE];
-        let mut win_started = Instant::now();
-        let mut win_rx = 0u64;
-        let mut streak = 0u8;
-
-        loop {
-            match b_reader.read(&mut buf) {
-                Ok(0) => {
-                    flush_tcp_quiet(&mut a_writer);
-                    shutdown_tcp_quiet(&a_writer, Shutdown::Write);
-                    break;
-                }
-                Err(_) => {
-                    shutdown_tcp_quiet(&a_writer, Shutdown::Both);
-                    break;
-                }
-                Ok(n) => {
-                    rx_bytes = rx_bytes.saturating_add(n as u64);
-                    if let Some(pol) = budget {
-                        if let Err(reason) = pol.account_rx(
-                            n as u64,
-                            rx_bytes,
-                            &mut win_started,
-                            &mut win_rx,
-                            &mut streak,
-                        ) {
-                            abort_reason = Some(reason);
-                            shutdown_tcp_quiet(&a_writer, Shutdown::Both);
-                            shutdown_tcp_quiet(&b_reader, Shutdown::Both);
-                            break;
-                        }
-                    }
-                    if a_writer.write_all(&buf[..n]).is_err() {
-                        shutdown_tcp_quiet(&b_reader, Shutdown::Both);
-                        break;
-                    }
-                }
-            }
-        }
-
-        shutdown_tcp_quiet(stream_a, Shutdown::Both);
-        shutdown_tcp_quiet(stream_b, Shutdown::Both);
-        t1.join().unwrap_or((0, None))
-    });
-    (tx_bytes, rx_bytes, abort_reason.or(tx_abort))
 }

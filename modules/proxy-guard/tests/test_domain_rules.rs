@@ -147,9 +147,9 @@ fn test_builtin_rules_intercept_browser_noise() {
     );
     assert!(d4.is_blocked());
 
-    // 5. ThreatMetrix profiling
+    // 5. ThreatMetrix profiling MUST NOT be blocked on Zero-MITM :3128 CONNECT (`BUG-1`)
     let d5 = engine.evaluate("https://h64.online-metrix.net/fp/tags.js", "GET", None);
-    assert!(d5.is_blocked());
+    assert_eq!(d5.action, RuleAction::ForwardUpstream);
 
     // 6. LaunchDarkly telemetry
     let d6 = engine.evaluate(
@@ -565,7 +565,6 @@ fn test_v1_19_0_december_telemetry_and_cdn_split_routing() {
         "https://scripts.mediavine.com/tags/wrapper.js",
         "https://eu-us-cdn.consentmanager.net/delivery/cmp.js",
         "https://usync.ingage.tech/?p=123",
-        "https://app.launchdarkly.com/sdk/evalx/abc/contexts/xyz",
         "https://clientstream.launchdarkly.com/eval/abc",
         "https://bam.nr-data.net/1/abc",
         "https://fonts.gstatic.com/s/inter/v18/font.woff2",
@@ -624,7 +623,7 @@ fn test_v1_49_0_reported_domains_cache_and_split_routing() {
         );
     }
 
-    // 2. Browser noise, telemetry, fonts & ThreatMetrix domains are blocked/mocked
+    // 2. Browser noise, telemetry, and fonts are blocked/mocked (ThreatMetrix & app.launchdarkly.com preserved!)
     for url in [
         "https://edgedl.me.gvt1.com/edgedl/release2/chrome_component/widevine.crx3",
         "https://ciscobinary.openh264.org/openh264-linux64-2.1.1.zip",
@@ -635,19 +634,18 @@ fn test_v1_49_0_reported_domains_cache_and_split_routing() {
         "https://www.googletagmanager.com/gtm.js?id=GTM-123",
         "https://www.google-analytics.com/analytics.js",
         "https://events.launchdarkly.com/events/bulk/abc",
-        "https://app.launchdarkly.com/sdk/evalx/abc/users/xyz",
         "https://fonts.gstatic.com/s/roboto/v30/font.woff2",
         "https://fonts.googleapis.com/css2?family=Roboto",
-        "https://h64.online-metrix.net/fp/tags.js",
-        "https://aa.online-metrix.net/fp/clear.png",
-        "https://6s33lpneirftnh6sfiw7twi75ldrnj657coutgcc2f07ac6347dafe2dsac.d.aa.online-metrix.net/fp/ls.html",
     ] {
         let d = engine.evaluate(url, "GET", None);
         assert!(d.is_blocked(), "Expected waste domain to be blocked: {url}");
     }
 
-    // 3. Sensitive auth, Turnstile subdomains, verification APIs, safelinks & IP checks stay forwarded
+    // 3. Sensitive auth, ThreatMetrix, LaunchDarkly flag init, Turnstile, verification APIs & IP checks stay forwarded
     for url in [
+        "https://h64.online-metrix.net/fp/tags.js",
+        "https://aa.online-metrix.net/fp/clear.png",
+        "https://app.launchdarkly.com/sdk/evalx/abc/users/xyz",
         "https://services.sheerid.com/rest/v2/verification/abc",
         "https://my.sheerid.com/verify/abc",
         "https://orgsearch.sheerid.net/rest/v2/organization?name=MIT",
@@ -702,23 +700,22 @@ fn test_v1_51_0_asus_windows_fonts_telemetry_and_sheerid_preservation() {
         "https://bam.nr-data.net/1/a",
         "https://js-agent.newrelic.com/a.js",
         "https://events.launchdarkly.com/a",
-        "https://app.launchdarkly.com/a",
         "https://www.googletagmanager.com/gtm.js",
         "https://www.google-analytics.com/analytics.js",
         "https://fonts.gstatic.com/a.woff2",
         "https://fonts.googleapis.com/css2",
         "https://aus5.mozilla.org/a",
         "https://update.googleapis.com/a",
-        "https://aa.online-metrix.net/a",
-        "https://h64.online-metrix.net/a",
-        "https://6s33lpnewiyu4mu5ag3o2w47sdemqcphwd2sc6y49ee0e8ed42bd619falp.g.aa.online-metrix.net/fp/tags.js",
     ] {
         let d = engine.evaluate(url, "GET", None);
         assert!(d.is_blocked(), "Expected waste domain to be blocked: {url}");
     }
 
-    // 3. Auth, ASUS APIs, challenges, SheerID, and IP-check domains stay ForwardUpstream
+    // 3. Auth, ASUS APIs, challenges, ThreatMetrix, SheerID, and IP-check domains stay ForwardUpstream
     for url in [
+        "https://aa.online-metrix.net/a",
+        "https://h64.online-metrix.net/a",
+        "https://app.launchdarkly.com/a",
         "https://account.asus.com/login",
         "https://www.asus.com/",
         "https://odinapi.asus.com/api",

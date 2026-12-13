@@ -123,6 +123,7 @@ impl GatewaySqliteStorage {
             base_dir: base_dir.to_path_buf(),
         };
         storage.migrate_legacy_state_if_empty()?;
+        storage.migrate_retired_conflict_rules()?;
         storage.sync_config_json()?;
         Ok(storage)
     }
@@ -209,12 +210,36 @@ impl GatewaySqliteStorage {
             {
                 save_setting_conn(&conn, "resi_allowed_providers", &resi_providers)?;
             }
+            if let Some(tombstoned) =
+                self.read_legacy_json::<Vec<String>>("tombstoned_builtin_rules.json")
+            {
+                save_setting_conn(&conn, "tombstoned_builtin_rules", &tombstoned)?;
+            }
             if let Some(max_conc) = self.read_legacy_json::<usize>("max_concurrent_per_proxy.json")
             {
                 save_setting_conn(&conn, "max_concurrent_per_proxy", &max_conc)?;
             }
         }
 
+        Ok(())
+    }
+
+    /// One-time idempotent migration that removes legacy Zero-MITM conflicting built-in rules
+    /// (`threatmetrix-profiling` and `launchdarkly-app-flags`) from upgraded databases (`BUG-1`).
+    fn migrate_retired_conflict_rules(&self) -> Result<(), String> {
+        const MIGRATION_KEY: &str = "retired_conflict_rules_v1_61_migrated";
+        let mut conn = self.lock_conn()?;
+        if load_setting_conn::<bool>(&conn, MIGRATION_KEY).unwrap_or(false) {
+            return Ok(());
+        }
+        let mut rules = load_rules_conn(&conn);
+        let before = rules.len();
+        rules.retain(|r| !super::RETIRED_CONFLICT_BUILTIN_RULE_IDS.contains(&r.id.as_str()));
+        if rules.len() != before {
+            save_rules_conn(&mut conn, &rules)?;
+            bump_setting_epoch(&conn, "rules_epoch")?;
+        }
+        save_setting_conn(&conn, MIGRATION_KEY, &true)?;
         Ok(())
     }
 
@@ -331,6 +356,19 @@ impl RuleRepositoryPort for GatewaySqliteStorage {
         let conn = self.lock_conn()?;
         save_setting_conn(&conn, "http_cache_config", config)?;
         bump_setting_epoch(&conn, "cache_epoch")
+    }
+
+    fn load_tombstoned_builtin_rules(&self) -> Vec<String> {
+        match self.lock_conn() {
+            Ok(conn) => load_setting_conn(&conn, "tombstoned_builtin_rules").unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn save_tombstoned_builtin_rules(&self, ids: &[String]) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        save_setting_conn(&conn, "tombstoned_builtin_rules", &ids)?;
+        bump_setting_epoch(&conn, "rules_epoch")
     }
 
     fn state_epochs(&self) -> Option<(u64, u64)> {

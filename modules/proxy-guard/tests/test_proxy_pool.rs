@@ -787,7 +787,7 @@ fn test_inline_country_acronym_formats_and_uniqueness() {
     assert!(proxies5[1].tags.contains(&"oxylabs".to_string()));
     assert!(proxies5[1].tags.contains(&"datacenter".to_string()));
 
-    // Sticky session_id injects alphanumeric -sessid-<hex>-sesstime-10 on residential proxy
+    // Sticky session_id injects alphanumeric -sessid-<hex>-sesstime-15 on residential proxy
     let res_req = json!({
         "method": "POST",
         "path": "/proxies/next",
@@ -803,7 +803,7 @@ fn test_inline_country_acronym_formats_and_uniqueness() {
         serde_json::from_str(res_resp["body"].as_str().unwrap()).unwrap();
     let sticky_user = res_body["proxy"]["auth"]["username"].as_str().unwrap();
     assert!(sticky_user.contains("-sessid-"));
-    assert!(sticky_user.ends_with("-sesstime-10"));
+    assert!(sticky_user.ends_with("-sesstime-15"));
     assert!(!sticky_user.contains('@'));
     assert_eq!(
         res_body["playwright_config"]["server"],
@@ -2589,7 +2589,7 @@ fn test_bifrost_dynamic_country_session_and_sticky_template_ui() {
     let jp_user = sel_jp.auth.as_ref().unwrap().username.as_str();
     assert!(
         jp_user.starts_with("resi.eco_ca66225ff0-country-jp-session-")
-            && jp_user.ends_with("-ttl-300")
+            && jp_user.ends_with("-ttl-900")
             && !jp_user.contains("-sessid-")
             && !jp_user.contains("852dd026"),
         "unexpected adapted username: {jp_user}"

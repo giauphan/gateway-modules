@@ -300,21 +300,30 @@ impl RulesEngine {
         exact_map: &HashMap<String, usize>,
         suffix_map: &HashMap<String, usize>,
     ) -> Option<usize> {
-        let is_more_specific = |idx: usize| -> bool {
+        let is_eligible_override = |idx: usize| -> bool {
             self.rules.get(idx).is_some_and(|dom_rule| {
-                dom_rule.pattern.len() > pool_rule.pattern.len()
-                    || dom_rule.priority > pool_rule.priority
+                if pool_rule.pattern_type == PatternType::DomainSuffix {
+                    dom_rule.pattern.len() > pool_rule.pattern.len()
+                        || dom_rule.priority > pool_rule.priority
+                } else {
+                    // For broad non-domain pool rules (e.g. UrlContains("sheerid") or UrlContains("https://")),
+                    // allow domain-level Block and BypassDirect rules to override unless the pool rule
+                    // explicitly targets a sub-path on that domain (including optional explicit :port).
+                    let targets_domain_subpath =
+                        pattern_targets_domain_subpath(&pool_rule.pattern, &dom_rule.pattern);
+                    !targets_domain_subpath || dom_rule.priority > pool_rule.priority
+                }
             })
         };
         let mut best = exact_map
             .get(lower_host)
             .copied()
-            .filter(|&idx| is_more_specific(idx));
+            .filter(|&idx| is_eligible_override(idx));
         if !suffix_map.is_empty() && !lower_host.is_empty() {
             let mut candidate = lower_host;
             loop {
                 if let Some(&idx) = suffix_map.get(candidate) {
-                    if is_more_specific(idx) {
+                    if is_eligible_override(idx) {
                         best = Some(best.map_or(idx, |prev| prev.min(idx)));
                     }
                 }
@@ -371,9 +380,10 @@ impl RulesEngine {
             }
         }
 
-        // 3. Under a wildcard DomainSuffix pool rule, allow more-specific blocked subdomains
-        //    (when !host_whitelisted) and more-specific BypassDirect subdomains (even if whitelisted).
-        if pool_rule.pattern_type == PatternType::DomainSuffix {
+        // 3. Under a wildcard DomainSuffix or non-ExactDomain pool rule (e.g. UrlContains),
+        //    allow domain-level blocked overrides (when !host_whitelisted) and BypassDirect
+        //    domain overrides (even when the parent domain is whitelisted).
+        if pool_rule.pattern_type != PatternType::ExactDomain {
             if !host_whitelisted {
                 let block_dom_idx = self.best_specific_domain_override_index(
                     pool_rule,
@@ -607,6 +617,28 @@ fn extract_dotted_extension(lower_path: &str) -> Option<&str> {
     let last_segment = lower_path.rsplit('/').next()?;
     let dot_idx = last_segment.rfind('.')?;
     Some(&last_segment[dot_idx..])
+}
+
+/// Returns `true` when a `UrlContains` pattern specifies both a host matching `dom_pattern`
+/// (with or without an explicit `:port`) and a sub-path (`/` after authority).
+fn pattern_targets_domain_subpath(pool_pattern: &str, dom_pattern: &str) -> bool {
+    let without_proto = match pool_pattern.find("://") {
+        Some(idx) => &pool_pattern[idx + 3..],
+        None => pool_pattern,
+    };
+    let Some(slash_idx) = without_proto.find('/') else {
+        return false;
+    };
+    let authority = &without_proto[..slash_idx];
+    if authority.is_empty() {
+        return false;
+    }
+    let pattern_host = extract_host(authority);
+    !pattern_host.is_empty()
+        && (pattern_host == dom_pattern
+            || pattern_host
+                .strip_suffix(dom_pattern)
+                .is_some_and(|prefix| prefix.ends_with('.')))
 }
 
 /// Helper to parse normalized lowercase host from a URL or `host:port` authority.
