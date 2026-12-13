@@ -494,7 +494,7 @@ fn run_normalized_reencode_concat(
         if any_have_audio {
             let clip_has_audio = profiles
                 .get(idx)
-                .and_then(|p| p.as_ref())
+                .and_then(Option::as_ref)
                 .is_some_and(|prof| prof.has_audio);
             if clip_has_audio {
                 filter.push_str(&format!(
@@ -613,7 +613,7 @@ pub fn stitch_video_clips_with_aspect(
         && clip_paths.len() > 1
         && profiles
             .first()
-            .and_then(|p| p.as_ref())
+            .and_then(Option::as_ref)
             .is_some_and(|first| {
                 profiles
                     .iter()

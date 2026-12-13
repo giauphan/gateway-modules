@@ -40,6 +40,7 @@ gateway-modules/
     ├── proxy-guard/          # Proxy Guard & Traffic Optimizer (Native Rust)
     ├── facebook-suite/       # Meta Business Suite / Creator Studio Adapter (Python 3)
     ├── colab-cron/           # Self-Hosted Multi-Colab CI/CD & Cron Orchestrator (Native Rust)
+    ├── muse-ai/              # Standalone Muse AI CVM Chat, Image & 60s Video Module (Native Rust)
     └── <future-module>/      # Future feature modules (native Rust)
         ├── Cargo.toml
         ├── module.json
@@ -59,6 +60,12 @@ gateway-modules/
 | **`proxy-guard`** | **Proxy Guard & Traffic Optimizer** | `1.62.1` | `/custom/proxy-guard` | `traffic_optimization`, `adblock`, `proxy_interception`, `analytics_filtering`, `bandwidth_saving`, `mcp` | [`modules/proxy-guard`](modules/proxy-guard) |
 | **`gemini-web-module`** | **Gemini Web Module** | `0.3.7` | `/custom/gemini-web` | `chat_completions`, `models`, `tasks`, `conversations`, `mcp` | [`modules/gemini-web-module`](modules/gemini-web-module) |
 | **`colab-cron`** | **Colab CI/CD & Cron Orchestrator** | `1.16.2` | `/custom/colab-cron` | `cron`, `cicd`, `colab_cluster`, `tasks`, `mcp`, `persistent_stdio`, `models`, `chat_completions` | [`modules/colab-cron`](modules/colab-cron) |
+| **`muse-ai`** | **Muse AI Standalone Module** | `0.2.0` | `/custom/muse-ai` | `chat_completions`, `chat`, `models`, `image`, `video`, `threads`, `cron`, `mcp`, `persistent_stdio` | [`modules/muse-ai`](modules/muse-ai) |
+
+### Module Highlights: `muse-ai`
+- **Encrypted Noise XX CVM Transport & Active WS Heartbeat**: Native Rust WebSocket + Noise XX handshake with 64 MiB chunked service frame reassembly, HTTP CONNECT proxy tunneling (`proxy-guard` compatible), and 20s active WebSocket `Ping` keepalive frames during 60–180s video renders.
+- **Zero-RESI Media Routing (`static_ip~~unmetered`) & Dedicated Queues**: Automatically rewrites residential `proxy-guard` URLs to `static_ip~~unmetered` on video and image flows while downloading external CDN media direct-first (`0` bytes metered RESI), backed by isolated `queue` (video) and `image_queue` (image) worker pools and SQLite multi-account pooling (`mod_muse_ai__account`).
+- **`tg-bot` Ready Metadata, Thumbnails, WebP-to-JPEG & Push Webhooks**: Accepts extensionless `api.telegram.org` file URLs with magic-byte sniffing and automatic `bot[REDACTED]` token redaction, stitches up to 60s multi-scene videos at native 24 fps (`anullsrc` mixed-audio preservation, `-movflags +faststart`), serves `/v1/videos/{id}/thumbnail` (`<= 320px` JPEG) and `/v1/images/{id}/content?format=jpg`, and delivers RFC 2104 `X-Muse-Signature-256` HMAC-SHA256 webhooks.
 
 ### Module Highlights: `colab-cron`
 - **Native Rust Cronjob & CI/CD Engine**: Full 5/6-field cron & `@every`/`@daily` UTC scheduler with overlap policies (`skip_if_running`, `allow`, `cancel_previous`, `queue`), acyclic DAG dependency resolution, and Cartesian matrix builds.

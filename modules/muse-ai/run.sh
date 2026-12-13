@@ -17,10 +17,8 @@ if [ -f "$PRE" ] && [ ! -x "$PRE" ]; then
     chmod +x "$PRE" 2>/dev/null
 fi
 
-if [ -x "$REL" ] && "$REL" --version >/dev/null 2>&1; then
-    if [ ! -x "$PRE" ] || [ -n "$(find "$REL" -prune -newer "$PRE" 2>/dev/null)" ]; then
-        exec "$REL" "$@"
-    fi
+if [ -x "$REL" ] && "$REL" --version >/dev/null 2>&1 && { [ ! -x "$PRE" ] || [ -n "$(find "$REL" -prune -newer "$PRE" 2>/dev/null)" ]; }; then
+    exec "$REL" "$@"
 fi
 
 if [ -x "$PRE" ] && "$PRE" --version >/dev/null 2>&1; then
