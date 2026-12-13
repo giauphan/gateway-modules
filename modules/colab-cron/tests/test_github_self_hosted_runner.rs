@@ -1178,3 +1178,71 @@ fn keep_alive_auto_cleans_and_fails_over_across_accounts_until_enough() -> Resul
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn keep_alive_cross_process_lock_prevents_concurrent_stampede() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("keepalive_xproc_lock")?;
+    let storage = Arc::new(FileStorageAdapter::try_new(&dir)?);
+    let mock_colab = Arc::new(MockFailoverColabApi {
+        events: std::sync::Mutex::new(Vec::new()),
+        booted: std::sync::Mutex::new(Vec::new()),
+    });
+    let mock_gh = Arc::new(MockCleanupGitHubApi {
+        deleted: std::sync::Mutex::new(Vec::new()),
+    });
+    let now = 1_760_000_000_u64;
+    let svc = ColabCronService::new(
+        storage,
+        Arc::new(NoopDispatcher),
+        Arc::new(NoopDispatcher),
+        Arc::new(StaticClock(now)),
+    )?
+    .with_colab_api(Arc::clone(&mock_colab) as Arc<dyn colab_cron::ports::ColabApiPort>)
+    .with_github_actions(Arc::clone(&mock_gh) as Arc<dyn colab_cron::ports::GitHubActionsPort>);
+
+    svc.set_secret("GITHUB_TOKEN", "ghp_lock_pat")?;
+    let acct_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/accounts/upsert",
+            "body": json!({ "id": "acct-ok-1", "access_token": "ya29.lock", "preferred_gpu": "CPU" }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(acct_resp.get("status").and_then(Value::as_u64), Some(200));
+    let tgt_resp = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/targets/upsert",
+            "body": json!({
+                "repo_full_name": "giauphan-kingking",
+                "runner_name": "colab-cpu-worker",
+                "count": 2,
+                "keep_alive": true
+            }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(tgt_resp.get("status").and_then(Value::as_u64), Some(200));
+
+    // Simulate a sibling colab-cron worker process holding a fresh lock
+    let lock_path = dir.join(".state").join("colab-cron-keepalive.lock");
+    std::fs::write(&lock_path, format!("99999:{now}\n"))?;
+    let skipped = svc.reconcile_saved_runner_targets(true)?;
+    assert_eq!(skipped.checked_targets, 0, "fresh sibling lock must skip");
+    assert_eq!(skipped.healed_runners, 0);
+    assert!(mock_colab.events.lock().map_err(|_| "poisoned")?.is_empty());
+
+    // Simulate a stale lock (>300s old from a crashed worker) -> must recover and reconcile!
+    std::fs::write(&lock_path, format!("99999:{}\n", now - 600))?;
+    let recovered = svc.reconcile_saved_runner_targets(true)?;
+    assert_eq!(recovered.checked_targets, 1);
+    assert_eq!(recovered.healed_runners, 1);
+    assert!(
+        !lock_path.exists(),
+        "RAII lease must remove lock file on exit"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

@@ -15,6 +15,77 @@ use crate::service::gh_runner_ops::GitHubRunnerSpec;
 use crate::service::ColabCronService;
 use serde::Serialize;
 use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+const KEEPALIVE_LOCK_FILE: &str = "colab-cron-keepalive.lock";
+const KEEPALIVE_LOCK_STALE_SECS: u64 = 300;
+
+struct KeepAliveLease {
+    path: Option<PathBuf>,
+}
+
+impl KeepAliveLease {
+    fn try_acquire(lock_dir: Option<PathBuf>, now: u64) -> Option<Self> {
+        let Some(dir) = lock_dir else {
+            return Some(Self { path: None });
+        };
+        if let Err(e) = fs::create_dir_all(&dir) {
+            eprintln!("colab-cron: warning: failed to create lock dir: {e}");
+            return Some(Self { path: None });
+        }
+        let path = dir.join(KEEPALIVE_LOCK_FILE);
+        for attempt in 0..2 {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    if let Err(e) = writeln!(file, "{}:{}", std::process::id(), now) {
+                        eprintln!("colab-cron: warning: failed to write keepalive lock: {e}");
+                    }
+                    return Some(Self { path: Some(path) });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
+                    if is_lock_stale(&path, now) {
+                        if let Err(rm_err) = fs::remove_file(&path) {
+                            eprintln!(
+                                "colab-cron: warning: failed to remove stale keepalive lock: {rm_err}"
+                            );
+                        }
+                        continue;
+                    }
+                    return None;
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for KeepAliveLease {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.path {
+            if let Err(e) = fs::remove_file(path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("colab-cron: warning: failed to release keepalive lock: {e}");
+                }
+            }
+        }
+    }
+}
+
+fn is_lock_stale(path: &Path, now: u64) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Some((_, ts_str)) = raw.trim().split_once(':') else {
+        return true;
+    };
+    let Ok(ts) = ts_str.parse::<u64>() else {
+        return true;
+    };
+    now.saturating_sub(ts) >= KEEPALIVE_LOCK_STALE_SECS
+}
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct RunnerKeepAliveReport {
@@ -74,8 +145,12 @@ impl ColabCronService {
         &self,
         force: bool,
     ) -> Result<RunnerKeepAliveReport, DomainError> {
-        self.sync_from_storage();
         let now = self.now();
+        let Some(_lease) = KeepAliveLease::try_acquire(self.storage.lock_dir(), now) else {
+            return Ok(RunnerKeepAliveReport::default());
+        };
+
+        self.sync_from_storage();
         let due_targets = {
             let guard = self
                 .state
@@ -97,6 +172,13 @@ impl ColabCronService {
         let mut report = RunnerKeepAliveReport::default();
         if due_targets.is_empty() {
             return Ok(report);
+        }
+
+        // Claim due targets immediately in storage before slow network/CLI calls so sibling
+        // worker processes never re-enter cleanup/boot on the same cycle after lease release.
+        let due_ids: HashSet<String> = due_targets.iter().map(|t| t.id.clone()).collect();
+        if let Err(e) = self.claim_due_targets(&due_ids, now) {
+            eprintln!("colab-cron: warning: failed to claim due keep-alive targets: {e}");
         }
 
         // Step 1: Automatically reclaim trash/expired Colab sessions & offline GitHub runners
@@ -312,6 +394,23 @@ impl ColabCronService {
             }
         }
         Err(last_err)
+    }
+
+    fn claim_due_targets(
+        &self,
+        due_ids: &HashSet<String>,
+        checked_at: u64,
+    ) -> Result<(), DomainError> {
+        self.mutate_and_persist(|state| {
+            let mut changed = false;
+            for t in &mut state.saved_runner_targets {
+                if due_ids.contains(&t.id) {
+                    t.last_checked_at = Some(checked_at);
+                    changed = true;
+                }
+            }
+            Ok(((), changed))
+        })
     }
 
     fn record_target_heal_status(
