@@ -316,6 +316,11 @@ pub trait ClusterStoragePort: Send + Sync {
     /// # Errors
     /// Returns `DomainError::NotFound` or `DomainError::Storage`.
     fn read_artifact(&self, run_id: &str, name: &str) -> Result<Vec<u8>, DomainError>;
+
+    /// Optional directory shared across sibling worker processes for cross-process coordination locks.
+    fn lock_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 pub trait WorkerPushDispatchPort: Send + Sync {

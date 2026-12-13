@@ -171,4 +171,8 @@ impl ClusterStoragePort for FileStorageAdapter {
     fn read_artifact(&self, run_id: &str, name: &str) -> Result<Vec<u8>, DomainError> {
         read_artifact_from_dir(&self.state_dir.join("artifacts"), run_id, name)
     }
+
+    fn lock_dir(&self) -> Option<PathBuf> {
+        Some(self.state_dir.clone())
+    }
 }

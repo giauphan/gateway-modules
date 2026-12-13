@@ -477,4 +477,8 @@ impl ClusterStoragePort for SqliteClusterStorage {
     fn read_artifact(&self, run_id: &str, name: &str) -> Result<Vec<u8>, DomainError> {
         read_artifact_from_dir(&self.artifacts_root, run_id, name)
     }
+
+    fn lock_dir(&self) -> Option<PathBuf> {
+        Some(self.artifacts_root.clone())
+    }
 }
