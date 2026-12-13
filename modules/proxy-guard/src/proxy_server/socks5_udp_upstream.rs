@@ -296,6 +296,7 @@ pub(super) struct ActivePoolRelay<'a> {
     pub rx_bytes: Arc<AtomicU64>,
     pub relay_stop: Arc<AtomicBool>,
     pub budget_aborted: Arc<AtomicBool>,
+    pub budget_abort_was_quota: Arc<AtomicBool>,
     pub max_tx_bytes: Option<u64>,
     pub session_quota: Option<Arc<SlidingQuotaBucket>>,
     pub ip_quota: Option<Arc<SlidingQuotaBucket>>,
@@ -309,10 +310,14 @@ impl ActivePoolRelay<'_> {
         }
         let delta = packet.len() as u64;
         let next_tx = self.tx_bytes.saturating_add(delta);
-        if self.max_tx_bytes.is_some_and(|cap| next_tx > cap)
-            || deduct_quota_buckets(self.session_quota.as_ref(), self.ip_quota.as_ref(), delta)
-                .is_err()
-        {
+        let cap_hit = self.max_tx_bytes.is_some_and(|cap| next_tx > cap);
+        let quota_hit = !cap_hit
+            && deduct_quota_buckets(self.session_quota.as_ref(), self.ip_quota.as_ref(), delta)
+                .is_err();
+        if cap_hit || quota_hit {
+            if quota_hit {
+                self.budget_abort_was_quota.store(true, Ordering::Release);
+            }
             self.budget_aborted.store(true, Ordering::Release);
             self.relay_stop.store(true, Ordering::Release);
             return;
@@ -343,12 +348,18 @@ impl ActivePoolRelay<'_> {
             service.record_upstream_transfer(&self.assoc.pool_label, self.tx_bytes, rx);
         }
         if self.budget_aborted.load(Ordering::Acquire) {
-            service.record_aborted_heavy_stream(10_485_760);
+            let saved_bytes = if self.budget_abort_was_quota.load(Ordering::Acquire) {
+                0
+            } else {
+                RESI_UDP_MAX_RX_BYTES.saturating_sub(rx)
+            };
+            service.record_aborted_heavy_stream(saved_bytes);
             log_udp_budget_aborted(
                 service,
                 &self.assoc.pool_label,
                 rx,
                 self.tx_bytes,
+                saved_bytes,
                 client_ip,
             );
         }
@@ -360,6 +371,7 @@ pub(super) fn log_udp_budget_aborted(
     pool_label: &str,
     rx_bytes: u64,
     tx_bytes: u64,
+    saved_bytes: u64,
     client_ip: Option<&str>,
 ) {
     service.log_request(RequestLogEntry {
@@ -373,7 +385,7 @@ pub(super) fn log_udp_budget_aborted(
         reason: format!(
             "RESI_UDP_BUDGET_EXCEEDED after {rx_bytes} rx / {tx_bytes} tx bytes on RESI pool '{pool_label}'"
         ),
-        bytes_saved: 10_485_760,
+        bytes_saved: saved_bytes,
         client_ip: client_ip.map(str::to_string),
         upstream_proxy: None,
     });
@@ -422,6 +434,7 @@ pub(super) fn log_udp_upstream_error(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_upstream_udp_reader(
     up: &mut UpstreamUdpAssociation<'_>,
     client_udp: &UdpSocket,
@@ -430,6 +443,7 @@ pub(super) fn spawn_upstream_udp_reader(
     local_stop: &Arc<AtomicBool>,
     resi_budget: Option<UdpResiBudget>,
     budget_aborted: &Arc<AtomicBool>,
+    budget_abort_was_quota: &Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
     if let Err(e) = up.control_tcp.set_nonblocking(true) {
         eprintln!("[proxy-guard] Warning: Failed to set upstream control TCP nonblocking: {e}");
@@ -444,6 +458,7 @@ pub(super) fn spawn_upstream_udp_reader(
     let rx_counter = Arc::clone(pool_rx);
     let relay_stop = Arc::clone(local_stop);
     let aborted_flag = Arc::clone(budget_aborted);
+    let quota_flag = Arc::clone(budget_abort_was_quota);
 
     Some(thread::spawn(move || {
         let mut buf = vec![0u8; UDP_MAX_DATAGRAM_BYTES];
@@ -460,14 +475,18 @@ pub(super) fn spawn_upstream_udp_reader(
                     };
                     let next_rx = rx_counter.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
                     if let Some(ref budget) = resi_budget {
-                        if next_rx > budget.max_rx_bytes
-                            || deduct_quota_buckets(
+                        let cap_hit = next_rx > budget.max_rx_bytes;
+                        let quota_hit = !cap_hit
+                            && deduct_quota_buckets(
                                 budget.session_quota.as_ref(),
                                 budget.ip_quota.as_ref(),
                                 n as u64,
                             )
-                            .is_err()
-                        {
+                            .is_err();
+                        if cap_hit || quota_hit {
+                            if quota_hit {
+                                quota_flag.store(true, Ordering::Release);
+                            }
                             aborted_flag.store(true, Ordering::Release);
                             relay_stop.store(true, Ordering::Release);
                             break;

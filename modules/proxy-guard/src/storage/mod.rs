@@ -62,6 +62,10 @@ pub(crate) fn merge_builtin_rules_with_tombstones(
     for r in loaded.iter_mut() {
         if (r.id == "fonts-google" || r.id == "fonts-gstatic") && r.priority < 85 {
             r.priority = 85;
+        } else if r.id == "posthog" && r.pattern.eq_ignore_ascii_case("app.posthog.com") {
+            r.pattern = "posthog.com".to_string();
+        } else if r.id == "service-worker" && r.action == crate::domain::RuleAction::Block204 {
+            r.action = crate::domain::RuleAction::MockScript;
         }
     }
     let existing_ids: HashSet<String> = loaded.iter().map(|r| r.id.clone()).collect();

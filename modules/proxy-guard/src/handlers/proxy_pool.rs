@@ -383,6 +383,18 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             });
 
             let clean_score = service.compute_proxy_clean_score(&proxy, query.provider.as_deref());
+            let inline_session = crate::domain::extract_inline_session_token_from_id(&proxy.id);
+            let cached_exit_ip = if let Some(sid) = query.session_id.as_deref() {
+                service.get_cached_proxy_exit_ip(&proxy.id, Some(sid))
+            } else {
+                inline_session
+                    .and_then(|tok| service.get_cached_proxy_exit_ip(&proxy.id, Some(tok)))
+                    .or_else(|| {
+                        (!proxy.is_residential_product())
+                            .then(|| service.get_cached_proxy_exit_ip(&proxy.id, None))
+                            .flatten()
+                    })
+            };
             make_json_resp(
                 200,
                 json!({
@@ -390,6 +402,8 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                     "strategy_applied": applied_strategy,
                     "clean_score": clean_score,
                     "clean_tier": effective_clean_tier.as_str(),
+                    "exit_ip": cached_exit_ip,
+                    "geoip_hint": cached_exit_ip,
                     "playwright_socks5_bridged": playwright_socks5_bridged,
                     "proxy": output_proxy,
                     "playwright_config": playwright_cfg,
@@ -583,6 +597,23 @@ pub fn handle_proxy_feedback(body: &Value, service: &ProxyGuardService) -> Value
 
     let updated_score =
         service.record_proxy_feedback_signal(proxy_id, provider, signal, client_ip, session_id);
+    if signal == crate::domain::ProxyFeedbackSignal::ExitIpRotated {
+        service.invalidate_proxy_exit_ip(proxy_id, session_id);
+        if let Some(inline_tok) = crate::domain::extract_inline_session_token_from_id(proxy_id) {
+            service.invalidate_proxy_exit_ip(proxy_id, Some(inline_tok));
+        }
+    } else if signal == crate::domain::ProxyFeedbackSignal::CleanOk {
+        if let Some(ip) = body
+            .get("exit_ip")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let tok = session_id
+                .or_else(|| crate::domain::extract_inline_session_token_from_id(proxy_id));
+            service.cache_proxy_exit_ip(proxy_id, tok, ip, None);
+        }
+    }
     make_json_resp(
         200,
         json!({

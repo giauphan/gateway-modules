@@ -1,31 +1,37 @@
 """
-Shared Cross-Worker Static Bundle & Selective Image Cache for Camoufox / Playwright.
+Dual-Tier Shared & Ephemeral Static Bundle Cache, Service Worker No-Op Stub,
+Hybrid In-Page Fetch, and Selective Image Guard for Camoufox / Playwright.
 
 Key Architecture Guarantees:
-1. Zero Global Route (`context.route("**/*")` is NEVER registered):
-   - Uses narrow compiled regex routes matching ONLY static bundle extensions
-     (`.js`, `.mjs`, `.css`, `.wasm`, `.svg`, `.ico`), decorative raster images,
-     and explicitly opted-in public lookup endpoints (`orgsearch.sheerid.net`).
-   - HTML document navigations, XHR/Fetch verification POST/GET calls, OAuth token
-     exchanges, and anti-bot challenges bypass Playwright routing completely,
-     preserving the browser's native HTTP cache and event timing.
-2. 100% Native Browser TLS & HTTP/2 Fingerprint (`route.fetch()` is NEVER used):
+1. Solving Playwright's HTTP Cache Disable Trap (`Page.setCacheDisabled`, Issue #30000):
+   - Registering any `context.route(...)` disables Firefox/Chromium's internal HTTP cache
+     and conditional `304 Not Modified`. To eliminate redundant 1-4 MB same-origin JS/CSS
+     re-downloads across steps and workers, this module implements an RFC 9111 Dual-Tier Cache:
+     * Tier 1 (Cross-Worker Shared Disk + RAM): Caches static bundles (`.js`, `.mjs`, `.css`,
+       `.wasm`, `.svg`, `.ico`) even when requests carry ambient first-party `Cookie` headers
+       (e.g. `cf_clearance`, `_cfuvid`), STRICTLY when the server response has no `Set-Cookie`,
+       no `private`/`no-store`/`no-cache`, no `Vary: Cookie`, AND either `Cache-Control`
+       advertises `public`/`immutable` or the URL is a content-hashed bundle (`/_next/static/`).
+     * Tier 2 (Per-Context Ephemeral RAM): Bounded in-memory LRU scoped strictly to a single
+       `BrowserContext` (destroyed on close, never shared across workers) for same-origin
+       static assets with `Cache-Control: private, max-age=...`.
+   - Zero Global Route (`context.route("**/*")` is NEVER registered): HTML navigations,
+     XHR/Fetch APIs, OAuth exchanges, and anti-bot challenges bypass Playwright routing.
+2. Anti-Bot-Safe Service Worker No-Op Stub (`LEAK-3`):
+   - Preserves `navigator.serviceWorker` Web API (never deletes it) while fulfilling common
+     SW registration paths (`/sw.js`, `/service-worker.js`, `/workbox-*.js`, `/ngsw-worker.js`,
+     `/firebase-messaging-sw.js`) with a valid 56-byte no-op JS stub (`0` precache bytes).
+3. 100% Native Browser TLS & HTTP/2 Fingerprint (`route.fetch()` is NEVER used):
    - On a cache MISS, requests flow through `route.continue_()` so Camoufox's C++
-     Firefox/NSS stack (or Chromium's BoringSSL stack) performs the real TLS 1.3
-     handshake and HTTP/2 framing over Proxy Guard (`:3128`).
-   - A passive `context.on("response", ...)` listener captures eligible `200 OK`
-     static payloads after native download and atomically persists them to the
-     cross-worker disk + RAM cache for all subsequent ephemeral browser profiles.
-3. Hard Exclusion for All CAPTCHA, Challenge & Anti-Fraud Domains:
+     Firefox/NSS stack performs the real TLS 1.3 handshake and HTTP/2 framing over `:3128`.
+   - A passive `context.on("response", ...)` listener captures eligible `200 OK` payloads.
+4. Hard Exclusion for All CAPTCHA, Challenge & Anti-Fraud Domains:
    - Never intercepts, blocks, stubs, or caches LexisNexis ThreatMetrix
      (`*.online-metrix.net`), Cloudflare Turnstile (`challenges.cloudflare.com`,
-     `/cdn-cgi/`), hCaptcha, reCAPTCHA, Arkose/FunCaptcha, DataDome, PerimeterX,
-     or MFA/QR image endpoints.
-4. Zero-`onerror` Selective Image Guard:
-   - Replaces uncached decorative banners/photos with a valid 1x1 transparent
-     PNG/GIF/SVG matching the URL extension (`0` RESI bytes, `img.onload` succeeds
-     cleanly without firing React/SSO `onerror` handlers), while letting all
-     CAPTCHA/MFA/anti-fraud images load normally.
+     `/cdn-cgi/`), hCaptcha, reCAPTCHA, Arkose/FunCaptcha, DataDome, PerimeterX, or MFA/QR.
+5. Hybrid Bootstrap + In-Page `fetch()` Helpers (`in_page_fetch_sync` / `in_page_fetch_async`):
+   - Load page 1 once in Camoufox to clear challenges & acquire cookies, then execute
+     step 2-3 API calls directly inside the tab via `page.evaluate("fetch(...)")`.
 """
 
 from __future__ import annotations
@@ -59,9 +65,13 @@ TRANSPARENT_1X1_GIF: bytes = (
 EMPTY_SVG_BYTES: bytes = (
     b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" viewBox="0 0 1 1"/>'
 )
+# Anti-bot-safe 56-byte Service Worker stub: preserves navigator.serviceWorker registration at 0 precache bytes.
+SERVICE_WORKER_NOOP_STUB_BYTES: bytes = (
+    b"self.addEventListener('install',()=>self.skipWaiting());"
+)
 
 # Hardened Firefox / Camoufox `about:config` preferences silencing background Mozilla/SafeBrowsing
-# downloads and speculative preconnects while keeping WebGL/Canvas/Audio/WebRTC stealth intact.
+# downloads, HTTP/3 QUIC attempts, media preload, and speculative preconnects while keeping stealth intact.
 CAMOUFOX_RADIO_SILENCE_PREFS: Dict[str, Any] = {
     "media.gmp-provider.enabled": False,
     "media.gmp-gmpopenh264.enabled": False,
@@ -69,8 +79,14 @@ CAMOUFOX_RADIO_SILENCE_PREFS: Dict[str, Any] = {
     "media.autoplay.default": 5,
     "media.autoplay.blocking_policy": 2,
     "media.mediasource.enabled": False,
+    "media.preload.default": 1,
+    "media.preload.auto": 1,
     "app.update.auto": False,
     "app.update.enabled": False,
+    "app.normandy.enabled": False,
+    "app.shield.optoutstudies.enabled": False,
+    "browser.region.network.url": "",
+    "network.http.http3.enable": False,
     "network.prefetch-next": False,
     "network.dns.disablePrefetch": True,
     "network.dns.disablePrefetchFromHTTPS": True,
@@ -267,6 +283,16 @@ SCOPED_MEDIA_FONT_BLOCK_RE: re.Pattern[str] = re.compile(
     r"^https?://[^/?#]+/[^?#]*\.(?:mp4|webm|m3u8|mpd|m4s|m4v|mkv|mov|avi|flv|woff2?|ttf|otf|eot)(?:\?[^#]*)?$",
     re.IGNORECASE,
 )
+SCOPED_SERVICE_WORKER_ROUTE_RE: re.Pattern[str] = re.compile(
+    r"^https?://[^/?#]+/(?:[^?#]*/)?(?:sw|service-?worker|(?!workbox-window)workbox-[^/?#]+|ngsw-worker|firebase-messaging-sw|pwabuilder-sw)\.(?:js|mjs)(?:\?[^#]*)?$",
+    re.IGNORECASE,
+)
+# Content-hashed immutable SPA bundle paths safe for Tier-1 shared cache even with ambient Cookie.
+# Requires either Next.js build-hashed `/_next/static/` chunks OR an explicit 8+ hex content hash in the filename.
+CONTENT_HASHED_STATIC_BUNDLE_RE: re.Pattern[str] = re.compile(
+    r"(?:/_next/static/(?:chunks/|css/|media/|[^/?#]+/_(?:build|ssg)Manifest\.js$)|[.-][0-9a-f]{8,}\.(?:chunk\.)?(?:js|mjs|css|wasm)$)",
+    re.IGNORECASE,
+)
 
 
 def _host_matches(host: str, domains: Iterable[str]) -> bool:
@@ -327,6 +353,7 @@ def parse_public_cache_ttl_secs(
     *,
     default_ttl_secs: int = 21_600,
     max_ttl_secs: int = 86_400,
+    require_explicit_freshness: bool = False,
 ) -> int:
     """Validates HTTP response headers and returns safe TTL in seconds (0 = DO NOT CACHE)."""
     cc = headers_lower.get("cache-control", "").lower()
@@ -367,6 +394,81 @@ def parse_public_cache_ttl_secs(
         except Exception:
             return 0
 
+    if require_explicit_freshness:
+        return 0
+
+    remaining = default_ttl_secs - age_secs
+    return min(remaining, max_ttl_secs) if remaining > 0 else 0
+
+
+def has_public_or_immutable_cache_control(headers_lower: Dict[str, str]) -> bool:
+    """Returns True when `Cache-Control` explicitly contains a `public` or `immutable` token."""
+    cc = headers_lower.get("cache-control", "").lower()
+    if not cc:
+        return False
+    tokens = {tok.strip().split("=", 1)[0].strip() for tok in cc.split(",") if tok.strip()}
+    return "public" in tokens or "immutable" in tokens
+
+
+def _vary_has_cookie(headers_lower: Dict[str, str]) -> bool:
+    vary = headers_lower.get("vary", "").lower()
+    if not vary:
+        return False
+    return any(tok.strip() == "cookie" for tok in vary.split(","))
+
+
+def _cookie_scoped_ephemeral_key(canonical_url: str, req_headers_lower: Dict[str, str]) -> str:
+    cookie_val = req_headers_lower.get("cookie", "")
+    digest = hashlib.sha256(cookie_val.encode("utf-8")).hexdigest()[:16]
+    return f"{canonical_url}#ck={digest}"
+
+
+def parse_ephemeral_context_ttl_secs(
+    headers_lower: Dict[str, str],
+    *,
+    default_ttl_secs: int = 300,
+    max_ttl_secs: int = 3_600,
+) -> int:
+    """
+    RFC 9111 Tier-2 (Per-Context Ephemeral RAM) freshness parser.
+    Allows `Cache-Control: private, max-age=...` and `Vary: Cookie` (scoped by cookie digest)
+    because entries live strictly inside a single `BrowserContext` and are destroyed on close.
+    Rejects `Set-Cookie`, `no-store`, `no-cache`, `Pragma: no-cache`, `Vary: *`, and `Vary: Origin`.
+    """
+    cc = headers_lower.get("cache-control", "").lower()
+    pragma = headers_lower.get("pragma", "").lower()
+    vary = headers_lower.get("vary", "").lower()
+
+    if "set-cookie" in headers_lower:
+        return 0
+    if "no-cache" in pragma:
+        return 0
+    if any(tok in cc for tok in ("no-store", "no-cache")):
+        return 0
+    if vary:
+        vary_tokens = [t.strip() for t in vary.split(",") if t.strip()]
+        if any(t not in ("accept-encoding", "cookie") for t in vary_tokens):
+            return 0
+
+    age_secs = 0
+    raw_age = headers_lower.get("age", "").strip()
+    if raw_age.isdigit():
+        age_secs = int(raw_age)
+
+    m_max = re.search(r"(?:^|,)\s*max-age=(\d+)", cc)
+    if m_max:
+        lifetime = int(m_max.group(1))
+        remaining = lifetime - age_secs
+        return min(remaining, max_ttl_secs) if remaining > 0 else 0
+
+    if "expires" in headers_lower:
+        try:
+            exp_dt = email.utils.parsedate_to_datetime(headers_lower["expires"])
+            ttl = int(exp_dt.timestamp() - time.time()) - age_secs
+            return min(ttl, max_ttl_secs) if ttl > 0 else 0
+        except Exception:
+            return 0
+
     remaining = default_ttl_secs - age_secs
     return min(remaining, max_ttl_secs) if remaining > 0 else 0
 
@@ -377,16 +479,24 @@ class SessionBandwidthStats:
 
     session_id: str
     cache_hits: int = 0
+    ephemeral_cache_hits: int = 0
     cache_misses: int = 0
     cache_bytes_saved: int = 0
+    ephemeral_cache_bytes_saved: int = 0
     images_placeholder_count: int = 0
     images_placeholder_bytes_saved: int = 0
     media_font_blocked_count: int = 0
     media_font_bytes_saved: int = 0
+    service_worker_stubbed_count: int = 0
+    service_worker_bytes_saved: int = 0
 
     @property
     def total_blocked_requests(self) -> int:
-        return self.images_placeholder_count + self.media_font_blocked_count
+        return (
+            self.images_placeholder_count
+            + self.media_font_blocked_count
+            + self.service_worker_stubbed_count
+        )
 
     @property
     def total_bytes_saved(self) -> int:
@@ -394,6 +504,7 @@ class SessionBandwidthStats:
             self.cache_bytes_saved
             + self.images_placeholder_bytes_saved
             + self.media_font_bytes_saved
+            + self.service_worker_bytes_saved
         )
 
     def to_proxy_guard_report_payload(
@@ -427,9 +538,13 @@ class CachePolicyConfig:
     cache_dir: Path = field(default_factory=lambda: Path("./cache/shared_bundles"))
     max_disk_mb: int = 512
     max_ram_mb: int = 64
+    max_ephemeral_ram_mb: int = 32
     max_single_asset_bytes: int = 6 * 1024 * 1024
     default_ttl_secs: int = 21_600
     max_ttl_secs: int = 86_400
+    ephemeral_default_ttl_secs: int = 300
+    ephemeral_max_ttl_secs: int = 3_600
+    enable_ephemeral_context_cache: bool = True
     cache_all_third_party_static_bundles: bool = False
     extra_cacheable_domains: Tuple[str, ...] = ()
     extra_protected_domains: Tuple[str, ...] = ()
@@ -437,7 +552,9 @@ class CachePolicyConfig:
     image_block_mode: Literal["placeholder_1x1", "abort"] = "placeholder_1x1"
     estimated_saved_bytes_per_image: int = 45_000
     estimated_saved_bytes_per_media_font: int = 120_000
+    estimated_saved_bytes_per_service_worker: int = 850_000
     block_media_and_fonts: bool = True
+    stub_service_workers: bool = True
     inject_autoplay_kill_script: bool = True
 
 
@@ -446,6 +563,78 @@ class CachedAssetRecord:
     body: bytes
     headers: Dict[str, str]
     expires_at_ms: float
+
+
+class ContextEphemeralRamCache:
+    """
+    Tier-2 Per-`BrowserContext` Ephemeral RAM LRU Cache (`LEAK-1`).
+    Restores in-session HTTP caching disabled by Playwright's `Page.setCacheDisabled`
+    for same-origin static assets carrying `Cache-Control: private, max-age=...` or
+    ambient first-party cookies. Destroyed automatically when the context closes;
+    never written to disk and never shared across worker sessions.
+    """
+
+    def __init__(self, *, max_ram_mb: int = 32, max_single_asset_bytes: int = 6 * 1024 * 1024) -> None:
+        self.max_ram_bytes = max(2, int(max_ram_mb)) * 1024 * 1024
+        self.max_single_asset_bytes = max(65_536, int(max_single_asset_bytes))
+        self._lock = threading.RLock()
+        self._lru: "OrderedDict[str, CachedAssetRecord]" = OrderedDict()
+        self._ram_bytes = 0
+
+    def get(self, canonical_url: str) -> Optional[CachedAssetRecord]:
+        now_ms = time.time() * 1000.0
+        with self._lock:
+            rec = self._lru.get(canonical_url)
+            if rec is None:
+                return None
+            if rec.expires_at_ms > now_ms:
+                self._lru.move_to_end(canonical_url)
+                return rec
+            self._ram_bytes -= len(rec.body)
+            self._lru.pop(canonical_url, None)
+            return None
+
+    def put(
+        self,
+        canonical_url: str,
+        body: bytes,
+        headers: Dict[str, str],
+        ttl_secs: int,
+        *,
+        expires_at_ms: Optional[float] = None,
+    ) -> bool:
+        if not body or ttl_secs <= 0 or len(body) > self.max_single_asset_bytes:
+            return False
+        size = len(body)
+        if size > self.max_ram_bytes // 2:
+            return False
+        now_ms = time.time() * 1000.0
+        target_expires_ms = (
+            expires_at_ms if expires_at_ms is not None else now_ms + (ttl_secs * 1000.0)
+        )
+        if target_expires_ms <= now_ms:
+            return False
+        safe_headers = {
+            h: headers[h]
+            for h in SAFE_REPLAY_HEADERS
+            if h in headers and "\r" not in headers[h] and "\n" not in headers[h]
+        }
+        record = CachedAssetRecord(body=body, headers=safe_headers, expires_at_ms=target_expires_ms)
+        with self._lock:
+            old = self._lru.pop(canonical_url, None)
+            if old is not None:
+                self._ram_bytes -= len(old.body)
+            while self._lru and (self._ram_bytes + size > self.max_ram_bytes):
+                _, evicted = self._lru.popitem(last=False)
+                self._ram_bytes -= len(evicted.body)
+            self._lru[canonical_url] = record
+            self._ram_bytes += size
+        return True
+
+    def clear(self) -> None:
+        with self._lock:
+            self._lru.clear()
+            self._ram_bytes = 0
 
 
 class SharedAssetDiskStore:
@@ -688,6 +877,21 @@ class _PolicyEvaluator:
         return _host_matches(host, self.cacheable_domains)
 
     @staticmethod
+    def is_content_hashed_static_bundle(clean_path_lower: str) -> bool:
+        return (
+            clean_path_lower.endswith(STATIC_BUNDLE_EXTENSIONS)
+            and CONTENT_HASHED_STATIC_BUNDLE_RE.search(clean_path_lower) is not None
+        )
+
+    @staticmethod
+    def is_any_static_bundle_path(clean_path_lower: str) -> bool:
+        return clean_path_lower.endswith(STATIC_BUNDLE_EXTENSIONS)
+
+    @staticmethod
+    def is_service_worker_script(raw_url: str) -> bool:
+        return SCOPED_SERVICE_WORKER_ROUTE_RE.search(raw_url) is not None
+
+    @staticmethod
     def is_decorative_image_request(method: str, resource_type: str, clean_path_lower: str) -> bool:
         """Only match GET image subresources — never POST uploads or document navigations."""
         return (
@@ -718,16 +922,19 @@ class _PolicyEvaluator:
         resp_headers_lower: Dict[str, str],
     ) -> Optional[Tuple[str, int]]:
         """
+        Tier-1 (Cross-Worker Shared Disk+RAM) RFC 9111 validation (`LEAK-1`).
         Returns `(canonical_url, ttl_secs)` when a natively completed browser response is
         100% safe to share across workers; returns `None` otherwise.
+
+        Ambient first-party `Cookie` headers on static bundles (e.g. `cf_clearance`, `_cfuvid`
+        on same-origin `/_next/static/chunks/*.js`) are allowed ONLY when the server response
+        contains no `Set-Cookie`, no `private`/`no-store`/`no-cache`/`must-revalidate`, no
+        `Vary: Cookie`/`Origin`/`*`, AND either advertises `Cache-Control: public`/`immutable`
+        or matches a content-hashed static bundle path.
         """
         if method.upper() != "GET" or status != 200:
             return None
-        if (
-            req_headers_lower.get("authorization")
-            or req_headers_lower.get("cookie")
-            or req_headers_lower.get("range")
-        ):
+        if req_headers_lower.get("authorization") or req_headers_lower.get("range"):
             return None
 
         parts = urlsplit(raw_url)
@@ -735,11 +942,17 @@ class _PolicyEvaluator:
         lower_url = raw_url.lower()
         clean_path_lower = parts.path.lower()
 
-        if self.is_protected(host, lower_url):
+        if self.is_protected(host, lower_url) or self.is_service_worker_script(raw_url):
             return None
 
+        has_cookie = bool(req_headers_lower.get("cookie"))
         is_json_catalog = self.is_public_json_endpoint(raw_url)
-        is_static_bundle = self.is_eligible_static_bundle(host, clean_path_lower)
+        is_hashed_bundle = self.is_content_hashed_static_bundle(clean_path_lower)
+        is_static_bundle = self.is_eligible_static_bundle(host, clean_path_lower) or is_hashed_bundle
+
+        # JSON catalog endpoints must remain strictly uncredentialed (no Cookie).
+        if has_cookie and is_json_catalog:
+            is_json_catalog = False
         if not (is_json_catalog or is_static_bundle):
             return None
 
@@ -751,15 +964,73 @@ class _PolicyEvaluator:
         if is_json_catalog and "json" not in ctype:
             return None
 
+        if has_cookie and not (
+            has_public_or_immutable_cache_control(resp_headers_lower) or is_hashed_bundle
+        ):
+            return None
+
         ttl_secs = parse_public_cache_ttl_secs(
             resp_headers_lower,
             default_ttl_secs=self.config.default_ttl_secs,
             max_ttl_secs=self.config.max_ttl_secs,
+            require_explicit_freshness=has_cookie,
         )
         if ttl_secs <= 0:
             return None
 
         canonical = canonicalize_cache_url(raw_url)
+        return canonical, ttl_secs
+
+    def validate_ephemeral_response(
+        self,
+        *,
+        raw_url: str,
+        method: str,
+        status: int,
+        req_headers_lower: Dict[str, str],
+        resp_headers_lower: Dict[str, str],
+    ) -> Optional[Tuple[str, int]]:
+        """
+        Tier-2 (Per-Context Ephemeral RAM) validation (`LEAK-1`).
+        Captures same-origin static assets with `Cache-Control: private, max-age=...` or ambient
+        cookies strictly inside this `BrowserContext`'s RAM (never written to disk or shared).
+        """
+        if not self.config.enable_ephemeral_context_cache:
+            return None
+        if method.upper() != "GET" or status != 200:
+            return None
+        if req_headers_lower.get("authorization") or req_headers_lower.get("range"):
+            return None
+
+        parts = urlsplit(raw_url)
+        host = (parts.hostname or "").lower()
+        lower_url = raw_url.lower()
+        clean_path_lower = parts.path.lower()
+
+        if (
+            self.is_protected(host, lower_url)
+            or self.is_service_worker_script(raw_url)
+            or not self.is_any_static_bundle_path(clean_path_lower)
+        ):
+            return None
+
+        ctype = resp_headers_lower.get("content-type", "").lower()
+        if "text/html" in ctype:
+            return None
+        if ctype and not any(tok in ctype for tok in ALLOWED_STATIC_CONTENT_TYPES):
+            return None
+
+        ttl_secs = parse_ephemeral_context_ttl_secs(
+            resp_headers_lower,
+            default_ttl_secs=self.config.ephemeral_default_ttl_secs,
+            max_ttl_secs=self.config.ephemeral_max_ttl_secs,
+        )
+        if ttl_secs <= 0:
+            return None
+
+        canonical = canonicalize_cache_url(raw_url)
+        if _vary_has_cookie(resp_headers_lower):
+            canonical = _cookie_scoped_ephemeral_key(canonical, req_headers_lower)
         return canonical, ttl_secs
 
 
@@ -775,12 +1046,13 @@ def _classify_route_action(
     """
     Classifies a route callback into one of:
     - `("continue", "", "")`
+    - `("sw_stub", "", clean_path_lower)`
     - `("cache", canonical_url, clean_path_lower)`
     - `("image", "", clean_path_lower)`
 
-    Sensitive headers (`Authorization`, `Cookie`, `Range`) only gate Step 2 (shared cache
-    lookup/replay) so Step 3 (Selective Decorative Image Guard) still replaces same-origin
-    decorative images on cookie-bearing sites with 1x1 transparent placeholders at 0 RESI bytes.
+    `Authorization` and `Range` skip cache lookup; ambient first-party `Cookie` headers are
+    permitted for Dual-Tier static bundle lookup (`LEAK-1`) while JSON catalog endpoints remain
+    strictly uncredentialed.
     """
     parts = urlsplit(raw_url)
     host = (parts.hostname or "").lower()
@@ -791,17 +1063,24 @@ def _classify_route_action(
     if method.upper() != "GET" or resource_type == "document" or evaluator.is_protected(host, lower_url):
         return "continue", "", clean_path_lower
 
-    # 2. Check Shared Cross-Worker Bundle / JSON Cache ONLY when uncredentialed and headers are complete.
-    has_sensitive_req_hdrs = bool(
-        req_hdrs.get("authorization") or req_hdrs.get("cookie") or req_hdrs.get("range")
-    )
-    if has_complete_hdrs and not has_sensitive_req_hdrs:
-        is_json_cat = evaluator.is_public_json_endpoint(raw_url)
-        is_bundle = evaluator.is_eligible_static_bundle(host, clean_path_lower)
-        if is_bundle or is_json_cat:
+    # 2. Anti-Bot-Safe Service Worker No-Op Stub (LEAK-3): stops Workbox precache while preserving SW API.
+    if cfg.stub_service_workers and evaluator.is_service_worker_script(raw_url):
+        return "sw_stub", "", clean_path_lower
+
+    # 3. Check Dual-Tier Cache (Tier-1 Shared Disk+RAM + Tier-2 Per-Context RAM).
+    has_hard_bypass_hdrs = bool(req_hdrs.get("authorization") or req_hdrs.get("range"))
+    has_cookie = bool(req_hdrs.get("cookie"))
+    if has_complete_hdrs and not has_hard_bypass_hdrs:
+        is_json_cat = (not has_cookie) and evaluator.is_public_json_endpoint(raw_url)
+        is_static_candidate = (
+            evaluator.is_eligible_static_bundle(host, clean_path_lower)
+            or evaluator.is_content_hashed_static_bundle(clean_path_lower)
+            or (cfg.enable_ephemeral_context_cache and evaluator.is_any_static_bundle_path(clean_path_lower))
+        )
+        if is_static_candidate or is_json_cat:
             return "cache", canonicalize_cache_url(raw_url), clean_path_lower
 
-    # 3. Selective Decorative Image Guard (zero `onerror` 1x1 transparent placeholder, GET image only).
+    # 4. Selective Decorative Image Guard (zero `onerror` 1x1 transparent placeholder, GET image only).
     if cfg.block_decorative_images and evaluator.is_decorative_image_request(
         method, resource_type, clean_path_lower
     ):
@@ -820,13 +1099,15 @@ def _prepare_response_capture(
     req_complete: bool,
     resp_hdrs: Dict[str, str],
     resp_complete: bool,
-) -> Optional[Tuple[str, int, float]]:
+) -> Optional[Tuple[str, str, int, float]]:
     """
-    Shared pre-body capture validation for both sync and async `context.on("response")` handlers.
-    Returns `(canonical_url, ttl_secs, expires_at_ms)` when safe to capture, or `None`.
+    Shared pre-body Dual-Tier capture validation for sync and async `context.on("response")` handlers.
+    Returns `(tier, canonical_url, ttl_secs, expires_at_ms)` where `tier` is `"shared"` or
+    `"ephemeral"`, or `None` when the response must not be cached.
     """
     if not (req_complete and resp_complete):
         return None
+    tier = "shared"
     verdict = evaluator.validate_capturable_response(
         raw_url=raw_url,
         method=method,
@@ -835,7 +1116,16 @@ def _prepare_response_capture(
         resp_headers_lower=resp_hdrs,
     )
     if verdict is None:
-        return None
+        verdict = evaluator.validate_ephemeral_response(
+            raw_url=raw_url,
+            method=method,
+            status=status,
+            req_headers_lower=req_hdrs,
+            resp_headers_lower=resp_hdrs,
+        )
+        if verdict is None:
+            return None
+        tier = "ephemeral"
     canonical, ttl_secs = verdict
     expires_at_ms = (time.time() + ttl_secs) * 1000.0
     raw_cl = resp_hdrs.get("content-length")
@@ -846,19 +1136,40 @@ def _prepare_response_capture(
             return None
         if cl_val <= 0 or cl_val > disk_store.max_single_asset_bytes:
             return None
-    return canonical, ttl_secs, expires_at_ms
+    return tier, canonical, ttl_secs, expires_at_ms
 
 
 def _record_cache_hit_headers(
     cached: CachedAssetRecord,
     stats: SessionBandwidthStats,
     clean_path_lower: str,
+    *,
+    ephemeral: bool = False,
 ) -> Dict[str, str]:
     stats.cache_hits += 1
     stats.cache_bytes_saved += len(cached.body)
+    if ephemeral:
+        stats.ephemeral_cache_hits += 1
+        stats.ephemeral_cache_bytes_saved += len(cached.body)
     hdrs = dict(cached.headers)
     hdrs.setdefault("content-type", guess_content_type(clean_path_lower))
     return hdrs
+
+
+def _build_sw_stub_outcome(
+    cfg: CachePolicyConfig,
+    stats: SessionBandwidthStats,
+) -> Tuple[Dict[str, str], bytes]:
+    stats.service_worker_stubbed_count += 1
+    stats.service_worker_bytes_saved += cfg.estimated_saved_bytes_per_service_worker
+    return (
+        {
+            "content-type": "application/javascript; charset=utf-8",
+            "cache-control": "no-cache",
+            "service-worker-allowed": "/",
+        },
+        SERVICE_WORKER_NOOP_STUB_BYTES,
+    )
 
 
 def _build_image_guard_outcome(
@@ -895,6 +1206,21 @@ def attach_shared_cache_sync(
     )
     evaluator = _PolicyEvaluator(cfg)
     stats = SessionBandwidthStats(session_id=session_id)
+    ephemeral_cache = (
+        ContextEphemeralRamCache(
+            max_ram_mb=cfg.max_ephemeral_ram_mb,
+            max_single_asset_bytes=cfg.max_single_asset_bytes,
+        )
+        if cfg.enable_ephemeral_context_cache
+        else None
+    )
+    locally_fulfilled_req_ids: "OrderedDict[int, None]" = OrderedDict()
+
+    def _mark_locally_fulfilled(req_obj: Any) -> None:
+        rid = id(req_obj)
+        locally_fulfilled_req_ids[rid] = None
+        if len(locally_fulfilled_req_ids) > 1024:
+            locally_fulfilled_req_ids.popitem(last=False)
 
     if cfg.inject_autoplay_kill_script:
         context.add_init_script(MEDIA_AUTOPLAY_GUARD_INIT_SCRIPT)
@@ -929,10 +1255,24 @@ def attach_shared_cache_sync(
         action, canonical, clean_path_lower = _classify_route_action(
             evaluator, cfg, req.url, req.method, req.resource_type, req_hdrs, has_complete_hdrs
         )
+        if action == "sw_stub":
+            hdrs, payload = _build_sw_stub_outcome(cfg, stats)
+            _mark_locally_fulfilled(req)
+            route.fulfill(status=200, headers=hdrs, body=payload)
+            return
         if action == "cache":
             cached = disk_store.get(canonical)
+            from_ephemeral = False
+            if cached is None and ephemeral_cache is not None:
+                cached = ephemeral_cache.get(canonical)
+                if cached is None:
+                    cached = ephemeral_cache.get(_cookie_scoped_ephemeral_key(canonical, req_hdrs))
+                from_ephemeral = cached is not None
             if cached is not None:
-                hdrs = _record_cache_hit_headers(cached, stats, clean_path_lower)
+                hdrs = _record_cache_hit_headers(
+                    cached, stats, clean_path_lower, ephemeral=from_ephemeral
+                )
+                _mark_locally_fulfilled(req)
                 route.fulfill(status=200, headers=hdrs, body=cached.body)
                 return
             stats.cache_misses += 1
@@ -945,6 +1285,7 @@ def attach_shared_cache_sync(
                 route.abort("blockedbyclient")
             else:
                 hdrs, payload = placeholder
+                _mark_locally_fulfilled(req)
                 route.fulfill(status=200, headers=hdrs, body=payload)
             return
         route.continue_()
@@ -952,6 +1293,8 @@ def attach_shared_cache_sync(
     def _on_response(resp: Any) -> None:
         try:
             req = resp.request
+            if locally_fulfilled_req_ids.pop(id(req), ...) is not ...:
+                return
             req_hdrs, req_complete = _read_headers_sync(req)
             resp_hdrs, resp_complete = _read_headers_sync(resp)
             prep = _prepare_response_capture(
@@ -960,14 +1303,20 @@ def attach_shared_cache_sync(
             )
             if prep is None:
                 return
-            canonical, ttl_secs, expires_at_ms = prep
-            if disk_store.get(canonical) is not None:
+            tier, canonical, ttl_secs, expires_at_ms = prep
+            if tier == "shared":
+                if disk_store.get(canonical) is not None:
+                    return
+            elif ephemeral_cache is None or ephemeral_cache.get(canonical) is not None:
                 return
             body = resp.body()
             if time.time() * 1000.0 >= expires_at_ms:
                 return
             resp_hdrs.setdefault("content-type", guess_content_type(urlsplit(resp.url).path))
-            disk_store.put(canonical, body, resp_hdrs, ttl_secs, expires_at_ms=expires_at_ms)
+            if tier == "shared":
+                disk_store.put(canonical, body, resp_hdrs, ttl_secs, expires_at_ms=expires_at_ms)
+            elif ephemeral_cache is not None:
+                ephemeral_cache.put(canonical, body, resp_hdrs, ttl_secs, expires_at_ms=expires_at_ms)
         except Exception:
             # Target closed or body evicted by browser; ignore quietly.
             pass
@@ -975,6 +1324,11 @@ def attach_shared_cache_sync(
     context.route(SCOPED_STATIC_AND_IMAGE_ROUTE_RE, _handle_static_or_image)
     context.route(SCOPED_ORGSEARCH_ROUTE_RE, _handle_static_or_image)
     context.on("response", _on_response)
+    if ephemeral_cache is not None and hasattr(context, "on"):
+        try:
+            context.on("close", lambda *_: ephemeral_cache.clear())
+        except Exception:
+            pass
     return stats
 
 
@@ -986,8 +1340,9 @@ async def attach_shared_cache_async(
     store: Optional[SharedAssetDiskStore] = None,
 ) -> SessionBandwidthStats:
     """
-    Attaches scoped cross-worker bundle caching, selective image placeholder guard,
-    and passive native-TLS response capture to an asynchronous `AsyncCamoufox` / Playwright `BrowserContext`.
+    Attaches Dual-Tier bundle caching, anti-bot-safe Service Worker no-op stub, selective image
+    placeholder guard, and passive native-TLS response capture to an asynchronous `AsyncCamoufox`
+    / Playwright `BrowserContext`.
     """
     cfg = config or CachePolicyConfig()
     disk_store = store or SharedAssetDiskStore(
@@ -998,6 +1353,21 @@ async def attach_shared_cache_async(
     )
     evaluator = _PolicyEvaluator(cfg)
     stats = SessionBandwidthStats(session_id=session_id)
+    ephemeral_cache = (
+        ContextEphemeralRamCache(
+            max_ram_mb=cfg.max_ephemeral_ram_mb,
+            max_single_asset_bytes=cfg.max_single_asset_bytes,
+        )
+        if cfg.enable_ephemeral_context_cache
+        else None
+    )
+    locally_fulfilled_req_ids: "OrderedDict[int, None]" = OrderedDict()
+
+    def _mark_locally_fulfilled(req_obj: Any) -> None:
+        rid = id(req_obj)
+        locally_fulfilled_req_ids[rid] = None
+        if len(locally_fulfilled_req_ids) > 1024:
+            locally_fulfilled_req_ids.popitem(last=False)
 
     if cfg.inject_autoplay_kill_script:
         await context.add_init_script(MEDIA_AUTOPLAY_GUARD_INIT_SCRIPT)
@@ -1032,12 +1402,26 @@ async def attach_shared_cache_async(
         action, canonical, clean_path_lower = _classify_route_action(
             evaluator, cfg, req.url, req.method, req.resource_type, req_hdrs, has_complete_hdrs
         )
+        if action == "sw_stub":
+            hdrs, payload = _build_sw_stub_outcome(cfg, stats)
+            _mark_locally_fulfilled(req)
+            await route.fulfill(status=200, headers=hdrs, body=payload)
+            return
         if action == "cache":
             cached = disk_store.get_ram(canonical)
+            from_ephemeral = False
             if cached is None:
                 cached = await asyncio.to_thread(disk_store.get, canonical)
+            if cached is None and ephemeral_cache is not None:
+                cached = ephemeral_cache.get(canonical)
+                if cached is None:
+                    cached = ephemeral_cache.get(_cookie_scoped_ephemeral_key(canonical, req_hdrs))
+                from_ephemeral = cached is not None
             if cached is not None:
-                hdrs = _record_cache_hit_headers(cached, stats, clean_path_lower)
+                hdrs = _record_cache_hit_headers(
+                    cached, stats, clean_path_lower, ephemeral=from_ephemeral
+                )
+                _mark_locally_fulfilled(req)
                 await route.fulfill(status=200, headers=hdrs, body=cached.body)
                 return
             stats.cache_misses += 1
@@ -1049,6 +1433,7 @@ async def attach_shared_cache_async(
                 await route.abort("blockedbyclient")
             else:
                 hdrs, payload = placeholder
+                _mark_locally_fulfilled(req)
                 await route.fulfill(status=200, headers=hdrs, body=payload)
             return
         await route.continue_()
@@ -1056,6 +1441,8 @@ async def attach_shared_cache_async(
     async def _on_response(resp: Any) -> None:
         try:
             req = resp.request
+            if locally_fulfilled_req_ids.pop(id(req), ...) is not ...:
+                return
             req_hdrs, req_complete = await _read_headers_async(req)
             resp_hdrs, resp_complete = await _read_headers_async(resp)
             prep = _prepare_response_capture(
@@ -1064,33 +1451,62 @@ async def attach_shared_cache_async(
             )
             if prep is None:
                 return
-            canonical, ttl_secs, expires_at_ms = prep
-            if disk_store.get_ram(canonical) is not None:
-                return
-            if await asyncio.to_thread(disk_store.get, canonical) is not None:
+            tier, canonical, ttl_secs, expires_at_ms = prep
+            if tier == "shared":
+                if disk_store.get_ram(canonical) is not None:
+                    return
+                if await asyncio.to_thread(disk_store.get, canonical) is not None:
+                    return
+            elif ephemeral_cache is None or ephemeral_cache.get(canonical) is not None:
                 return
             body = await resp.body()
             if time.time() * 1000.0 >= expires_at_ms:
                 return
             resp_hdrs.setdefault("content-type", guess_content_type(urlsplit(resp.url).path))
-            await asyncio.to_thread(
-                disk_store.put,
-                canonical,
-                body,
-                resp_hdrs,
-                ttl_secs,
-                expires_at_ms=expires_at_ms,
-            )
+            if tier == "shared":
+                await asyncio.to_thread(
+                    disk_store.put,
+                    canonical,
+                    body,
+                    resp_hdrs,
+                    ttl_secs,
+                    expires_at_ms=expires_at_ms,
+                )
+            elif ephemeral_cache is not None:
+                ephemeral_cache.put(canonical, body, resp_hdrs, ttl_secs, expires_at_ms=expires_at_ms)
         except Exception:
             pass
 
     await context.route(SCOPED_STATIC_AND_IMAGE_ROUTE_RE, _handle_static_or_image)
     await context.route(SCOPED_ORGSEARCH_ROUTE_RE, _handle_static_or_image)
     context.on("response", _on_response)
+    if ephemeral_cache is not None and hasattr(context, "on"):
+        try:
+            context.on("close", lambda *_: ephemeral_cache.clear())
+        except Exception:
+            pass
     return stats
 
 
-def lease_proxy_guard_interceptor(
+@dataclass
+class ProxyLeaseInfo:
+    """Structured lease returned by `lease_proxy_guard_session` with optional cached `exit_ip`."""
+
+    proxy_id: str
+    playwright_config: Dict[str, str]
+    exit_ip: Optional[str] = None
+    clean_score: Optional[int] = None
+
+    @property
+    def geoip_param(self) -> Any:
+        """
+        Passes cached `exit_ip` directly to `Camoufox(geoip=lease.geoip_param)` (0 RESI bytes,
+        300-800ms faster boot), falling back to `True` only when no Exit IP is cached yet (`LEAK-4`).
+        """
+        return self.exit_ip if self.exit_ip else True
+
+
+def lease_proxy_guard_session(
     gateway_base_url: str,
     *,
     pool: str = "residential",
@@ -1100,15 +1516,13 @@ def lease_proxy_guard_interceptor(
     exclude_ids: Optional[Sequence[str]] = None,
     api_headers: Optional[Dict[str, str]] = None,
     timeout_secs: float = 10.0,
-) -> Tuple[str, Dict[str, str]]:
+) -> ProxyLeaseInfo:
     """
-    Leases a residential proxy from Proxy Guard (`/proxies/next`) and ALWAYS extracts
-    `playwright_config` (`http://...:3128` HTTP->SOCKS5 interceptor bridge) rather than
-    raw `proxy.url`, ensuring split-routing (`BypassDirect`) and quota guards stay active.
-
-    Returns `(leased_proxy_id, playwright_proxy_dict)`.
+    Leases a proxy from Proxy Guard (`/proxies/lease`) and returns `ProxyLeaseInfo` containing
+    `playwright_config` (`http://...:3128` interceptor bridge) and cached sticky `exit_ip`
+    so Camoufox can pass `geoip=lease.geoip_param` at 0 RESI bytes (`LEAK-4`).
     """
-    url = f"{gateway_base_url.rstrip('/')}/proxies/next"
+    url = f"{gateway_base_url.rstrip('/')}/proxies/lease"
     body: Dict[str, Any] = {"pool": pool, "mode": "intercept"}
     if country:
         body["country"] = country.strip().upper()
@@ -1138,7 +1552,63 @@ def lease_proxy_guard_interceptor(
         raise RuntimeError("Proxy Guard response missing playwright_config.server")
     if not proxy_id:
         raise RuntimeError("Proxy Guard response missing proxy.id")
-    return proxy_id, pw_cfg
+    raw_exit_ip = data.get("exit_ip") or data.get("geoip_hint")
+    exit_ip = str(raw_exit_ip).strip() if raw_exit_ip else None
+    raw_score = data.get("clean_score")
+    clean_score = int(raw_score) if isinstance(raw_score, (int, float)) else None
+    return ProxyLeaseInfo(
+        proxy_id=proxy_id,
+        playwright_config=pw_cfg,
+        exit_ip=exit_ip or None,
+        clean_score=clean_score,
+    )
+
+
+def lease_proxy_guard_interceptor(
+    gateway_base_url: str,
+    *,
+    pool: str = "residential",
+    country: Optional[str] = None,
+    session_id: Optional[str] = None,
+    provider: Optional[str] = "sheerid",
+    exclude_ids: Optional[Sequence[str]] = None,
+    api_headers: Optional[Dict[str, str]] = None,
+    timeout_secs: float = 10.0,
+) -> Tuple[str, Dict[str, str]]:
+    """
+    Backward-compatible wrapper returning `(leased_proxy_id, playwright_proxy_dict)`.
+    Prefer `lease_proxy_guard_session(...)` when you also want `lease.geoip_param` (`exit_ip`).
+    """
+    lease = lease_proxy_guard_session(
+        gateway_base_url,
+        pool=pool,
+        country=country,
+        session_id=session_id,
+        provider=provider,
+        exclude_ids=exclude_ids,
+        api_headers=api_headers,
+        timeout_secs=timeout_secs,
+    )
+    return lease.proxy_id, lease.playwright_config
+
+
+def should_retry_after_http_status(
+    status_code: int,
+    consecutive_403: int,
+    *,
+    max_consecutive_403: int = 2,
+) -> bool:
+    """
+    Fail-fast retry guard (`LEAK-6`):
+    - HTTP 429 is an IP rate limit -> rotate Exit IP + backoff and retry.
+    - HTTP 403 across `max_consecutive_403` (default 2) consecutive Exit IPs indicates a
+      TLS/JS fingerprint or payload block -> fail fast to avoid burning 5x RESI bandwidth.
+    """
+    if status_code == 429:
+        return True
+    if status_code == 403:
+        return consecutive_403 < max_consecutive_403
+    return status_code in (408, 500, 502, 503, 504)
 
 
 def report_proxy_guard_session(
@@ -1147,12 +1617,16 @@ def report_proxy_guard_session(
     proxy_id: str,
     stats: SessionBandwidthStats,
     success: bool,
+    status_code: Optional[int] = None,
+    provider: Optional[str] = None,
+    exit_ip: Optional[str] = None,
     api_headers: Optional[Dict[str, str]] = None,
     timeout_secs: float = 8.0,
 ) -> Dict[str, Any]:
     """
-    Reports session outcome to Proxy Guard (`/proxies/report`) with `via_interceptor=True`
-    and explicit worker `session_id` so multi-worker counters never double-count or cross-match.
+    Reports session outcome to Proxy Guard (`/proxies/report`) with `via_interceptor=True`,
+    optional `exit_ip` (populates 15-min sticky GeoIP cache, `LEAK-4`), and optional
+    `status_code`/`provider` (drives `consecutive_403_by_provider` fail-fast, `LEAK-6`).
     """
     url = f"{gateway_base_url.rstrip('/')}/proxies/report"
     payload = stats.to_proxy_guard_report_payload(
@@ -1160,6 +1634,12 @@ def report_proxy_guard_session(
         success=success,
         via_interceptor=True,
     )
+    if status_code is not None:
+        payload["status_code"] = int(status_code)
+    if provider:
+        payload["provider"] = provider.strip().lower()
+    if exit_ip:
+        payload["exit_ip"] = exit_ip.strip()
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if api_headers:
         headers.update(api_headers)
@@ -1176,3 +1656,112 @@ def report_proxy_guard_session(
     except urllib.error.HTTPError as exc:
         detail = exc.read(4096).decode("utf-8", errors="replace")
         raise RuntimeError(f"Proxy report HTTP {exc.code}: {detail}") from exc
+
+
+_IN_PAGE_FETCH_JS: str = """
+async ({ url, method, headers, body, credentials, timeoutMs }) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const init = { method, headers, credentials, signal: controller.signal };
+    if (body !== null && body !== undefined && method !== 'GET' && method !== 'HEAD') {
+      init.body = body;
+    }
+    const resp = await fetch(url, init);
+    const text = await resp.text();
+    const outHeaders = {};
+    resp.headers.forEach((v, k) => { outHeaders[k.toLowerCase()] = v; });
+    return { status: resp.status, ok: resp.ok, headers: outHeaders, text };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+"""
+
+
+def _prepare_in_page_fetch_args(
+    url: str,
+    method: str,
+    headers: Optional[Dict[str, str]],
+    json_body: Any,
+    body: Optional[str],
+    credentials: str,
+    timeout_ms: int,
+) -> Dict[str, Any]:
+    hdrs = dict(headers or {})
+    payload = body
+    if json_body is not None:
+        payload = json.dumps(json_body)
+        if not any(k.lower() == "content-type" for k in hdrs):
+            hdrs["Content-Type"] = "application/json"
+    return {
+        "url": url,
+        "method": method.upper(),
+        "headers": hdrs,
+        "body": payload,
+        "credentials": credentials,
+        "timeoutMs": max(1_000, int(timeout_ms)),
+    }
+
+
+def _finalize_in_page_fetch_result(raw: Dict[str, Any]) -> Dict[str, Any]:
+    text = str(raw.get("text") or "")
+    parsed_json: Any = None
+    if text:
+        try:
+            parsed_json = json.loads(text)
+        except ValueError:
+            parsed_json = None
+    return {
+        "status": int(raw.get("status") or 0),
+        "ok": bool(raw.get("ok")),
+        "headers": dict(raw.get("headers") or {}),
+        "text": text,
+        "json": parsed_json,
+    }
+
+
+def in_page_fetch_sync(
+    page: Any,
+    url: str,
+    *,
+    method: str = "GET",
+    headers: Optional[Dict[str, str]] = None,
+    json_body: Any = None,
+    body: Optional[str] = None,
+    credentials: str = "include",
+    timeout_ms: int = 30_000,
+) -> Dict[str, Any]:
+    """
+    Hybrid Bootstrap + In-Page `fetch()` helper (Sync):
+    Executes step 2-3 API calls directly inside the already-bootstrapped Camoufox tab so
+    requests reuse the exact TLS socket, HTTP/2 frame, Cookie jar, and JS context at
+    65-85% lower RESI bandwidth than loading full HTML/JS pages per step.
+    """
+    args = _prepare_in_page_fetch_args(
+        url, method, headers, json_body, body, credentials, timeout_ms
+    )
+    raw = page.evaluate(_IN_PAGE_FETCH_JS, args)
+    return _finalize_in_page_fetch_result(raw)
+
+
+async def in_page_fetch_async(
+    page: Any,
+    url: str,
+    *,
+    method: str = "GET",
+    headers: Optional[Dict[str, str]] = None,
+    json_body: Any = None,
+    body: Optional[str] = None,
+    credentials: str = "include",
+    timeout_ms: int = 30_000,
+) -> Dict[str, Any]:
+    """
+    Hybrid Bootstrap + In-Page `fetch()` helper (Async):
+    Executes step 2-3 API calls directly inside the already-bootstrapped AsyncCamoufox tab.
+    """
+    args = _prepare_in_page_fetch_args(
+        url, method, headers, json_body, body, credentials, timeout_ms
+    )
+    raw = await page.evaluate(_IN_PAGE_FETCH_JS, args)
+    return _finalize_in_page_fetch_result(raw)

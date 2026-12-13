@@ -29,8 +29,14 @@ FIREFOX_CAMOUFOX_PREFS = {
     "media.autoplay.default": 5,
     "media.autoplay.blocking_policy": 2,
     "media.mediasource.enabled": False,
+    "media.preload.default": 1,
+    "media.preload.auto": 1,
     "app.update.auto": False,
     "app.update.enabled": False,
+    "app.normandy.enabled": False,
+    "app.shield.optoutstudies.enabled": False,
+    "browser.region.network.url": "",
+    "network.http.http3.enable": False,
     "network.prefetch-next": False,
     "network.dns.disablePrefetch": True,
     "network.dns.disablePrefetchFromHTTPS": True,
@@ -100,10 +106,17 @@ FALLBACK_BLOCKED_DOMAINS = (
     "optimizationguide-pa.googleapis.com", "content-autofill.googleapis.com",
     "cdn.cookielaw.org", "geolocation.onetrust.com",
     "activity.windows.com", "events.data.microsoft.com", "radar.cedexis.com",
+    "posthog.com", "browser-intake-datadoghq.eu", "browser-intake-us3-datadoghq.com",
+    "browser-intake-us5-datadoghq.com", "browser-intake-ap1-datadoghq.com",
+    "cloudflareinsights.com", "contentsquare.net", "mouseflow.com", "pendo.io",
 )
-FALLBACK_STUB_SCRIPTS = ("connect.facebook.net", "googletagmanager.com", "google-analytics.com", "analytics.google.com")
+FALLBACK_STUB_SCRIPTS = (
+    "connect.facebook.net", "googletagmanager.com", "google-analytics.com",
+    "analytics.google.com", "datadoghq-browser-agent.com",
+)
 CACHEABLE_CDN_HOSTS = (
     "static.xx.fbcdn.net", "js.stripe.com", "cdn.jsdelivr.net",
+    "cdnjs.cloudflare.com", "unpkg.com",
     "gstatic.com", "ssl.gstatic.com", "content.sheerid.com", "assets-resources.sheerid.com",
     "aadcdn.msftauth.net", "aadcdn.msauth.net", "logincdn.msftauth.net", "oktacdn.com",
     "ajax.aspnetcdn.com", "stackpath.bootstrapcdn.com", "maxcdn.bootstrapcdn.com",

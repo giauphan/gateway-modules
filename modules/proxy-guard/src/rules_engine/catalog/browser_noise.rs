@@ -45,5 +45,14 @@ pub fn browser_noise_rules() -> Vec<Rule> {
         catalog_rule!("microsoft-activity-telemetry", "Microsoft Windows Activity Telemetry", Telemetry, DomainSuffix, "activity.windows.com", Block204, 80, "Blocks Windows/Edge background activity feed telemetry beacons"),
         catalog_rule!("microsoft-events-telemetry", "Microsoft Diagnostic Events Telemetry", Telemetry, DomainSuffix, "events.data.microsoft.com", Block204, 80, "Blocks v10.events.data.microsoft.com telemetry beacons over paid proxies"),
         catalog_rule!("cedexis-radar-rum", "Cedexis / Citrix Radar RUM", Telemetry, DomainSuffix, "radar.cedexis.com", Block204, 80, "Blocks Cedexis real-user monitoring probe requests"),
+        // ── TLS Certificate OCSP / CRL Responders (Direct Bypass — 0 RESI bytes) ──
+        catalog_rule!("ocsp-lencr", "Let's Encrypt OCSP/CRL Responder (Direct Bypass)", Telemetry, DomainSuffix, "lencr.org", BypassDirect, 82, "Routes Let's Encrypt OCSP/CRL certificate checks direct at 0 RESI bytes"),
+        catalog_rule!("ocsp-digicert", "DigiCert OCSP Responder (Direct Bypass)", Telemetry, DomainSuffix, "ocsp.digicert.com", BypassDirect, 82, "Routes DigiCert OCSP certificate checks direct at 0 RESI bytes"),
+        catalog_rule!("ocsp-sectigo", "Sectigo OCSP Responder (Direct Bypass)", Telemetry, DomainSuffix, "ocsp.sectigo.com", BypassDirect, 82, "Routes Sectigo OCSP certificate checks direct at 0 RESI bytes"),
+        catalog_rule!("ocsp-pki-goog", "Google Trust Services OCSP Responder (Direct Bypass)", Telemetry, DomainSuffix, "ocsp.pki.goog", BypassDirect, 82, "Routes Google PKI OCSP certificate checks direct at 0 RESI bytes"),
+        catalog_rule!("ocsp-godaddy", "GoDaddy OCSP Responder (Direct Bypass)", Telemetry, DomainSuffix, "ocsp.godaddy.com", BypassDirect, 82, "Routes GoDaddy OCSP certificate checks direct at 0 RESI bytes"),
+        catalog_rule!("ocsp-globalsign", "GlobalSign OCSP Responder (Direct Bypass)", Telemetry, DomainSuffix, "ocsp.globalsign.com", BypassDirect, 82, "Routes GlobalSign OCSP certificate checks direct at 0 RESI bytes"),
+        catalog_rule!("ocsp-comodoca", "Comodo CA OCSP Responder (Direct Bypass)", Telemetry, DomainSuffix, "ocsp.comodoca.com", BypassDirect, 82, "Routes Comodo OCSP certificate checks direct at 0 RESI bytes"),
+        catalog_rule!("ocsp-usertrust", "USERTrust OCSP Responder (Direct Bypass)", Telemetry, DomainSuffix, "ocsp.usertrust.com", BypassDirect, 82, "Routes USERTrust OCSP certificate checks direct at 0 RESI bytes"),
     ]
 }

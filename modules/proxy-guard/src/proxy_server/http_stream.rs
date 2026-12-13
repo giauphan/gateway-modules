@@ -384,12 +384,28 @@ pub(super) fn is_http_407_prefix(chunk: &[u8]) -> bool {
     parse_status_token(chunk) == Some("407")
 }
 
-/// Detects HTTP 429 (Too Many Requests) or 403 (Forbidden) anti-bot/rate-limit responses
-/// from the initial status line of an upstream HTTP response chunk.
-pub(super) fn detect_http_rate_limit_status(chunk: &[u8]) -> Option<u16> {
+/// Distinguishes IP rate limits (`429`) from anti-bot/fingerprint blocks (`403`) so HTTP retry
+/// logic rotates on `429` but fails fast after 2 consecutive `403`s (`LEAK-6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UpstreamBlockStatus {
+    RateLimited429,
+    Forbidden403,
+}
+
+impl UpstreamBlockStatus {
+    pub(super) fn code(self) -> u16 {
+        match self {
+            Self::RateLimited429 => 429,
+            Self::Forbidden403 => 403,
+        }
+    }
+}
+
+/// Detects HTTP 429 (IP rate-limit) vs 403 (Forbidden/WAF block) from an upstream HTTP status line.
+pub(super) fn detect_http_block_status(chunk: &[u8]) -> Option<UpstreamBlockStatus> {
     match parse_status_token(chunk)? {
-        "429" => Some(429),
-        "403" => Some(403),
+        "429" => Some(UpstreamBlockStatus::RateLimited429),
+        "403" => Some(UpstreamBlockStatus::Forbidden403),
         _ => None,
     }
 }
@@ -553,7 +569,7 @@ pub(super) fn needs_first_body_probe(chunk: &[u8], method: &str) -> bool {
 }
 
 /// Pipes upstream HTTP response bytes to the client with optional cache capture and
-/// optional `max_rx_bytes` circuit breaker (returns `(total_rx, captured_opt, saw_407, budget_aborted)`).
+/// optional `max_rx_bytes` circuit breaker (returns `(total_rx, captured_opt, saw_407, abort_reason)`).
 pub(super) fn pipe_response_with_prefix<R: Read>(
     initial_chunk: &[u8],
     upstream: &mut R,
@@ -561,11 +577,11 @@ pub(super) fn pipe_response_with_prefix<R: Read>(
     max_capture_bytes: usize,
     max_rx_bytes: Option<u64>,
     live_quotas: Option<&ResiQuotas>,
-) -> (u64, Option<Vec<u8>>, bool, bool) {
+) -> (u64, Option<Vec<u8>>, bool, Option<&'static str>) {
     let mut resp_buf = [0u8; HTTP_STREAM_BUF_SIZE];
     let mut total_rx = 0u64;
     let mut saw_407 = false;
-    let mut budget_aborted = false;
+    let mut abort_reason: Option<&'static str> = None;
     let mut captured = if max_capture_bytes > 0 {
         Some(Vec::with_capacity(max_capture_bytes.min(65536)))
     } else {
@@ -577,9 +593,15 @@ pub(super) fn pipe_response_with_prefix<R: Read>(
             saw_407 = true;
         }
         total_rx = initial_chunk.len() as u64;
-        let quota_exceeded = live_quotas.is_some_and(|q| !q.try_deduct_live(total_rx));
-        if max_rx_bytes.is_some_and(|cap| total_rx > cap) || quota_exceeded {
-            return (total_rx, None, saw_407, true);
+        let cap_exceeded = max_rx_bytes.is_some_and(|cap| total_rx > cap);
+        let quota_exceeded = !cap_exceeded && live_quotas.is_some_and(|q| !q.try_deduct_live(total_rx));
+        if cap_exceeded || quota_exceeded {
+            let reason = if quota_exceeded {
+                "resi-session-quota-exhausted"
+            } else {
+                "resi-response-cap-exceeded"
+            };
+            return (total_rx, None, saw_407, Some(reason));
         }
         if let Some(ref mut buf) = captured {
             if initial_chunk.len() <= max_capture_bytes {
@@ -590,7 +612,7 @@ pub(super) fn pipe_response_with_prefix<R: Read>(
         }
         if client.write_all(initial_chunk).is_err() {
             let _ = client.flush();
-            return (total_rx, None, saw_407, false);
+            return (total_rx, None, saw_407, None);
         }
     }
 
@@ -602,10 +624,16 @@ pub(super) fn pipe_response_with_prefix<R: Read>(
                     saw_407 = true;
                 }
                 total_rx = total_rx.saturating_add(n as u64);
-                let quota_exceeded = live_quotas.is_some_and(|q| !q.try_deduct_live(n as u64));
-                if max_rx_bytes.is_some_and(|cap| total_rx > cap) || quota_exceeded {
+                let cap_exceeded = max_rx_bytes.is_some_and(|cap| total_rx > cap);
+                let quota_exceeded =
+                    !cap_exceeded && live_quotas.is_some_and(|q| !q.try_deduct_live(n as u64));
+                if cap_exceeded || quota_exceeded {
                     captured = None;
-                    budget_aborted = true;
+                    abort_reason = Some(if quota_exceeded {
+                        "resi-session-quota-exhausted"
+                    } else {
+                        "resi-response-cap-exceeded"
+                    });
                     break;
                 }
                 if let Some(ref mut buf) = captured {
@@ -627,7 +655,7 @@ pub(super) fn pipe_response_with_prefix<R: Read>(
         }
     }
     let _ = client.flush();
-    (total_rx, captured, saw_407, budget_aborted)
+    (total_rx, captured, saw_407, abort_reason)
 }
 
 pub(super) fn read_bounded_response<R: Read>(

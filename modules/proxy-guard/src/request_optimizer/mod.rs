@@ -24,6 +24,17 @@ pub fn optimize_request_headers(raw_headers: &[u8]) -> Vec<u8> {
 /// keeping absolute-form request targets) or a direct/SOCKS5 origin connection (`via_http_proxy = false`,
 /// converting `GET http://host/path HTTP/1.1` into origin-form `GET /path HTTP/1.1` and ensuring `Host:`).
 pub fn optimize_request_headers_for_target(raw_headers: &[u8], via_http_proxy: bool) -> Vec<u8> {
+    optimize_request_headers_with_keep_alive(raw_headers, via_http_proxy, false)
+}
+
+/// Rewrites an HTTP header block with explicit control over upstream connection persistence
+/// (`keep_alive = true` emits `Connection: keep-alive` for framed/pooled upstream transports;
+/// `keep_alive = false` emits `Connection: close` for EOF-framed single-request hops).
+pub fn optimize_request_headers_with_keep_alive(
+    raw_headers: &[u8],
+    via_http_proxy: bool,
+    keep_alive: bool,
+) -> Vec<u8> {
     let header_str = match std::str::from_utf8(raw_headers) {
         Ok(s) => s,
         Err(_) => return raw_headers.to_vec(),
@@ -122,7 +133,11 @@ pub fn optimize_request_headers_for_target(raw_headers: &[u8], via_http_proxy: b
     if !has_accept_encoding {
         output.extend_from_slice(b"Accept-Encoding: gzip, deflate\r\n");
     }
-    output.extend_from_slice(b"Connection: close\r\n\r\n");
+    if keep_alive {
+        output.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
+    } else {
+        output.extend_from_slice(b"Connection: close\r\n\r\n");
+    }
 
     output
 }

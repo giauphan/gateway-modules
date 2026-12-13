@@ -88,7 +88,11 @@ pub fn media_and_font_rules() -> Vec<Rule> {
         rule!("fonts-net-cdn", "Fonts.com / Monotype Web Fonts CDN", Font, DomainSuffix, "fonts.net", Block204, 85, "Blocks cdn.fonts.net web font downloads"),
         // ── Waste Assets (contribute nothing to automation flows) ─────────────
         rule!("favicon", "Favicon ICO Files", HeavyMedia, UrlContains, "favicon.ico", Block204, 60, "Blocks favicon downloads that bots never render"),
-        rule!("service-worker", "Service Worker Scripts", Telemetry, UrlContains, "/sw.js", Block204, 60, "Blocks service worker registration that can trigger background sync"),
+        rule!("service-worker", "Service Worker Scripts (/sw.js)", Telemetry, UrlContains, "/sw.js", MockScript, 60, "Returns anti-bot-safe no-op Service Worker stub to prevent Workbox precaching"),
+        rule!("service-worker-full", "Service Worker Scripts (/service-worker.js)", Telemetry, UrlContains, "/service-worker.js", MockScript, 60, "Returns anti-bot-safe no-op Service Worker stub for /service-worker.js"),
+        rule!("service-worker-workbox", "Workbox Service Worker Scripts", Telemetry, UrlContains, "/workbox-", MockScript, 60, "Returns anti-bot-safe no-op Service Worker stub for Workbox precache workers"),
+        rule!("service-worker-ngsw", "Angular Service Worker (/ngsw-worker.js)", Telemetry, UrlContains, "/ngsw-worker.js", MockScript, 60, "Returns anti-bot-safe no-op Service Worker stub for Angular PWA workers"),
+        rule!("service-worker-firebase", "Firebase Messaging Service Worker", Telemetry, UrlContains, "/firebase-messaging-sw.js", MockScript, 60, "Returns anti-bot-safe no-op Service Worker stub for Firebase messaging workers"),
         rule!("web-manifest", "Web App Manifest", HeavyMedia, UrlContains, "/manifest.json", BlockEmptyJson, 58, "Returns minimal empty JSON for web app manifests"),
         rule!("web-manifest-webmanifest", "WebApp Manifest (.webmanifest)", HeavyMedia, Extension, ".webmanifest", BlockEmptyJson, 58, "Returns minimal empty JSON for .webmanifest files"),
         rule!("sourcemaps", "JavaScript Source Maps", HeavyMedia, Extension, ".js.map", Block204, 60, "Blocks JS source map downloads (dev-only, never needed for automation)"),

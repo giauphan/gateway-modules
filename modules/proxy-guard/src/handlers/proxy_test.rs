@@ -200,8 +200,18 @@ fn record_test_health_and_log(
 ) {
     if result.ok {
         service.record_proxy_result(&proxy.id, true);
+        if let Some(ref ip) = result.exit_ip {
+            let session_tok = body
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| crate::domain::extract_inline_session_token_from_id(&proxy.id));
+            service.cache_proxy_exit_ip(&proxy.id, session_tok, ip, None);
+        }
     } else if result.auth_error {
         service.record_proxy_auth_failure_with_reason(&proxy.id, result.error.as_deref());
+        service.invalidate_proxy_exit_ip(&proxy.id, None);
     } else {
         service.record_proxy_failure_with_reason(&proxy.id, result.error.as_deref());
     }

@@ -272,4 +272,29 @@ impl ProxyPoolManagementPort for ProxyGuardService {
     fn compute_proxy_clean_score(&self, proxy: &UpstreamProxy, provider: Option<&str>) -> u8 {
         self.proxy_pool.compute_proxy_clean_score(proxy, provider)
     }
+
+    fn cache_proxy_exit_ip(
+        &self,
+        proxy_id: &str,
+        session_token: Option<&str>,
+        exit_ip: &str,
+        ttl_secs: Option<u64>,
+    ) {
+        self.proxy_pool
+            .cache_proxy_exit_ip(proxy_id, session_token, exit_ip, ttl_secs);
+    }
+
+    fn get_cached_proxy_exit_ip(
+        &self,
+        proxy_id: &str,
+        session_token: Option<&str>,
+    ) -> Option<String> {
+        self.proxy_pool
+            .get_cached_proxy_exit_ip(proxy_id, session_token)
+    }
+
+    fn invalidate_proxy_exit_ip(&self, proxy_id: &str, session_token: Option<&str>) {
+        self.proxy_pool
+            .invalidate_proxy_exit_ip(proxy_id, session_token);
+    }
 }

@@ -48,8 +48,14 @@ export const FIREFOX_CAMOUFOX_PREFS: Record<string, boolean | number | string> =
   'media.autoplay.default': 5,
   'media.autoplay.blocking_policy': 2,
   'media.mediasource.enabled': false,
+  'media.preload.default': 1,
+  'media.preload.auto': 1,
   'app.update.auto': false,
   'app.update.enabled': false,
+  'app.normandy.enabled': false,
+  'app.shield.optoutstudies.enabled': false,
+  'browser.region.network.url': '',
+  'network.http.http3.enable': false,
   'network.prefetch-next': false,
   'network.dns.disablePrefetch': true,
   'network.dns.disablePrefetchFromHTTPS': true,
@@ -232,10 +238,17 @@ const FALLBACK_BLOCKED_DOMAINS = [
   'optimizationguide-pa.googleapis.com', 'content-autofill.googleapis.com',
   'cdn.cookielaw.org', 'geolocation.onetrust.com',
   'activity.windows.com', 'events.data.microsoft.com', 'radar.cedexis.com',
+  'posthog.com', 'browser-intake-datadoghq.eu', 'browser-intake-us3-datadoghq.com',
+  'browser-intake-us5-datadoghq.com', 'browser-intake-ap1-datadoghq.com',
+  'cloudflareinsights.com', 'contentsquare.net', 'mouseflow.com', 'pendo.io',
 ];
-const FALLBACK_STUB_SCRIPTS = ['connect.facebook.net', 'googletagmanager.com', 'google-analytics.com', 'analytics.google.com'];
+const FALLBACK_STUB_SCRIPTS = [
+  'connect.facebook.net', 'googletagmanager.com', 'google-analytics.com',
+  'analytics.google.com', 'datadoghq-browser-agent.com',
+];
 const CACHEABLE_CDN_HOSTS = [
   'static.xx.fbcdn.net', 'js.stripe.com', 'cdn.jsdelivr.net',
+  'cdnjs.cloudflare.com', 'unpkg.com',
   'gstatic.com', 'ssl.gstatic.com', 'content.sheerid.com', 'assets-resources.sheerid.com',
   'aadcdn.msftauth.net', 'aadcdn.msauth.net', 'logincdn.msftauth.net', 'oktacdn.com',
   'ajax.aspnetcdn.com', 'stackpath.bootstrapcdn.com', 'maxcdn.bootstrapcdn.com',

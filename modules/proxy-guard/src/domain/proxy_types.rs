@@ -313,6 +313,40 @@ pub fn is_residential_pool_or_tag(label: &str) -> bool {
         )
 }
 
+/// Returns `true` when the client explicitly requested a non-residential pool
+/// (e.g. `static_ip`, `static_isp`, `isp`, `datacenter`, `surfshark`) rather than
+/// leaving the pool unspecified/`default` or requesting a residential pool.
+pub fn is_explicit_non_resi_pool(pool: Option<&str>) -> bool {
+    pool.map(str::trim)
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("default"))
+        .is_some_and(|p| !is_residential_pool_or_tag(p))
+}
+
+/// Resolves the effective pool name when a domain rule specifies `RuleAction::RoutePool(rule_pool)`.
+///
+/// LEAK-2 protection:
+/// - If the client explicitly requested a non-RESI pool (`static_ip`, `isp`, `datacenter`, etc.)
+///   and the rule targets a residential pool, preserve the client's explicit non-RESI pool so
+///   unmetered/media workers are never silently redirected onto pay-per-GB residential bandwidth.
+/// - Returns `(effective_pool, rule_forced_residential)` where `rule_forced_residential` is `true`
+///   if the rule redirected an unspecified/non-RESI client query onto a residential pool.
+pub fn resolve_route_pool_target(
+    client_pool: Option<&str>,
+    rule_pool: &str,
+) -> (String, bool) {
+    let trimmed_client = client_pool
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("default"));
+    let rule_is_resi = is_residential_pool_or_tag(rule_pool);
+    if let Some(cp) = trimmed_client {
+        if !is_residential_pool_or_tag(cp) && rule_is_resi {
+            return (cp.to_string(), false);
+        }
+    }
+    let forced_resi = rule_is_resi && !trimmed_client.is_some_and(is_residential_pool_or_tag);
+    (rule_pool.to_string(), forced_resi)
+}
+
 /// Canonical single source of truth for identifying known Residential / Mobile upstream gateways.
 pub fn is_residential_provider_host(host: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
