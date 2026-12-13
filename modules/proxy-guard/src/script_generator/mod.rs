@@ -39,4 +39,10 @@ impl ScriptGenerator {
     pub fn camoufox_py() -> String {
         include_str!("camoufox_shared_bundle_cache.py").to_string()
     }
+
+    /// Generates the Hybrid Camoufox Bootstrap + Zero-Navigation In-Page `fetch()` Engine
+    /// Python module (Sticky `exit_ip` GeoIP Cache + Cost-per-Success `403` Circuit Breaker).
+    pub fn camoufox_hybrid_py() -> String {
+        include_str!("camoufox_hybrid_bootstrap.py").to_string()
+    }
 }

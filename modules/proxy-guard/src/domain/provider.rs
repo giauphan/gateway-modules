@@ -60,6 +60,26 @@ pub fn is_shared_captcha_host(raw_host: &str) -> bool {
         || h.ends_with(".funcaptcha.com")
 }
 
+/// Returns `true` when `sni_host` is an RFC Encrypted Client Hello (ECH) public outer SNI
+/// (e.g. `cloudflare-ech.com`) inside an already rule-verified named-hostname CONNECT tunnel (`R3-3`).
+/// Never returns `true` for raw-IP tunnels (`CONNECT 104.x.x.x:443`), preserving strict SNI policy.
+pub fn is_ech_outer_sni_for_named_tunnel(sni_host: &str, tunnel_host: &str) -> bool {
+    let Some(sni_clean) = extract_clean_host(sni_host) else {
+        return false;
+    };
+    let Some(tunnel_clean) = extract_clean_host(tunnel_host) else {
+        return false;
+    };
+    let sni_low = sni_clean.to_ascii_lowercase();
+    let is_ech_public_name =
+        sni_low == "cloudflare-ech.com" || sni_low.ends_with(".cloudflare-ech.com");
+    if !is_ech_public_name {
+        return false;
+    }
+    let tunnel_low = tunnel_clean.to_ascii_lowercase();
+    tunnel_low != "cloudflare-ech.com" && !tunnel_low.ends_with(".cloudflare-ech.com")
+}
+
 /// Infers a canonical provider key from a target `host` or `host:port` when the client
 /// did not supply an explicit provider tag. Returns `None` for bare IP addresses or
 /// single-label hostnames.

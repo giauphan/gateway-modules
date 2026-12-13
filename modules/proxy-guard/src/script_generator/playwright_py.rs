@@ -29,8 +29,20 @@ FIREFOX_CAMOUFOX_PREFS = {
     "media.autoplay.default": 5,
     "media.autoplay.blocking_policy": 2,
     "media.mediasource.enabled": False,
+    "media.preload.default": 1,
+    "media.preload.auto": 1,
     "app.update.auto": False,
     "app.update.enabled": False,
+    "app.normandy.enabled": False,
+    "app.shield.optoutstudies.enabled": False,
+    "browser.region.network.url": "",
+    "network.http.http3.enable": False,
+    "network.http.http2.coalesce-hostnames": False,
+    "network.dns.echconfig.enabled": False,
+    "network.dns.http3_echconfig.enabled": False,
+    "network.dns.use_https_rr_as_altsvc": False,
+    "security.tls.ech.grease_probability": 0,
+    "network.trr.mode": 5,
     "network.prefetch-next": False,
     "network.dns.disablePrefetch": True,
     "network.dns.disablePrefetchFromHTTPS": True,
@@ -100,10 +112,17 @@ FALLBACK_BLOCKED_DOMAINS = (
     "optimizationguide-pa.googleapis.com", "content-autofill.googleapis.com",
     "cdn.cookielaw.org", "geolocation.onetrust.com",
     "activity.windows.com", "events.data.microsoft.com", "radar.cedexis.com",
+    "posthog.com", "browser-intake-datadoghq.eu", "browser-intake-us3-datadoghq.com",
+    "browser-intake-us5-datadoghq.com", "browser-intake-ap1-datadoghq.com",
+    "cloudflareinsights.com", "contentsquare.net", "mouseflow.com", "pendo.io",
 )
-FALLBACK_STUB_SCRIPTS = ("connect.facebook.net", "googletagmanager.com", "google-analytics.com", "analytics.google.com")
+FALLBACK_STUB_SCRIPTS = (
+    "connect.facebook.net", "googletagmanager.com", "google-analytics.com",
+    "analytics.google.com", "datadoghq-browser-agent.com",
+)
 CACHEABLE_CDN_HOSTS = (
     "static.xx.fbcdn.net", "js.stripe.com", "cdn.jsdelivr.net",
+    "cdnjs.cloudflare.com", "unpkg.com",
     "gstatic.com", "ssl.gstatic.com", "content.sheerid.com", "assets-resources.sheerid.com",
     "aadcdn.msftauth.net", "aadcdn.msauth.net", "logincdn.msftauth.net", "oktacdn.com",
     "ajax.aspnetcdn.com", "stackpath.bootstrapcdn.com", "maxcdn.bootstrapcdn.com",
@@ -260,6 +279,7 @@ def launch_with_proxy_guard(
             "--no-default-browser-check",
             "--disable-sync",
             "--autoplay-policy=document-user-activation-required",
+            "--disable-features=SpeculationRulesPrefetchProxy,Prerender2",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--enforce-webrtc-ip-permission-check",
         ],
@@ -286,6 +306,7 @@ def _attach_fallback_route_blocker(
     cache_root = Path(asset_cache_dir) if asset_cache_dir else None
     if cache_root:
         cache_root.mkdir(parents=True, exist_ok=True)
+    fulfilled_ids: set[int] = set()
 
     def handle_route(route):
         req = route.request
@@ -298,10 +319,8 @@ def _attach_fallback_route_blocker(
             return
         if block_bloat:
             if any(host == d or host.endswith("." + d) for d in FALLBACK_STUB_SCRIPTS):
+                fulfilled_ids.add(id(req))
                 route.fulfill(status=200, content_type="application/javascript", body="window.dataLayer=window.dataLayer||[];window.gtag=function(){};")
-                return
-            if host == "app.launchdarkly.com":
-                route.fulfill(status=200, content_type="application/json", body="{}")
                 return
             if (
                 req.resource_type in ("media", "font")
@@ -326,35 +345,59 @@ def _attach_fallback_route_blocker(
                     if float(meta.get("expiresAtMs", 0)) > time.time() * 1000:
                         raw = cache_file.read_bytes()
                         if raw:
+                            fulfilled_ids.add(id(req))
                             route.fulfill(status=200, headers=meta.get("headers") or {"content-type": ctype}, body=raw)
                             return
             except Exception:
                 pass
-            try:
-                resp = route.fetch()
-                if resp.status != 200:
-                    route.fulfill(response=resp)
-                    return
-                hdrs = {k.lower(): v for k, v in resp.headers.items()}
-                raw = resp.body()
-                ttl_secs = _parse_freshness_secs(hdrs)
-                if ttl_secs > 0 and 0 < len(raw) <= 4 * 1024 * 1024:
-                    safe_hdrs = {h: hdrs[h] for h in SAFE_REPLAY_HEADERS if h in hdrs}
-                    safe_hdrs.setdefault("content-type", ctype)
-                    suffix = f".{os.getpid()}.{int(time.time() * 1000)}.tmp"
-                    tmp_bin = cache_root / f"{key}.bin{suffix}"
-                    tmp_meta = cache_root / f"{key}.meta.json{suffix}"
-                    tmp_bin.write_bytes(raw)
-                    os.replace(tmp_bin, cache_file)
-                    tmp_meta.write_text(json.dumps({"expiresAtMs": (time.time() + ttl_secs) * 1000, "headers": safe_hdrs}), encoding="utf-8")
-                    os.replace(tmp_meta, meta_file)
-                route.fulfill(response=resp, body=raw)
-                return
-            except Exception:
-                pass
         route.continue_()
 
-    context.route("**/*", handle_route)
+    def _capture_native_response(resp):
+        if not cache_root or resp.status != 200:
+            return
+        try:
+            req = resp.request
+            if id(req) in fulfilled_ids:
+                fulfilled_ids.discard(id(req))
+                return
+            if req.method != "GET":
+                return
+            clean_url = resp.url.lower().split("?")[0]
+            host = (urlparse(resp.url).hostname or "").lower()
+            if any(host == d or host.endswith("." + d) for d in NEVER_CACHE_DOMAINS):
+                return
+            if not _is_cacheable_asset_url(host, clean_url):
+                return
+            raw_req_hdrs = req.all_headers() if hasattr(req, "all_headers") else req.headers
+            if any(k.lower() in ("authorization", "cookie") and v for k, v in raw_req_hdrs.items()):
+                return
+            raw_resp_hdrs = resp.all_headers() if hasattr(resp, "all_headers") else resp.headers
+            hdrs = {k.lower(): v for k, v in raw_resp_hdrs.items()}
+            ttl_secs = _parse_freshness_secs(hdrs)
+            if ttl_secs <= 0:
+                return
+            raw = resp.body()
+            if not (0 < len(raw) <= 4 * 1024 * 1024):
+                return
+            key = hashlib.sha256(resp.url.encode("utf-8")).hexdigest()
+            cache_file = cache_root / f"{key}.bin"
+            meta_file = cache_root / f"{key}.meta.json"
+            safe_hdrs = {h: hdrs[h] for h in SAFE_REPLAY_HEADERS if h in hdrs}
+            safe_hdrs.setdefault("content-type", _guess_content_type(clean_url))
+            suffix = f".{os.getpid()}.{int(time.time() * 1000)}.tmp"
+            tmp_bin = cache_root / f"{key}.bin{suffix}"
+            tmp_meta = cache_root / f"{key}.meta.json{suffix}"
+            tmp_bin.write_bytes(raw)
+            os.replace(tmp_bin, cache_file)
+            tmp_meta.write_text(json.dumps({"expiresAtMs": (time.time() + ttl_secs) * 1000, "headers": safe_hdrs}), encoding="utf-8")
+            os.replace(tmp_meta, meta_file)
+        except Exception:
+            pass
+
+    route_pattern = "**/*" if block_bloat else re.compile(r"^https?://[^/?#]+/[^?#]*\.(?:js|mjs|css|wasm|svg|png|jpe?g|webp|ico)(?:\?[^#]*)?$", re.IGNORECASE)
+    context.route(route_pattern, handle_route)
+    if cache_root:
+        context.on("response", _capture_native_response)
 "#
     .to_string()
 }

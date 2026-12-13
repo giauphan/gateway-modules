@@ -2,7 +2,7 @@
   "id": "proxy-guard",
   "name": "Proxy Guard",
   "short_name": "Proxy Guard",
-  "version": "1.61.0",
+  "version": "1.62.0",
   "namespace": "/custom/proxy-guard",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -202,7 +202,7 @@
           "target": {
             "type": "string",
             "description": "Target framework: 'playwright' (Python/Node), 'puppeteer' (Node), or 'mitmproxy' (Python addon)",
-            "enum": ["playwright_ts", "playwright_py", "camoufox_py", "puppeteer_ts", "mitmproxy_py"]
+            "enum": ["playwright_ts", "playwright_py", "camoufox_py", "camoufox_hybrid_py", "puppeteer_ts", "mitmproxy_py"]
           }
         },
         "required": ["target"]

@@ -190,9 +190,73 @@ fn summarize_group_probe(
     (aggregate, healthy_count)
 }
 
+fn resolve_proxy_for_test_id(
+    proxies: Vec<UpstreamProxy>,
+    requested_id: &str,
+) -> Option<UpstreamProxy> {
+    if let Some(exact) = proxies.iter().find(|p| p.id == requested_id) {
+        return Some(exact.clone());
+    }
+    if let Some(by_identity) = proxies
+        .iter()
+        .find(|p| crate::proxy_pool::same_proxy_identity(p, requested_id))
+    {
+        return Some(by_identity.clone());
+    }
+    // Only fall back to bare `host:port` when the requested ID carries no credential component.
+    if requested_id.splitn(3, ':').nth(2).is_none() {
+        if let Some(by_host_port) = proxies
+            .into_iter()
+            .find(|p| format!("{}:{}", p.host, p.port).eq_ignore_ascii_case(requested_id))
+        {
+            return Some(by_host_port);
+        }
+    }
+    None
+}
+
+fn materialize_sticky_test_target(
+    base: &UpstreamProxy,
+    requested_id: &str,
+    body: &Value,
+) -> UpstreamProxy {
+    let req_country = body
+        .get("country")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let req_session = body
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut target = base.clone();
+    if let Some(cc) = req_country {
+        let already_matches = target
+            .country
+            .as_deref()
+            .is_some_and(|pc| crate::domain::countries_match(pc, cc));
+        if !already_matches {
+            if let Some(adapted) = target.adapt_country(cc) {
+                target = adapted;
+            }
+        }
+    }
+    if let Some(sid) = req_session {
+        target = target.with_sticky_session_for(sid, req_country);
+    } else if let Some(inline_tok) =
+        crate::domain::extract_inline_session_token_from_id(requested_id)
+    {
+        target = target.with_pinned_session_token(inline_tok, req_country);
+    }
+    target.with_concrete_lease_id()
+}
+
 fn record_test_health_and_log(
     service: &ProxyGuardService,
     proxy: &UpstreamProxy,
+    probed_alias_id: Option<&str>,
     target_url: &str,
     result: &ProxyProbeResult,
     group_counts: Option<(usize, usize)>,
@@ -200,8 +264,30 @@ fn record_test_health_and_log(
 ) {
     if result.ok {
         service.record_proxy_result(&proxy.id, true);
+        if let Some(ref ip) = result.exit_ip {
+            let explicit_sid = body
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let inline_tok = probed_alias_id
+                .and_then(crate::domain::extract_inline_session_token_from_id)
+                .or_else(|| crate::domain::extract_inline_session_token_from_id(&proxy.id));
+            let session_tok = explicit_sid.or(inline_tok);
+            // Do not cache rotating residential exit IPs unscoped when no sticky session was used.
+            if session_tok.is_some() || !proxy.is_residential_product() {
+                service.cache_proxy_exit_ip(&proxy.id, session_tok, ip, None);
+                if let Some(alias) = probed_alias_id.filter(|a| *a != proxy.id) {
+                    service.cache_proxy_exit_ip(alias, session_tok, ip, None);
+                }
+            }
+        }
     } else if result.auth_error {
         service.record_proxy_auth_failure_with_reason(&proxy.id, result.error.as_deref());
+        service.invalidate_proxy_exit_ip(&proxy.id, None);
+        if let Some(alias) = probed_alias_id.filter(|a| *a != proxy.id) {
+            service.invalidate_proxy_exit_ip(alias, None);
+        }
     } else {
         service.record_proxy_failure_with_reason(&proxy.id, result.error.as_deref());
     }
@@ -282,7 +368,13 @@ pub fn execute_proxy_test_report(
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let (proxy, is_registered) = if let Some(raw_url) = body
+    let requested_id_opt = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (health_proxy, probe_proxy, is_registered) = if let Some(raw_url) = body
         .get("url")
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -290,17 +382,9 @@ pub fn execute_proxy_test_report(
     {
         let parsed = UpstreamProxy::parse(raw_url, None, None, None)
             .map_err(|e| (400, format!("Invalid proxy URL: {e}")))?;
-        (parsed, false)
-    } else if let Some(id) = body
-        .get("id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let found = service
-            .list_proxies()
-            .into_iter()
-            .find(|p| p.id == id)
+        (parsed.clone(), parsed, false)
+    } else if let Some(id) = requested_id_opt {
+        let found = resolve_proxy_for_test_id(service.list_proxies(), id)
             .ok_or_else(|| (404, format!("Proxy with ID '{id}' not found in pool")))?;
         let group_size = found.group_size();
         if group_size > 1 {
@@ -318,6 +402,7 @@ pub fn execute_proxy_test_report(
                 record_test_health_and_log(
                     service,
                     &found,
+                    Some(id),
                     target_url,
                     &result,
                     Some((healthy_count, group_results.len())),
@@ -332,7 +417,8 @@ pub fn execute_proxy_test_report(
                 group_results,
             });
         }
-        (found, true)
+        let materialized = materialize_sticky_test_target(&found, id, body);
+        (found, materialized, true)
     } else {
         let strategy = body
             .get("strategy")
@@ -373,12 +459,39 @@ pub fn execute_proxy_test_report(
                 "No healthy upstream proxy available in pool".to_string(),
             )
         })?;
-        (selected, true)
+        (selected.clone(), selected.with_concrete_lease_id(), true)
     };
 
-    let result = probe_upstream_proxy(&proxy, target_url, timeout_secs).map_err(|e| (400, e))?;
+    let result =
+        probe_upstream_proxy(&probe_proxy, target_url, timeout_secs).map_err(|e| (400, e))?;
     if is_registered && record_health {
-        record_test_health_and_log(service, &proxy, target_url, &result, None, body);
+        record_test_health_and_log(
+            service,
+            &health_proxy,
+            Some(probe_proxy.id.as_str()),
+            target_url,
+            &result,
+            None,
+            body,
+        );
+        if let Some(req_id) =
+            requested_id_opt.filter(|r| *r != health_proxy.id && *r != probe_proxy.id)
+        {
+            if result.auth_error {
+                service.invalidate_proxy_exit_ip(req_id, None);
+            } else if let Some(ip) = result.exit_ip.as_ref().filter(|_| result.ok) {
+                let explicit_sid = body
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let tok = explicit_sid
+                    .or_else(|| crate::domain::extract_inline_session_token_from_id(req_id));
+                if tok.is_some() || !health_proxy.is_residential_product() {
+                    service.cache_proxy_exit_ip(req_id, tok, ip, None);
+                }
+            }
+        }
     }
 
     Ok(ProxyTestReport {
@@ -577,7 +690,7 @@ pub fn handle_test_all_proxies(body: &Value, service: &ProxyGuardService) -> Val
                     .collect();
                 service.record_group_host_health(&proxy.id, &host_outcomes);
             }
-            record_test_health_and_log(service, proxy, target_url, &res, group_counts, body);
+            record_test_health_and_log(service, proxy, None, target_url, &res, group_counts, body);
         }
         results.push(res);
     }

@@ -479,6 +479,29 @@ pub trait ProxyPoolManagementPort: Send + Sync {
     fn compute_proxy_clean_score(&self, proxy: &UpstreamProxy, _provider: Option<&str>) -> u8 {
         proxy.base_clean_score()
     }
+
+    /// Caches a verified Exit IP for `(proxy_id, session_token)` (default TTL 15 min) to avoid
+    /// redundant external GeoIP lookups on sticky sessions (`LEAK-4`).
+    fn cache_proxy_exit_ip(
+        &self,
+        _proxy_id: &str,
+        _session_token: Option<&str>,
+        _exit_ip: &str,
+        _ttl_secs: Option<u64>,
+    ) {
+    }
+
+    /// Returns a non-expired cached Exit IP for `(proxy_id, session_token)` when available.
+    fn get_cached_proxy_exit_ip(
+        &self,
+        _proxy_id: &str,
+        _session_token: Option<&str>,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Invalidates a cached Exit IP for `(proxy_id, session_token)` (or all sessions if `None`).
+    fn invalidate_proxy_exit_ip(&self, _proxy_id: &str, _session_token: Option<&str>) {}
 }
 
 /// Outward Port: Storage abstraction for upstream proxy pool persistence.

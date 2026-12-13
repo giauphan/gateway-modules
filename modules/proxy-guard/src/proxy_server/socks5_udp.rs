@@ -219,9 +219,20 @@ impl<'a> UpstreamPoolRouter<'a> {
         } else {
             RelayScope::Default
         };
-        let pool = pool_key
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
+        let client_requested_non_resi =
+            crate::domain::is_explicit_non_resi_pool(self.default_query.pool.as_deref());
+        let (resolved_pool_owned, rule_forced_resi) =
+            if let Some(explicit_pool) = pool_key.map(str::trim).filter(|p| !p.is_empty()) {
+                let (eff, forced) = crate::domain::resolve_route_pool_target(
+                    self.default_query.pool.as_deref(),
+                    explicit_pool,
+                );
+                (Some(eff), forced)
+            } else {
+                (None, false)
+            };
+        let pool = resolved_pool_owned
+            .as_deref()
             .or(self.default_query.pool.as_deref());
         let key = RelayKey::new(pool, scope);
 
@@ -243,13 +254,12 @@ impl<'a> UpstreamPoolRouter<'a> {
                 return None;
             }
             let mut pool_query = self.default_query.clone();
-            if let Some(explicit_pool) = pool_key.map(str::trim).filter(|p| !p.is_empty()) {
-                pool_query.pool = Some(explicit_pool.to_string());
-                pool_query.lease_affinity = false;
+            if let Some(ref effective_pool) = resolved_pool_owned {
+                pool_query.pool = Some(effective_pool.clone());
                 if pool_query.preferred_id.as_deref().is_some_and(|pid| {
                     !service
                         .find_proxy_pool(pid)
-                        .is_some_and(|p| p.eq_ignore_ascii_case(explicit_pool))
+                        .is_some_and(|p| p.eq_ignore_ascii_case(effective_pool))
                 }) {
                     pool_query.preferred_id = None;
                 }
@@ -268,7 +278,9 @@ impl<'a> UpstreamPoolRouter<'a> {
                 let rx_bytes = Arc::new(AtomicU64::new(0));
                 let relay_stop = Arc::new(AtomicBool::new(false));
                 let budget_aborted = Arc::new(AtomicBool::new(false));
-                let allow_heavy = self.allow_heavy();
+                let budget_abort_was_quota = Arc::new(AtomicBool::new(false));
+                let allow_heavy = self.allow_heavy()
+                    && !(assoc.is_residential && (rule_forced_resi || client_requested_non_resi));
                 let (resi_budget, max_tx_bytes, session_quota, ip_quota) =
                     if assoc.is_residential && !allow_heavy {
                         let sq = service.resi_session_quota_bucket(
@@ -293,6 +305,7 @@ impl<'a> UpstreamPoolRouter<'a> {
                     &relay_stop,
                     resi_budget,
                     &budget_aborted,
+                    &budget_abort_was_quota,
                 );
                 self.failed_dial_at_ms.remove(&key);
                 self.relays.insert(
@@ -303,6 +316,7 @@ impl<'a> UpstreamPoolRouter<'a> {
                         rx_bytes,
                         relay_stop,
                         budget_aborted,
+                        budget_abort_was_quota,
                         max_tx_bytes,
                         session_quota,
                         ip_quota,

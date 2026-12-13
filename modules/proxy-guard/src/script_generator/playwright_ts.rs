@@ -48,8 +48,20 @@ export const FIREFOX_CAMOUFOX_PREFS: Record<string, boolean | number | string> =
   'media.autoplay.default': 5,
   'media.autoplay.blocking_policy': 2,
   'media.mediasource.enabled': false,
+  'media.preload.default': 1,
+  'media.preload.auto': 1,
   'app.update.auto': false,
   'app.update.enabled': false,
+  'app.normandy.enabled': false,
+  'app.shield.optoutstudies.enabled': false,
+  'browser.region.network.url': '',
+  'network.http.http3.enable': false,
+  'network.http.http2.coalesce-hostnames': false,
+  'network.dns.echconfig.enabled': false,
+  'network.dns.http3_echconfig.enabled': false,
+  'network.dns.use_https_rr_as_altsvc': false,
+  'security.tls.ech.grease_probability': 0,
+  'network.trr.mode': 5,
   'network.prefetch-next': false,
   'network.dns.disablePrefetch': true,
   'network.dns.disablePrefetchFromHTTPS': true,
@@ -194,6 +206,7 @@ export async function launchWithProxyGuard(
       '--no-default-browser-check',
       '--disable-sync',
       '--autoplay-policy=document-user-activation-required',
+      '--disable-features=SpeculationRulesPrefetchProxy,Prerender2',
       '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
       '--enforce-webrtc-ip-permission-check',
     ],
@@ -232,10 +245,17 @@ const FALLBACK_BLOCKED_DOMAINS = [
   'optimizationguide-pa.googleapis.com', 'content-autofill.googleapis.com',
   'cdn.cookielaw.org', 'geolocation.onetrust.com',
   'activity.windows.com', 'events.data.microsoft.com', 'radar.cedexis.com',
+  'posthog.com', 'browser-intake-datadoghq.eu', 'browser-intake-us3-datadoghq.com',
+  'browser-intake-us5-datadoghq.com', 'browser-intake-ap1-datadoghq.com',
+  'cloudflareinsights.com', 'contentsquare.net', 'mouseflow.com', 'pendo.io',
 ];
-const FALLBACK_STUB_SCRIPTS = ['connect.facebook.net', 'googletagmanager.com', 'google-analytics.com', 'analytics.google.com'];
+const FALLBACK_STUB_SCRIPTS = [
+  'connect.facebook.net', 'googletagmanager.com', 'google-analytics.com',
+  'analytics.google.com', 'datadoghq-browser-agent.com',
+];
 const CACHEABLE_CDN_HOSTS = [
   'static.xx.fbcdn.net', 'js.stripe.com', 'cdn.jsdelivr.net',
+  'cdnjs.cloudflare.com', 'unpkg.com',
   'gstatic.com', 'ssl.gstatic.com', 'content.sheerid.com', 'assets-resources.sheerid.com',
   'aadcdn.msftauth.net', 'aadcdn.msauth.net', 'logincdn.msftauth.net', 'oktacdn.com',
   'ajax.aspnetcdn.com', 'stackpath.bootstrapcdn.com', 'maxcdn.bootstrapcdn.com',
@@ -325,8 +345,12 @@ async function attachFallbackRouteBlocker(
   cfg: { blockBloat: boolean; assetCacheDir?: string }
 ): Promise<void> {
   if (cfg.assetCacheDir) await fs.promises.mkdir(cfg.assetCacheDir, { recursive: true });
+  const locallyFulfilled = new WeakSet<object>();
 
-  await context.route('**/*', async (route: Route) => {
+  const routePattern = cfg.blockBloat
+    ? '**/*'
+    : /^https?:\/\/[^/?#]+\/[^?#]*\.(?:js|mjs|css|wasm|svg|png|jpe?g|webp|ico)(?:\?[^#]*)?$/i;
+  await context.route(routePattern, async (route: Route) => {
     const req = route.request();
     const url = req.url();
     const lowerUrl = url.toLowerCase();
@@ -338,10 +362,8 @@ async function attachFallbackRouteBlocker(
     }
     if (cfg.blockBloat) {
       if (FALLBACK_STUB_SCRIPTS.some((d) => host === d || host.endsWith('.' + d))) {
+        locallyFulfilled.add(req);
         return route.fulfill({ status: 200, contentType: 'application/javascript', body: 'window.dataLayer=window.dataLayer||[];window.gtag=function(){};' });
-      }
-      if (host === 'app.launchdarkly.com') {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
       }
       if (
         req.resourceType() === 'media' ||
@@ -368,41 +390,60 @@ async function attachFallbackRouteBlocker(
         if (typeof meta?.expiresAtMs === 'number' && Date.now() < meta.expiresAtMs) {
           const cachedBody = await fs.promises.readFile(cacheFile);
           if (cachedBody.length > 0) {
+            locallyFulfilled.add(req);
             return route.fulfill({ status: 200, headers: meta.headers || { 'content-type': guessContentType(cleanUrl) }, body: cachedBody });
           }
         }
       } catch {
         // Cache miss or corrupted metadata; refetch cleanly
       }
-      try {
-        const resp = await route.fetch();
-        if (resp.status() !== 200) {
-          return route.fulfill({ response: resp });
-        }
-        const hdrs: Record<string, string> = {};
-        for (const [k, v] of Object.entries(resp.headers())) hdrs[k.toLowerCase()] = v;
-        const body = await resp.body();
-        const ttlMs = parseFreshnessMs(hdrs);
-        if (ttlMs > 0 && body.length > 0 && body.length <= 4 * 1024 * 1024) {
-          const safeHdrs: Record<string, string> = {};
-          for (const h of SAFE_REPLAY_HEADERS) {
-            if (hdrs[h]) safeHdrs[h] = hdrs[h];
-          }
-          if (!safeHdrs['content-type']) safeHdrs['content-type'] = guessContentType(cleanUrl);
-          const metaPayload = JSON.stringify({ expiresAtMs: Date.now() + ttlMs, headers: safeHdrs });
-          const suffix = `.${process.pid}.${Date.now()}.tmp`;
-          await fs.promises.writeFile(cacheFile + suffix, body);
-          await fs.promises.rename(cacheFile + suffix, cacheFile);
-          await fs.promises.writeFile(metaFile + suffix, metaPayload);
-          await fs.promises.rename(metaFile + suffix, metaFile);
-        }
-        return route.fulfill({ response: resp, body });
-      } catch (err) {
-        console.debug('[proxy-guard] fallback asset cache bypassed:', err);
-      }
     }
     return route.continue();
   });
+
+  if (cfg.assetCacheDir) {
+    const cacheDir = cfg.assetCacheDir;
+    context.on('response', async (resp) => {
+      try {
+        const req = resp.request();
+        if (locallyFulfilled.has(req) || resp.status() !== 200 || req.method() !== 'GET') return;
+        const url = resp.url();
+        const cleanUrl = url.toLowerCase().split('?')[0];
+        const host = new URL(url).hostname.toLowerCase();
+        if (NEVER_CACHE_DOMAINS.some((d) => host === d || host.endsWith('.' + d))) return;
+        if (!isCacheableAssetUrl(host, cleanUrl)) return;
+        const rawReqHdrs = typeof req.allHeaders === 'function' ? await req.allHeaders() : req.headers();
+        const hasCreds = Object.keys(rawReqHdrs).some((k) => {
+          const lk = k.toLowerCase();
+          return (lk === 'authorization' || lk === 'cookie') && Boolean(rawReqHdrs[k]);
+        });
+        if (hasCreds) return;
+        const rawRespHdrs = typeof resp.allHeaders === 'function' ? await resp.allHeaders() : resp.headers();
+        const hdrs: Record<string, string> = {};
+        for (const [k, v] of Object.entries(rawRespHdrs)) hdrs[k.toLowerCase()] = v;
+        const ttlMs = parseFreshnessMs(hdrs);
+        if (ttlMs <= 0) return;
+        const body = await resp.body();
+        if (body.length === 0 || body.length > 4 * 1024 * 1024) return;
+        const key = crypto.createHash('sha256').update(url).digest('hex');
+        const cacheFile = path.join(cacheDir, `${key}.bin`);
+        const metaFile = path.join(cacheDir, `${key}.meta.json`);
+        const safeHdrs: Record<string, string> = {};
+        for (const h of SAFE_REPLAY_HEADERS) {
+          if (hdrs[h]) safeHdrs[h] = hdrs[h];
+        }
+        if (!safeHdrs['content-type']) safeHdrs['content-type'] = guessContentType(cleanUrl);
+        const metaPayload = JSON.stringify({ expiresAtMs: Date.now() + ttlMs, headers: safeHdrs });
+        const suffix = `.${process.pid}.${Date.now()}.tmp`;
+        await fs.promises.writeFile(cacheFile + suffix, body);
+        await fs.promises.rename(cacheFile + suffix, cacheFile);
+        await fs.promises.writeFile(metaFile + suffix, metaPayload);
+        await fs.promises.rename(metaFile + suffix, metaFile);
+      } catch {
+        // Ignore transient body read errors on navigated/closed pages
+      }
+    });
+  }
 }
 "#
     .to_string()

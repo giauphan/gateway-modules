@@ -5,6 +5,7 @@
 //! rotation strategies (Round-Robin, Sticky Session, Lowest Failures), and automatic failover.
 
 mod client_blocks;
+mod exit_ip_cache;
 mod group;
 mod health_update;
 mod identity;
@@ -17,6 +18,7 @@ mod sticky;
 mod strategy;
 
 use client_blocks::{is_proxy_blocked_for_client_ids, ClientIpBlockStore};
+use exit_ip_cache::ExitIpCache;
 use provider_distribution::{effective_client_key, ProviderDistributionStore};
 
 use crate::domain::{
@@ -26,9 +28,8 @@ use crate::domain::{
     UpstreamProxyUpdate,
 };
 use crate::ports::{ProxyPoolManagementPort, ProxyPoolStoragePort};
-use identity::{
-    now_epoch_secs, same_proxy_identity, AUTH_407_QUARANTINE_TTL_SECS, UNHEALTHY_FAILURE_THRESHOLD,
-};
+pub(crate) use identity::same_proxy_identity;
+use identity::{now_epoch_secs, AUTH_407_QUARANTINE_TTL_SECS, UNHEALTHY_FAILURE_THRESHOLD};
 use runtime_settings::normalize_allowlist;
 use selection::{
     filter_candidates, is_proxy_saturated, select_fallback_candidate, CandidateFilterContext,
@@ -71,6 +72,7 @@ pub struct ProxyPool {
     resi_providers_env_override: AtomicBool,
     client_ip_blocks: ClientIpBlockStore,
     provider_dist: ProviderDistributionStore,
+    exit_ip_cache: ExitIpCache,
     group_unhealthy_hosts: RwLock<HashMap<String, HashMap<String, u64>>>,
 }
 
@@ -121,6 +123,7 @@ impl ProxyPool {
             resi_providers_env_override: AtomicBool::new(false),
             client_ip_blocks: ClientIpBlockStore::new(),
             provider_dist,
+            exit_ip_cache: ExitIpCache::new(),
             group_unhealthy_hosts: RwLock::new(HashMap::new()),
         }
     }
@@ -769,5 +772,17 @@ impl ProxyPoolManagementPort for ProxyPool {
     fn compute_proxy_clean_score(&self, proxy: &UpstreamProxy, provider: Option<&str>) -> u8 {
         let snap = self.provider_dist.snapshot_for_provider(provider, "");
         snap.clean_score(proxy)
+    }
+
+    fn cache_proxy_exit_ip(&self, id: &str, tok: Option<&str>, ip: &str, ttl: Option<u64>) {
+        self.exit_ip_cache.record(id, tok, ip, ttl);
+    }
+
+    fn get_cached_proxy_exit_ip(&self, id: &str, tok: Option<&str>) -> Option<String> {
+        self.exit_ip_cache.get(id, tok)
+    }
+
+    fn invalidate_proxy_exit_ip(&self, id: &str, tok: Option<&str>) {
+        self.exit_ip_cache.invalidate(id, tok);
     }
 }

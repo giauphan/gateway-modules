@@ -3,12 +3,14 @@
 //! Clean Architecture: Application Layer (Use Cases).
 //! Orchestrates the domain rules engine, metrics recording, HTTP cache port, and storage ports.
 
+pub mod circuit_breaker;
 mod management;
 mod pool_delegate;
 pub mod quota;
 mod report_dedup;
 mod telemetry;
 
+pub use circuit_breaker::{Provider403CircuitBreaker, MAX_CONSECUTIVE_403_BEFORE_FAIL_FAST};
 pub use quota::SlidingQuotaBucket;
 
 use crate::domain::{
@@ -72,6 +74,7 @@ pub struct ProxyGuardService {
     family_report_watermarks:
         Mutex<std::collections::HashMap<String, Vec<(u64, ProxyReportMetrics)>>>,
     recent_report_signatures: Mutex<std::collections::HashMap<String, u64>>,
+    consecutive_403_by_provider: Provider403CircuitBreaker,
 }
 
 impl ProxyGuardService {
@@ -154,6 +157,7 @@ impl ProxyGuardService {
             session_report_watermarks: Mutex::new(std::collections::HashMap::new()),
             family_report_watermarks: Mutex::new(std::collections::HashMap::new()),
             recent_report_signatures: Mutex::new(std::collections::HashMap::new()),
+            consecutive_403_by_provider: Provider403CircuitBreaker::new(),
         }
     }
 
@@ -342,6 +346,34 @@ impl ProxyGuardService {
         Some(Arc::new(SlidingQuotaBucket::new(
             quota::RESI_IP_QUOTA_BYTES,
         )))
+    }
+
+    /// Records an HTTP 403 outcome for `(provider, caller_scope)` and returns
+    /// `(consecutive_403_count, fail_fast_triggered)` (`LEAK-6`).
+    pub fn record_provider_403(
+        &self,
+        provider: Option<&str>,
+        caller_scope: Option<&str>,
+        proxy_id: Option<&str>,
+    ) -> (u32, bool) {
+        self.consecutive_403_by_provider
+            .record_403(provider, caller_scope, proxy_id)
+    }
+
+    /// Resets the consecutive HTTP 403 streak for `(provider, caller_scope)` on success.
+    pub fn reset_provider_403(&self, provider: Option<&str>, caller_scope: Option<&str>) {
+        self.consecutive_403_by_provider
+            .record_success(provider, caller_scope);
+    }
+
+    /// Returns the active consecutive HTTP 403 count for `(provider, caller_scope)`.
+    pub fn consecutive_403_for_provider(
+        &self,
+        provider: Option<&str>,
+        caller_scope: Option<&str>,
+    ) -> u32 {
+        self.consecutive_403_by_provider
+            .consecutive_count(provider, caller_scope)
     }
 
     /// Attaches a file-backed rotating/zipping debug log archive to this service.
@@ -542,8 +574,12 @@ impl FlowOptimizerPort for ProxyGuardService {
             "camoufox_py" | "camoufox" | "camoufox-py" | "camoufox_shared_cache" => {
                 Ok(ScriptGenerator::camoufox_py())
             }
+            "camoufox_hybrid_py"
+            | "camoufox_hybrid"
+            | "camoufox-hybrid"
+            | "camoufox_hybrid_bootstrap" => Ok(ScriptGenerator::camoufox_hybrid_py()),
             _ => Err(format!(
-                "Unsupported script target '{target}'. Supported: playwright_ts, playwright_py, camoufox_py, puppeteer_ts, mitmproxy_py"
+                "Unsupported script target '{target}'. Supported: playwright_ts, playwright_py, camoufox_py, camoufox_hybrid_py, puppeteer_ts, mitmproxy_py"
             )),
         }
     }

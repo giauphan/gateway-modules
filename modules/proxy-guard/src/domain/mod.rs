@@ -19,10 +19,10 @@ pub use metrics::{
     ProxyReportMetrics, RequestLogEntry,
 };
 pub use provider::{
-    infer_provider_from_host, is_high_bandwidth_streaming_provider,
-    is_proxy_allowed_for_resi_policy, is_resi_allowed_for_provider, is_shared_captcha_host,
-    normalize_resi_allowed_providers, parse_provider_entry, resolve_effective_target_provider,
-    ProviderHealthRecord,
+    infer_provider_from_host, is_ech_outer_sni_for_named_tunnel,
+    is_high_bandwidth_streaming_provider, is_proxy_allowed_for_resi_policy,
+    is_resi_allowed_for_provider, is_shared_captcha_host, normalize_resi_allowed_providers,
+    parse_provider_entry, resolve_effective_target_provider, ProviderHealthRecord,
 };
 pub use proxy::{
     parse_country_input, CleanProxyTier, PlaywrightProxyConfig, ProxyAuth, ProxyFeedbackSignal,
@@ -36,7 +36,10 @@ pub use proxy_range::{
     MAX_PROXY_RANGE_EXPANSION,
 };
 pub use proxy_sticky::extract_inline_session_token_from_id;
-pub use proxy_types::{is_residential_pool_or_tag, is_residential_provider_host, ProxyProductTier};
+pub use proxy_types::{
+    is_explicit_non_resi_pool, is_residential_pool_or_tag, is_residential_provider_host,
+    resolve_route_pool_target, ProxyProductTier,
+};
 pub use proxy_update::UpstreamProxyUpdate;
 pub use rules::{
     DefaultRoute, FilterDecision, FlowRequestDto, MockPayload, PatternType, ResourceType, Rule,

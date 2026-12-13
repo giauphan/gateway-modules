@@ -15,9 +15,10 @@ use super::utils::{
 };
 use super::ProxySlotGuard;
 use crate::domain::{
-    infer_provider_from_host, is_resi_allowed_for_provider, is_residential_pool_or_tag,
-    is_shared_captcha_host, resolve_effective_target_provider, CleanProxyTier, ProxyProtocol,
-    ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, RuleAction, UpstreamProxy,
+    infer_provider_from_host, is_explicit_non_resi_pool, is_resi_allowed_for_provider,
+    is_residential_pool_or_tag, is_shared_captcha_host, resolve_effective_target_provider,
+    resolve_route_pool_target, CleanProxyTier, ProxyProtocol, ProxyRotationStrategy,
+    ProxySelectionQuery, RequestLogEntry, RuleAction, UpstreamProxy,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::service::{current_utc_time_str, ProxyGuardService};
@@ -120,7 +121,8 @@ fn open_connect_tunnel_with_eval<'a>(
     if resolved_query.client_ip.is_none() {
         resolved_query.client_ip = client_ip.map(str::to_string);
     }
-    let allow_heavy = query_allows_heavy_payload(&resolved_query);
+    let client_requested_non_resi = is_explicit_non_resi_pool(resolved_query.pool.as_deref());
+    let mut allow_heavy = query_allows_heavy_payload(&resolved_query);
     let forbid_resi = reject_unverified_resi && !allow_heavy;
     let force_round_robin = resolved_query.round_robin
         || resolved_query.strategy == Some(ProxyRotationStrategy::RoundRobin);
@@ -160,16 +162,18 @@ fn open_connect_tunnel_with_eval<'a>(
             }
         },
         RuleAction::RoutePool(pool_name) => {
-            if forbid_resi && is_residential_pool_or_tag(pool_name) {
+            let (effective_pool, rule_forced_resi) =
+                resolve_route_pool_target(resolved_query.pool.as_deref(), pool_name);
+            let effective_forbid_resi = forbid_resi || (reject_unverified_resi && rule_forced_resi);
+            if effective_forbid_resi && is_residential_pool_or_tag(&effective_pool) {
                 return Err(TunnelOpenError::Blocked);
             }
             let mut pool_query = resolved_query.clone();
-            pool_query.pool = Some(pool_name.clone());
-            pool_query.lease_affinity = false;
+            pool_query.pool = Some(effective_pool.clone());
             if pool_query.preferred_id.as_deref().is_some_and(|pid| {
                 !service
                     .find_proxy_pool(pid)
-                    .is_some_and(|p| p.eq_ignore_ascii_case(pool_name))
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&effective_pool))
             }) {
                 pool_query.preferred_id = None;
             }
@@ -177,25 +181,31 @@ fn open_connect_tunnel_with_eval<'a>(
                 && service.select_proxy(&pool_query).is_none()
             {
                 log_err(
-                    format!("err_clean_{pool_name}"),
-                    format!("No clean proxy (CleanScore >= 85) available in pool '{pool_name}'"),
+                    format!("err_clean_{effective_pool}"),
+                    format!(
+                        "No clean proxy (CleanScore >= 85) available in pool '{effective_pool}'"
+                    ),
                 );
                 return Err(TunnelOpenError::NoCleanProxy);
             }
-            match dial_named_pool_connect_tunnel(service, &pool_query, eval_host_port, forbid_resi)
-            {
-                Some((s, l, is_r, guard)) => (
-                    s,
-                    l,
-                    pool_name.clone(),
-                    is_r || is_residential_pool_or_tag(pool_name),
-                    Some(guard),
-                ),
-                None if forbid_resi => return Err(TunnelOpenError::Blocked),
+            match dial_named_pool_connect_tunnel(
+                service,
+                &pool_query,
+                eval_host_port,
+                effective_forbid_resi,
+            ) {
+                Some((s, l, is_r, guard)) => {
+                    let final_is_resi = is_r || is_residential_pool_or_tag(&effective_pool);
+                    if final_is_resi && (rule_forced_resi || client_requested_non_resi) {
+                        allow_heavy = false;
+                    }
+                    (s, l, effective_pool, final_is_resi, Some(guard))
+                }
+                None if effective_forbid_resi => return Err(TunnelOpenError::Blocked),
                 None => {
                     log_err(
-                        format!("err_connect_{pool_name}"),
-                        format!("All CONNECT upstream proxies in pool '{pool_name}' failed or quarantined"),
+                        format!("err_connect_{effective_pool}"),
+                        format!("All CONNECT upstream proxies in pool '{effective_pool}' failed or quarantined"),
                     );
                     return Err(TunnelOpenError::UpstreamFailed);
                 }
@@ -247,6 +257,10 @@ fn open_connect_tunnel_with_eval<'a>(
         }
     };
 
+    if is_resi && client_requested_non_resi {
+        allow_heavy = false;
+    }
+
     Ok(EstablishedTunnel {
         upstream,
         leftover,
@@ -260,16 +274,29 @@ fn open_connect_tunnel_with_eval<'a>(
     })
 }
 
+fn estimate_tunnel_abort_saved_bytes(reason: &str, hard_cap_rx_bytes: u64, total_rx: u64) -> u64 {
+    if matches!(
+        reason,
+        "RESI_SESSION_QUOTA_EXHAUSTED" | "RESI_IP_QUOTA_EXHAUSTED"
+    ) {
+        return 0;
+    }
+    hard_cap_rx_bytes.saturating_sub(total_rx)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn record_tunnel_abort(
     service: &ProxyGuardService,
     host_port: &str,
     pool_label: &str,
     client_ip: Option<&str>,
     reason: &str,
+    hard_cap_rx_bytes: u64,
     total_rx: u64,
     total_tx: u64,
 ) {
-    service.record_aborted_heavy_stream(10_485_760);
+    let saved_bytes = estimate_tunnel_abort_saved_bytes(reason, hard_cap_rx_bytes, total_rx);
+    service.record_aborted_heavy_stream(saved_bytes);
     service.log_request(RequestLogEntry {
         id: format!("abort_stream_{host_port}"),
         timestamp: current_utc_time_str(),
@@ -281,7 +308,7 @@ fn record_tunnel_abort(
         reason: format!(
             "{reason} after {total_rx} rx / {total_tx} tx bytes on RESI pool '{pool_label}'"
         ),
-        bytes_saved: 10_485_760,
+        bytes_saved: saved_bytes,
         client_ip: client_ip.map(str::to_string),
         upstream_proxy: None,
     });
@@ -342,6 +369,7 @@ pub(super) fn splice_established_tunnel(
                     &tunnel.pool_label,
                     tunnel.client_ip.as_deref(),
                     reason,
+                    pol.hard_cap_rx_bytes,
                     total_rx,
                     total_tx,
                 );
@@ -399,12 +427,14 @@ pub(super) fn splice_established_tunnel(
     total_rx = total_rx.saturating_add(spliced_rx);
     service.record_upstream_transfer(&tunnel.pool_label, total_tx, total_rx);
     if let Some(reason) = abort_reason {
+        let cap_rx = budget_policy.as_ref().map_or(0, |p| p.hard_cap_rx_bytes);
         record_tunnel_abort(
             service,
             &tunnel.host_port,
             &tunnel.pool_label,
             tunnel.client_ip.as_deref(),
             reason,
+            cap_rx,
             total_rx,
             total_tx,
         );
@@ -419,7 +449,9 @@ fn is_mismatched_sni_disallowed(
     allow_heavy: bool,
     client_ip: Option<&str>,
 ) -> bool {
-    if sni_host.eq_ignore_ascii_case(tunnel_host) {
+    if sni_host.eq_ignore_ascii_case(tunnel_host)
+        || crate::domain::is_ech_outer_sni_for_named_tunnel(sni_host, tunnel_host)
+    {
         return false;
     }
     let sni_url = format!("https://{sni_host}/");

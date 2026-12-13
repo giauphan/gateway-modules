@@ -9,6 +9,7 @@ pub mod proxy_edit;
 pub mod proxy_lease;
 pub mod proxy_pool;
 pub mod proxy_range;
+pub mod proxy_report;
 pub mod proxy_test;
 pub mod rules;
 pub mod stats;
@@ -361,7 +362,7 @@ fn handle_proxy_subroutes(
         return Some(handle_get_module_proxy(&body, service));
     }
 
-    if clean_path.ends_with("/proxies/next") {
+    if clean_path.ends_with("/proxies/next") || clean_path.ends_with("/proxies/lease") {
         let mut body = extract_body_with_query(req, query_str);
         attach_client_ip(&mut body, req);
         return Some(handle_get_next_proxy(&body, service));
