@@ -1,6 +1,6 @@
 [package]
 name = "muse-ai"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.75"
 description = "Standalone Muse AI module (Noise XX CVM chat, image & multi-scene video generation, multi-account pool, HAR import, and MCP tools) for gateway-modules and toolcase-gateway"

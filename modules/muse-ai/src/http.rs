@@ -3,7 +3,7 @@
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 
-const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+const MAX_REQUEST_BYTES: usize = 96 * 1024 * 1024;
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]

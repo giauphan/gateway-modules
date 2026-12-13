@@ -1,5 +1,6 @@
 //! Standalone `gateway-modules` adapter layer for `muse-ai`.
 
+pub mod daemon;
 pub mod handlers;
 pub mod http_server;
 pub mod mcp;

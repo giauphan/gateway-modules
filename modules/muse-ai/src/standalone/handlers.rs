@@ -156,6 +156,7 @@ fn handle_health(service: &MuseStandaloneService, mount: &str) -> Value {
             "status": "ok",
             "module_id": MODULE_ID,
             "version": env!("CARGO_PKG_VERSION"),
+            "pid": std::process::id(),
             "mount": mount,
             "sqlite_table": service.account_table_name(),
             "accounts": {

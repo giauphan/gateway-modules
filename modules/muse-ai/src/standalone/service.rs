@@ -25,6 +25,7 @@ pub struct MuseStandaloneService {
     queue: Arc<MuseJobQueue>,
     image_queue: Arc<MuseJobQueue>,
     account_store: SqliteAccountStore,
+    persist_lock: Mutex<()>,
     last_config_mtime: Mutex<Option<SystemTime>>,
 }
 
@@ -91,6 +92,7 @@ impl MuseStandaloneService {
             queue,
             image_queue,
             account_store,
+            persist_lock: Mutex::new(()),
             last_config_mtime: Mutex::new(mtime),
         })
     }
@@ -113,6 +115,15 @@ impl MuseStandaloneService {
 
     pub fn account_table_name(&self) -> &str {
         self.account_store.table_name()
+    }
+
+    /// Returns `true` when no account lease, video queue task, or image queue task is active.
+    pub fn is_idle(&self) -> bool {
+        self.pool.total_in_flight() == 0
+            && self.queue.queued_len() == 0
+            && self.queue.active_workers() == 0
+            && self.image_queue.queued_len() == 0
+            && self.image_queue.active_workers() == 0
     }
 
     /// Hot-reloads `config.json` if modified on disk by `toolcase-gateway` Dashboard UI.
@@ -212,7 +223,12 @@ impl MuseStandaloneService {
     }
 
     pub fn persist_pool(&self) -> io::Result<()> {
-        self.account_store.save_all_accounts(&self.pool.accounts())
+        let _guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let accounts = self.pool.accounts();
+        self.account_store.save_all_accounts(&accounts)
     }
 
     pub fn import_har_bytes(

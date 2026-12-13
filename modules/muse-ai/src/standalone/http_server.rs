@@ -3,27 +3,57 @@
 
 use super::handlers::handle_request;
 use super::service::MuseStandaloneService;
+use crate::providers::museai::queue::MuseJobQueue;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::thread;
+use std::time::Duration;
+
+const HTTP_SERVER_WORKERS: usize = 32;
+const HTTP_SERVER_QUEUE_DEPTH: usize = 512;
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(120);
+const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub fn serve_http(bind_addr: &str, service: Arc<MuseStandaloneService>) -> io::Result<()> {
     let listener = TcpListener::bind(bind_addr)?;
+    let worker_pool = MuseJobQueue::new_recoverable(HTTP_SERVER_WORKERS, HTTP_SERVER_QUEUE_DEPTH);
     eprintln!(
         "[muse-ai] local-http server listening on http://{bind_addr} (v{})",
         env!("CARGO_PKG_VERSION")
     );
     for incoming in listener.incoming() {
-        let Ok(mut stream) = incoming else {
+        let Ok(stream) = incoming else {
             continue;
         };
+        let _ = stream.set_read_timeout(Some(HTTP_READ_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(HTTP_WRITE_TIMEOUT));
         let svc = Arc::clone(&service);
-        thread::spawn(move || {
-            let _ = handle_tcp_connection(&mut stream, &svc);
-        });
+        let slot = Arc::new(std::sync::Mutex::new(Some(stream)));
+        let worker_slot = Arc::clone(&slot);
+        if let Err(err) = worker_pool.enqueue(move || {
+            let taken = worker_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(mut conn) = taken {
+                let _ = handle_tcp_connection(&mut conn, &svc);
+            }
+        }) {
+            let taken = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(mut conn) = taken {
+                let _ = crate::http::write_error(
+                    &mut conn,
+                    503,
+                    "Service Unavailable",
+                    &format!("local-http worker queue saturated: {err}"),
+                );
+            }
+        }
     }
     Ok(())
 }

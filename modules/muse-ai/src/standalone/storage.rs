@@ -59,6 +59,7 @@ impl SqliteAccountStore {
         let conn = Connection::open(&self.db_path)
             .map_err(|e| io::Error::other(format!("sqlite open failed: {e}")))?;
         let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+        let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
         Ok(conn)
     }
 
@@ -125,7 +126,7 @@ impl SqliteAccountStore {
     pub fn save_all_accounts(&self, accounts: &[MuseAccount]) -> io::Result<()> {
         let mut conn = self.connect()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| io::Error::other(format!("sqlite tx begin failed: {e}")))?;
         let del_sql = format!("DELETE FROM \"{}\"", self.table_name);
         tx.execute(&del_sql, [])

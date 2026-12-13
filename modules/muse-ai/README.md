@@ -1,4 +1,4 @@
-# `muse-ai` Standalone Module (v0.2.0)
+# `muse-ai` Standalone Module (v0.2.1)
 
 Native Rust standalone module for [`gateway-modules`](https://github.com/giauphan/gateway-modules) and [`toolcase-gateway`](https://github.com/giauphan/toolcase-gateway), mounted under `/custom/muse-ai`.
 
