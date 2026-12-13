@@ -7,6 +7,8 @@
 pub mod auth_routing;
 pub mod http;
 mod http_dial;
+mod http_media_guard;
+mod http_response;
 mod http_stream;
 pub mod probe;
 mod sni_peek;
@@ -17,6 +19,7 @@ mod socks5_udp_upstream;
 mod splice;
 mod splice_tls;
 pub mod tunnel;
+mod tunnel_dial;
 pub mod upstream_stream;
 pub mod utils;
 
