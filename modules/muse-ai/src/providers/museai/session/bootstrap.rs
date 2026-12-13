@@ -1,0 +1,429 @@
+use super::{apply_muse_session_metadata, debug_log, validate_muse_session_readiness};
+use crate::config::Config;
+use std::io;
+
+fn extract_subdomain_vm(url: &str) -> String {
+    if url.contains("metaaivm.com") && !url.contains("hatch.metaaivm.com") {
+        url.split("://")
+            .nth(1)
+            .unwrap_or("")
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn build_vm_address(config: &Config) -> String {
+    if config.museai_ws_url.is_empty() {
+        "wss://hatch.metaaivm.com/v1/noise".to_string()
+    } else {
+        let configured = config.museai_ws_url.clone();
+        if let Some(idx) = configured.find('?') {
+            configured[..idx].to_string()
+        } else {
+            configured
+        }
+    }
+}
+
+fn proxy_opt(config: &Config) -> Option<&str> {
+    let trimmed = config.museai_proxy_url.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn wake_vm_if_needed(base_url: &str, active_vm_id: &str, cookie: &str, proxy_url: Option<&str>) {
+    if active_vm_id.is_empty() || active_vm_id == "." || active_vm_id == "vm-438" {
+        return;
+    }
+    let wake_body = serde_json::json!({
+        "vm_id": active_vm_id,
+        "retry_count": 0,
+        "connect_attempt_id": uuid::Uuid::new_v4().to_string()
+    });
+    let Ok(agent) = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
+        base_url,
+        proxy_url,
+        std::time::Duration::from_secs(10),
+    ) else {
+        return;
+    };
+    let mut wake_req = agent
+        .post(&format!("{base_url}/api/hatch/vm/wake"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .header("Origin", base_url)
+        .header("Referer", &format!("{base_url}/"))
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36")
+        .header("sec-ch-ua", r#""Brave";v="153", "Not_A Brand";v="8", "Chromium";v="153""#)
+        .header("sec-ch-ua-mobile", "?0")
+        .header("sec-ch-ua-platform", r#""Windows""#)
+        .header("sec-fetch-dest", "empty")
+        .header("sec-fetch-mode", "cors")
+        .header("sec-fetch-site", "same-origin");
+
+    if !cookie.is_empty() {
+        wake_req = wake_req.header("Cookie", cookie);
+    }
+
+    match wake_req.send_json(wake_body) {
+        Ok(response) => {
+            if response.status() == 200 {
+                let wake_status = response
+                    .into_body()
+                    .read_json::<serde_json::Value>()
+                    .ok()
+                    .and_then(|wake| {
+                        wake.get("status")
+                            .and_then(|value| value.as_str())
+                            .map(str::to_owned)
+                    });
+                match wake_status.as_deref() {
+                    Some("wake_requested" | "already_running" | "ready") => debug_log(
+                        "Note: Muse VM wake acknowledged; readiness still requires RUNNING session",
+                    ),
+                    Some("failed") => debug_log("Note: Muse VM wake endpoint returned failed status"),
+                    _ => debug_log(
+                        "Note: Muse VM wake returned HTTP 200; readiness still requires RUNNING session",
+                    ),
+                }
+            }
+        }
+        Err(e) => {
+            debug_log(&format!("Note: Failed to wake VM. Error: {e}"));
+        }
+    }
+}
+
+fn fetch_auth_check_token(base_url: &str, cookie: &str, proxy_url: Option<&str>) -> Option<String> {
+    let agent = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
+        base_url,
+        proxy_url,
+        std::time::Duration::from_secs(10),
+    )
+    .ok()?;
+    let mut auth_request = agent
+        .post(&format!("{base_url}/api/auth/check"))
+        .header("Accept", "application/json")
+        .header("Origin", base_url)
+        .header("Referer", &format!("{base_url}/"))
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36")
+        .header("sec-ch-ua", r#""Chromium";v="154", "Brave";v="154", "Not A(Brand";v="99""#)
+        .header("sec-ch-ua-mobile", "?0")
+        .header("sec-ch-ua-platform", r#""Windows""#)
+        .header("sec-fetch-dest", "empty")
+        .header("sec-fetch-mode", "cors")
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-gpc", "1")
+        .header("cache-control", "no-cache")
+        .header("pragma", "no-cache");
+    if !cookie.is_empty() {
+        auth_request = auth_request.header("Cookie", cookie);
+    }
+    match auth_request.send_empty() {
+        Ok(response) => {
+            let auth = response.into_body().read_json::<serde_json::Value>().ok()?;
+            auth.get("access_token")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned)
+        }
+        Err(error) => {
+            debug_log(&format!("Note: POST /api/auth/check failed: {error}"));
+            None
+        }
+    }
+}
+
+fn fetch_hatch_token(
+    base_url: &str,
+    cookie: &str,
+    proxy_url: Option<&str>,
+    body: serde_json::Value,
+    bootstrapped: &mut Config,
+) {
+    let Ok(agent) = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
+        base_url,
+        proxy_url,
+        std::time::Duration::from_secs(10),
+    ) else {
+        return;
+    };
+    let mut request = agent
+        .post(&format!("{base_url}/api/hatch/token"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .header("Origin", base_url)
+        .header("Referer", &format!("{base_url}/"))
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36")
+        .header("sec-ch-ua", r#""Brave";v="153", "Not_A Brand";v="8", "Chromium";v="153""#)
+        .header("sec-ch-ua-mobile", "?0")
+        .header("sec-ch-ua-platform", r#""Windows""#)
+        .header("sec-fetch-dest", "empty")
+        .header("sec-fetch-mode", "cors")
+        .header("sec-fetch-site", "same-origin");
+
+    if !cookie.is_empty() {
+        request = request.header("Cookie", cookie);
+    }
+
+    match request.send_json(body) {
+        Ok(response) => {
+            if let Ok(session) = response.into_body().read_json::<serde_json::Value>() {
+                if bootstrapped.museai_access_token.is_empty() {
+                    if let Some(token) = session.get("token").and_then(|v| v.as_str()) {
+                        bootstrapped.museai_access_token = token.to_owned();
+                    }
+                }
+                if bootstrapped.museai_notary_token.is_empty() {
+                    if let Some(notary) = session.get("notary_token").and_then(|v| v.as_str()) {
+                        bootstrapped.museai_notary_token = notary.to_owned();
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            debug_log(&format!("Note: POST /api/hatch/token failed: {e}"));
+        }
+    }
+}
+
+fn can_fallback_on_retryable_session_unavailable(
+    session: &serde_json::Value,
+    bootstrapped: &Config,
+) -> bool {
+    let is_retryable_unavailable = session.get("status").and_then(|v| v.as_str())
+        == Some("unavailable")
+        && session
+            .get("vm_resolution_issue")
+            .and_then(|v| v.get("kind"))
+            .and_then(|v| v.as_str())
+            == Some("retryable");
+    if !is_retryable_unavailable {
+        return false;
+    }
+    let has_valid_vm = !bootstrapped.museai_vm_id.is_empty()
+        && bootstrapped.museai_vm_id != "."
+        && bootstrapped.museai_vm_id != "vm-438";
+    has_valid_vm
+        && !bootstrapped.museai_ws_url.trim().is_empty()
+        && !bootstrapped.museai_access_token.trim().is_empty()
+}
+
+fn fetch_session_metadata(
+    base_url: &str,
+    cookie: &str,
+    proxy_url: Option<&str>,
+) -> io::Result<serde_json::Value> {
+    let agent = crate::providers::museai::transport::ureq_agent_for_proxy_with_timeout(
+        base_url,
+        proxy_url,
+        std::time::Duration::from_secs(20),
+    )?;
+    let session_url = if crate::providers::museai::transport::is_loopback_url(base_url) {
+        format!("{base_url}/api/session")
+    } else {
+        format!("{base_url}/api/session?vm_state=live")
+    };
+    let mut request = agent
+        .get(&session_url)
+        .header("Accept", "application/json")
+        .header("Origin", base_url)
+        .header("Referer", &format!("{base_url}/"))
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36")
+        .header("sec-fetch-dest", "empty")
+        .header("sec-fetch-mode", "cors")
+        .header("sec-fetch-site", "same-origin");
+    if !cookie.is_empty() {
+        request = request.header("Cookie", cookie);
+    }
+    let mut response = match request.call() {
+        Ok(r) => r,
+        Err(ureq::Error::StatusCode(401 | 403)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Muse.ai session bootstrap failed: authentication rejected (cookie expired or invalid, HTTP 401 Unauthorized). Please update your session cookie in settings.",
+            ));
+        }
+        Err(ureq::Error::StatusCode(429)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Muse.ai session bootstrap rate-limited (HTTP 429 Too Many Requests)",
+            ));
+        }
+        Err(ureq::Error::StatusCode(code)) => {
+            return Err(io::Error::other(format!(
+                "Muse.ai session bootstrap failed: returned unexpected status HTTP {code}"
+            )));
+        }
+        Err(ureq::Error::Timeout(kind)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Muse.ai session bootstrap failed: timeout: {kind:?}"),
+            ));
+        }
+        Err(error) => {
+            return Err(io::Error::other(format!(
+                "Muse.ai session bootstrap failed: {error}"
+            )));
+        }
+    };
+    let status_code = response.status().as_u16();
+    if status_code == 401 || status_code == 403 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Muse.ai session bootstrap failed: authentication rejected (cookie expired or invalid, HTTP 401 Unauthorized). Please update your session cookie in settings.",
+        ));
+    }
+    if !(200..300).contains(&status_code) {
+        return Err(io::Error::other(format!(
+            "Muse.ai session bootstrap returned unexpected status HTTP {status_code}"
+        )));
+    }
+    response
+        .body_mut()
+        .read_json()
+        .map_err(|error| io::Error::other(format!("Muse.ai session response invalid: {error}")))
+}
+
+pub fn bootstrap_museai_config(config: &Config) -> io::Result<Config> {
+    let base_url = if config.museai_base_url.is_empty() {
+        "https://muse.ai"
+    } else {
+        config.museai_base_url.trim_end_matches('/')
+    };
+    let proxy_url = proxy_opt(config);
+    if let Some(raw_proxy) = proxy_url {
+        if !crate::providers::museai::transport::is_loopback_url(base_url) {
+            crate::providers::museai::transport::validate_proxy_url(raw_proxy)?;
+        }
+    }
+
+    let vm_address = build_vm_address(config);
+    let shared_vm = if config.museai_ws_url.is_empty() {
+        extract_subdomain_vm(&config.museai_base_url)
+    } else {
+        extract_subdomain_vm(&config.museai_ws_url)
+    };
+
+    let active_vm_id = if !config.museai_vm_id.is_empty()
+        && config.museai_vm_id != "."
+        && config.museai_vm_id != "vm-438"
+    {
+        config.museai_vm_id.clone()
+    } else {
+        shared_vm
+    };
+
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "vmAddress".to_string(),
+        serde_json::Value::String(vm_address),
+    );
+
+    if !active_vm_id.is_empty() {
+        body.insert(
+            "vmName".to_string(),
+            serde_json::Value::String(active_vm_id.clone()),
+        );
+        wake_vm_if_needed(base_url, &active_vm_id, &config.museai_cookie, proxy_url);
+    }
+
+    let mut bootstrapped = config.clone();
+    if let Some(token) = fetch_auth_check_token(base_url, &config.museai_cookie, proxy_url) {
+        bootstrapped.museai_access_token = token;
+    }
+
+    if bootstrapped.museai_access_token.is_empty() || bootstrapped.museai_notary_token.is_empty() {
+        fetch_hatch_token(
+            base_url,
+            &config.museai_cookie,
+            proxy_url,
+            serde_json::Value::Object(body),
+            &mut bootstrapped,
+        );
+    }
+
+    let session = fetch_session_metadata(base_url, &config.museai_cookie, proxy_url)?;
+    if let Err(err) = validate_muse_session_readiness(&session) {
+        if can_fallback_on_retryable_session_unavailable(&session, &bootstrapped) {
+            debug_log(
+                "Note: /api/session returned retryable status=unavailable; proceeding with configured VM endpoint and validated tokens",
+            );
+        } else {
+            return Err(err);
+        }
+    }
+    apply_muse_session_metadata(&mut bootstrapped, &session);
+    if session.get("vm_state").and_then(|v| v.as_str()) != Some("RUNNING")
+        && !bootstrapped.museai_vm_id.is_empty()
+    {
+        wake_vm_if_needed(
+            base_url,
+            &bootstrapped.museai_vm_id,
+            &config.museai_cookie,
+            proxy_url,
+        );
+    }
+    if bootstrapped.museai_access_token.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Muse.ai authentication did not return an access token",
+        ));
+    }
+    Ok(bootstrapped)
+}
+
+/// Bootstraps Muse session metadata using `MuseAccountPool` cache when fresh.
+pub fn bootstrap_museai_config_cached(
+    config: &Config,
+    pool: Option<&crate::providers::museai::accounts::MuseAccountPool>,
+    account_id: Option<&str>,
+    force_refresh: bool,
+) -> io::Result<(Config, bool)> {
+    let start_gen = pool
+        .zip(account_id)
+        .and_then(|(p, id)| p.session_generation(id));
+    bootstrap_museai_config_with_generation(config, pool, account_id, start_gen, force_refresh)
+}
+
+/// Bootstraps Muse session metadata bound to the `MuseAccountLease` session generation.
+pub fn bootstrap_museai_config_for_lease(
+    config: &Config,
+    pool: &crate::providers::museai::accounts::MuseAccountPool,
+    lease: &crate::providers::museai::accounts::MuseAccountLease,
+    force_refresh: bool,
+) -> io::Result<(Config, bool)> {
+    bootstrap_museai_config_with_generation(
+        config,
+        Some(pool),
+        Some(lease.account_id()),
+        Some(lease.session_generation()),
+        force_refresh,
+    )
+}
+
+fn bootstrap_museai_config_with_generation(
+    config: &Config,
+    pool: Option<&crate::providers::museai::accounts::MuseAccountPool>,
+    account_id: Option<&str>,
+    session_generation: Option<u64>,
+    force_refresh: bool,
+) -> io::Result<(Config, bool)> {
+    if !force_refresh {
+        if let (Some(p), Some(acc_id)) = (pool, account_id) {
+            if let Some(cached) = p.get_fresh_cached_session(acc_id) {
+                let mut ready = config.clone();
+                cached.apply_to_config(&mut ready);
+                return Ok((ready, true));
+            }
+        }
+    }
+
+    let bootstrapped = bootstrap_museai_config(config)?;
+    if let (Some(p), Some(acc_id)) = (pool, account_id) {
+        p.update_session_cache_for_generation(acc_id, session_generation, &bootstrapped);
+    }
+    Ok((bootstrapped, false))
+}

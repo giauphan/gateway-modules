@@ -1,0 +1,317 @@
+//! Application service coordinating `MuseAccountPool`, `MuseJobQueue`, SQLite accounts,
+//! HAR session imports, `config.json` hot-reloading, and namespace URL rewriting.
+
+use super::storage::{apply_json_overrides, load_config_from_env_and_disk, SqliteAccountStore};
+use crate::config::{Config, ConfigStore};
+use crate::features::har::{
+    extract_muse_config_from_har, mask_secret, safe_ws_url, HarExtractError,
+};
+use crate::providers::museai::accounts::{MuseAccount, MuseAccountPool, RotationStrategy};
+use crate::providers::museai::queue::MuseJobQueue;
+use serde_json::{json, Value};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+pub const MODULE_ID: &str = "muse-ai";
+pub const DEFAULT_MOUNT_PREFIX: &str = "/custom/muse-ai";
+
+pub struct MuseStandaloneService {
+    base_dir: PathBuf,
+    config_store: ConfigStore,
+    pool: Arc<MuseAccountPool>,
+    queue: Arc<MuseJobQueue>,
+    image_queue: Arc<MuseJobQueue>,
+    account_store: SqliteAccountStore,
+    last_config_mtime: Mutex<Option<SystemTime>>,
+}
+
+impl MuseStandaloneService {
+    pub fn new(base_dir: PathBuf) -> io::Result<Self> {
+        if std::env::var("GW_STATE_DIR").is_err() {
+            let state_dir = base_dir.join("data").join("state");
+            let _ = fs::create_dir_all(&state_dir);
+            std::env::set_var("GW_STATE_DIR", &state_dir);
+        }
+
+        let cfg = load_config_from_env_and_disk(&base_dir);
+        let account_store = SqliteAccountStore::open(&base_dir)?;
+
+        let mut initial_accounts = account_store.load_accounts().unwrap_or_default();
+        for acc in &cfg.museai_accounts {
+            if !initial_accounts.iter().any(|e| e.id == acc.id) {
+                initial_accounts.push(acc.clone());
+            }
+        }
+        if initial_accounts.is_empty() {
+            if let Some(def) = MuseAccount::from_config_default(&cfg) {
+                initial_accounts.push(def);
+            }
+        }
+
+        let pool = Arc::new(MuseAccountPool::new(
+            initial_accounts,
+            cfg.museai_max_concurrent_per_account,
+            cfg.museai_account_cooldown_secs,
+            cfg.museai_session_cache_ttl_secs,
+        ));
+        pool.update_routing_policy(
+            cfg.museai_round_robin_enabled,
+            RotationStrategy::parse(&cfg.museai_rotation_strategy).unwrap_or_default(),
+            cfg.museai_pool_wait_timeout_secs,
+        );
+        let _ = account_store.save_all_accounts(&pool.accounts());
+
+        crate::providers::museai::threads::register_cleanup_account_pool(&pool);
+
+        let queue = Arc::new(MuseJobQueue::new_recoverable(
+            cfg.museai_queue_workers.max(1),
+            cfg.museai_max_queue_depth.max(16),
+        ));
+        let image_queue = Arc::new(MuseJobQueue::new_recoverable(
+            cfg.museai_queue_workers.max(4),
+            cfg.museai_max_queue_depth.max(64),
+        ));
+        let config_store = ConfigStore::new(cfg);
+
+        if std::env::var("MUSE_AI_DISABLE_BG_CLEANUP").ok().as_deref() != Some("1") {
+            crate::providers::museai::start_cleanup_worker_with_store(config_store.clone());
+        }
+
+        let mtime = fs::metadata(base_dir.join("config.json"))
+            .and_then(|m| m.modified())
+            .ok();
+
+        Ok(Self {
+            base_dir,
+            config_store,
+            pool,
+            queue,
+            image_queue,
+            account_store,
+            last_config_mtime: Mutex::new(mtime),
+        })
+    }
+
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+
+    pub fn pool(&self) -> &Arc<MuseAccountPool> {
+        &self.pool
+    }
+
+    pub fn queue(&self) -> &Arc<MuseJobQueue> {
+        &self.queue
+    }
+
+    pub fn image_queue(&self) -> &Arc<MuseJobQueue> {
+        &self.image_queue
+    }
+
+    pub fn account_table_name(&self) -> &str {
+        self.account_store.table_name()
+    }
+
+    /// Hot-reloads `config.json` if modified on disk by `toolcase-gateway` Dashboard UI.
+    pub fn refresh_config_if_changed(&self) -> Arc<Config> {
+        let cfg_path = self.base_dir.join("config.json");
+        let current_mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+        let should_reload = if let Ok(mut guard) = self.last_config_mtime.lock() {
+            if *guard != current_mtime && current_mtime.is_some() {
+                *guard = current_mtime;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_reload {
+            let fresh = load_config_from_env_and_disk(&self.base_dir);
+            self.apply_runtime_config(fresh);
+        }
+        self.config_store.snapshot()
+    }
+
+    pub fn config(&self) -> Arc<Config> {
+        self.refresh_config_if_changed()
+    }
+
+    pub fn update_config_json(&self, patch: &Value) -> io::Result<Value> {
+        let cfg_path = self.base_dir.join("config.json");
+        let mut disk_json: Value = fs::read_to_string(&cfg_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({}));
+        if let (Some(dst), Some(src)) = (disk_json.as_object_mut(), patch.as_object()) {
+            for (k, v) in src {
+                if let Some(s) = v.as_str() {
+                    if s.ends_with("?[credentials masked]") || s == "****" || s.contains('…') {
+                        continue;
+                    }
+                }
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        let formatted = serde_json::to_string_pretty(&disk_json)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        fs::write(&cfg_path, formatted)?;
+        if let Ok(mut guard) = self.last_config_mtime.lock() {
+            *guard = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+        }
+
+        let mut next = (*self.config_store.snapshot()).clone();
+        apply_json_overrides(&mut next, patch);
+        self.apply_runtime_config(next);
+        Ok(self.masked_config_view())
+    }
+
+    fn apply_runtime_config(&self, next: Config) {
+        self.pool.update_limits(
+            next.museai_max_concurrent_per_account,
+            next.museai_account_cooldown_secs,
+            next.museai_session_cache_ttl_secs,
+        );
+        self.pool.update_routing_policy(
+            next.museai_round_robin_enabled,
+            RotationStrategy::parse(&next.museai_rotation_strategy).unwrap_or_default(),
+            next.museai_pool_wait_timeout_secs,
+        );
+        self.pool.upsert_default_from_config(&next);
+        let _ = self.account_store.save_all_accounts(&self.pool.accounts());
+        self.config_store.replace(next);
+    }
+
+    pub fn masked_config_view(&self) -> Value {
+        let cfg = self.config();
+        json!({
+            "module_id": MODULE_ID,
+            "version": env!("CARGO_PKG_VERSION"),
+            "base_url": cfg.museai_base_url,
+            "ws_url": safe_ws_url(&cfg.museai_ws_url),
+            "vm_id": cfg.museai_vm_id,
+            "has_cookie": !cfg.museai_cookie.is_empty(),
+            "cookie_preview": if cfg.museai_cookie.is_empty() { Value::Null } else { Value::String(mask_secret(&cfg.museai_cookie)) },
+            "has_access_token": !cfg.museai_access_token.is_empty(),
+            "has_notary_token": !cfg.museai_notary_token.is_empty(),
+            "proxy_url": if cfg.museai_proxy_url.is_empty() { Value::Null } else { Value::String(crate::providers::museai::media::sanitize_api_error(&cfg.museai_proxy_url)) },
+            "max_concurrent_per_account": cfg.museai_max_concurrent_per_account,
+            "account_cooldown_secs": cfg.museai_account_cooldown_secs,
+            "round_robin_enabled": cfg.museai_round_robin_enabled,
+            "rotation_strategy": cfg.museai_rotation_strategy,
+            "pool_wait_timeout_secs": cfg.museai_pool_wait_timeout_secs,
+            "auto_cleanup_threads": cfg.museai_auto_cleanup_threads,
+            "thread_retention_secs": cfg.museai_thread_retention_secs,
+            "approval_mode": cfg.muse_approval.mode.as_str(),
+            "account_count": self.pool.account_count(),
+            "healthy_account_count": self.pool.healthy_account_count(),
+        })
+    }
+
+    pub fn persist_pool(&self) -> io::Result<()> {
+        self.account_store.save_all_accounts(&self.pool.accounts())
+    }
+
+    pub fn import_har_bytes(
+        &self,
+        raw_bytes: &[u8],
+        label: Option<&str>,
+        account_id: Option<&str>,
+    ) -> io::Result<Value> {
+        let extracted = extract_muse_config_from_har(raw_bytes).map_err(|err| match err {
+            HarExtractError::InvalidJson(msg) => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid HAR or cookie payload: {msg}"),
+            ),
+            HarExtractError::NotHar => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Payload is not a valid HTTP Archive (.har) JSON",
+            ),
+            HarExtractError::NoMuseEntries => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "No Muse.ai / MetaAIVM session entries found in HAR",
+            ),
+        })?;
+
+        if extracted.found_fields() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "No Muse.ai session credentials could be extracted from HAR",
+            ));
+        }
+
+        let cfg = self.config();
+        let id = account_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("har-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+        let acc_label = label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("HAR Account ({id})"));
+
+        let acc = MuseAccount {
+            id: id.clone(),
+            label: acc_label.clone(),
+            base_url: extracted
+                .base_url
+                .clone()
+                .unwrap_or_else(|| cfg.museai_base_url.clone()),
+            cookie: extracted.cookie.clone().unwrap_or_default(),
+            ws_url: extracted.ws_url.clone().unwrap_or_default(),
+            vm_id: extracted.vm_id.clone().unwrap_or_default(),
+            access_token: extracted.access_token.clone().unwrap_or_default(),
+            notary_token: extracted.notary_token.clone().unwrap_or_default(),
+            proxy_url: (!cfg.museai_proxy_url.is_empty()).then(|| cfg.museai_proxy_url.clone()),
+            enabled: true,
+        };
+        let added = self.pool.upsert_accounts(vec![acc]);
+        self.persist_pool()?;
+
+        Ok(json!({
+            "status": "imported",
+            "account_id": id,
+            "label": acc_label,
+            "newly_added": added > 0,
+            "found_fields": extracted.found_fields(),
+            "has_cookie": extracted.cookie.is_some(),
+            "has_access_token": extracted.access_token.is_some(),
+            "has_notary_token": extracted.notary_token.is_some(),
+            "vm_id": extracted.vm_id,
+            "ws_url": extracted.ws_url.as_deref().map(safe_ws_url),
+            "total_accounts": self.pool.account_count(),
+        }))
+    }
+}
+
+/// Rewrites built-in `/muse-ai/v1/...` media URLs inside JSON payloads to match the active
+/// gateway mount prefix (e.g. `/custom/muse-ai/v1/...`).
+pub fn rewrite_mount_urls(val: &mut Value, mount_prefix: &str) {
+    let clean_mount = mount_prefix.trim_end_matches('/');
+    if clean_mount.is_empty() || clean_mount == "/muse-ai" {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            if s.contains("/muse-ai/v1/") {
+                *s = s.replace("/muse-ai/v1/", &format!("{clean_mount}/v1/"));
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                rewrite_mount_urls(item, clean_mount);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                rewrite_mount_urls(v, clean_mount);
+            }
+        }
+        _ => {}
+    }
+}

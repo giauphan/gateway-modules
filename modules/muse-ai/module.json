@@ -1,0 +1,416 @@
+{
+  "id": "muse-ai",
+  "name": "Muse AI Standalone Module",
+  "short_name": "Muse AI",
+  "version": "0.2.0",
+  "namespace": "/custom/muse-ai",
+  "entrypoint": "run.sh",
+  "protocol": "stdio-stream",
+  "capabilities": [
+    "chat_completions",
+    "chat",
+    "models",
+    "image",
+    "video",
+    "threads",
+    "cron",
+    "mcp",
+    "persistent_stdio"
+  ],
+  "icon": "🎬",
+  "sub_providers": [
+    {
+      "id": "chat",
+      "name": "Muse Chat",
+      "path_prefix": "/chat",
+      "enabled": true
+    },
+    {
+      "id": "image",
+      "name": "Muse Image",
+      "path_prefix": "/image",
+      "enabled": true
+    },
+    {
+      "id": "video",
+      "name": "Muse Video",
+      "path_prefix": "/video",
+      "enabled": true
+    },
+    {
+      "id": "threads",
+      "name": "Muse Threads",
+      "path_prefix": "/threads",
+      "enabled": true
+    }
+  ],
+  "database": {
+    "tables": [
+      {
+        "name": "account",
+        "columns": [
+          {
+            "name": "id",
+            "type": "TEXT",
+            "primary_key": true,
+            "not_null": true
+          },
+          {
+            "name": "label",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "base_url",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "cookie",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "ws_url",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "vm_id",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "access_token",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "notary_token",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "proxy_url",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": false
+          },
+          {
+            "name": "enabled",
+            "type": "INTEGER",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "updated_at",
+            "type": "INTEGER",
+            "primary_key": false,
+            "not_null": true
+          }
+        ]
+      }
+    ]
+  },
+  "config_schema": {
+    "title": "Muse AI Standalone Module Configuration",
+    "module_id": "muse-ai",
+    "namespace": "/custom/muse-ai",
+    "har_endpoint": "/custom/muse-ai/har/import",
+    "har_hint": "Drop muse.ai.har here or select file (.har, .json) to auto-extract session cookies, WebSocket auth/notary tokens, and VM ID into the multi-account pool",
+    "fields": [
+      {
+        "key": "base_url",
+        "label": "Muse Base URL",
+        "type": "text",
+        "default": "https://muse.ai",
+        "placeholder": "https://muse.ai",
+        "description": "Upstream Muse AI web origin"
+      },
+      {
+        "key": "cookie",
+        "label": "Default Session Cookie",
+        "type": "password",
+        "secret": true,
+        "placeholder": "hatch_sess=...",
+        "description": "Primary Muse AI browser session cookie (or use HAR import / /accounts API for multi-account pooling)"
+      },
+      {
+        "key": "proxy_url",
+        "label": "Upstream HTTP/HTTPS Proxy URL",
+        "type": "password",
+        "secret": true,
+        "placeholder": "http://user:pass@127.0.0.1:3128",
+        "description": "Optional HTTP CONNECT proxy for both REST bootstrap/cleanup and Noise XX WebSockets"
+      },
+      {
+        "key": "max_concurrent_per_account",
+        "label": "Max Concurrent Requests / Account",
+        "type": "number",
+        "default": 2,
+        "description": "Per-account lease concurrency cap"
+      },
+      {
+        "key": "account_cooldown_secs",
+        "label": "Account Cooldown (seconds)",
+        "type": "number",
+        "default": 120,
+        "description": "Cooldown duration applied only on auth/quota/proxy-auth errors"
+      },
+      {
+        "key": "round_robin_enabled",
+        "label": "Enable Multi-Account Round-Robin",
+        "type": "boolean",
+        "default": true,
+        "description": "Rotate across healthy pooled accounts"
+      },
+      {
+        "key": "rotation_strategy",
+        "label": "Pool Rotation Strategy",
+        "type": "text",
+        "default": "least_loaded_round_robin",
+        "placeholder": "least_loaded_round_robin | round_robin",
+        "description": "Account selection policy across idle slots"
+      },
+      {
+        "key": "auto_cleanup_threads",
+        "label": "Auto-Cleanup Remote & Local Threads",
+        "type": "boolean",
+        "default": true,
+        "description": "Automatically purge expired CVM sessions, image_jobs, video_jobs, and multi-scene clips"
+      },
+      {
+        "key": "thread_retention_secs",
+        "label": "Thread & Media Retention TTL (seconds)",
+        "type": "number",
+        "default": 7200,
+        "description": "Retention window in seconds (0 = ephemeral immediate CVM thread deletion)"
+      },
+      {
+        "key": "approval_mode",
+        "label": "Scoped Sentinel Approval Mode",
+        "type": "text",
+        "default": "off",
+        "placeholder": "off | observe | on",
+        "description": "Automatic scoped approval mode for Muse Sentinel prompts"
+      }
+    ]
+  },
+  "tools": [
+    {
+      "name": "chat",
+      "description": "Send a chat prompt (or multi-turn continuation via reply_thread_id) to Muse AI over Noise XX encrypted CVM transport with automatic account pool failover.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "description": "User prompt text"
+          },
+          "reply_thread_id": {
+            "type": "string",
+            "description": "Optional existing Muse thread/session ID"
+          },
+          "model": {
+            "type": "string",
+            "description": "Model alias (default: muse)"
+          }
+        },
+        "required": [
+          "prompt"
+        ]
+      }
+    },
+    {
+      "name": "create_image",
+      "description": "Create or enqueue a Muse AI image generation job.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "description": "Image generation prompt"
+          },
+          "model": {
+            "type": "string",
+            "description": "Image model (default: nano-banana-pro)"
+          },
+          "aspect_ratio": {
+            "type": "string",
+            "description": "Aspect ratio (1:1, 16:9, 9:16, 4:3, 3:4)"
+          },
+          "wait": {
+            "type": "boolean",
+            "description": "Wait synchronously for completion (default: false)"
+          },
+          "idempotency_key": {
+            "type": "string",
+            "description": "Optional idempotency submission key"
+          }
+        },
+        "required": [
+          "prompt"
+        ]
+      }
+    },
+    {
+      "name": "get_image_job",
+      "description": "Retrieve status and resolved media URL for an image generation job by ID.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Image job ID"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "create_video",
+      "description": "Create or enqueue a Muse AI video generation job (single <=10s clip or multi-scene up to 60s FFmpeg-stitched video).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "description": "Video generation prompt"
+          },
+          "aspect_ratio": {
+            "type": "string",
+            "description": "Aspect ratio (16:9, 9:16, 1:1, 4:3, 5:4)"
+          },
+          "duration": {
+            "type": "integer",
+            "description": "Target duration in seconds (1..=60)"
+          },
+          "negative_prompt": {
+            "type": "string",
+            "description": "Optional negative prompt"
+          },
+          "image_url": {
+            "type": "string",
+            "description": "Optional HTTPS, data:image/*, or internal image attachment URL"
+          },
+          "parent_id": {
+            "type": "string",
+            "description": "Optional parent video job ID for revision editing"
+          },
+          "wait": {
+            "type": "boolean",
+            "description": "Wait synchronously for completion (default: false)"
+          }
+        },
+        "required": [
+          "prompt"
+        ]
+      }
+    },
+    {
+      "name": "get_video_job",
+      "description": "Retrieve status, multi-scene progress, revision history, and media URL for a video job by ID.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Video job ID"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "import_har_session",
+      "description": "Extract Muse AI session cookies, WebSocket tokens, and VM ID from an inline .har JSON string or raw Cookie header and upsert into SQLite & MuseAccountPool.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "har_content": {
+            "type": "string",
+            "description": "Inline .har JSON or raw Cookie header text"
+          },
+          "label": {
+            "type": "string",
+            "description": "Optional human-readable account label"
+          },
+          "account_id": {
+            "type": "string",
+            "description": "Optional account ID to upsert"
+          }
+        },
+        "required": [
+          "har_content"
+        ]
+      }
+    },
+    {
+      "name": "list_accounts",
+      "description": "List all pooled Muse AI accounts with masked credentials, active concurrency leases, and cooldown state.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "upsert_accounts",
+      "description": "Add or update one or more Muse AI accounts in the multi-account pool and persist to SQLite.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Array of account objects"
+          }
+        },
+        "required": [
+          "accounts"
+        ]
+      }
+    },
+    {
+      "name": "remove_account",
+      "description": "Remove a Muse AI account by ID from the pool and SQLite storage.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Account ID to remove"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "cleanup_threads",
+      "description": "Run a retention cleanup cycle across remote CVM sessions, local tracked threads, expired image_jobs, expired video_jobs, and multi-scene intermediate artifacts.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "older_than_secs": {
+            "type": "integer",
+            "description": "TTL threshold in seconds"
+          }
+        }
+      }
+    }
+  ]
+}
