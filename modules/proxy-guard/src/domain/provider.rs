@@ -35,9 +35,37 @@ fn extract_clean_host(raw_host: &str) -> Option<&str> {
     Some(host)
 }
 
-/// Returns `true` when `raw_host` belongs to a shared CAPTCHA / challenge provider
-/// (e.g. Cloudflare Turnstile, hCaptcha, reCAPTCHA) that must inherit the caller's
-/// active Exit IP lease to avoid token/IP mismatch errors.
+const SHARED_CAPTCHA_AND_ANTIFRAUD_DOMAINS: &[&str] = &[
+    "challenges.cloudflare.com",
+    "hcaptcha.com",
+    "recaptcha.net",
+    "arkoselabs.com",
+    "funcaptcha.com",
+    "online-metrix.net", // LexisNexis ThreatMetrix (SheerID h.online-metrix.net)
+    "captcha-delivery.com", // DataDome challenge iframe
+    "datadome.co",       // DataDome SDK / telemetry
+    "perimeterx.net",    // HUMAN / PerimeterX
+    "px-cdn.net",
+    "px-cloud.net",
+    "px-client.net",
+    "kasada.io", // Kasada
+    "fpjs.io",   // FingerprintJS Pro
+    "fptls.com",
+];
+
+fn host_matches_any_suffix(host: &str, suffixes: &[&str]) -> bool {
+    suffixes.iter().any(|suffix| {
+        host == *suffix
+            || (host.ends_with(suffix)
+                && host
+                    .strip_suffix(suffix)
+                    .is_some_and(|prefix| prefix.ends_with('.')))
+    })
+}
+
+/// Returns `true` when `raw_host` belongs to a shared CAPTCHA / anti-fraud challenge provider
+/// (e.g. Cloudflare Turnstile, hCaptcha, reCAPTCHA, ThreatMetrix, DataDome, PerimeterX, Kasada, FPJS)
+/// that must inherit the caller's active Exit IP lease to avoid token/IP mismatch errors.
 pub fn is_shared_captcha_host(raw_host: &str) -> bool {
     let Some(host) = extract_clean_host(raw_host) else {
         return false;
@@ -47,17 +75,7 @@ pub fn is_shared_captcha_host(raw_host: &str) -> bool {
     } else {
         Cow::Borrowed(host)
     };
-    let h = lower.as_ref();
-    h == "challenges.cloudflare.com"
-        || h.ends_with(".challenges.cloudflare.com")
-        || h == "hcaptcha.com"
-        || h.ends_with(".hcaptcha.com")
-        || h == "recaptcha.net"
-        || h.ends_with(".recaptcha.net")
-        || h == "arkoselabs.com"
-        || h.ends_with(".arkoselabs.com")
-        || h == "funcaptcha.com"
-        || h.ends_with(".funcaptcha.com")
+    host_matches_any_suffix(lower.as_ref(), SHARED_CAPTCHA_AND_ANTIFRAUD_DOMAINS)
 }
 
 /// Returns `true` when `sni_host` is an RFC Encrypted Client Hello (ECH) public outer SNI
@@ -108,6 +126,10 @@ pub fn infer_provider_from_host(raw_host: &str) -> Option<Cow<'_, str>> {
         || lower.ends_with(".instagram.com")
         || lower == "cdninstagram.com"
         || lower.ends_with(".cdninstagram.com")
+        || lower == "messenger.com"
+        || lower.ends_with(".messenger.com")
+        || lower == "fbsbx.com"
+        || lower.ends_with(".fbsbx.com")
     {
         return Some(Cow::Borrowed("meta"));
     }

@@ -27,10 +27,13 @@ impl ProxyPool {
         provider_snap: &ProviderDistributionSnapshot,
         resi_allowed_providers: &[String],
     ) -> Option<UpstreamProxy> {
+        let strategy_supports_affinity = !matches!(
+            strategy,
+            ProxyRotationStrategy::RoundRobin | ProxyRotationStrategy::Random
+        );
         let should_reuse = query.lease_affinity
             && !query.round_robin
-            && strategy != ProxyRotationStrategy::RoundRobin
-            && (strategy == ProxyRotationStrategy::DynamicClean || query.session_id.is_some())
+            && (strategy_supports_affinity || query.session_id.is_some())
             && query.preferred_id.is_none()
             && query.exclude_ids.is_empty();
         if !should_reuse {

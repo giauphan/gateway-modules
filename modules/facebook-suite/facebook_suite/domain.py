@@ -15,7 +15,9 @@ from typing import Any, Dict, List, Optional, Union
 import urllib.parse
 
 
-MODULE_VERSION = "1.2.0"
+MODULE_VERSION = "1.3.0"
+
+HEAVY_UPLOAD_FACEBOOK_HOSTS = ("rupload.facebook.com", "graph-video.facebook.com")
 
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _FB_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
@@ -228,6 +230,68 @@ def is_trusted_facebook_host(host: str) -> bool:
     if len(labels) < 2 or any(not _HOST_LABEL_RE.match(lbl) for lbl in labels):
         return False
     return h == "facebook.com" or h.endswith(".facebook.com")
+
+
+def is_heavy_facebook_upload_host(url_or_host: str) -> bool:
+    """Returns True when `url_or_host` targets a heavy binary media upload endpoint."""
+    if not isinstance(url_or_host, str):
+        return False
+    raw = url_or_host.strip()
+    if not raw:
+        return False
+    if "://" in raw:
+        host = (urllib.parse.urlsplit(raw).hostname or "").lower().rstrip(".")
+    else:
+        host = raw.split("/", 1)[0].split(":", 1)[0].lower().rstrip(".")
+    if not host:
+        return False
+    return any(host == d or host.endswith("." + d) for d in HEAVY_UPLOAD_FACEBOOK_HOSTS)
+
+
+def validate_optional_proxy_url(raw: Any, field_name: str = "proxy_url") -> str:
+    """Validates an optional HTTP/HTTPS proxy URL (empty string clears the proxy)."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(f"Invalid {field_name}: expected string")
+    reject_crlf(raw, field_name)
+    clean = raw.strip()
+    if not clean:
+        return ""
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in clean):
+        raise ValueError(f"Invalid {field_name}: whitespace or control characters are not permitted")
+    parsed = urllib.parse.urlsplit(clean)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"Invalid {field_name}: scheme must be http:// or https://")
+    if not parsed.hostname:
+        raise ValueError(f"Invalid {field_name}: missing hostname")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid {field_name}: invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Invalid {field_name}: port out of range")
+    return clean
+
+
+def mask_proxy_url(url: str) -> str:
+    """Masks embedded credentials in a proxy URL before returning it to UI/status endpoints."""
+    if not url or not str(url).strip():
+        return "not set"
+    clean = str(url).strip()
+    try:
+        parsed = urllib.parse.urlsplit(clean)
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port_part = f":{parsed.port}" if parsed.port else ""
+        if parsed.username is not None or parsed.password is not None:
+            user_masked = mask_secret(urllib.parse.unquote(parsed.username or ""), 2, 2) if parsed.username else ""
+            auth = f"{user_masked}:***@" if user_masked else "***@"
+            return f"{parsed.scheme}://{auth}{host}{port_part}"
+        return f"{parsed.scheme}://{host}{port_part}"
+    except Exception:
+        return "***"
 
 
 def validate_outbound_url(url: str, *, require_facebook_domain: bool = True) -> str:

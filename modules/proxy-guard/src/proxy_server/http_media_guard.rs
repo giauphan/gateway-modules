@@ -186,6 +186,35 @@ fn decode_chunked_prefix(mut raw: &[u8], max_out: usize) -> Vec<u8> {
     out
 }
 
+/// Checks whether a lowercase `Content-Range` header value (`bytes start-end/total`,
+/// `bytes start-end/*`, or `bytes */total`) declares either a total size or an individual
+/// byte-range span exceeding `cap` (`R4-5`).
+pub(super) fn content_range_exceeds_cap(val_lower: &str, cap: u64) -> bool {
+    let rest = val_lower
+        .strip_prefix("bytes")
+        .map(str::trim)
+        .unwrap_or(val_lower);
+    let Some((range_part, total_part)) = rest.rsplit_once('/') else {
+        return false;
+    };
+    if let Ok(total_len) = total_part.trim().parse::<u64>() {
+        if total_len > cap {
+            return true;
+        }
+    }
+    if let Some((start_str, end_str)) = range_part.trim().split_once('-') {
+        if let (Ok(start), Ok(end)) = (
+            start_str.trim().parse::<u64>(),
+            end_str.trim().parse::<u64>(),
+        ) {
+            if start <= end && end.saturating_sub(start).saturating_add(1) > cap {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Layer-2 Response Media & Heavy-Payload Guard:
 /// Inspects upstream HTTP response headers (`Content-Type`, `Content-Length`, `Content-Range`,
 /// `Content-Encoding`) and initial body magic bytes (`ftyp`/`moof`/`styp` ISO-BMFF MP4, WebM/MKV
@@ -245,15 +274,8 @@ pub(super) fn detect_heavy_media_http_response(
                         return Some("resi-content-length-exceeded");
                     }
                 }
-            } else if n_low == "content-range" {
-                // Format: `bytes 0-1048575/52428800`
-                if let Some((_, total_str)) = v_low.rsplit_once('/') {
-                    if let Ok(total_len) = total_str.trim().parse::<u64>() {
-                        if total_len > cap {
-                            return Some("resi-content-range-exceeded");
-                        }
-                    }
-                }
+            } else if n_low == "content-range" && content_range_exceeds_cap(&v_low, cap) {
+                return Some("resi-content-range-exceeded");
             }
         }
     }

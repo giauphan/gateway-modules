@@ -30,6 +30,15 @@ const NEVER_CACHE_HOSTS: &[&str] = &[
     "m.stripe.network",
     "api.stripe.com",
     "online-metrix.net",
+    "captcha-delivery.com",
+    "datadome.co",
+    "perimeterx.net",
+    "px-cdn.net",
+    "px-cloud.net",
+    "px-client.net",
+    "kasada.io",
+    "fpjs.io",
+    "fptls.com",
 ];
 
 pub(super) fn is_never_cache_host(host: &str) -> bool {
@@ -198,6 +207,11 @@ pub fn is_cached_response_encoding_compatible(
                 }
             }
         }
+    }
+    if resp_codings.iter().any(|c| c == "dcb" || c == "dcz") {
+        // RFC 9842 Compression Dictionary Transport (`dcb`/`dcz`) responses depend on a
+        // client-specific `Available-Dictionary` hash and must never be replayed from shared cache.
+        return false;
     }
     let Ok(req_str) = std::str::from_utf8(request_headers) else {
         return false;
@@ -403,6 +417,14 @@ pub(super) fn parse_response_cache_headers(
                 "etag" => {
                     if !val_trimmed.is_empty() {
                         etag = Some(val_trimmed.to_string());
+                    }
+                }
+                "content-encoding" => {
+                    for token in val_trimmed.split(',') {
+                        let t = token.trim().to_ascii_lowercase();
+                        if t == "dcb" || t == "dcz" {
+                            allow = false;
+                        }
                     }
                 }
                 "set-cookie" => {

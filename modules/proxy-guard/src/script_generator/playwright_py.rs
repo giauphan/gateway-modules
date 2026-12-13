@@ -71,6 +71,9 @@ FIREFOX_CAMOUFOX_PREFS = {
     "browser.newtabpage.activity-stream.showSponsoredTopSites": False,
     "network.captive-portal-service.enabled": False,
     "network.connectivity-service.enabled": False,
+    "media.peerconnection.ice.proxy_only_if_behind_proxy": True,
+    "media.peerconnection.ice.no_host": True,
+    "widget.windows.window_occlusion_tracking.enabled": False,
 }
 CDP_BLOCKED_VIDEO_AND_FONT_URLS = [
     "*.mp4", "*.mp4?*", "*.webm", "*.webm?*", "*.m3u8", "*.m3u8?*",
@@ -98,7 +101,13 @@ MEDIA_AUTOPLAY_KILL_INIT_SCRIPT = """
   } catch (_) {}
 })();
 """
-FALLBACK_BLOCKED_EXTENSIONS = (".mp4", ".webm", ".m3u8", ".mpd", ".m4s", ".ts", ".ogg", ".woff2", ".woff", ".ttf")
+FALLBACK_BLOCKED_EXTENSIONS = (
+    ".mp4", ".webm", ".m3u8", ".mpd", ".m4s", ".ts", ".ogg", ".flac", ".wav",
+    ".woff2", ".woff", ".ttf", ".lottie", ".riv", ".map",
+)
+SERVICE_WORKER_NOOP_STUB = "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));"
+SERVICE_WORKER_PATH_RE = re.compile(r"/(?:sw|service-worker|workbox-[^/?#]+|ngsw-worker|firebase-messaging-sw)\.js(?:\?|$)", re.IGNORECASE)
+IMMUTABLE_BUNDLE_RE = re.compile(r"(?:/_next/static/|[.-][0-9a-f]{8,32}\.(?:js|mjs|css|wasm)$)", re.IGNORECASE)
 FALLBACK_BLOCKED_DOMAINS = (
     "hatch.metaaivm.com", "gvt1.com", "ciscobinary.openh264.org", "scontent",
     "googlevideo.com", "video.twimg.com", "tiktokcdn.com", "ttvnw.net", "vimeocdn.com",
@@ -143,7 +152,10 @@ NEVER_CACHE_DOMAINS = (
     "auth.meta.com", "auth.muse.ai", "api.muse.ai", "auth.app.example", "api.app.example",
     "m.stripe.com", "m.stripe.network", "api.stripe.com", "challenges.cloudflare.com",
     "hcaptcha.com", "recaptcha.net", "arkoselabs.com", "funcaptcha.com",
-    "online-metrix.net", "services.sheerid.com", "services.domain.example", "dt.sheerid.com",
+    "online-metrix.net", "captcha-delivery.com", "datadome.co",
+    "perimeterx.net", "px-cdn.net", "px-cloud.net", "px-client.net",
+    "kasada.io", "fpjs.io", "fptls.com",
+    "services.sheerid.com", "services.domain.example", "dt.sheerid.com",
     "accounts.google.com", "one.google.com", "duosecurity.com", "safelinks.protection.outlook.com",
     "api.ipify.org", "ipinfo.io", "ip-api.com",
 )
@@ -318,6 +330,18 @@ def _attach_fallback_route_blocker(
             route.continue_()
             return
         if block_bloat:
+            if SERVICE_WORKER_PATH_RE.search(lower_url):
+                fulfilled_ids.add(id(req))
+                route.fulfill(
+                    status=200,
+                    headers={
+                        "content-type": "application/javascript",
+                        "service-worker-allowed": "/",
+                        "cache-control": "no-store",
+                    },
+                    body=SERVICE_WORKER_NOOP_STUB,
+                )
+                return
             if any(host == d or host.endswith("." + d) for d in FALLBACK_STUB_SCRIPTS):
                 fulfilled_ids.add(id(req))
                 route.fulfill(status=200, content_type="application/javascript", body="window.dataLayer=window.dataLayer||[];window.gtag=function(){};")
@@ -331,8 +355,9 @@ def _attach_fallback_route_blocker(
                 return
         if cache_root and req.method == "GET" and _is_cacheable_asset_url(host, clean_url):
             raw_req_hdrs = req.all_headers() if hasattr(req, "all_headers") else req.headers
-            has_creds = any(k.lower() in ("authorization", "cookie") and v for k, v in raw_req_hdrs.items())
-            if has_creds:
+            has_auth = any(k.lower() == "authorization" and v for k, v in raw_req_hdrs.items())
+            has_cookie = any(k.lower() == "cookie" and v for k, v in raw_req_hdrs.items())
+            if has_auth or (has_cookie and not IMMUTABLE_BUNDLE_RE.search(clean_url)):
                 route.continue_()
                 return
             key = hashlib.sha256(req.url.encode("utf-8")).hexdigest()
@@ -369,7 +394,9 @@ def _attach_fallback_route_blocker(
             if not _is_cacheable_asset_url(host, clean_url):
                 return
             raw_req_hdrs = req.all_headers() if hasattr(req, "all_headers") else req.headers
-            if any(k.lower() in ("authorization", "cookie") and v for k, v in raw_req_hdrs.items()):
+            has_auth = any(k.lower() == "authorization" and v for k, v in raw_req_hdrs.items())
+            has_cookie = any(k.lower() == "cookie" and v for k, v in raw_req_hdrs.items())
+            if has_auth or (has_cookie and not IMMUTABLE_BUNDLE_RE.search(clean_url)):
                 return
             raw_resp_hdrs = resp.all_headers() if hasattr(resp, "all_headers") else resp.headers
             hdrs = {k.lower(): v for k, v in raw_resp_hdrs.items()}
@@ -394,7 +421,14 @@ def _attach_fallback_route_blocker(
         except Exception:
             pass
 
-    route_pattern = "**/*" if block_bloat else re.compile(r"^https?://[^/?#]+/[^?#]*\.(?:js|mjs|css|wasm|svg|png|jpe?g|webp|ico)(?:\?[^#]*)?$", re.IGNORECASE)
+    if block_bloat:
+        blocked_hosts_re = "|".join(re.escape(d) for d in (*FALLBACK_BLOCKED_DOMAINS, *FALLBACK_STUB_SCRIPTS))
+        route_pattern = re.compile(
+            rf"^https?://(?:[^/?#]*(?:{blocked_hosts_re})[^/?#]*|[^/?#]+/[^?#]*(?:\.(?:js|mjs|css|wasm|svg|png|jpe?g|webp|ico|mp4|webm|m3u8|mpd|m4s|ts|ogg|flac|wav|woff2?|ttf|lottie|riv|map)|/(?:sw|service-worker|workbox-[^/?#]+|ngsw-worker|firebase-messaging-sw)\.js))(?:\?[^#]*)?$",
+            re.IGNORECASE,
+        )
+    else:
+        route_pattern = re.compile(r"^https?://[^/?#]+/[^?#]*\.(?:js|mjs|css|wasm|svg|png|jpe?g|webp|ico)(?:\?[^#]*)?$", re.IGNORECASE)
     context.route(route_pattern, handle_route)
     if cache_root:
         context.on("response", _capture_native_response)

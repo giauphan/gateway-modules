@@ -49,6 +49,8 @@ pub fn media_and_font_rules() -> Vec<Rule> {
         rule!("media-fbcdn", "Facebook CDN Heavy Media & Video (scontent)", HeavyMedia, UrlContains, "scontent", Block204, 78, "Blocks Facebook scontent CDN images and video streaming assets while preserving static.xx.fbcdn.net core JS/CSS"),
         rule!("media-metaaivm", "Meta AI VM Heavy Assets", HeavyMedia, DomainSuffix, "metaaivm.com", Block204, 75, "Blocks Meta AI VM heavy hatch assets"),
         // ── Split Routing (Bypass Paid Proxy → Direct for Public Static CDNs) ─
+        rule!("split-fb-rupload", "Facebook Media Upload Endpoint (Direct Bypass)", HeavyMedia, DomainSuffix, "rupload.facebook.com", BypassDirect, 84, "Routes heavy Facebook binary media uploads direct (0 GB paid RESI proxy)"),
+        rule!("split-fb-graph-video", "Facebook Graph Video Upload Endpoint (Direct Bypass)", HeavyMedia, DomainSuffix, "graph-video.facebook.com", BypassDirect, 84, "Routes heavy Facebook Graph video uploads direct (0 GB paid RESI proxy)"),
         rule!("split-static-fbcdn", "Meta Static Core JS/CSS CDN (Direct Bypass)", HeavyMedia, DomainSuffix, "static.xx.fbcdn.net", BypassDirect, 82, "Routes public static.xx.fbcdn.net JS/CSS bundles direct (0 GB paid proxy, preserves TLS & browser cache)"),
         rule!("split-js-stripe", "Stripe Public JS SDK CDN (Direct Bypass)", HeavyMedia, DomainSuffix, "js.stripe.com", BypassDirect, 82, "Routes public js.stripe.com SDK direct (0 GB paid proxy while m.stripe.com/m.stripe.network stay on proxy)"),
         rule!("split-cdn-jsdelivr", "jsDelivr Public Static CDN (Direct Bypass)", HeavyMedia, DomainSuffix, "cdn.jsdelivr.net", BypassDirect, 82, "Routes public cdn.jsdelivr.net static libraries direct (0 GB paid proxy)"),

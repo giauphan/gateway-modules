@@ -94,6 +94,27 @@ impl ExitIpCache {
         (entry.expires_at_epoch_secs > now).then(|| entry.exit_ip.clone())
     }
 
+    /// Returns any non-expired cached Exit IP for `proxy_id` across sticky sessions,
+    /// preferring the default unscoped entry and falling back to the freshest active entry.
+    /// Used exclusively for zero-byte passive health reporting (`POST /proxies/test-all`).
+    pub(super) fn get_any_live_for_proxy(&self, proxy_id: &str) -> Option<String> {
+        let pid = norm_proxy_key(proxy_id);
+        if pid.is_empty() {
+            return None;
+        }
+        let now = now_epoch_secs();
+        let map = self.entries.read().ok()?;
+        if let Some(entry) = map.get(&(pid.clone(), String::new())) {
+            if entry.expires_at_epoch_secs > now {
+                return Some(entry.exit_ip.clone());
+            }
+        }
+        map.iter()
+            .filter(|((k_pid, _), v)| *k_pid == pid && v.expires_at_epoch_secs > now)
+            .max_by_key(|(_, v)| v.expires_at_epoch_secs)
+            .map(|(_, v)| v.exit_ip.clone())
+    }
+
     /// Invalidates cached Exit IP for `(proxy_id, session_token)` — or all sessions for `proxy_id`
     /// when `session_token` is `None`.
     pub(super) fn invalidate(&self, proxy_id: &str, session_token: Option<&str>) {

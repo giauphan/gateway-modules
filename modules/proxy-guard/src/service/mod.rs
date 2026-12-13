@@ -69,6 +69,7 @@ pub struct ProxyGuardService {
     last_daemon_rules_sync_secs: AtomicU64,
     next_req_seq: AtomicU64,
     resi_session_quotas: Mutex<std::collections::HashMap<String, Arc<SlidingQuotaBucket>>>,
+    resi_session_lifetime_budget_bytes: AtomicU64,
     resi_ip_quotas: Mutex<std::collections::HashMap<String, Arc<SlidingQuotaBucket>>>,
     session_report_watermarks: Mutex<std::collections::HashMap<String, (u64, ProxyReportMetrics)>>,
     family_report_watermarks:
@@ -153,6 +154,9 @@ impl ProxyGuardService {
             last_daemon_rules_sync_secs: AtomicU64::new(current_epoch_secs()),
             next_req_seq: AtomicU64::new(initial_req_seq),
             resi_session_quotas: Mutex::new(std::collections::HashMap::new()),
+            resi_session_lifetime_budget_bytes: AtomicU64::new(
+                quota::DEFAULT_RESI_SESSION_LIFETIME_BUDGET_BYTES,
+            ),
             resi_ip_quotas: Mutex::new(std::collections::HashMap::new()),
             session_report_watermarks: Mutex::new(std::collections::HashMap::new()),
             family_report_watermarks: Mutex::new(std::collections::HashMap::new()),
@@ -294,23 +298,46 @@ pub fn current_utc_time_str() -> String {
 }
 
 impl ProxyGuardService {
+    /// Returns the configured lifetime RESI byte budget for named `session_id` buckets (`0` = disabled).
+    #[must_use]
+    pub fn resi_session_lifetime_budget_bytes(&self) -> u64 {
+        self.resi_session_lifetime_budget_bytes
+            .load(Ordering::Relaxed)
+    }
+
+    /// Updates the lifetime RESI byte budget applied to newly created named `session_id` buckets.
+    pub fn set_resi_session_lifetime_budget_bytes(&self, bytes: u64) {
+        self.resi_session_lifetime_budget_bytes
+            .store(bytes, Ordering::Relaxed);
+        if let Ok(mut map) = self.resi_session_quotas.lock() {
+            map.retain(|k, _| !k.starts_with("sid:"));
+        }
+    }
+
     /// Acquires a rolling 60s sliding-window 25 MiB bandwidth quota bucket for a RESI session/client.
+    /// Named `session_id` buckets also enforce a lifetime byte ceiling (default 12 MiB, `R4-5`).
     pub fn resi_session_quota_bucket(
         &self,
         session_id: Option<&str>,
         client_ip: Option<&str>,
     ) -> Arc<SlidingQuotaBucket> {
-        let key = session_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("sid:{s}"))
-            .or_else(|| {
-                client_ip
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|ip| format!("ip:{ip}"))
-            })
-            .unwrap_or_else(|| "global:default".to_string());
+        let named_session = session_id.map(str::trim).filter(|s| !s.is_empty());
+        let (key, lifetime_limit, idle_ttl) = if let Some(s) = named_session {
+            let cap = self.resi_session_lifetime_budget_bytes();
+            let opt_cap = (cap > 0).then_some(cap);
+            (
+                format!("sid:{s}"),
+                opt_cap,
+                quota::RESI_NAMED_SESSION_IDLE_TTL_SECS,
+            )
+        } else {
+            let fallback_key = client_ip
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|ip| format!("ip:{ip}"))
+                .unwrap_or_else(|| "global:default".to_string());
+            (fallback_key, None, quota::RESI_QUOTA_WINDOW_SECS as u64)
+        };
         if let Ok(mut map) = self.resi_session_quotas.lock() {
             if map.len() >= 4096 && !map.contains_key(&key) {
                 map.retain(|_, bucket| !bucket.is_idle());
@@ -319,11 +346,19 @@ impl ProxyGuardService {
                 }
             }
             let entry = map.entry(key).or_insert_with(|| {
-                Arc::new(SlidingQuotaBucket::new(quota::RESI_SESSION_QUOTA_BYTES))
+                Arc::new(SlidingQuotaBucket::with_lifetime_limit(
+                    quota::RESI_SESSION_QUOTA_BYTES,
+                    lifetime_limit,
+                    idle_ttl,
+                ))
             });
             return Arc::clone(entry);
         }
-        Arc::new(SlidingQuotaBucket::new(quota::RESI_SESSION_QUOTA_BYTES))
+        Arc::new(SlidingQuotaBucket::with_lifetime_limit(
+            quota::RESI_SESSION_QUOTA_BYTES,
+            lifetime_limit,
+            idle_ttl,
+        ))
     }
 
     /// Acquires a rolling 60s sliding-window 50 MiB per-IP ceiling bucket for RESI traffic
@@ -578,8 +613,12 @@ impl FlowOptimizerPort for ProxyGuardService {
             | "camoufox_hybrid"
             | "camoufox-hybrid"
             | "camoufox_hybrid_bootstrap" => Ok(ScriptGenerator::camoufox_hybrid_py()),
+            "camoufox_tiered_py"
+            | "camoufox_tiered"
+            | "camoufox-tiered"
+            | "camoufox_tiered_pool" => Ok(ScriptGenerator::camoufox_tiered_py()),
             _ => Err(format!(
-                "Unsupported script target '{target}'. Supported: playwright_ts, playwright_py, camoufox_py, camoufox_hybrid_py, puppeteer_ts, mitmproxy_py"
+                "Unsupported script target '{target}'. Supported: playwright_ts, playwright_py, camoufox_py, camoufox_hybrid_py, camoufox_tiered_py, puppeteer_ts, mitmproxy_py"
             )),
         }
     }

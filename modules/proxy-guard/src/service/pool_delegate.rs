@@ -293,6 +293,10 @@ impl ProxyPoolManagementPort for ProxyGuardService {
             .get_cached_proxy_exit_ip(proxy_id, session_token)
     }
 
+    fn get_any_live_exit_ip_for_proxy(&self, proxy_id: &str) -> Option<String> {
+        self.proxy_pool.get_any_live_exit_ip_for_proxy(proxy_id)
+    }
+
     fn invalidate_proxy_exit_ip(&self, proxy_id: &str, session_token: Option<&str>) {
         self.proxy_pool
             .invalidate_proxy_exit_ip(proxy_id, session_token);

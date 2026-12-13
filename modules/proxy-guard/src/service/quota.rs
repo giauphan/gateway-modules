@@ -10,6 +10,8 @@ use std::time::Instant;
 pub const RESI_QUOTA_WINDOW_SECS: usize = 60;
 pub const RESI_SESSION_QUOTA_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB per rolling 60s
 pub const RESI_IP_QUOTA_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB per rolling 60s
+pub const DEFAULT_RESI_SESSION_LIFETIME_BUDGET_BYTES: u64 = 12 * 1024 * 1024; // 12 MiB lifetime per named session_id
+pub const RESI_NAMED_SESSION_IDLE_TTL_SECS: u64 = 900; // 15 minutes matching sticky RESI lease TTL
 
 /// Non-zero offset so monotonic seconds never collide with zero-initialized `SecondSlot` entries.
 const MONOTONIC_EPOCH_OFFSET_SECS: u64 = 1_000;
@@ -24,12 +26,15 @@ struct SecondSlot {
 struct SlidingWindowInner {
     slots: [SecondSlot; RESI_QUOTA_WINDOW_SECS],
     last_active_sec: u64,
+    lifetime_bytes: u64,
 }
 
-/// Thread-safe 60-second rolling byte quota tracker with 1-second monotonic granularity.
+/// Thread-safe 60-second rolling byte quota tracker with optional lifetime session ceiling.
 #[derive(Debug)]
 pub struct SlidingQuotaBucket {
     limit_bytes: u64,
+    lifetime_limit_bytes: Option<u64>,
+    idle_ttl_secs: u64,
     inner: Mutex<SlidingWindowInner>,
 }
 
@@ -42,11 +47,23 @@ fn now_monotonic_secs() -> u64 {
 impl SlidingQuotaBucket {
     #[must_use]
     pub fn new(limit_bytes: u64) -> Self {
+        Self::with_lifetime_limit(limit_bytes, None, RESI_QUOTA_WINDOW_SECS as u64)
+    }
+
+    #[must_use]
+    pub fn with_lifetime_limit(
+        rolling_limit_bytes: u64,
+        lifetime_limit_bytes: Option<u64>,
+        idle_ttl_secs: u64,
+    ) -> Self {
         Self {
-            limit_bytes,
+            limit_bytes: rolling_limit_bytes,
+            lifetime_limit_bytes,
+            idle_ttl_secs: idle_ttl_secs.max(RESI_QUOTA_WINDOW_SECS as u64),
             inner: Mutex::new(SlidingWindowInner {
                 slots: [SecondSlot::default(); RESI_QUOTA_WINDOW_SECS],
                 last_active_sec: now_monotonic_secs(),
+                lifetime_bytes: 0,
             }),
         }
     }
@@ -61,6 +78,16 @@ impl SlidingQuotaBucket {
             .fold(0u64, |acc, s| acc.saturating_add(s.bytes))
     }
 
+    fn remaining_locked(&self, guard: &SlidingWindowInner, now_sec: u64) -> u64 {
+        let rolling_rem = self
+            .limit_bytes
+            .saturating_sub(Self::used_locked(guard, now_sec));
+        match self.lifetime_limit_bytes {
+            Some(cap) => rolling_rem.min(cap.saturating_sub(guard.lifetime_bytes)),
+            None => rolling_rem,
+        }
+    }
+
     fn deduct_locked(&self, guard: &mut SlidingWindowInner, delta: u64, now_sec: u64) -> bool {
         let idx = (now_sec as usize) % RESI_QUOTA_WINDOW_SECS;
         if let Some(slot) = guard.slots.get_mut(idx) {
@@ -70,10 +97,15 @@ impl SlidingQuotaBucket {
             }
             if delta > 0 {
                 slot.bytes = slot.bytes.saturating_add(delta);
+                guard.lifetime_bytes = guard.lifetime_bytes.saturating_add(delta);
                 guard.last_active_sec = guard.last_active_sec.max(now_sec);
             }
         }
-        Self::used_locked(guard, now_sec) >= self.limit_bytes
+        let rolling_exhausted = Self::used_locked(guard, now_sec) >= self.limit_bytes;
+        let lifetime_exhausted = self
+            .lifetime_limit_bytes
+            .is_some_and(|cap| guard.lifetime_bytes >= cap);
+        rolling_exhausted || lifetime_exhausted
     }
 
     /// Returns the total bytes consumed within the rolling 60-second window ending at `now_sec`.
@@ -85,40 +117,51 @@ impl SlidingQuotaBucket {
         Self::used_locked(&guard, now_sec)
     }
 
-    /// Returns remaining bytes in the current rolling 60-second window (clock sampled under lock).
+    /// Returns cumulative lifetime bytes consumed by this bucket.
+    #[must_use]
+    pub fn lifetime_used(&self) -> u64 {
+        let Ok(guard) = self.inner.lock() else {
+            return self.lifetime_limit_bytes.unwrap_or(self.limit_bytes);
+        };
+        guard.lifetime_bytes
+    }
+
+    /// Returns remaining bytes in the current rolling window and optional lifetime budget.
     #[must_use]
     pub fn remaining(&self) -> u64 {
         let Ok(guard) = self.inner.lock() else {
             return 0;
         };
         let now_sec = now_monotonic_secs();
-        self.limit_bytes
-            .saturating_sub(Self::used_locked(&guard, now_sec))
+        self.remaining_locked(&guard, now_sec)
     }
 
-    /// Returns remaining bytes in the rolling 60-second window ending at `now_sec`.
+    /// Returns remaining bytes in the rolling window and optional lifetime budget ending at `now_sec`.
     #[must_use]
     pub fn remaining_at(&self, now_sec: u64) -> u64 {
-        self.limit_bytes.saturating_sub(self.used_at(now_sec))
+        let Ok(guard) = self.inner.lock() else {
+            return 0;
+        };
+        self.remaining_locked(&guard, now_sec)
     }
 
-    /// Returns `true` when the bucket has had no activity within the last `RESI_QUOTA_WINDOW_SECS`
+    /// Returns `true` when the bucket has had no activity within `idle_ttl_secs`
     /// using the monotonic clock sampled under the bucket lock.
     #[must_use]
     pub fn is_idle(&self) -> bool {
         let Ok(guard) = self.inner.lock() else {
             return false;
         };
-        now_monotonic_secs().saturating_sub(guard.last_active_sec) >= RESI_QUOTA_WINDOW_SECS as u64
+        now_monotonic_secs().saturating_sub(guard.last_active_sec) >= self.idle_ttl_secs
     }
 
-    /// Returns `true` when the bucket has had no activity within the last `RESI_QUOTA_WINDOW_SECS`.
+    /// Returns `true` when the bucket has had no activity within `idle_ttl_secs`.
     #[must_use]
     pub fn is_idle_at(&self, now_sec: u64) -> bool {
         let Ok(guard) = self.inner.lock() else {
             return false;
         };
-        now_sec.saturating_sub(guard.last_active_sec) >= RESI_QUOTA_WINDOW_SECS as u64
+        now_sec.saturating_sub(guard.last_active_sec) >= self.idle_ttl_secs
     }
 
     /// Deducts `delta` bytes at the current monotonic second sampled under the bucket lock.

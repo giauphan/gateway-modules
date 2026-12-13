@@ -500,6 +500,12 @@ pub trait ProxyPoolManagementPort: Send + Sync {
         None
     }
 
+    /// Returns any non-expired cached Exit IP for `proxy_id` across sticky sessions,
+    /// used exclusively for zero-byte passive health reporting (`POST /proxies/test-all`).
+    fn get_any_live_exit_ip_for_proxy(&self, _proxy_id: &str) -> Option<String> {
+        None
+    }
+
     /// Invalidates a cached Exit IP for `(proxy_id, session_token)` (or all sessions if `None`).
     fn invalidate_proxy_exit_ip(&self, _proxy_id: &str, _session_token: Option<&str>) {}
 }
