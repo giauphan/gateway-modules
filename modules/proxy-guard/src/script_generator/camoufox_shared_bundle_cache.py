@@ -93,6 +93,14 @@ CAMOUFOX_RADIO_SILENCE_PREFS: Dict[str, Any] = {
     "app.normandy.enabled": False,
     "app.shield.optoutstudies.enabled": False,
     "network.http.http3.enable": False,
+    "network.http.http2.coalesce-hostnames": False,
+    "network.dns.echconfig.enabled": False,
+    "network.dns.http3_echconfig.enabled": False,
+    "network.dns.use_https_rr_as_altsvc": False,
+    "security.tls.ech.disable_grease_on_fallback": True,
+    "security.tls.ech.grease_http3": False,
+    "security.tls.ech.grease_probability": 0,
+    "network.trr.mode": 5,
     "network.proxy.socks_remote_dns": True,
     "network.prefetch-next": False,
     "network.dns.disablePrefetch": True,
@@ -326,8 +334,24 @@ SCOPED_ORGSEARCH_ROUTE_RE: re.Pattern[str] = re.compile(
     re.IGNORECASE,
 )
 SCOPED_MEDIA_FONT_BLOCK_RE: re.Pattern[str] = re.compile(
-    r"^https?://[^/?#]+/[^?#]*\.(?:mp4|webm|m3u8|mpd|m4s|m4v|mkv|mov|avi|flv|woff2?|ttf|otf|eot)(?:\?[^#]*)?$",
+    r"^https?://[^/?#]+/[^?#]*\.(?:mp4|webm|m3u8|mpd|m4s|m4v|mkv|mov|avi|flv|mp3|wav|aac|flac|ogg|lottie|riv|woff2?|ttf|otf|eot|(?:js|mjs|css)\.map)(?:\?[^#]*)?$",
     re.IGNORECASE,
+)
+SCOPED_RSC_PREFETCH_ROUTE_RE: re.Pattern[str] = re.compile(
+    r"^https?://[^/?#]+/[^?#]*\?(?:[^#]*&)?_rsc=[^#]*$",
+    re.IGNORECASE,
+)
+HEAVY_BLOAT_SUBRESOURCE_SUFFIXES: Tuple[str, ...] = (
+    ".lottie",
+    ".riv",
+    ".js.map",
+    ".mjs.map",
+    ".css.map",
+    ".mp3",
+    ".wav",
+    ".aac",
+    ".flac",
+    ".ogg",
 )
 
 
@@ -577,6 +601,8 @@ class SessionBandwidthStats:
     images_placeholder_bytes_saved: int = 0
     media_font_blocked_count: int = 0
     media_font_bytes_saved: int = 0
+    rsc_prefetch_blocked_count: int = 0
+    rsc_prefetch_bytes_saved: int = 0
 
     @property
     def total_cache_hits(self) -> int:
@@ -584,7 +610,12 @@ class SessionBandwidthStats:
 
     @property
     def total_blocked_requests(self) -> int:
-        return self.images_placeholder_count + self.media_font_blocked_count + self.sw_stubbed_count
+        return (
+            self.images_placeholder_count
+            + self.media_font_blocked_count
+            + self.sw_stubbed_count
+            + self.rsc_prefetch_blocked_count
+        )
 
     @property
     def total_bytes_saved(self) -> int:
@@ -593,6 +624,7 @@ class SessionBandwidthStats:
             + self.sw_bytes_saved
             + self.images_placeholder_bytes_saved
             + self.media_font_bytes_saved
+            + self.rsc_prefetch_bytes_saved
         )
 
     def to_proxy_guard_report_payload(
@@ -642,7 +674,9 @@ class CachePolicyConfig:
     estimated_saved_bytes_per_image: int = 45_000
     estimated_saved_bytes_per_media_font: int = 120_000
     estimated_saved_bytes_per_sw_precache: int = 650_000
+    estimated_saved_bytes_per_rsc_prefetch: int = 18_000
     block_media_and_fonts: bool = True
+    block_nextjs_rsc_prefetch: bool = True
     inject_autoplay_kill_script: bool = True
 
 
@@ -1063,8 +1097,45 @@ class _PolicyEvaluator:
         )
 
     @staticmethod
-    def is_media_or_font_request(method: str, resource_type: str) -> bool:
-        return method.upper() == "GET" and resource_type in ("media", "font")
+    def is_media_or_font_request(
+        method: str,
+        resource_type: str,
+        clean_path_lower: str = "",
+    ) -> bool:
+        if method.upper() != "GET" or resource_type == "document":
+            return False
+        if resource_type in ("media", "font"):
+            return True
+        return bool(clean_path_lower) and clean_path_lower.endswith(HEAVY_BLOAT_SUBRESOURCE_SUFFIXES)
+
+    def is_speculative_rsc_prefetch(
+        self,
+        method: str,
+        resource_type: str,
+        raw_url: str,
+        req_headers_lower: Dict[str, str],
+    ) -> bool:
+        """
+        Matches ONLY speculative background Next.js App Router / SPA prefetch requests (`?_rsc=...`
+        carrying `Next-Router-Prefetch: 1`, `Next-Router-Segment-Prefetch`, or `Sec-Purpose: prefetch`).
+        Genuine user/bot link clicks (`RSC: 1` without prefetch headers) return `False` so navigation works 100%.
+        """
+        if method.upper() != "GET" or resource_type == "document":
+            return False
+        parts = urlsplit(raw_url)
+        host = (parts.hostname or "").lower()
+        lower_url = raw_url.lower()
+        if self.is_protected(host, lower_url):
+            return False
+        if "_rsc=" not in parts.query.lower():
+            return False
+        if req_headers_lower.get("next-router-prefetch", "").strip() == "1":
+            return True
+        if req_headers_lower.get("next-router-segment-prefetch", "").strip():
+            return True
+        purpose = req_headers_lower.get("purpose", "").lower()
+        sec_purpose = req_headers_lower.get("sec-purpose", "").lower()
+        return ("prefetch" in purpose) or ("prefetch" in sec_purpose)
 
     @staticmethod
     def placeholder_for_image(clean_path_lower: str) -> Tuple[str, bytes]:
@@ -1379,13 +1450,31 @@ def _should_abort_media_or_font(
     method: str,
     resource_type: str,
 ) -> bool:
-    host = (urlsplit(url).hostname or "").lower()
-    if not evaluator.is_media_or_font_request(method, resource_type) or evaluator.is_protected(
-        host, url.lower()
-    ):
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    clean_path_lower = parts.path.lower()
+    if not evaluator.is_media_or_font_request(
+        method, resource_type, clean_path_lower
+    ) or evaluator.is_protected(host, url.lower()):
         return False
     stats.media_font_blocked_count += 1
     stats.media_font_bytes_saved += cfg.estimated_saved_bytes_per_media_font
+    return True
+
+
+def _should_abort_rsc_prefetch(
+    evaluator: _PolicyEvaluator,
+    cfg: CachePolicyConfig,
+    stats: SessionBandwidthStats,
+    url: str,
+    method: str,
+    resource_type: str,
+    req_hdrs: Dict[str, str],
+) -> bool:
+    if not evaluator.is_speculative_rsc_prefetch(method, resource_type, url, req_hdrs):
+        return False
+    stats.rsc_prefetch_blocked_count += 1
+    stats.rsc_prefetch_bytes_saved += cfg.estimated_saved_bytes_per_rsc_prefetch
     return True
 
 
@@ -1512,6 +1601,19 @@ def attach_shared_cache_sync(
                 ctx_cache.put(ctx_key, body, resp_hdrs, ttl_secs, expires_at_ms=expires_at_ms)
         except Exception:
             pass
+
+    if cfg.block_nextjs_rsc_prefetch:
+        def _handle_rsc_prefetch(route: Any) -> None:
+            req = route.request
+            req_hdrs, _ = _read_headers_sync(req)
+            if _should_abort_rsc_prefetch(
+                evaluator, cfg, stats, req.url, req.method, req.resource_type, req_hdrs
+            ):
+                route.abort("blockedbyclient")
+            else:
+                route.continue_()
+
+        context.route(SCOPED_RSC_PREFETCH_ROUTE_RE, _handle_rsc_prefetch)
 
     context.route(SCOPED_STATIC_AND_IMAGE_ROUTE_RE, _handle_static_or_image)
     context.route(SCOPED_ORGSEARCH_ROUTE_RE, _handle_static_or_image)
@@ -1660,6 +1762,19 @@ async def attach_shared_cache_async(
                 ctx_cache.put(ctx_key, body, resp_hdrs, ttl_secs, expires_at_ms=expires_at_ms)
         except Exception:
             pass
+
+    if cfg.block_nextjs_rsc_prefetch:
+        async def _handle_rsc_prefetch(route: Any) -> None:
+            req = route.request
+            req_hdrs, _ = await _read_headers_async(req)
+            if _should_abort_rsc_prefetch(
+                evaluator, cfg, stats, req.url, req.method, req.resource_type, req_hdrs
+            ):
+                await route.abort("blockedbyclient")
+            else:
+                await route.continue_()
+
+        await context.route(SCOPED_RSC_PREFETCH_ROUTE_RE, _handle_rsc_prefetch)
 
     await context.route(SCOPED_STATIC_AND_IMAGE_ROUTE_RE, _handle_static_or_image)
     await context.route(SCOPED_ORGSEARCH_ROUTE_RE, _handle_static_or_image)

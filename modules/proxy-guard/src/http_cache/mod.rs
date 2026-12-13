@@ -7,13 +7,13 @@
 
 mod headers;
 
-pub use headers::is_not_modified_response;
 use headers::{
     extract_request_cache_scope, has_auth_or_cookie_header, has_sensitive_path,
     host_matches_domain, is_cacheable_status, is_never_cache_host,
     normalize_cached_response_connection_close, parse_response_cache_headers, request_has_no_store,
     resolve_ttl_secs,
 };
+pub use headers::{is_cached_response_encoding_compatible, is_not_modified_response};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};

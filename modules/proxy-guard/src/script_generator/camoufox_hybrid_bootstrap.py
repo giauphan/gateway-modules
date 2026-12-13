@@ -84,6 +84,14 @@ class FingerprintOrWafBlockError(HybridFlowError):
     """
 
 
+class CloudflareRechallengeError(HybridFlowError):
+    """
+    Raised during `curl_cffi` cookie-handoff execution when Cloudflare / WAF invalidates or
+    expires `cf_clearance` (`cf-mitigated: challenge` or Turnstile challenge HTML), signaling
+    that the caller should re-bootstrap Camoufox once instead of burning retries.
+    """
+
+
 def _is_valid_ip_literal(value: str) -> bool:
     try:
         ip_obj = ipaddress.ip_address(value.strip())
@@ -204,12 +212,15 @@ class StickyExitIpCache:
         *,
         proxy_id: str,
         username: str,
+        session_id: Optional[str] = None,
+        country: Optional[str] = None,
         api_headers: Optional[Dict[str, str]] = None,
         timeout_secs: float = 8.0,
     ) -> Optional[str]:
         """
-        Optional lightweight server-side probe via Proxy Guard `POST /proxies/test` (~300 bytes vs
-        full browser IP check), caching the resolved `exit_ip` for subsequent Camoufox boots.
+        Lightweight server-side probe via Proxy Guard `POST /proxies/test` (~300 bytes vs full
+        browser IP check), forwarding `session_id` and `country` so Proxy Guard probes the exact
+        sticky session Exit IP and populates both server-side `ExitIpCache` and local disk cache.
         """
         cached = self.get(proxy_id, username)
         if cached:
@@ -218,9 +229,17 @@ class StickyExitIpCache:
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if api_headers:
             headers.update(api_headers)
+        probe_payload: Dict[str, Any] = {
+            "id": proxy_id,
+            "timeout_secs": int(max(3, timeout_secs)),
+        }
+        if session_id and session_id.strip():
+            probe_payload["session_id"] = session_id.strip()
+        if country and country.strip():
+            probe_payload["country"] = country.strip().upper()
         req = urllib.request.Request(
             url,
-            data=json.dumps({"id": proxy_id, "timeout_secs": int(max(3, timeout_secs))}).encode("utf-8"),
+            data=json.dumps(probe_payload).encode("utf-8"),
             headers=headers,
             method="POST",
         )
@@ -325,7 +344,8 @@ class HybridBootstrapConfig:
     csrf_meta_names: Tuple[str, ...] = ("csrf-token", "x-csrf-token", "_csrf")
     default_fetch_timeout_ms: int = 20_000
     headless: bool | Literal["virtual"] = True
-    probe_exit_ip_before_boot: bool = False
+    probe_exit_ip_before_boot: bool = True
+    enable_in_page_etag_cache: bool = True
     extra_firefox_prefs: Dict[str, Any] = field(default_factory=dict)
     cache_policy: CachePolicyConfig = field(default_factory=CachePolicyConfig)
 
@@ -549,6 +569,7 @@ def _resolve_sticky_geoip_before_launch(
     cfg: HybridBootstrapConfig,
     ip_cache: StickyExitIpCache,
     api_headers: Optional[Dict[str, str]],
+    session_id: Optional[str] = None,
 ) -> Optional[str]:
     username = str(playwright_proxy.get("username") or "default")
     inline_ip = str(playwright_proxy.get("exit_ip") or "").strip()
@@ -563,6 +584,8 @@ def _resolve_sticky_geoip_before_launch(
             gateway_base_url,
             proxy_id=proxy_id,
             username=username,
+            session_id=session_id,
+            country=cfg.country,
             api_headers=api_headers,
         )
     return None
@@ -608,6 +631,7 @@ class _BaseHybridCamoufoxSession:
         self.in_page_wire_bytes_estimated: int = 0
         self.last_status_code: Optional[int] = None
         self._succeeded: bool = False
+        self._etag_cache: Dict[str, Tuple[str, str, Any]] = {}
 
     def mark_succeeded(self) -> None:
         self._succeeded = True
@@ -629,6 +653,7 @@ class _BaseHybridCamoufoxSession:
             self.config,
             self.exit_ip_cache,
             self.api_headers,
+            session_id=self.session_id,
         )
         return build_camoufox_launch_kwargs(
             self.config, self.playwright_proxy, self.resolved_exit_ip
@@ -644,6 +669,16 @@ class _BaseHybridCamoufoxSession:
         return status
 
     def _make_raw_spec(self, url: str, **kwargs: Any) -> Dict[str, Any]:
+        method = str(kwargs.get("method", "GET")).upper()
+        if self.config.enable_in_page_etag_cache and method == "GET":
+            cached_entry = self._etag_cache.get(url)
+            if cached_entry is not None:
+                etag_val = cached_entry[0]
+                hdrs = dict(kwargs.get("headers") or {})
+                if not any(k.lower() == "if-none-match" for k in hdrs):
+                    hdrs["If-None-Match"] = etag_val
+                    kwargs = dict(kwargs)
+                    kwargs["headers"] = hdrs
         return _build_fetch_eval_spec(url, cfg=self.config, **kwargs)
 
     def _make_upload_spec(
@@ -674,7 +709,13 @@ class _BaseHybridCamoufoxSession:
             timeout_ms=timeout_ms,
         )
 
-    def _ingest_eval_result(self, raw: Mapping[str, Any], target_url: str) -> InPageFetchResult:
+    def _ingest_eval_result(
+        self,
+        raw: Mapping[str, Any],
+        target_url: str,
+        *,
+        method: str = "GET",
+    ) -> InPageFetchResult:
         res = _parse_in_page_fetch_payload(
             raw,
             target_url=target_url,
@@ -682,6 +723,19 @@ class _BaseHybridCamoufoxSession:
             breaker=self.circuit_breaker,
             soft_ban_detector=self.soft_ban_detector,
         )
+        if self.config.enable_in_page_etag_cache and method.upper() == "GET":
+            if res.status == 304 and target_url in self._etag_cache:
+                _, prev_text, prev_json = self._etag_cache[target_url]
+                res.text = prev_text
+                res.json_data = prev_json
+                res.ok = True
+                if self.stats is not None:
+                    self.stats.etag_revalidations += 1
+                    self.stats.cache_bytes_saved += len(prev_text.encode("utf-8"))
+            elif res.status == 200:
+                etag = res.headers.get("etag", "").strip()
+                if etag:
+                    self._etag_cache[target_url] = (etag, res.text, res.json_data)
         self.in_page_api_calls += 1
         self.in_page_wire_bytes_estimated += res.wire_bytes_estimated
         if res.status > 0:
@@ -765,15 +819,43 @@ class SyncHybridCamoufoxSession(_BaseHybridCamoufoxSession):
         return False
 
     def fetch_raw(self, url: str, **kwargs: Any) -> InPageFetchResult:
+        method = str(kwargs.get("method", "GET")).upper()
         spec = self._make_raw_spec(url, **kwargs)
-        return self._ingest_eval_result(self.page.evaluate(IN_PAGE_FETCH_EVAL_JS, spec), url)
+        return self._ingest_eval_result(
+            self.page.evaluate(IN_PAGE_FETCH_EVAL_JS, spec),
+            url,
+            method=method,
+        )
+
+    def export_curl_cffi_handoff(self) -> "CurlCffiHandoffBundle":
+        """
+        Exports live Camoufox cookies (`cf_clearance`, session tokens), exact `navigator.userAgent`,
+        CSRF headers, and the pinned Proxy Guard `:3128` sticky proxy URL so Camoufox can close
+        immediately while `CurlCffiHandoffRunner` executes 50..500 follow-up calls at ~2 KB/call.
+        """
+        return export_curl_cffi_handoff_sync(
+            self.context,
+            self.page,
+            playwright_proxy=self.playwright_proxy,
+            proxy_id=self.proxy_id,
+            session_id=self.session_id,
+            provider=self.config.provider,
+            resolved_exit_ip=self.resolved_exit_ip,
+            csrf_meta_names=self.config.csrf_meta_names,
+            gateway_base_url=self.gateway_base_url,
+            api_headers=self.api_headers,
+        )
 
     def fetch_json(self, url: str, **kwargs: Any) -> Tuple[int, Any]:
         return self._unwrap_json_result(url, self.fetch_raw(url, **kwargs))
 
     def upload_multipart(self, url: str, **kwargs: Any) -> InPageFetchResult:
         spec = self._make_upload_spec(url, **kwargs)
-        return self._ingest_eval_result(self.page.evaluate(IN_PAGE_FETCH_EVAL_JS, spec), url)
+        return self._ingest_eval_result(
+            self.page.evaluate(IN_PAGE_FETCH_EVAL_JS, spec),
+            url,
+            method="POST",
+        )
 
     def poll_json(
         self,
@@ -858,9 +940,28 @@ class AsyncHybridCamoufoxSession(_BaseHybridCamoufoxSession):
         return stored
 
     async def fetch_raw(self, url: str, **kwargs: Any) -> InPageFetchResult:
+        method = str(kwargs.get("method", "GET")).upper()
         spec = self._make_raw_spec(url, **kwargs)
         raw = await self.page.evaluate(IN_PAGE_FETCH_EVAL_JS, spec)
-        return self._ingest_eval_result(raw, url)
+        return self._ingest_eval_result(raw, url, method=method)
+
+    async def export_curl_cffi_handoff(self) -> "CurlCffiHandoffBundle":
+        """
+        Asynchronously exports live `AsyncCamoufox` cookies (`cf_clearance`), `navigator.userAgent`,
+        CSRF headers, and the pinned `:3128` sticky proxy URL for `AsyncCurlCffiHandoffRunner`.
+        """
+        return await export_curl_cffi_handoff_async(
+            self.context,
+            self.page,
+            playwright_proxy=self.playwright_proxy,
+            proxy_id=self.proxy_id,
+            session_id=self.session_id,
+            provider=self.config.provider,
+            resolved_exit_ip=self.resolved_exit_ip,
+            csrf_meta_names=self.config.csrf_meta_names,
+            gateway_base_url=self.gateway_base_url,
+            api_headers=self.api_headers,
+        )
 
     async def fetch_json(self, url: str, **kwargs: Any) -> Tuple[int, Any]:
         return self._unwrap_json_result(url, await self.fetch_raw(url, **kwargs))
@@ -868,7 +969,7 @@ class AsyncHybridCamoufoxSession(_BaseHybridCamoufoxSession):
     async def upload_multipart(self, url: str, **kwargs: Any) -> InPageFetchResult:
         spec = self._make_upload_spec(url, **kwargs)
         raw = await self.page.evaluate(IN_PAGE_FETCH_EVAL_JS, spec)
-        return self._ingest_eval_result(raw, url)
+        return self._ingest_eval_result(raw, url, method="POST")
 
     async def poll_json(
         self,
@@ -900,5 +1001,675 @@ class AsyncHybridCamoufoxSession(_BaseHybridCamoufoxSession):
                     pass
                 try:
                     await self._camoufox_cm.__aexit__(exc_type, exc_val, exc_tb)
+                except Exception:
+                    pass
+
+# ── Hybrid Browser-to-TLS-Client (`curl_cffi`) Cookie Handoff Engine ──────────
+
+# Ordered Firefox TLS/HTTP2 impersonation targets matching Camoufox (Gecko/NSS) fingerprints.
+FIREFOX_CURL_CFFI_IMPERSONATE_CANDIDATES: Tuple[str, ...] = (
+    "firefox135",
+    "firefox133",
+    "firefox128",
+    "firefox120",
+    "firefox",
+)
+
+BROWSER_IDENTITY_EXTRACT_EVAL_JS: str = """
+(csrfMetaNames) => {
+  const ua = (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : '';
+  const langs = (typeof navigator !== 'undefined' && Array.isArray(navigator.languages) && navigator.languages.length)
+    ? navigator.languages
+    : ['en-US', 'en'];
+  const acceptParts = langs.map((l, idx) => idx === 0 ? l : `${l};q=${Math.max(0.1, (1 - idx * 0.1)).toFixed(1)}`);
+  const csrfHeaders = {};
+  if (typeof document !== 'undefined' && Array.isArray(csrfMetaNames)) {
+    for (const metaName of csrfMetaNames) {
+      const el = document.querySelector(`meta[name="${metaName}"]`);
+      const tok = el && el.getAttribute('content');
+      if (tok) {
+        csrfHeaders['X-CSRF-Token'] = tok;
+        break;
+      }
+    }
+  }
+  return {
+    userAgent: ua,
+    acceptLanguage: acceptParts.join(','),
+    originUrl: (typeof location !== 'undefined' && location.href) ? location.href : '',
+    csrfHeaders,
+  };
+}
+"""
+
+
+def build_authenticated_proxy_guard_url(playwright_proxy: Mapping[str, str]) -> Optional[str]:
+    """
+    Converts Playwright's `{"server": "http://127.0.0.1:3128", "username": "...", "password": "..."}`
+    into a standard RFC-3986 percent-encoded proxy URL (`http://user:pass@127.0.0.1:3128`) for `curl_cffi`,
+    preserving the exact sticky session account and `:3128` split-routing bridge.
+    """
+    server = str(playwright_proxy.get("server") or "").strip()
+    if not server:
+        return None
+    username = str(playwright_proxy.get("username") or "").strip()
+    password = str(playwright_proxy.get("password") or "")
+    if "://" in server:
+        scheme, rest = server.split("://", 1)
+    else:
+        scheme, rest = "http", server
+    if "@" in rest or not username:
+        return f"{scheme}://{rest}"
+    enc_u = urllib.parse.quote(username, safe="-._~")
+    enc_p = urllib.parse.quote(password, safe="-._~")
+    return f"{scheme}://{enc_u}:{enc_p}@{rest}"
+
+
+def is_cloudflare_rechallenge_response(
+    status_code: int,
+    headers_lower: Mapping[str, str],
+    body_text: str,
+) -> bool:
+    """
+    Detects when Cloudflare invalidates or expires `cf_clearance` during TLS-client replay
+    (`cf-mitigated: challenge` header or Managed Challenge / Turnstile interstitial HTML).
+    """
+    cf_mitigated = (headers_lower.get("cf-mitigated") or "").strip().lower()
+    if "challenge" in cf_mitigated:
+        return True
+    if status_code in (403, 429, 503):
+        head = body_text[:4096].lower()
+        if (
+            "__cf_chl_opt" in head
+            or "/cdn-cgi/challenge-platform/" in head
+            or "<title>just a moment...</title>" in head
+        ):
+            return True
+    return False
+
+
+@dataclass
+class CurlCffiHandoffBundle:
+    """
+    Portable, IP-pinned browser identity bundle exported from a live Camoufox session after
+    solving Cloudflare Turnstile / Managed Challenge or OAuth login.
+
+    Enforces the 3 mandatory invariants required for `cf_clearance` reuse:
+    1. Same Sticky Exit IP (`proxy_url` pinned to the exact Proxy Guard `:3128` sticky session).
+    2. Exact `User-Agent` & `Accept-Language` extracted from `navigator`.
+    3. Matching Firefox TLS/HTTP2 fingerprint (`impersonate_candidates`, never mismatched Chrome JA3).
+    """
+
+    user_agent: str
+    accept_language: str
+    cookies: list[Dict[str, Any]]
+    proxy_url: Optional[str]
+    proxy_id: str = "external-proxy"
+    session_id: str = "handoff-session"
+    provider: str = "sheerid"
+    origin_url: str = ""
+    resolved_exit_ip: Optional[str] = None
+    csrf_headers: Dict[str, str] = field(default_factory=dict)
+    impersonate_candidates: Tuple[str, ...] = FIREFOX_CURL_CFFI_IMPERSONATE_CANDIDATES
+    minted_at: float = field(default_factory=time.time)
+    gateway_base_url: Optional[str] = None
+    api_headers: Optional[Dict[str, str]] = None
+
+    @property
+    def has_cf_clearance(self) -> bool:
+        return any(str(c.get("name") or "") == "cf_clearance" and c.get("value") for c in self.cookies)
+
+    def is_expired(self, *, max_age_secs: float = 1500.0) -> bool:
+        """
+        Checks both explicit cookie `expires` timestamps and default 25-minute `cf_clearance` safety window.
+        """
+        now = time.time()
+        if (now - self.minted_at) >= max_age_secs:
+            return True
+        for c in self.cookies:
+            if str(c.get("name") or "") == "cf_clearance":
+                exp = float(c.get("expires") or -1)
+                if exp > 0 and exp <= now + 10.0:
+                    return True
+        return False
+
+    def cookie_dict_for_url(self, target_url: str) -> Dict[str, str]:
+        """Filters domain-, path-, and secure-compatible cookies when cookie-jar injection isn't used."""
+        parts = urllib.parse.urlsplit(target_url)
+        host = (parts.hostname or "").lower().rstrip(".")
+        path = parts.path or "/"
+        is_https = parts.scheme.lower() == "https"
+        now = time.time()
+        matched: Dict[str, str] = {}
+        for c in self.cookies:
+            name = str(c.get("name") or "").strip()
+            val = str(c.get("value") or "")
+            if not name:
+                continue
+            exp = float(c.get("expires") or -1)
+            if exp > 0 and exp <= now:
+                continue
+            if c.get("secure") and not is_https:
+                continue
+            c_dom = str(c.get("domain") or "").lower().lstrip(".").rstrip(".")
+            if c_dom and host and not (host == c_dom or host.endswith("." + c_dom)):
+                continue
+            c_path = str(c.get("path") or "/")
+            if not path.startswith(c_path):
+                continue
+            matched[name] = val
+        return matched
+
+    def default_request_headers(self, *, extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+        hdrs: Dict[str, str] = {
+            "User-Agent": self.user_agent,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": self.accept_language or "en-US,en;q=0.9",
+            "Accept-Encoding": "zstd, br, gzip, deflate",
+        }
+        if self.origin_url:
+            parts = urllib.parse.urlsplit(self.origin_url)
+            if parts.scheme and parts.netloc:
+                hdrs.setdefault("Origin", f"{parts.scheme}://{parts.netloc}")
+                hdrs.setdefault("Referer", self.origin_url)
+        hdrs.update(self.csrf_headers)
+        if extra:
+            hdrs.update(dict(extra))
+        return hdrs
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "user_agent": self.user_agent,
+            "accept_language": self.accept_language,
+            "cookies": self.cookies,
+            "proxy_url": self.proxy_url,
+            "proxy_id": self.proxy_id,
+            "session_id": self.session_id,
+            "provider": self.provider,
+            "origin_url": self.origin_url,
+            "resolved_exit_ip": self.resolved_exit_ip,
+            "csrf_headers": self.csrf_headers,
+            "impersonate_candidates": list(self.impersonate_candidates),
+            "minted_at": self.minted_at,
+            "gateway_base_url": self.gateway_base_url,
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        payload: Mapping[str, Any],
+        *,
+        api_headers: Optional[Dict[str, str]] = None,
+    ) -> "CurlCffiHandoffBundle":
+        raw_cands = payload.get("impersonate_candidates")
+        cands = (
+            tuple(str(x) for x in raw_cands if x)
+            if isinstance(raw_cands, (list, tuple)) and raw_cands
+            else FIREFOX_CURL_CFFI_IMPERSONATE_CANDIDATES
+        )
+        return cls(
+            user_agent=str(payload.get("user_agent") or ""),
+            accept_language=str(payload.get("accept_language") or "en-US,en;q=0.9"),
+            cookies=list(payload.get("cookies") or []),
+            proxy_url=str(payload["proxy_url"]) if payload.get("proxy_url") else None,
+            proxy_id=str(payload.get("proxy_id") or "external-proxy"),
+            session_id=str(payload.get("session_id") or "handoff-session"),
+            provider=str(payload.get("provider") or "sheerid"),
+            origin_url=str(payload.get("origin_url") or ""),
+            resolved_exit_ip=(
+                str(payload["resolved_exit_ip"]) if payload.get("resolved_exit_ip") else None
+            ),
+            csrf_headers={str(k): str(v) for k, v in (payload.get("csrf_headers") or {}).items()},
+            impersonate_candidates=cands,
+            minted_at=float(payload.get("minted_at") or time.time()),
+            gateway_base_url=(
+                str(payload["gateway_base_url"]) if payload.get("gateway_base_url") else None
+            ),
+            api_headers=api_headers,
+        )
+
+    def save_json_file(self, target_path: Path | str) -> Path:
+        """Atomically persists the handoff bundle with `0o600` owner-only permissions."""
+        path = Path(target_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        encoded = json.dumps(self.to_dict(), separators=(",", ":")).encode("utf-8")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, encoded)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+        return path
+
+    @classmethod
+    def load_json_file(
+        cls,
+        source_path: Path | str,
+        *,
+        api_headers: Optional[Dict[str, str]] = None,
+    ) -> "CurlCffiHandoffBundle":
+        raw = json.loads(Path(source_path).read_text(encoding="utf-8"))
+        return cls.from_dict(raw, api_headers=api_headers)
+
+
+def export_curl_cffi_handoff_sync(
+    context: Any,
+    page: Any,
+    *,
+    playwright_proxy: Mapping[str, str],
+    proxy_id: str = "external-proxy",
+    session_id: str = "handoff-session",
+    provider: str = "sheerid",
+    resolved_exit_ip: Optional[str] = None,
+    csrf_meta_names: Sequence[str] = ("csrf-token", "x-csrf-token", "_csrf"),
+    gateway_base_url: Optional[str] = None,
+    api_headers: Optional[Dict[str, str]] = None,
+) -> CurlCffiHandoffBundle:
+    ident = page.evaluate(BROWSER_IDENTITY_EXTRACT_EVAL_JS, list(csrf_meta_names)) or {}
+    cookies = list(context.cookies() or [])
+    return CurlCffiHandoffBundle(
+        user_agent=str(ident.get("userAgent") or ""),
+        accept_language=str(ident.get("acceptLanguage") or "en-US,en;q=0.9"),
+        cookies=cookies,
+        proxy_url=build_authenticated_proxy_guard_url(playwright_proxy),
+        proxy_id=proxy_id,
+        session_id=session_id,
+        provider=provider,
+        origin_url=str(ident.get("originUrl") or ""),
+        resolved_exit_ip=resolved_exit_ip,
+        csrf_headers={str(k): str(v) for k, v in (ident.get("csrfHeaders") or {}).items()},
+        gateway_base_url=gateway_base_url,
+        api_headers=api_headers,
+    )
+
+
+async def export_curl_cffi_handoff_async(
+    context: Any,
+    page: Any,
+    *,
+    playwright_proxy: Mapping[str, str],
+    proxy_id: str = "external-proxy",
+    session_id: str = "handoff-session",
+    provider: str = "sheerid",
+    resolved_exit_ip: Optional[str] = None,
+    csrf_meta_names: Sequence[str] = ("csrf-token", "x-csrf-token", "_csrf"),
+    gateway_base_url: Optional[str] = None,
+    api_headers: Optional[Dict[str, str]] = None,
+) -> CurlCffiHandoffBundle:
+    ident = (await page.evaluate(BROWSER_IDENTITY_EXTRACT_EVAL_JS, list(csrf_meta_names))) or {}
+    cookies = list((await context.cookies()) or [])
+    return CurlCffiHandoffBundle(
+        user_agent=str(ident.get("userAgent") or ""),
+        accept_language=str(ident.get("acceptLanguage") or "en-US,en;q=0.9"),
+        cookies=cookies,
+        proxy_url=build_authenticated_proxy_guard_url(playwright_proxy),
+        proxy_id=proxy_id,
+        session_id=session_id,
+        provider=provider,
+        origin_url=str(ident.get("originUrl") or ""),
+        resolved_exit_ip=resolved_exit_ip,
+        csrf_headers={str(k): str(v) for k, v in (ident.get("csrfHeaders") or {}).items()},
+        gateway_base_url=gateway_base_url,
+        api_headers=api_headers,
+    )
+
+
+def _populate_curl_cffi_cookies(jar: Any, cookies: Sequence[Mapping[str, Any]]) -> None:
+    for c in cookies:
+        name = str(c.get("name") or "").strip()
+        if not name:
+            continue
+        val = str(c.get("value") or "")
+        domain = str(c.get("domain") or "").strip()
+        path = str(c.get("path") or "/")
+        try:
+            if domain:
+                jar.set(name, val, domain=domain, path=path)
+            else:
+                jar.set(name, val, path=path)
+        except TypeError:
+            jar[name] = val
+
+
+def _select_supported_curl_cffi_session(
+    session_cls: Any,
+    candidates: Sequence[str],
+    proxies: Optional[Dict[str, str]],
+    headers: Dict[str, str],
+) -> Tuple[Any, str]:
+    last_err: Optional[Exception] = None
+    for imp in candidates:
+        try:
+            sess = session_cls(impersonate=imp, proxies=proxies, headers=headers)
+            return sess, imp
+        except Exception as exc:
+            last_err = exc
+    if last_err is not None:
+        raise HybridFlowError(
+            f"None of the Firefox impersonation profiles {list(candidates)} are supported by curl_cffi: {last_err}"
+        ) from last_err
+    raise HybridFlowError("Empty impersonate_candidates list")
+
+
+class _BaseCurlCffiHandoffRunner:
+    """Shared response parsing, Cloudflare re-challenge guard, and Proxy Guard telemetry."""
+
+    def __init__(
+        self,
+        bundle: CurlCffiHandoffBundle,
+        *,
+        circuit_breaker: Optional[Consecutive403CircuitBreaker] = None,
+        session_factory: Any = None,
+    ) -> None:
+        self.bundle = bundle
+        self.circuit_breaker = circuit_breaker or Consecutive403CircuitBreaker()
+        self._session_factory = session_factory
+        self.selected_impersonate: str = ""
+        self.requests_made: int = 0
+        self.wire_bytes_estimated: int = 0
+        self.etag_revalidations: int = 0
+        self.last_status_code: Optional[int] = None
+        self._succeeded: bool = False
+        self._etag_cache: Dict[str, Tuple[str, str, Any]] = {}
+
+    def mark_succeeded(self) -> None:
+        self._succeeded = True
+
+    def _prepare_headers(
+        self,
+        method: str,
+        url: str,
+        headers: Optional[Mapping[str, str]],
+    ) -> Dict[str, str]:
+        merged = self.bundle.default_request_headers(extra=headers)
+        if method.upper() == "GET" and url in self._etag_cache:
+            if not any(k.lower() == "if-none-match" for k in merged):
+                merged["If-None-Match"] = self._etag_cache[url][0]
+        return merged
+
+    def _ingest_curl_response(
+        self,
+        method: str,
+        target_url: str,
+        resp: Any,
+        elapsed_ms: float,
+    ) -> InPageFetchResult:
+        status = int(getattr(resp, "status_code", 0) or 0)
+        raw_hdrs = getattr(resp, "headers", None) or {}
+        hdrs = {str(k).lower(): str(v) for k, v in raw_hdrs.items()}
+        text = str(getattr(resp, "text", "") or "")
+        final_url = str(getattr(resp, "url", "") or target_url)
+
+        if is_cloudflare_rechallenge_response(status, hdrs, text):
+            self.last_status_code = status
+            raise CloudflareRechallengeError(
+                f"Cloudflare re-challenged curl_cffi handoff on '{final_url}' (HTTP {status}); "
+                f"re-bootstrap Camoufox to mint a fresh cf_clearance."
+            )
+
+        parsed_json: Any = None
+        if method.upper() == "GET" and status == 304 and target_url in self._etag_cache:
+            _, prev_text, prev_json = self._etag_cache[target_url]
+            text = prev_text
+            parsed_json = prev_json
+            self.etag_revalidations += 1
+        else:
+            ctype = hdrs.get("content-type", "").lower()
+            if text and ("json" in ctype or text[:1] in ("{", "[")):
+                try:
+                    parsed_json = json.loads(text)
+                except ValueError:
+                    parsed_json = None
+            if method.upper() == "GET" and status == 200:
+                etag = hdrs.get("etag", "").strip()
+                if etag:
+                    self._etag_cache[target_url] = (etag, text, parsed_json)
+
+        cl = int(hdrs.get("content-length", "0") or 0) if hdrs.get("content-length", "").isdigit() else 0
+        est_wire = 240 if status == 304 else (cl if cl > 0 else int(len(text) * 0.42) + 280)
+        self.requests_made += 1
+        self.wire_bytes_estimated += est_wire
+        if status > 0:
+            self.last_status_code = status
+
+        host_key = (urllib.parse.urlsplit(final_url).hostname or target_url).lower()
+        self.circuit_breaker.record_outcome(
+            host_key,
+            self.bundle.proxy_id,
+            status,
+            headers_lower=hdrs,
+        )
+        return InPageFetchResult(
+            url=final_url,
+            status=status,
+            ok=(200 <= status < 400),
+            headers=hdrs,
+            text=text,
+            json_data=parsed_json,
+            wire_bytes_estimated=est_wire,
+            elapsed_ms=round(elapsed_ms, 2),
+            error=None,
+        )
+
+    def _report_on_close_sync(self, exc_type: Any, exc_val: Any) -> None:
+        if not self.bundle.gateway_base_url or self.bundle.proxy_id == "external-proxy":
+            return
+        ok = self._succeeded and exc_type is None
+        stats = SessionBandwidthStats(
+            session_id=f"{self.bundle.session_id}:curl_cffi",
+            etag_revalidations=self.etag_revalidations,
+        )
+        try:
+            report_proxy_guard_session(
+                self.bundle.gateway_base_url,
+                proxy_id=self.bundle.proxy_id,
+                stats=stats,
+                success=ok,
+                status_code=self.last_status_code,
+                provider=self.bundle.provider,
+                error_reason=str(exc_val) if exc_val is not None else None,
+                exit_ip=self.bundle.resolved_exit_ip,
+                api_headers=self.bundle.api_headers,
+            )
+        except Exception:
+            pass
+
+
+class CurlCffiHandoffRunner(_BaseCurlCffiHandoffRunner):
+    """
+    Synchronous Firefox-TLS-impersonated `curl_cffi` runner reusing an exported Camoufox
+    `CurlCffiHandoffBundle` (`~2 KB` wire overhead per call, 0 MB browser background traffic).
+    """
+
+    def __init__(
+        self,
+        bundle: CurlCffiHandoffBundle,
+        *,
+        circuit_breaker: Optional[Consecutive403CircuitBreaker] = None,
+        session_factory: Any = None,
+    ) -> None:
+        super().__init__(bundle, circuit_breaker=circuit_breaker, session_factory=session_factory)
+        self._session: Any = None
+
+    def __enter__(self) -> "CurlCffiHandoffRunner":
+        if self.bundle.is_expired():
+            raise CloudflareRechallengeError("Handoff bundle expired before curl_cffi start")
+        sess_cls = self._session_factory
+        if sess_cls is None:
+            from curl_cffi.requests import Session as CurlSession
+
+            sess_cls = CurlSession
+        proxies = (
+            {"http": self.bundle.proxy_url, "https": self.bundle.proxy_url}
+            if self.bundle.proxy_url
+            else None
+        )
+        base_hdrs = self.bundle.default_request_headers()
+        self._session, self.selected_impersonate = _select_supported_curl_cffi_session(
+            sess_cls,
+            self.bundle.impersonate_candidates,
+            proxies,
+            base_hdrs,
+        )
+        _populate_curl_cffi_cookies(self._session.cookies, self.bundle.cookies)
+        return self
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Optional[Mapping[str, str]] = None,
+        json_body: Any = None,
+        data: Any = None,
+        timeout_secs: float = 20.0,
+    ) -> InPageFetchResult:
+        req_hdrs = self._prepare_headers(method, url, headers)
+        started = time.perf_counter()
+        resp = self._session.request(
+            method.upper(),
+            url,
+            headers=req_hdrs,
+            json=json_body,
+            data=data,
+            timeout=timeout_secs,
+        )
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return self._ingest_curl_response(method, url, resp, elapsed_ms)
+
+    def get_json(
+        self,
+        url: str,
+        *,
+        headers: Optional[Mapping[str, str]] = None,
+        timeout_secs: float = 20.0,
+    ) -> Tuple[int, Any]:
+        res = self.request("GET", url, headers=headers, timeout_secs=timeout_secs)
+        return res.status, res.json_data
+
+    def post_json(
+        self,
+        url: str,
+        payload: Any,
+        *,
+        headers: Optional[Mapping[str, str]] = None,
+        timeout_secs: float = 20.0,
+    ) -> Tuple[int, Any]:
+        res = self.request(
+            "POST",
+            url,
+            headers=headers,
+            json_body=payload,
+            timeout_secs=timeout_secs,
+        )
+        return res.status, res.json_data
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        try:
+            self._report_on_close_sync(exc_type, exc_val)
+        finally:
+            if self._session is not None and hasattr(self._session, "close"):
+                try:
+                    self._session.close()
+                except Exception:
+                    pass
+
+
+class AsyncCurlCffiHandoffRunner(_BaseCurlCffiHandoffRunner):
+    """Asynchronous Firefox-TLS-impersonated `curl_cffi.requests.AsyncSession` handoff runner."""
+
+    def __init__(
+        self,
+        bundle: CurlCffiHandoffBundle,
+        *,
+        circuit_breaker: Optional[Consecutive403CircuitBreaker] = None,
+        session_factory: Any = None,
+    ) -> None:
+        super().__init__(bundle, circuit_breaker=circuit_breaker, session_factory=session_factory)
+        self._session: Any = None
+
+    async def __aenter__(self) -> "AsyncCurlCffiHandoffRunner":
+        if self.bundle.is_expired():
+            raise CloudflareRechallengeError("Handoff bundle expired before async curl_cffi start")
+        sess_cls = self._session_factory
+        if sess_cls is None:
+            from curl_cffi.requests import AsyncSession as AsyncCurlSession
+
+            sess_cls = AsyncCurlSession
+        proxies = (
+            {"http": self.bundle.proxy_url, "https": self.bundle.proxy_url}
+            if self.bundle.proxy_url
+            else None
+        )
+        base_hdrs = self.bundle.default_request_headers()
+        self._session, self.selected_impersonate = _select_supported_curl_cffi_session(
+            sess_cls,
+            self.bundle.impersonate_candidates,
+            proxies,
+            base_hdrs,
+        )
+        _populate_curl_cffi_cookies(self._session.cookies, self.bundle.cookies)
+        return self
+
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Optional[Mapping[str, str]] = None,
+        json_body: Any = None,
+        data: Any = None,
+        timeout_secs: float = 20.0,
+    ) -> InPageFetchResult:
+        req_hdrs = self._prepare_headers(method, url, headers)
+        started = time.perf_counter()
+        resp = await self._session.request(
+            method.upper(),
+            url,
+            headers=req_hdrs,
+            json=json_body,
+            data=data,
+            timeout=timeout_secs,
+        )
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return self._ingest_curl_response(method, url, resp, elapsed_ms)
+
+    async def get_json(
+        self,
+        url: str,
+        *,
+        headers: Optional[Mapping[str, str]] = None,
+        timeout_secs: float = 20.0,
+    ) -> Tuple[int, Any]:
+        res = await self.request("GET", url, headers=headers, timeout_secs=timeout_secs)
+        return res.status, res.json_data
+
+    async def post_json(
+        self,
+        url: str,
+        payload: Any,
+        *,
+        headers: Optional[Mapping[str, str]] = None,
+        timeout_secs: float = 20.0,
+    ) -> Tuple[int, Any]:
+        res = await self.request(
+            "POST",
+            url,
+            headers=headers,
+            json_body=payload,
+            timeout_secs=timeout_secs,
+        )
+        return res.status, res.json_data
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        try:
+            await asyncio.to_thread(self._report_on_close_sync, exc_type, exc_val)
+        finally:
+            if self._session is not None and hasattr(self._session, "close"):
+                try:
+                    res = self._session.close()
+                    if asyncio.iscoroutine(res):
+                        await res
                 except Exception:
                     pass

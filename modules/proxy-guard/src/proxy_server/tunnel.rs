@@ -449,7 +449,9 @@ fn is_mismatched_sni_disallowed(
     allow_heavy: bool,
     client_ip: Option<&str>,
 ) -> bool {
-    if sni_host.eq_ignore_ascii_case(tunnel_host) {
+    if sni_host.eq_ignore_ascii_case(tunnel_host)
+        || crate::domain::is_ech_outer_sni_for_named_tunnel(sni_host, tunnel_host)
+    {
         return false;
     }
     let sni_url = format!("https://{sni_host}/");

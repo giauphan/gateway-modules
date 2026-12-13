@@ -37,6 +37,12 @@ FIREFOX_CAMOUFOX_PREFS = {
     "app.shield.optoutstudies.enabled": False,
     "browser.region.network.url": "",
     "network.http.http3.enable": False,
+    "network.http.http2.coalesce-hostnames": False,
+    "network.dns.echconfig.enabled": False,
+    "network.dns.http3_echconfig.enabled": False,
+    "network.dns.use_https_rr_as_altsvc": False,
+    "security.tls.ech.grease_probability": 0,
+    "network.trr.mode": 5,
     "network.prefetch-next": False,
     "network.dns.disablePrefetch": True,
     "network.dns.disablePrefetchFromHTTPS": True,
@@ -273,6 +279,7 @@ def launch_with_proxy_guard(
             "--no-default-browser-check",
             "--disable-sync",
             "--autoplay-policy=document-user-activation-required",
+            "--disable-features=SpeculationRulesPrefetchProxy,Prerender2",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--enforce-webrtc-ip-permission-check",
         ],
@@ -313,9 +320,6 @@ def _attach_fallback_route_blocker(
             if any(host == d or host.endswith("." + d) for d in FALLBACK_STUB_SCRIPTS):
                 route.fulfill(status=200, content_type="application/javascript", body="window.dataLayer=window.dataLayer||[];window.gtag=function(){};")
                 return
-            if host == "app.launchdarkly.com":
-                route.fulfill(status=200, content_type="application/json", body="{}")
-                return
             if (
                 req.resource_type in ("media", "font")
                 or clean_url.endswith(FALLBACK_BLOCKED_EXTENSIONS)
@@ -343,31 +347,50 @@ def _attach_fallback_route_blocker(
                             return
             except Exception:
                 pass
-            try:
-                resp = route.fetch()
-                if resp.status != 200:
-                    route.fulfill(response=resp)
-                    return
-                hdrs = {k.lower(): v for k, v in resp.headers.items()}
-                raw = resp.body()
-                ttl_secs = _parse_freshness_secs(hdrs)
-                if ttl_secs > 0 and 0 < len(raw) <= 4 * 1024 * 1024:
-                    safe_hdrs = {h: hdrs[h] for h in SAFE_REPLAY_HEADERS if h in hdrs}
-                    safe_hdrs.setdefault("content-type", ctype)
-                    suffix = f".{os.getpid()}.{int(time.time() * 1000)}.tmp"
-                    tmp_bin = cache_root / f"{key}.bin{suffix}"
-                    tmp_meta = cache_root / f"{key}.meta.json{suffix}"
-                    tmp_bin.write_bytes(raw)
-                    os.replace(tmp_bin, cache_file)
-                    tmp_meta.write_text(json.dumps({"expiresAtMs": (time.time() + ttl_secs) * 1000, "headers": safe_hdrs}), encoding="utf-8")
-                    os.replace(tmp_meta, meta_file)
-                route.fulfill(response=resp, body=raw)
-                return
-            except Exception:
-                pass
         route.continue_()
 
-    context.route("**/*", handle_route)
+    def _capture_native_response(resp):
+        if not cache_root or resp.status != 200:
+            return
+        try:
+            req = resp.request
+            if req.method != "GET":
+                return
+            clean_url = resp.url.lower().split("?")[0]
+            host = (urlparse(resp.url).hostname or "").lower()
+            if any(host == d or host.endswith("." + d) for d in NEVER_CACHE_DOMAINS):
+                return
+            if not _is_cacheable_asset_url(host, clean_url):
+                return
+            raw_req_hdrs = req.all_headers() if hasattr(req, "all_headers") else req.headers
+            if any(k.lower() in ("authorization", "cookie") and v for k, v in raw_req_hdrs.items()):
+                return
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            ttl_secs = _parse_freshness_secs(hdrs)
+            if ttl_secs <= 0:
+                return
+            raw = resp.body()
+            if not (0 < len(raw) <= 4 * 1024 * 1024):
+                return
+            key = hashlib.sha256(resp.url.encode("utf-8")).hexdigest()
+            cache_file = cache_root / f"{key}.bin"
+            meta_file = cache_root / f"{key}.meta.json"
+            safe_hdrs = {h: hdrs[h] for h in SAFE_REPLAY_HEADERS if h in hdrs}
+            safe_hdrs.setdefault("content-type", _guess_content_type(clean_url))
+            suffix = f".{os.getpid()}.{int(time.time() * 1000)}.tmp"
+            tmp_bin = cache_root / f"{key}.bin{suffix}"
+            tmp_meta = cache_root / f"{key}.meta.json{suffix}"
+            tmp_bin.write_bytes(raw)
+            os.replace(tmp_bin, cache_file)
+            tmp_meta.write_text(json.dumps({"expiresAtMs": (time.time() + ttl_secs) * 1000, "headers": safe_hdrs}), encoding="utf-8")
+            os.replace(tmp_meta, meta_file)
+        except Exception:
+            pass
+
+    route_pattern = "**/*" if block_bloat else re.compile(r"^https?://[^/?#]+/[^?#]*\.(?:js|mjs|css|wasm|svg|png|jpe?g|webp|ico)(?:\?[^#]*)?$", re.IGNORECASE)
+    context.route(route_pattern, handle_route)
+    if cache_root:
+        context.on("response", _capture_native_response)
 "#
     .to_string()
 }

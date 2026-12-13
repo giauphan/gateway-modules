@@ -88,15 +88,171 @@ pub(super) fn has_auth_or_cookie_header(request_headers: &[u8]) -> bool {
     false
 }
 
+fn is_zero_qvalue(params: &str) -> bool {
+    for part in params.split(';') {
+        if let Some((k, v)) = part.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("q") {
+                return v.trim().parse::<f32>().is_ok_and(|q| q <= 0.0);
+            }
+        }
+    }
+    false
+}
+
+/// Parses `Accept-Encoding` header values into a sorted canonical capability descriptor.
+/// Returns `None` for the default gzip-only baseline (either no `Accept-Encoding` header,
+/// or `gzip` enabled without modern `zstd`/`br` codecs) so legacy gzip-only cache keys remain
+/// unchanged while `zstd` and `br` clients get strictly isolated cache buckets (`R3-1`).
+fn canonicalize_accept_encoding_scope(ae_values: &[&str]) -> Option<String> {
+    if ae_values.is_empty() {
+        return None;
+    }
+    let mut enabled: Vec<String> = Vec::new();
+    let mut disabled: Vec<String> = Vec::new();
+    for raw_line in ae_values {
+        for item in raw_line.split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (codec_raw, params) = match trimmed.split_once(';') {
+                Some((c, p)) => (c.trim(), p),
+                None => (trimmed, ""),
+            };
+            let mut codec = codec_raw.to_ascii_lowercase();
+            if codec == "x-gzip" {
+                codec = "gzip".to_string();
+            } else if codec == "x-compress" {
+                codec = "compress".to_string();
+            }
+            if codec.is_empty() {
+                continue;
+            }
+            if is_zero_qvalue(params) {
+                if !disabled.contains(&codec) {
+                    disabled.push(codec);
+                }
+            } else if !enabled.contains(&codec) {
+                enabled.push(codec);
+            }
+        }
+    }
+    enabled.retain(|c| !disabled.contains(c));
+    enabled.sort();
+
+    let has_wildcard = enabled.iter().any(|c| c == "*");
+    let gzip_disabled = disabled.iter().any(|c| c == "gzip" || c == "*");
+    let supports_gzip = enabled.iter().any(|c| c == "gzip") || (has_wildcard && !gzip_disabled);
+    let has_modern_or_custom = enabled
+        .iter()
+        .any(|c| !matches!(c.as_str(), "gzip" | "deflate" | "identity"));
+
+    if supports_gzip && !has_modern_or_custom && !has_wildcard {
+        return None;
+    }
+    if enabled.is_empty() {
+        return Some("identity".to_string());
+    }
+    let filtered: Vec<&str> = enabled
+        .iter()
+        .map(String::as_str)
+        .filter(|&c| c != "identity" && c != "deflate")
+        .collect();
+    if filtered.is_empty() {
+        Some(enabled.join(","))
+    } else {
+        Some(filtered.join(","))
+    }
+}
+
+/// Defense-in-depth check ensuring a cached `Content-Encoding` (e.g. `zstd` or `br`) is explicitly
+/// supported by the inbound request's `Accept-Encoding` header before serving a cache hit (`R3-1`).
+pub fn is_cached_response_encoding_compatible(
+    cached_raw_response: &[u8],
+    request_headers: &[u8],
+) -> bool {
+    let Some(header_end) = crate::proxy_server::utils::find_header_end(cached_raw_response) else {
+        return true;
+    };
+    let Ok(resp_hdr_str) = std::str::from_utf8(&cached_raw_response[..header_end]) else {
+        return false;
+    };
+    let mut content_encoding: Option<String> = None;
+    for line in resp_hdr_str.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-encoding") {
+                let ce = val.trim().to_ascii_lowercase();
+                if !ce.is_empty() && ce != "identity" {
+                    content_encoding = Some(ce);
+                    break;
+                }
+            }
+        }
+    }
+    let Some(ce) = content_encoding else {
+        return true;
+    };
+    let Ok(req_str) = std::str::from_utf8(request_headers) else {
+        return false;
+    };
+    let mut ae_lines: Vec<&str> = Vec::new();
+    for line in req_str.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("accept-encoding") && !val.trim().is_empty() {
+                ae_lines.push(val.trim());
+            }
+        }
+    }
+    if ae_lines.is_empty() {
+        return false;
+    }
+    for codec_needed in ce
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "identity")
+    {
+        let needed = if codec_needed == "x-gzip" {
+            "gzip"
+        } else {
+            codec_needed
+        };
+        let mut matched = false;
+        let mut explicitly_rejected = false;
+        let mut wildcard_allowed = false;
+        for raw in &ae_lines {
+            for item in raw.split(',') {
+                let (c_raw, params) = item.trim().split_once(';').unwrap_or((item.trim(), ""));
+                let c_norm = match c_raw.trim().to_ascii_lowercase().as_str() {
+                    "x-gzip" => "gzip".to_string(),
+                    other => other.to_string(),
+                };
+                if c_norm == needed {
+                    if is_zero_qvalue(params) {
+                        explicitly_rejected = true;
+                    } else {
+                        matched = true;
+                    }
+                } else if c_norm == "*" && !is_zero_qvalue(params) {
+                    wildcard_allowed = true;
+                }
+            }
+        }
+        if explicitly_rejected || (!matched && !wildcard_allowed) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Computes an optional credential/encoding scope suffix for `cache_key_for_request` so
 /// `auth_whitelisted_domains` entries never leak responses across distinct `Authorization`
-/// or `Cookie` principals, and explicit non-gzip `Accept-Encoding` (e.g. `identity`) does
-/// not collide with gzip-compressed entries.
+/// or `Cookie` principals, and `zstd`/`br`/`identity` `Accept-Encoding` variants never
+/// collide with `gzip`-only clients (`R3-1`).
 pub(super) fn extract_request_cache_scope(request_headers: &[u8]) -> Option<String> {
     let s = std::str::from_utf8(request_headers).ok()?;
     let mut auth_vals: Vec<&str> = Vec::new();
     let mut cookie_vals: Vec<&str> = Vec::new();
-    let mut custom_encoding: Option<String> = None;
+    let mut ae_vals: Vec<&str> = Vec::new();
 
     for line in s.lines().skip(1) {
         let Some((name, val)) = line.split_once(':') else {
@@ -110,15 +266,11 @@ pub(super) fn extract_request_cache_scope(request_headers: &[u8]) -> Option<Stri
         match lower.as_str() {
             "authorization" => auth_vals.push(trimmed),
             "cookie" => cookie_vals.push(trimmed),
-            "accept-encoding" => {
-                let ae_lower = trimmed.to_ascii_lowercase();
-                if !ae_lower.contains("gzip") || ae_lower.contains("gzip;q=0") {
-                    custom_encoding = Some(ae_lower);
-                }
-            }
+            "accept-encoding" => ae_vals.push(trimmed),
             _ => {}
         }
     }
+    let custom_encoding = canonicalize_accept_encoding_scope(&ae_vals);
 
     if auth_vals.is_empty() && cookie_vals.is_empty() && custom_encoding.is_none() {
         return None;
@@ -217,7 +369,10 @@ pub(super) fn parse_response_cache_headers(
                 }
                 "vary" => {
                     for token in val_trimmed.split(',') {
-                        if token.trim() == "*" {
+                        let t = token.trim().to_ascii_lowercase();
+                        if !t.is_empty()
+                            && !matches!(t.as_str(), "accept-encoding" | "authorization" | "cookie")
+                        {
                             allow = false;
                         }
                     }

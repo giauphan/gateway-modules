@@ -228,16 +228,26 @@ pub fn handle_http_request(
 
     if let Some(ref key) = cache_key {
         match cache.lookup(key) {
-            CacheLookup::Hit(cached) => {
+            CacheLookup::Hit(cached)
+                if crate::http_cache::is_cached_response_encoding_compatible(
+                    &cached.raw_response,
+                    header_bytes,
+                ) =>
+            {
                 let _ = client.write_all(&cached.raw_response);
                 let _ = client.flush();
                 service.record_cache_hit(cached.raw_response.len() as u64);
                 return;
             }
-            CacheLookup::Revalidate { etag, entry } => {
+            CacheLookup::Revalidate { etag, entry }
+                if crate::http_cache::is_cached_response_encoding_compatible(
+                    &entry.raw_response,
+                    header_bytes,
+                ) =>
+            {
                 revalidate_state = Some((etag, entry.raw_response));
             }
-            CacheLookup::Miss => {
+            _ => {
                 service.record_cache_miss();
             }
         }

@@ -54,5 +54,14 @@ pub fn browser_noise_rules() -> Vec<Rule> {
         catalog_rule!("ocsp-globalsign", "GlobalSign OCSP Responder (Direct Bypass)", Telemetry, DomainSuffix, "ocsp.globalsign.com", BypassDirect, 82, "Routes GlobalSign OCSP certificate checks direct at 0 RESI bytes"),
         catalog_rule!("ocsp-comodoca", "Comodo CA OCSP Responder (Direct Bypass)", Telemetry, DomainSuffix, "ocsp.comodoca.com", BypassDirect, 82, "Routes Comodo OCSP certificate checks direct at 0 RESI bytes"),
         catalog_rule!("ocsp-usertrust", "USERTrust OCSP Responder (Direct Bypass)", Telemetry, DomainSuffix, "ocsp.usertrust.com", BypassDirect, 82, "Routes USERTrust OCSP certificate checks direct at 0 RESI bytes"),
+        // ── Third-Party Customer Chat & Push Notification Widgets (Zero Auth/WAF Impact) ──
+        catalog_rule!("widget-intercom-io", "Intercom Messenger Widget", Telemetry, DomainSuffix, "intercom.io", Block204, 78, "Blocks Intercom live-chat widget & WebSocket pings over paid RESI proxies"),
+        catalog_rule!("widget-intercom-cdn", "Intercom Static Widget Bundles", Telemetry, DomainSuffix, "intercomcdn.com", Block204, 78, "Blocks heavy Intercom JS/iframe bundles (400KB-1.2MB) over paid RESI proxies"),
+        catalog_rule!("widget-crisp-chat", "Crisp Live Chat Widget", Telemetry, DomainSuffix, "crisp.chat", Block204, 78, "Blocks Crisp chat widget bundles and background socket connections"),
+        catalog_rule!("widget-zendesk-assets", "Zendesk Web Widget Assets", Telemetry, DomainSuffix, "zdassets.com", Block204, 78, "Blocks heavy Zendesk support widget JS bundles over paid RESI proxies"),
+        catalog_rule!("widget-drift-chat", "Drift Conversational Marketing Widget", Telemetry, DomainSuffix, "driftt.com", Block204, 78, "Blocks Drift chat widget scripts and polling beacons"),
+        catalog_rule!("widget-livechat", "LiveChat Inc Widget CDN", Telemetry, DomainSuffix, "livechatinc.com", Block204, 78, "Blocks LiveChat widget bundles over paid RESI proxies"),
+        catalog_rule!("widget-tawk-to", "Tawk.to Live Chat Widget", Telemetry, DomainSuffix, "tawk.to", Block204, 78, "Blocks Tawk.to chat widget scripts and long-polling sockets"),
+        catalog_rule!("widget-onesignal", "OneSignal Web Push SDK", Telemetry, DomainSuffix, "onesignal.com", Block204, 78, "Blocks OneSignal web push SDK and prompt bundles"),
     ]
 }
