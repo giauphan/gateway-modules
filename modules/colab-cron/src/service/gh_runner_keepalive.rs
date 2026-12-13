@@ -240,19 +240,24 @@ impl ColabCronService {
             .state
             .read()
             .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-        let pool = guard
-            .colab_accounts
-            .iter()
-            .filter(|a| {
-                a.enabled
-                    && a.access_token
-                        .as_deref()
-                        .is_some_and(|t| !t.trim().is_empty())
-                    && a.cooldown_until.is_none_or(|until| until <= now)
-            })
-            .map(|a| a.id.as_str().to_string())
-            .collect();
-        Ok(pool)
+        let mut fresh: Vec<String> = Vec::new();
+        let mut cooled: Vec<String> = Vec::new();
+        for a in &guard.colab_accounts {
+            if !a.enabled
+                || a.access_token
+                    .as_deref()
+                    .is_none_or(|t| t.trim().is_empty())
+            {
+                continue;
+            }
+            if a.cooldown_until.is_none_or(|until| until <= now) {
+                fresh.push(a.id.as_str().to_string());
+            } else {
+                cooled.push(a.id.as_str().to_string());
+            }
+        }
+        fresh.extend(cooled);
+        Ok(fresh)
     }
 
     fn reconcile_single_target(
@@ -444,7 +449,6 @@ fn is_account_exhausted_error(msg: &str) -> bool {
         || lower.contains("precondition failed")
         || lower.contains("too many active sessions")
         || lower.contains("412")
-        || lower.contains("cooldown")
         || lower.contains("usage limit")
         || lower.contains("capacity limit")
         || lower.contains("is disabled")

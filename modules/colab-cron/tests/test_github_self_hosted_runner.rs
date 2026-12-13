@@ -1243,6 +1243,17 @@ fn keep_alive_cross_process_lock_prevents_concurrent_stampede() -> Result<(), Bo
         "RAII lease must remove lock file on exit"
     );
 
+    // Headless colab-cli boot must never poison account cooldown_until via legacy v1beta API
+    let acct = svc
+        .list_colab_accounts()?
+        .into_iter()
+        .find(|a| a.id.as_str() == "acct-ok-1")
+        .ok_or("expected acct-ok-1")?;
+    assert!(
+        acct.cooldown_until.is_none(),
+        "headless colab-cli boot must not set legacy cooldown_until"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
