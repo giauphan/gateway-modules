@@ -1225,16 +1225,20 @@ fn keep_alive_cross_process_lock_prevents_concurrent_stampede() -> Result<(), Bo
     );
     assert_eq!(tgt_resp.get("status").and_then(Value::as_u64), Some(200));
 
-    // Simulate a sibling colab-cron worker process holding a fresh lock
+    // Simulate a LIVE sibling colab-cron worker process holding a fresh lock
     let lock_path = dir.join(".state").join("colab-cron-keepalive.lock");
-    std::fs::write(&lock_path, format!("99999:{now}\n"))?;
+    std::fs::write(&lock_path, format!("{}:{now}\n", std::process::id()))?;
     let skipped = svc.reconcile_saved_runner_targets(true)?;
-    assert_eq!(skipped.checked_targets, 0, "fresh sibling lock must skip");
+    assert_eq!(skipped.checked_targets, 0, "fresh live lock must skip");
     assert_eq!(skipped.healed_runners, 0);
+    assert!(
+        !skipped.errors.is_empty(),
+        "manual force heal should report active lock contention"
+    );
     assert!(mock_colab.events.lock().map_err(|_| "poisoned")?.is_empty());
 
-    // Simulate a stale lock (>300s old from a crashed worker) -> must recover and reconcile!
-    std::fs::write(&lock_path, format!("99999:{}\n", now - 600))?;
+    // Simulate a KILLED/reloaded worker (dead PID with FRESH timestamp) -> must recover immediately!
+    std::fs::write(&lock_path, format!("999999999:{now}\n"))?;
     let recovered = svc.reconcile_saved_runner_targets(true)?;
     assert_eq!(recovered.checked_targets, 1);
     assert_eq!(recovered.healed_runners, 1);
