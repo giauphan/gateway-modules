@@ -62,6 +62,63 @@ impl ColabCronService {
             .collect())
     }
 
+    /// Lists all saved GitHub runner targets enriched with real-time live runner counts
+    /// (`Active` / `Idle` / `Offline`) queried directly from the GitHub Actions API.
+    /// Falls back gracefully to cached SQLite counts if a target has no PAT or GitHub API fails.
+    ///
+    /// # Errors
+    /// Returns `DomainError::Storage` if state lock is poisoned.
+    pub fn list_saved_runner_targets_live(
+        &self,
+    ) -> Result<Vec<SavedRunnerTargetSummary>, DomainError> {
+        let mut targets = self.list_saved_runner_targets()?;
+        for t in &mut targets {
+            if let Ok(runners) =
+                self.list_github_repo_runners(&t.repo_full_name, &t.github_secret_name)
+            {
+                let desired = t.count.max(1);
+                let mut active = 0usize;
+                let mut idle = 0usize;
+                let mut offline = 0usize;
+                for r in &runners {
+                    if !crate::service::gh_runner_keepalive::is_target_slot_name(
+                        &r.name,
+                        &t.runner_name,
+                        desired,
+                    ) {
+                        continue;
+                    }
+                    if r.status.eq_ignore_ascii_case("online") {
+                        if r.busy {
+                            active += 1;
+                        } else {
+                            idle += 1;
+                        }
+                    } else if r.status.eq_ignore_ascii_case("offline") {
+                        offline += 1;
+                    }
+                }
+                let live_online = active + idle;
+                t.last_online_count = Some(live_online);
+                t.live_counts = Some(crate::domain::LiveRunnerCounts {
+                    active,
+                    idle,
+                    offline,
+                });
+                if live_online < desired
+                    && t.last_heal_message
+                        .as_deref()
+                        .is_some_and(|m| m.starts_with("Healthy"))
+                {
+                    t.last_heal_message = Some(format!(
+                        "Live: {live_online}/{desired} online ({active} active, {idle} idle, {offline} offline)"
+                    ));
+                }
+            }
+        }
+        Ok(targets)
+    }
+
     /// Saves or updates a GitHub Actions runner target in SQLite (`ClusterSnapshot`).
     ///
     /// # Errors

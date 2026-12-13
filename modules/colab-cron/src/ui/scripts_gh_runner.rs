@@ -300,17 +300,24 @@ function renderSavedGhRunnerTargets(targets) {
   LAST_SAVED_GH_TARGETS = targets || [];
   const tbody = document.getElementById('ghr-saved-tbody');
   if (!tbody) return;
-  tbody.innerHTML = LAST_SAVED_GH_TARGETS.map(t => `
+  tbody.innerHTML = LAST_SAVED_GH_TARGETS.map(t => {
+    const online = t.last_online_count;
+    const lc = t.live_counts;
+    const liveInfo = lc
+      ? ` · <span class="badge ${online >= t.count ? 'b-ok' : 'b-warn'}">${esc(online)}/${esc(t.count)} live</span> <small>(${esc(lc.active || 0)} active, ${esc(lc.idle || 0)} idle, ${esc(lc.offline || 0)} offline)</small>`
+      : (online != null ? ` · <small>${esc(online)}/${esc(t.count)} online</small>` : '');
+    return `
     <tr>
       <td><b>${esc(t.repo_full_name)}</b>${t.keep_alive ? ' <span class="badge b-ok">♻ 24/7</span>' : ''}${t.has_registration_token ? ' <span class="badge b-info">Token</span>' : ' <span class="badge b-muted">PAT</span>'}<br><small>${esc(t.runner_name)}${t.last_heal_message ? ` · ${esc(t.last_heal_message)}` : ''}</small></td>
-      <td><b>x${esc(t.count)}</b> · <span class="badge b-info">${esc(t.gpu)}</span>${t.last_online_count != null ? ` · <small>${esc(t.last_online_count)}/${esc(t.count)} online</small>` : ''}${t.account_id ? ` · <small>${esc(t.account_id)}</small>` : ''}</td>
+      <td><b>x${esc(t.count)}</b> · <span class="badge b-info">${esc(t.gpu)}</span>${liveInfo}${t.account_id ? ` · <small>${esc(t.account_id)}</small>` : ''}</td>
       <td>
         <button class="ok" onclick="launchSavedGhTarget('${escJs(t.id)}')">🚀 Launch</button>
         <button class="sec" onclick="toggleSavedGhKeepAlive('${escJs(t.id)}', ${!t.keep_alive})">${t.keep_alive ? '⏸ Stop 24/7' : '♻ 24/7'}</button>
         <button class="sec" onclick="loadSavedGhTarget('${escJs(t.id)}')">✏ Load</button>
         <button class="danger" onclick="deleteSavedGhTarget('${escJs(t.id)}')">Del</button>
       </td>
-    </tr>`).join('') || '<tr><td colspan="3">No saved targets yet — click 💾 Save Target or 💾 Save List to DB.</td></tr>';
+    </tr>`;
+  }).join('') || '<tr><td colspan="3">No saved targets yet — click 💾 Save Target or 💾 Save List to DB.</td></tr>';
 }
 
 async function toggleSavedGhKeepAlive(id, enable) {

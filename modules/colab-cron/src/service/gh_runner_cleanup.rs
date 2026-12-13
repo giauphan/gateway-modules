@@ -138,13 +138,14 @@ impl ColabCronService {
                 self.list_github_repo_runners(&t.repo_full_name, &t.github_secret_name)
             {
                 for r in runners {
-                    if r.status.eq_ignore_ascii_case("online") || r.busy {
+                    if r.status.eq_ignore_ascii_case("online") {
                         let slug = sanitize_runner_session_slug(&r.name);
                         protected_online.push(r.name);
                         if !slug.is_empty() {
                             protected_online.push(slug);
                         }
                     } else if r.status.eq_ignore_ascii_case("offline")
+                        && !r.busy
                         && r.id > 0
                         && is_colab_owned_runner(&r, &t.runner_name)
                     {
