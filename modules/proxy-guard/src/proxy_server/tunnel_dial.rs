@@ -296,32 +296,43 @@ fn perform_connect_handshake(
 
     let mut resp_header_buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 512];
-    let mut resp_header_end = None;
-    while resp_header_buf.len() < 16384 {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return Err(ConnectError::Other),
-            Ok(n) => {
-                resp_header_buf.extend_from_slice(&chunk[..n]);
-                if let Some(pos) = find_header_end(&resp_header_buf) {
-                    resp_header_end = Some(pos);
-                    break;
-                }
+    let mut total_consumed = 0usize;
+    loop {
+        while find_header_end(&resp_header_buf).is_none() {
+            if total_consumed.saturating_add(resp_header_buf.len()) >= 16384 {
+                return Err(ConnectError::Other);
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return Err(ConnectError::Other),
+                Ok(n) => resp_header_buf.extend_from_slice(&chunk[..n]),
             }
         }
-    }
-
-    let resp_end = resp_header_end.ok_or(ConnectError::Other)?;
-    let header_str = String::from_utf8_lossy(&resp_header_buf[..resp_end]);
-    let mut status_parts = header_str.lines().next().unwrap_or("").split_whitespace();
-    let proto = status_parts.next().unwrap_or("");
-    let status_code = status_parts.next().unwrap_or("");
-    if !proto.starts_with("HTTP/") {
+        let resp_end = find_header_end(&resp_header_buf).ok_or(ConnectError::Other)?;
+        let header_str = String::from_utf8_lossy(&resp_header_buf[..resp_end]);
+        let mut status_parts = header_str.lines().next().unwrap_or("").split_whitespace();
+        let proto = status_parts.next().unwrap_or("");
+        let status_code = status_parts.next().unwrap_or("");
+        if !proto.starts_with("HTTP/") {
+            return Err(ConnectError::Other);
+        }
+        let is_1xx = status_code.len() == 3
+            && status_code.starts_with('1')
+            && status_code.bytes().all(|b| b.is_ascii_digit());
+        if is_1xx {
+            total_consumed = total_consumed.saturating_add(resp_end);
+            resp_header_buf.drain(..resp_end);
+            continue;
+        }
+        if status_code == "407" {
+            return Err(ConnectError::Auth407);
+        }
+        let is_2xx = status_code.len() == 3
+            && status_code.starts_with('2')
+            && status_code.bytes().all(|b| b.is_ascii_digit());
+        if is_2xx {
+            return Ok((stream, resp_header_buf[resp_end..].to_vec()));
+        }
         return Err(ConnectError::Other);
-    }
-    match status_code {
-        "407" => Err(ConnectError::Auth407),
-        "200" => Ok((stream, resp_header_buf[resp_end..].to_vec())),
-        _ => Err(ConnectError::Other),
     }
 }
 
@@ -464,4 +475,45 @@ fn dial_connect_tunnel<'a>(
             .map(|s| (UpstreamStream::Plain(s), Vec::new(), false, None));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+
+    fn run_mock_connect_handshake(raw_response: &'static [u8]) -> Result<Vec<u8>, ConnectError> {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 512];
+            let _ = sock.read(&mut req);
+            sock.write_all(raw_response).expect("write");
+            sock.flush().expect("flush");
+        });
+        let client = TcpStream::connect(addr).expect("connect");
+        let res = perform_connect_handshake(UpstreamStream::Plain(client), "example.com:443", None)
+            .map(|(_, leftover)| leftover);
+        let _ = handle.join();
+        res
+    }
+
+    #[test]
+    fn test_connect_handshake_consumes_1xx_and_accepts_any_2xx() {
+        let leftover = run_mock_connect_handshake(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a.js>\r\n\r\nHTTP/1.1 200 Connection Established\r\n\r\nTLSBYTES",
+        )
+        .expect("103 then 200 must succeed");
+        assert_eq!(leftover, b"TLSBYTES");
+
+        let leftover_204 =
+            run_mock_connect_handshake(b"HTTP/1.1 204 No Content\r\n\r\nNEXT").expect("204 ok");
+        assert_eq!(leftover_204, b"NEXT");
+
+        let err_407 = run_mock_connect_handshake(
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(err_407, Err(ConnectError::Auth407));
+    }
 }

@@ -232,6 +232,11 @@ impl ChunkedBodyTracker {
     }
 }
 
+pub(super) fn is_chunked_body_complete(body: &[u8]) -> bool {
+    let mut tracker = ChunkedBodyTracker::new();
+    matches!(tracker.feed(body), Ok(true))
+}
+
 fn forward_chunked_body<W: Write>(
     client: &mut TcpStream,
     upstream: &mut W,

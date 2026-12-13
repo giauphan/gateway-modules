@@ -9,8 +9,8 @@ use super::http_dial::{
 };
 use super::http_response::{
     abort_resi_http, estimate_http_abort_saved_bytes, handle_bounded_revalidation_response,
-    send_http_502_or_retryable, should_retry_upstream_status, RevalidationContext,
-    RevalidationOutcome,
+    is_http_response_complete, send_http_502_or_retryable, should_retry_upstream_status,
+    RevalidationContext, RevalidationOutcome,
 };
 use super::http_stream::{
     detect_heavy_media_http_response, forward_request_body, needs_first_body_probe,
@@ -374,7 +374,9 @@ pub fn handle_http_request(
         };
 
         let can_retry = attempt + 1 < max_attempts && !has_streaming_body;
-        if let (Some(key), Some((_, cached_raw))) = (&cache_key, revalidate_state.as_ref()) {
+        if let (Some(key), Some((expected_etag, cached_raw))) =
+            (&cache_key, revalidate_state.as_ref())
+        {
             match handle_bounded_revalidation_response(
                 client,
                 &mut upstream,
@@ -385,6 +387,7 @@ pub fn handle_http_request(
                     service,
                     cache: cache.as_ref(),
                     cache_key: key,
+                    expected_etag,
                     canonical_target: &canonical_target,
                     header_bytes,
                     cached_raw,
@@ -406,6 +409,7 @@ pub fn handle_http_request(
                     last_retryable_chunk = Some((resp_bytes, tx));
                     continue;
                 }
+                RevalidationOutcome::RetryNoChunk => continue,
                 RevalidationOutcome::Completed => return,
             }
         }
@@ -443,7 +447,9 @@ pub fn handle_http_request(
             bytes_tx,
             &mut consecutive_403_in_flow,
         ) {
-            last_retryable_chunk = Some((first_buf, bytes_tx));
+            if is_http_response_complete(&first_buf, method) {
+                last_retryable_chunk = Some((first_buf, bytes_tx));
+            }
             continue;
         }
 

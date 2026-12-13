@@ -66,13 +66,19 @@ fn parse_status_token(chunk: &[u8]) -> Option<&str> {
         .iter()
         .position(|&b| b == b'\r' || b == b'\n')
         .unwrap_or_else(|| chunk.len().min(128));
-    let first_line = std::str::from_utf8(&chunk[..line_end]).ok()?;
-    let mut parts = first_line.split_whitespace();
+    let mut parts = chunk[..line_end]
+        .split(|&b| b == b' ' || b == b'\t')
+        .filter(|s| !s.is_empty());
     let proto = parts.next()?;
-    if !proto.starts_with("HTTP/") {
+    if !proto.starts_with(b"HTTP/") {
         return None;
     }
-    parts.next()
+    let code = parts.next()?;
+    if code.len() == 3 && code.iter().all(u8::is_ascii_digit) {
+        std::str::from_utf8(code).ok()
+    } else {
+        None
+    }
 }
 
 pub(super) fn is_http_407_prefix(chunk: &[u8]) -> bool {
@@ -138,6 +144,48 @@ fn sniff_gzip_prefix(body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Decodes up to `max_out` bytes of HTTP/1.1 chunked payload across chunk boundaries
+/// without mutating wire bytes, so magic-byte / gzip sniffing detects split signatures.
+fn decode_chunked_prefix(mut raw: &[u8], max_out: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(max_out.min(512));
+    while !raw.is_empty() && out.len() < max_out {
+        let Some(nl_pos) = raw.iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let Ok(line_str) = std::str::from_utf8(&raw[..nl_pos]) else {
+            break;
+        };
+        let size_hex = line_str
+            .trim_end_matches('\r')
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let Ok(chunk_size) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        raw = &raw[nl_pos + 1..];
+        if chunk_size == 0 {
+            break;
+        }
+        let avail = raw.len().min(chunk_size);
+        let take = avail.min(max_out - out.len());
+        out.extend_from_slice(&raw[..take]);
+        if raw.len() < chunk_size {
+            break;
+        }
+        raw = &raw[chunk_size..];
+        if raw.starts_with(b"\r\n") {
+            raw = &raw[2..];
+        } else if raw.starts_with(b"\n") {
+            raw = &raw[1..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Layer-2 Response Media & Heavy-Payload Guard:
 /// Inspects upstream HTTP response headers (`Content-Type`, `Content-Length`, `Content-Range`,
 /// `Content-Encoding`) and initial body magic bytes (`ftyp`/`moof`/`styp` ISO-BMFF MP4, WebM/MKV
@@ -149,49 +197,60 @@ pub(super) fn detect_heavy_media_http_response(
 ) -> Option<&'static str> {
     let hdr_end = find_header_end(initial_chunk).unwrap_or(initial_chunk.len());
     let mut is_gzip = false;
-    if let Ok(hdr_str) = std::str::from_utf8(&initial_chunk[..hdr_end]) {
-        for line in hdr_str.lines().skip(1) {
-            let Some((name, val)) = line.split_once(':') else {
-                continue;
-            };
-            let n_low = name.trim().to_ascii_lowercase();
-            let v_low = val.trim().to_ascii_lowercase();
-            if n_low == "content-type" {
-                let mime = v_low.split(';').next().unwrap_or("").trim();
-                if mime.starts_with("video/")
-                    || mime.starts_with("audio/")
-                    || matches!(
-                        mime,
-                        "application/mp4"
-                            | "application/vnd.apple.mpegurl"
-                            | "application/x-mpegurl"
-                            | "audio/mpegurl"
-                            | "application/dash+xml"
-                    )
-                {
-                    return Some("blocked-video-audio-mime");
-                }
-            } else if n_low == "content-encoding" {
-                if v_low
-                    .split(',')
-                    .any(|tok| matches!(tok.trim(), "gzip" | "x-gzip"))
-                {
-                    is_gzip = true;
-                }
-            } else if let Some(cap) = max_body_bytes {
-                if n_low == "content-length" {
-                    if let Ok(len) = v_low.parse::<u64>() {
-                        if len > cap {
-                            return Some("resi-content-length-exceeded");
-                        }
+    for raw_line in initial_chunk[..hdr_end].split(|&b| b == b'\n').skip(1) {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let Ok(name) = std::str::from_utf8(&line[..colon]) else {
+            continue;
+        };
+        let n_low = name.trim().to_ascii_lowercase();
+        if !matches!(
+            n_low.as_str(),
+            "content-type" | "content-encoding" | "content-length" | "content-range"
+        ) {
+            continue;
+        }
+        let Ok(val) = std::str::from_utf8(&line[colon + 1..]) else {
+            continue;
+        };
+        let v_low = val.trim().to_ascii_lowercase();
+        if n_low == "content-type" {
+            let mime = v_low.split(';').next().unwrap_or("").trim();
+            if mime.starts_with("video/")
+                || mime.starts_with("audio/")
+                || matches!(
+                    mime,
+                    "application/mp4"
+                        | "application/vnd.apple.mpegurl"
+                        | "application/x-mpegurl"
+                        | "audio/mpegurl"
+                        | "application/dash+xml"
+                )
+            {
+                return Some("blocked-video-audio-mime");
+            }
+        } else if n_low == "content-encoding" {
+            if v_low
+                .split(',')
+                .any(|tok| matches!(tok.trim(), "gzip" | "x-gzip"))
+            {
+                is_gzip = true;
+            }
+        } else if let Some(cap) = max_body_bytes {
+            if n_low == "content-length" {
+                if let Ok(len) = v_low.parse::<u64>() {
+                    if len > cap {
+                        return Some("resi-content-length-exceeded");
                     }
-                } else if n_low == "content-range" {
-                    // Format: `bytes 0-1048575/52428800`
-                    if let Some((_, total_str)) = v_low.rsplit_once('/') {
-                        if let Ok(total_len) = total_str.trim().parse::<u64>() {
-                            if total_len > cap {
-                                return Some("resi-content-range-exceeded");
-                            }
+                }
+            } else if n_low == "content-range" {
+                // Format: `bytes 0-1048575/52428800`
+                if let Some((_, total_str)) = v_low.rsplit_once('/') {
+                    if let Ok(total_len) = total_str.trim().parse::<u64>() {
+                        if total_len > cap {
+                            return Some("resi-content-range-exceeded");
                         }
                     }
                 }
@@ -200,15 +259,13 @@ pub(super) fn detect_heavy_media_http_response(
     }
 
     // Inspect initial body magic bytes if headers already finished in the first chunk.
-    // For Transfer-Encoding: chunked responses, strip the leading `<hex-size>\r\n` line first.
+    // For Transfer-Encoding: chunked responses, decode chunk payloads across chunk boundaries.
     if hdr_end < initial_chunk.len() {
         let raw_body = &initial_chunk[hdr_end..];
-        let body = if is_chunked_transfer_encoding(&initial_chunk[..hdr_end]) {
-            raw_body
-                .iter()
-                .position(|&b| b == b'\n')
-                .map(|nl| &raw_body[nl + 1..])
-                .unwrap_or(raw_body)
+        let decoded_chunked;
+        let body: &[u8] = if is_chunked_transfer_encoding(&initial_chunk[..hdr_end]) {
+            decoded_chunked = decode_chunked_prefix(raw_body, 512);
+            &decoded_chunked
         } else {
             raw_body
         };
@@ -225,10 +282,11 @@ pub(super) fn detect_heavy_media_http_response(
     None
 }
 
-/// True when `chunk` ends exactly at the header terminator while the response can still carry
-/// a body, so media sniffing needs one more upstream read. TCP may split headers and body into
-/// separate reads; the magic-byte guard must not depend on both landing in the first chunk.
+/// True when `chunk` has not yet buffered enough body bytes for media magic-byte inspection
+/// (fewer than 16 decoded payload bytes, and fewer than declared `Content-Length` if present),
+/// so media sniffing needs one more bounded upstream read.
 pub(super) fn needs_first_body_probe(chunk: &[u8], method: &str) -> bool {
+    const MIN_MEDIA_SNIFF_BYTES: usize = 16;
     if method.eq_ignore_ascii_case("HEAD") {
         return false;
     }
@@ -238,29 +296,32 @@ pub(super) fn needs_first_body_probe(chunk: &[u8], method: &str) -> bool {
     if !matches!(parse_status_token(chunk), Some("200" | "206")) {
         return false;
     }
-    let raw_body = &chunk[hdr_end..];
-    let effective_body = if is_chunked_transfer_encoding(&chunk[..hdr_end]) {
-        raw_body
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(&[][..], |nl| &raw_body[nl + 1..])
-    } else {
-        raw_body
-    };
-    if !effective_body.is_empty() {
-        return false;
-    }
-    let Ok(hdr_str) = std::str::from_utf8(&chunk[..hdr_end]) else {
-        return false;
-    };
-    for line in hdr_str.lines().skip(1) {
-        if let Some((name, val)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") && val.trim() == "0" {
-                return false;
+    let mut declared_cl: Option<usize> = None;
+    for raw_line in chunk[..hdr_end].split(|&b| b == b'\n').skip(1) {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            if let Ok(name) = std::str::from_utf8(&line[..colon]) {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    if let Ok(val) = std::str::from_utf8(&line[colon + 1..]) {
+                        if let Ok(n) = val.trim().parse::<usize>() {
+                            declared_cl = Some(n);
+                            if n == 0 {
+                                return false;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-    true
+    let raw_body = &chunk[hdr_end..];
+    let effective_len = if is_chunked_transfer_encoding(&chunk[..hdr_end]) {
+        decode_chunked_prefix(raw_body, MIN_MEDIA_SNIFF_BYTES).len()
+    } else {
+        raw_body.len()
+    };
+    let needed = declared_cl.map_or(MIN_MEDIA_SNIFF_BYTES, |cl| cl.min(MIN_MEDIA_SNIFF_BYTES));
+    effective_len < needed
 }
 
 #[cfg(test)]
@@ -349,6 +410,39 @@ mod tests {
         assert_eq!(
             detect_heavy_media_http_response(&initial, Some(DEFAULT_RESI_MAX_PAYLOAD_BYTES)),
             Some("blocked-video-audio-mime")
+        );
+    }
+
+    #[test]
+    fn test_non_utf8_reason_obs_text_short_prefix_and_split_chunked_mp4() {
+        // 1. Non-UTF-8 bytes in 429 reason phrase must still be classified as RateLimited429
+        let bad_reason_429 =
+            b"HTTP/1.1 429 Too Many \xff\xfe Requests\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(
+            detect_http_block_status(bad_reason_429),
+            Some(UpstreamBlockStatus::RateLimited429)
+        );
+
+        // 2. Non-UTF-8 obs-text in an unrelated header must NOT hide Content-Type: video/mp4
+        let obs_hdr =
+            b"HTTP/1.1 200 OK\r\nX-Custom: \xff\xfe\r\nContent-Type: video/mp4\r\n\r\nbody";
+        assert_eq!(
+            detect_heavy_media_http_response(obs_hdr, Some(DEFAULT_RESI_MAX_PAYLOAD_BYTES)),
+            Some("blocked-video-audio-mime")
+        );
+
+        // 3. Short 5-byte MP4 prefix must still request a follow-up body probe
+        let short_mp4 = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1024\r\n\r\n\x00\x00\x00\x18f";
+        assert!(needs_first_body_probe(short_mp4, "GET"));
+
+        // 4. MP4 magic bytes split across two small chunked transfer payloads must be detected
+        let split_chunked_mp4 = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\n\r\n4\r\n\x00\x00\x00\x18\r\n8\r\nftypisom\r\n0\r\n\r\n";
+        assert_eq!(
+            detect_heavy_media_http_response(
+                split_chunked_mp4,
+                Some(DEFAULT_RESI_MAX_PAYLOAD_BYTES)
+            ),
+            Some("blocked-mp4-magic-bytes")
         );
     }
 }

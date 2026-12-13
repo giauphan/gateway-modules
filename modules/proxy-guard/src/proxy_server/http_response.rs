@@ -2,13 +2,14 @@
 //!
 //! Clean Architecture: Interface Adapters / Infrastructure Layer (`proxy_server`).
 
-use super::http_dial::record_http_rate_limit;
+use super::http_dial::{record_http_rate_limit, record_http_upstream_failure};
 use super::http_stream::{
     detect_heavy_media_http_response, detect_http_block_status, is_http_407_prefix,
     pipe_response_with_prefix, read_bounded_response, send_heavy_media_aborted_response,
     BoundedResponseRead, ResiQuotas, UpstreamBlockStatus, DEFAULT_RESI_MAX_PAYLOAD_BYTES,
 };
 use super::upstream_stream::UpstreamStream;
+use super::utils::{find_header_end, is_chunked_transfer_encoding, parse_content_length};
 use crate::domain::{ProxySelectionQuery, RequestLogEntry, UpstreamProxy};
 use crate::http_cache::{is_cached_response_encoding_compatible, is_not_modified_response};
 use crate::ports::{HttpCachePort, MetricsPort, ProxyPoolManagementPort};
@@ -21,7 +22,41 @@ use std::sync::Arc;
 
 pub(super) enum RevalidationOutcome {
     Retry(Vec<u8>, u64),
+    RetryNoChunk,
     Completed,
+}
+
+/// Returns `true` when `bytes` contains a complete HTTP/1.1 response (for responses declaring
+/// `Content-Length`, checks that all declared body bytes arrived; for chunked responses, verifies
+/// a terminating `0` chunk arrived; close-delimited responses without framing headers return `true`).
+pub(super) fn is_http_response_complete(bytes: &[u8], method: &str) -> bool {
+    let Some(hdr_end) = find_header_end(bytes) else {
+        return false;
+    };
+    if method.eq_ignore_ascii_case("HEAD") {
+        return true;
+    }
+    let first_line_end = bytes[..hdr_end]
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or(hdr_end);
+    let mut parts = bytes[..first_line_end]
+        .split(|&b| b == b' ' || b == b'\t')
+        .filter(|s| !s.is_empty());
+    let _proto = parts.next();
+    if let Some(code) = parts.next() {
+        if code == b"204" || code == b"304" || (code.len() == 3 && code[0] == b'1') {
+            return true;
+        }
+    }
+    let body = &bytes[hdr_end..];
+    if is_chunked_transfer_encoding(&bytes[..hdr_end]) {
+        return super::http_stream::is_chunked_body_complete(body);
+    }
+    if let Some(declared) = parse_content_length(&bytes[..hdr_end]) {
+        return body.len() >= declared;
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -187,6 +222,7 @@ pub(super) struct RevalidationContext<'a> {
     pub service: &'a ProxyGuardService,
     pub cache: &'a dyn HttpCachePort,
     pub cache_key: &'a str,
+    pub expected_etag: &'a str,
     pub canonical_target: &'a str,
     pub header_bytes: &'a [u8],
     pub cached_raw: &'a Arc<Vec<u8>>,
@@ -214,6 +250,25 @@ pub(super) fn handle_bounded_revalidation_response(
 ) -> RevalidationOutcome {
     match read_bounded_response(upstream, ctx.max_capture.max(65536)) {
         BoundedResponseRead::Complete(resp_bytes) => {
+            if resp_bytes.is_empty() {
+                ctx.resi_quotas.deduct(ctx.bytes_tx);
+                if let Some(proxy) = proxy_opt {
+                    record_http_upstream_failure(
+                        ctx.service,
+                        &proxy.id,
+                        attempt_query,
+                        "Empty revalidation response from upstream proxy",
+                    );
+                    if ctx.can_retry {
+                        attempt_query.exclude_ids.push(proxy.id.clone());
+                        return RevalidationOutcome::RetryNoChunk;
+                    }
+                }
+                if let Err(e) = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n") {
+                    eprintln!("[proxy-guard] HTTP 502 write failed: {e}");
+                }
+                return RevalidationOutcome::Completed;
+            }
             let rx = resp_bytes.len() as u64;
             if should_retry_upstream_status(
                 ctx.service,
@@ -225,7 +280,11 @@ pub(super) fn handle_bounded_revalidation_response(
                 ctx.bytes_tx,
                 consecutive_403_in_flow,
             ) {
-                return RevalidationOutcome::Retry(resp_bytes, ctx.bytes_tx);
+                return if is_http_response_complete(&resp_bytes, ctx.method) {
+                    RevalidationOutcome::Retry(resp_bytes, ctx.bytes_tx)
+                } else {
+                    RevalidationOutcome::RetryNoChunk
+                };
             }
             if ctx.is_resi_route {
                 if let Some(reason) = detect_heavy_media_http_response(&resp_bytes, ctx.max_resi_rx)
@@ -246,15 +305,19 @@ pub(super) fn handle_bounded_revalidation_response(
                     return RevalidationOutcome::Completed;
                 }
             }
-            ctx.service
-                .record_upstream_transfer(ctx.pool_label, ctx.bytes_tx, rx);
-            ctx.resi_quotas.deduct(ctx.bytes_tx.saturating_add(rx));
             if is_not_modified_response(&resp_bytes) {
+                ctx.service
+                    .record_upstream_transfer(ctx.pool_label, ctx.bytes_tx, rx);
+                ctx.resi_quotas.deduct(ctx.bytes_tx.saturating_add(rx));
                 let served = ctx
                     .cache
                     .refresh_not_modified(ctx.cache_key, ctx.canonical_target)
                     .filter(|e| {
-                        is_cached_response_encoding_compatible(&e.raw_response, ctx.header_bytes)
+                        e.etag.as_deref() == Some(ctx.expected_etag)
+                            && is_cached_response_encoding_compatible(
+                                &e.raw_response,
+                                ctx.header_bytes,
+                            )
                     })
                     .map(|e| e.raw_response)
                     .unwrap_or_else(|| ctx.cached_raw.clone());
@@ -264,6 +327,51 @@ pub(super) fn handle_bounded_revalidation_response(
                 ctx.service.record_cache_hit(served.len() as u64);
                 return RevalidationOutcome::Completed;
             }
+            if !is_http_response_complete(&resp_bytes, ctx.method) {
+                ctx.service
+                    .record_upstream_transfer(ctx.pool_label, ctx.bytes_tx, rx);
+                ctx.resi_quotas.deduct(ctx.bytes_tx.saturating_add(rx));
+                if let Some(proxy) = proxy_opt {
+                    record_http_upstream_failure(
+                        ctx.service,
+                        &proxy.id,
+                        attempt_query,
+                        "Truncated revalidation response from upstream proxy",
+                    );
+                    if ctx.can_retry {
+                        attempt_query.exclude_ids.push(proxy.id.clone());
+                        return RevalidationOutcome::RetryNoChunk;
+                    }
+                }
+                if let Err(e) = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n") {
+                    eprintln!("[proxy-guard] HTTP 502 write failed: {e}");
+                }
+                return RevalidationOutcome::Completed;
+            }
+            if ctx.is_resi_route {
+                let pipe_cap = ctx
+                    .resi_quotas
+                    .effective_pipe_cap(ctx.max_resi_rx, ctx.bytes_tx);
+                if pipe_cap == Some(0) || pipe_cap.is_some_and(|cap| rx > cap) {
+                    abort_resi_http(
+                        client,
+                        ctx.service,
+                        ctx.resi_quotas,
+                        ctx.pool_label,
+                        Some((ctx.bytes_tx, rx)),
+                        ctx.method,
+                        ctx.target,
+                        ctx.target_host_port,
+                        "resi-session-quota-exhausted",
+                        ctx.client_ip,
+                        ctx.proxy_id_opt,
+                    );
+                    return RevalidationOutcome::Completed;
+                }
+            }
+            ctx.service
+                .record_upstream_transfer(ctx.pool_label, ctx.bytes_tx, rx);
+            ctx.resi_quotas.deduct(ctx.bytes_tx.saturating_add(rx));
             ctx.cache
                 .store(ctx.cache_key, ctx.canonical_target, &resp_bytes);
             if let Err(e) = client.write_all(&resp_bytes).and_then(|()| client.flush()) {
@@ -272,6 +380,18 @@ pub(super) fn handle_bounded_revalidation_response(
             RevalidationOutcome::Completed
         }
         BoundedResponseRead::Overflow(prefix_bytes) => {
+            if should_retry_upstream_status(
+                ctx.service,
+                proxy_opt,
+                attempt_query,
+                &prefix_bytes,
+                ctx.can_retry,
+                ctx.resi_quotas,
+                ctx.bytes_tx,
+                consecutive_403_in_flow,
+            ) {
+                return RevalidationOutcome::RetryNoChunk;
+            }
             if ctx.is_resi_route {
                 if let Some(reason) =
                     detect_heavy_media_http_response(&prefix_bytes, ctx.max_resi_rx)
@@ -291,9 +411,6 @@ pub(super) fn handle_bounded_revalidation_response(
                     );
                     return RevalidationOutcome::Completed;
                 }
-            }
-            if let Some(proxy) = proxy_opt {
-                ctx.service.record_proxy_result(&proxy.id, true);
             }
             let pipe_cap = ctx
                 .resi_quotas
@@ -338,5 +455,42 @@ pub(super) fn handle_bounded_revalidation_response(
             }
             RevalidationOutcome::Completed
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_http_response_complete_rejects_truncated_and_accepts_valid_framing() {
+        assert!(!is_http_response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort",
+            "GET"
+        ));
+        assert!(is_http_response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            "GET"
+        ));
+        assert!(is_http_response_complete(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nclose-delimited",
+            "GET"
+        ));
+        assert!(!is_http_response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+            "GET"
+        ));
+        assert!(is_http_response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            "GET"
+        ));
+        assert!(is_http_response_complete(
+            b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n",
+            "GET"
+        ));
+        assert!(is_http_response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n",
+            "HEAD"
+        ));
     }
 }
