@@ -106,7 +106,7 @@ FALLBACK_BLOCKED_EXTENSIONS = (
     ".woff2", ".woff", ".ttf", ".lottie", ".riv", ".map",
 )
 SERVICE_WORKER_NOOP_STUB = "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));"
-SERVICE_WORKER_PATH_RE = re.compile(r"/(?:sw|service-worker|workbox-[^/?#]+|ngsw-worker|firebase-messaging-sw)\.js(?:\?|$)", re.IGNORECASE)
+SERVICE_WORKER_PATH_RE = re.compile(r"/(?:sw|service-worker|workbox-(?!window\b)[^/?#]+|ngsw-worker|firebase-messaging-sw)\.js(?:\?|$)", re.IGNORECASE)
 IMMUTABLE_BUNDLE_RE = re.compile(r"(?:/_next/static/|[.-][0-9a-f]{8,32}\.(?:js|mjs|css|wasm)$)", re.IGNORECASE)
 FALLBACK_BLOCKED_DOMAINS = (
     "hatch.metaaivm.com", "gvt1.com", "ciscobinary.openh264.org", "scontent",
@@ -424,7 +424,7 @@ def _attach_fallback_route_blocker(
     if block_bloat:
         blocked_hosts_re = "|".join(re.escape(d) for d in (*FALLBACK_BLOCKED_DOMAINS, *FALLBACK_STUB_SCRIPTS))
         route_pattern = re.compile(
-            rf"^https?://(?:[^/?#]*(?:{blocked_hosts_re})[^/?#]*|[^/?#]+/[^?#]*(?:\.(?:js|mjs|css|wasm|svg|png|jpe?g|webp|ico|mp4|webm|m3u8|mpd|m4s|ts|ogg|flac|wav|woff2?|ttf|lottie|riv|map)|/(?:sw|service-worker|workbox-[^/?#]+|ngsw-worker|firebase-messaging-sw)\.js))(?:\?[^#]*)?$",
+            rf"^https?://(?:[^/?#]*(?:{blocked_hosts_re})[^/?#]*|[^/?#]+/[^?#]*(?:\.(?:js|mjs|css|wasm|svg|png|jpe?g|webp|ico|mp4|webm|m3u8|mpd|m4s|ts|ogg|flac|wav|woff2?|ttf|lottie|riv|map)|/(?:sw|service-worker|workbox-(?!window\b)[^/?#]+|ngsw-worker|firebase-messaging-sw)\.js))(?:\?[^#]*)?$",
             re.IGNORECASE,
         )
     else:

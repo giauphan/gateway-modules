@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import threading
 import time
-from typing import Any, Callable, Dict, Literal, Mapping, Optional, Pattern, Tuple
+from typing import Any, Callable, Dict, Iterator, Literal, Mapping, Optional, Pattern, Tuple
 import urllib.parse
 
 if "CurlCffiHandoffBundle" not in globals():
@@ -34,6 +34,27 @@ if "CurlCffiHandoffBundle" not in globals():
     )
 
 PoolKey = Tuple[str, str]
+
+
+def _clear_curl_cffi_cookies(jar: Any) -> None:
+    """Clears all cookies from a reused `curl_cffi` or `CookieJar` instance to prevent account bleed."""
+    if jar is None:
+        return
+    underlying = getattr(jar, "jar", None)
+    if underlying is not None and hasattr(underlying, "clear"):
+        try:
+            underlying.clear()
+        except Exception:
+            pass
+    if hasattr(jar, "clear"):
+        try:
+            jar.clear()
+        except Exception:
+            pass
+
+
+def _build_session_proxies(bundle: CurlCffiHandoffBundle) -> Optional[Dict[str, str]]:
+    return {"http": bundle.proxy_url, "https": bundle.proxy_url} if bundle.proxy_url else None
 
 
 class StickyCurlSessionPool:
@@ -82,6 +103,7 @@ class StickyCurlSessionPool:
                 entry = self._idle.pop(key, None)
                 if entry is not None:
                     sess, _ = entry
+                    _clear_curl_cffi_cookies(sess.cookies)
                     _populate_curl_cffi_cookies(sess.cookies, bundle.cookies)
                     self.sessions_reused += 1
                     return sess, cand, key
@@ -91,16 +113,12 @@ class StickyCurlSessionPool:
             from curl_cffi.requests import Session as CurlSession
 
             sess_cls = CurlSession
-        proxies = (
-            {"http": bundle.proxy_url, "https": bundle.proxy_url} if bundle.proxy_url else None
-        )
-        headers = bundle.default_request_headers()
         sess, selected_imp, _ = _open_session_from_candidates(
             sess_cls,
             bundle.impersonate_candidates,
             0,
-            proxies,
-            headers,
+            _build_session_proxies(bundle),
+            bundle.default_request_headers(),
         )
         _populate_curl_cffi_cookies(sess.cookies, bundle.cookies)
         with self._lock:
@@ -160,6 +178,12 @@ class AsyncStickyCurlSessionPool:
             except Exception:
                 pass
 
+    def _pop_expired_locked(self, now: float) -> list[Any]:
+        expired_keys = [k for k, (_, ts) in self._idle.items() if (now - ts) >= self.idle_ttl_secs]
+        out = [self._idle.pop(k)[0] for k in expired_keys]
+        self.sessions_evicted += len(out)
+        return out
+
     async def acquire(
         self,
         bundle: CurlCffiHandoffBundle,
@@ -168,40 +192,36 @@ class AsyncStickyCurlSessionPool:
     ) -> Tuple[Any, str, PoolKey]:
         proxy_key = bundle.proxy_url or ""
         now = time.monotonic()
-        expired_sessions: list[Any] = []
+        reused: Optional[Tuple[Any, str, PoolKey]] = None
         async with self._lock:
-            for k in [k for k, (_, ts) in self._idle.items() if (now - ts) >= self.idle_ttl_secs]:
-                expired_sessions.append(self._idle.pop(k)[0])
-                self.sessions_evicted += 1
+            expired_sessions = self._pop_expired_locked(now)
             for cand in bundle.impersonate_candidates:
                 key: PoolKey = (proxy_key, cand)
                 entry = self._idle.pop(key, None)
                 if entry is not None:
                     sess, _ = entry
+                    _clear_curl_cffi_cookies(sess.cookies)
                     _populate_curl_cffi_cookies(sess.cookies, bundle.cookies)
                     self.sessions_reused += 1
-                    for exp_s in expired_sessions:
-                        await self._aclose_quietly(exp_s)
-                    return sess, cand, key
+                    reused = (sess, cand, key)
+                    break
 
         for exp_s in expired_sessions:
             await self._aclose_quietly(exp_s)
+        if reused is not None:
+            return reused
 
         sess_cls = session_factory
         if sess_cls is None:
             from curl_cffi.requests import AsyncSession as AsyncCurlSession
 
             sess_cls = AsyncCurlSession
-        proxies = (
-            {"http": bundle.proxy_url, "https": bundle.proxy_url} if bundle.proxy_url else None
-        )
-        headers = bundle.default_request_headers()
         sess, selected_imp, _ = _open_session_from_candidates(
             sess_cls,
             bundle.impersonate_candidates,
             0,
-            proxies,
-            headers,
+            _build_session_proxies(bundle),
+            bundle.default_request_headers(),
         )
         _populate_curl_cffi_cookies(sess.cookies, bundle.cookies)
         async with self._lock:
@@ -252,6 +272,60 @@ class HtmlPrefixExtractResult:
     headers: Dict[str, str]
 
 
+class _HtmlPrefixMatcher:
+    """Incremental prefix buffer that halts streaming as soon as `pattern` matches or `max_bytes` is reached."""
+
+    def __init__(self, pattern: Pattern[str] | str, max_bytes: int) -> None:
+        self.compiled = re.compile(pattern) if isinstance(pattern, str) else pattern
+        self.max_bytes = max(1, int(max_bytes))
+        self.buf = bytearray()
+        self.matched = False
+        self.match_text: Optional[str] = None
+        self.match_groups: Tuple[str, ...] = ()
+        self.truncated_early = False
+
+    def feed(self, chunk: Any) -> bool:
+        """Consumes one chunk and returns `True` when streaming should stop."""
+        if not chunk:
+            return False
+        chunk_bytes = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+        remaining = max(0, self.max_bytes - len(self.buf))
+        if remaining <= 0:
+            self.truncated_early = True
+            return True
+        if len(chunk_bytes) > remaining:
+            self.buf.extend(chunk_bytes[:remaining])
+            self.truncated_early = True
+        else:
+            self.buf.extend(chunk_bytes)
+
+        match = self.compiled.search(self.buf.decode("utf-8", errors="replace"))
+        if match is not None:
+            self.matched = True
+            self.match_text = match.group(0)
+            self.match_groups = tuple(g or "" for g in match.groups())
+            self.truncated_early = True
+            return True
+        if len(self.buf) >= self.max_bytes:
+            self.truncated_early = True
+            return True
+        return False
+
+    def to_result(self, url: str, resp: Any) -> HtmlPrefixExtractResult:
+        raw_hdrs = getattr(resp, "headers", None) or {}
+        hdrs = {str(k).lower(): str(v) for k, v in raw_hdrs.items()}
+        return HtmlPrefixExtractResult(
+            url=str(getattr(resp, "url", "") or url),
+            status=int(getattr(resp, "status_code", 0) or 0),
+            matched=self.matched,
+            match_text=self.match_text,
+            match_groups=self.match_groups,
+            bytes_read=len(self.buf),
+            truncated_early=self.truncated_early,
+            headers=hdrs,
+        )
+
+
 def _resolve_session_and_headers(
     runner_or_session: Any,
     url: str,
@@ -264,6 +338,40 @@ def _resolve_session_and_headers(
     else:
         req_hdrs = dict(headers or {})
     return sess, req_hdrs
+
+
+def _sync_iter_response_chunks(resp: Any, chunk_size: int) -> Iterator[Any]:
+    step = max(512, int(chunk_size))
+    if hasattr(resp, "iter_content"):
+        return iter(resp.iter_content(chunk_size=step))
+    raw_body = getattr(resp, "content", None)
+    if raw_body is None:
+        raw_body = str(getattr(resp, "text", "") or "").encode("utf-8")
+    return (raw_body[i : i + step] for i in range(0, len(raw_body), step))
+
+
+def _close_response_quietly(resp: Any) -> None:
+    if hasattr(resp, "close"):
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+
+async def _aclose_response_quietly(resp: Any) -> None:
+    if hasattr(resp, "aclose"):
+        try:
+            await resp.aclose()
+        except Exception:
+            pass
+        return
+    if hasattr(resp, "close"):
+        try:
+            res = resp.close()
+            if asyncio.iscoroutine(res):
+                await res
+        except Exception:
+            pass
 
 
 def fetch_html_until_match(
@@ -281,73 +389,20 @@ def fetch_html_until_match(
     immediately once `pattern` matches (e.g. `<meta name="csrf-token">`), saving 85%–95%
     of SSR HTML payload over pay-per-GB RESI proxies.
     """
-    compiled = re.compile(pattern) if isinstance(pattern, str) else pattern
+    matcher = _HtmlPrefixMatcher(pattern, max_bytes)
     sess, req_hdrs = _resolve_session_and_headers(runner_or_session, url, headers)
     try:
         resp = sess.request("GET", url, headers=req_hdrs, timeout=timeout_secs, stream=True)
     except TypeError:
         resp = sess.request("GET", url, headers=req_hdrs, timeout=timeout_secs)
 
-    status = int(getattr(resp, "status_code", 0) or 0)
-    raw_hdrs = getattr(resp, "headers", None) or {}
-    hdrs = {str(k).lower(): str(v) for k, v in raw_hdrs.items()}
-    buf = bytearray()
-    matched = False
-    match_text: Optional[str] = None
-    match_groups: Tuple[str, ...] = ()
-    truncated_early = False
-
     try:
-        if hasattr(resp, "iter_content"):
-            chunk_iter = resp.iter_content(chunk_size=max(512, int(chunk_size)))
-        else:
-            raw_body = getattr(resp, "content", None)
-            if raw_body is None:
-                raw_body = str(getattr(resp, "text", "") or "").encode("utf-8")
-            step = max(512, int(chunk_size))
-            chunk_iter = (raw_body[i : i + step] for i in range(0, len(raw_body), step))
-
-        for chunk in chunk_iter:
-            if not chunk:
-                continue
-            chunk_bytes = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
-            remaining = max(0, int(max_bytes) - len(buf))
-            if remaining <= 0:
-                truncated_early = True
-                break
-            if len(chunk_bytes) > remaining:
-                buf.extend(chunk_bytes[:remaining])
-                truncated_early = True
-            else:
-                buf.extend(chunk_bytes)
-
-            m = compiled.search(buf.decode("utf-8", errors="replace"))
-            if m is not None:
-                matched = True
-                match_text = m.group(0)
-                match_groups = tuple(g or "" for g in m.groups())
-                truncated_early = True
-                break
-            if len(buf) >= max_bytes:
-                truncated_early = True
+        for chunk in _sync_iter_response_chunks(resp, chunk_size):
+            if matcher.feed(chunk):
                 break
     finally:
-        if hasattr(resp, "close"):
-            try:
-                resp.close()
-            except Exception:
-                pass
-
-    return HtmlPrefixExtractResult(
-        url=str(getattr(resp, "url", "") or url),
-        status=status,
-        matched=matched,
-        match_text=match_text,
-        match_groups=match_groups,
-        bytes_read=len(buf),
-        truncated_early=truncated_early,
-        headers=hdrs,
-    )
+        _close_response_quietly(resp)
+    return matcher.to_result(url, resp)
 
 
 async def fetch_html_until_match_async(
@@ -361,89 +416,25 @@ async def fetch_html_until_match_async(
     timeout_secs: float = 15.0,
 ) -> HtmlPrefixExtractResult:
     """Async counterpart of `fetch_html_until_match`."""
-    compiled = re.compile(pattern) if isinstance(pattern, str) else pattern
+    matcher = _HtmlPrefixMatcher(pattern, max_bytes)
     sess, req_hdrs = _resolve_session_and_headers(runner_or_session, url, headers)
     try:
         resp = await sess.request("GET", url, headers=req_hdrs, timeout=timeout_secs, stream=True)
     except TypeError:
         resp = await sess.request("GET", url, headers=req_hdrs, timeout=timeout_secs)
 
-    status = int(getattr(resp, "status_code", 0) or 0)
-    raw_hdrs = getattr(resp, "headers", None) or {}
-    hdrs = {str(k).lower(): str(v) for k, v in raw_hdrs.items()}
-    buf = bytearray()
-    matched = False
-    match_text: Optional[str] = None
-    match_groups: Tuple[str, ...] = ()
-    truncated_early = False
-
-    def _consume_chunk(chunk: Any) -> bool:
-        nonlocal matched, match_text, match_groups, truncated_early
-        if not chunk:
-            return False
-        chunk_bytes = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
-        remaining = max(0, int(max_bytes) - len(buf))
-        if remaining <= 0:
-            truncated_early = True
-            return True
-        if len(chunk_bytes) > remaining:
-            buf.extend(chunk_bytes[:remaining])
-            truncated_early = True
-        else:
-            buf.extend(chunk_bytes)
-        m = compiled.search(buf.decode("utf-8", errors="replace"))
-        if m is not None:
-            matched = True
-            match_text = m.group(0)
-            match_groups = tuple(g or "" for g in m.groups())
-            truncated_early = True
-            return True
-        if len(buf) >= max_bytes:
-            truncated_early = True
-            return True
-        return False
-
     try:
         if hasattr(resp, "aiter_content"):
             async for chunk in resp.aiter_content(chunk_size=max(512, int(chunk_size))):
-                if _consume_chunk(chunk):
-                    break
-        elif hasattr(resp, "iter_content"):
-            for chunk in resp.iter_content(chunk_size=max(512, int(chunk_size))):
-                if _consume_chunk(chunk):
+                if matcher.feed(chunk):
                     break
         else:
-            raw_body = getattr(resp, "content", None)
-            if raw_body is None:
-                raw_body = str(getattr(resp, "text", "") or "").encode("utf-8")
-            step = max(512, int(chunk_size))
-            for i in range(0, len(raw_body), step):
-                if _consume_chunk(raw_body[i : i + step]):
+            for chunk in _sync_iter_response_chunks(resp, chunk_size):
+                if matcher.feed(chunk):
                     break
     finally:
-        if hasattr(resp, "aclose"):
-            try:
-                await resp.aclose()
-            except Exception:
-                pass
-        elif hasattr(resp, "close"):
-            try:
-                res = resp.close()
-                if asyncio.iscoroutine(res):
-                    await res
-            except Exception:
-                pass
-
-    return HtmlPrefixExtractResult(
-        url=str(getattr(resp, "url", "") or url),
-        status=status,
-        matched=matched,
-        match_text=match_text,
-        match_groups=match_groups,
-        bytes_read=len(buf),
-        truncated_early=truncated_early,
-        headers=hdrs,
-    )
+        await _aclose_response_quietly(resp)
+    return matcher.to_result(url, resp)
 
 
 @dataclass
@@ -507,6 +498,36 @@ def _bundle_cache_path(
     return Path(cache_dir) / f"{digest}.bundle.json"
 
 
+def _make_tier0_bundle(
+    cfg: TieredEscalationConfig,
+    entry_url: str,
+    provider: str,
+) -> CurlCffiHandoffBundle:
+    return CurlCffiHandoffBundle(
+        user_agent=cfg.tier0_user_agent,
+        accept_language=cfg.tier0_accept_language,
+        cookies=[],
+        proxy_url=cfg.tier0_proxy_url,
+        proxy_id="tier0-non-resi",
+        session_id="tier0",
+        provider=provider,
+        origin_url=entry_url,
+    )
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _resolve_target_scope(cfg: TieredEscalationConfig, entry_url: str) -> Tuple[str, Path]:
+    provider = cfg.resi_bootstrap_config.provider if cfg.resi_bootstrap_config else "default"
+    country = cfg.resi_bootstrap_config.country if cfg.resi_bootstrap_config else None
+    return provider, _bundle_cache_path(cfg.bundle_cache_dir, entry_url, country, provider)
+
+
 class TieredEscalationRunner:
     """
     Executes a workflow across 3 cost-ordered tiers:
@@ -549,90 +570,80 @@ class TieredEscalationRunner:
                 api_headers=boot.api_headers,
             )
 
-    def execute(
+    def _run_with_bundle(
         self,
-        entry_url: str,
+        bundle: CurlCffiHandoffBundle,
         step_fn: Callable[[CurlCffiHandoffRunner], Any],
-    ) -> TieredExecutionResult:
-        cfg = self.config
-        provider = cfg.resi_bootstrap_config.provider if cfg.resi_bootstrap_config else "default"
-        country = cfg.resi_bootstrap_config.country if cfg.resi_bootstrap_config else None
-        bpath = _bundle_cache_path(cfg.bundle_cache_dir, entry_url, country, provider)
-
-        # Tier 0: Non-RESI ISP / Static IP ($0/GB)
-        if cfg.tier0_proxy_url:
-            tier0_bundle = CurlCffiHandoffBundle(
-                user_agent=cfg.tier0_user_agent,
-                accept_language=cfg.tier0_accept_language,
-                cookies=[],
-                proxy_url=cfg.tier0_proxy_url,
-                proxy_id="tier0-non-resi",
-                session_id="tier0",
-                provider=provider,
-                origin_url=entry_url,
-            )
-            try:
-                with CurlCffiHandoffRunner(
-                    tier0_bundle,
-                    session_factory=self.session_factory,
-                    session_pool=self.session_pool,
-                ) as runner:
-                    val = step_fn(runner)
-                    runner.mark_succeeded()
-                return TieredExecutionResult(
-                    value=val,
-                    tier_used="tier0_non_resi",
-                    resi_bytes_used=0,
-                    camoufox_launches=0,
-                    bundle_path=None,
-                )
-            except Exception as exc:
-                if not _is_challenge_escalation_error(exc):
-                    raise
-
-        # Tier 1: Warm cached Sticky RESI curl_cffi handoff bundle
-        if bpath.is_file():
-            try:
-                cached_bundle = CurlCffiHandoffBundle.load_json_file(bpath)
-                if not cached_bundle.is_expired(max_age_secs=cfg.bundle_max_age_secs):
-                    with CurlCffiHandoffRunner(
-                        cached_bundle,
-                        session_factory=self.session_factory,
-                        session_pool=self.session_pool,
-                    ) as runner:
-                        val = step_fn(runner)
-                        runner.mark_succeeded()
-                        resi_bytes = runner.wire_bytes_estimated
-                    cached_bundle.save_json_file(bpath)
-                    return TieredExecutionResult(
-                        value=val,
-                        tier_used="tier1_cached_handoff",
-                        resi_bytes_used=resi_bytes,
-                        camoufox_launches=0,
-                        bundle_path=bpath,
-                    )
-            except Exception as exc:
-                if not _is_challenge_escalation_error(exc):
-                    raise
-                try:
-                    bpath.unlink(missing_ok=True)
-                except OSError:
-                    pass
-
-        # Tier 2: One-shot Camoufox Sticky RESI bootstrap -> close browser -> curl_cffi pool
-        if cfg.max_camoufox_escalations <= 0:
-            raise HybridFlowError("Camoufox escalation disabled (max_camoufox_escalations <= 0)")
-        launcher = self._bootstrap_fn or self._default_bootstrap
-        fresh_bundle = launcher(entry_url, cfg.resi_bootstrap_config)
-        fresh_bundle.save_json_file(bpath)
+    ) -> Tuple[Any, int]:
         with CurlCffiHandoffRunner(
-            fresh_bundle,
+            bundle,
             session_factory=self.session_factory,
             session_pool=self.session_pool,
         ) as runner:
             val = step_fn(runner)
             runner.mark_succeeded()
-            resi_bytes = runner.wire_bytes_estimated
+            return val, runner.wire_bytes_estimated
+
+    def _try_tier0(
+        self,
+        entry_url: str,
+        provider: str,
+        step_fn: Callable[[CurlCffiHandoffRunner], Any],
+    ) -> Optional[TieredExecutionResult]:
+        if not self.config.tier0_proxy_url:
+            return None
+        try:
+            val, _ = self._run_with_bundle(_make_tier0_bundle(self.config, entry_url, provider), step_fn)
+            return TieredExecutionResult(
+                value=val,
+                tier_used="tier0_non_resi",
+                resi_bytes_used=0,
+                camoufox_launches=0,
+                bundle_path=None,
+            )
+        except Exception as exc:
+            if not _is_challenge_escalation_error(exc):
+                raise
+            return None
+
+    def _try_tier1(
+        self,
+        bpath: Path,
+        step_fn: Callable[[CurlCffiHandoffRunner], Any],
+    ) -> Optional[TieredExecutionResult]:
+        if not bpath.is_file():
+            return None
+        try:
+            cached_bundle = CurlCffiHandoffBundle.load_json_file(bpath)
+            if cached_bundle.is_expired(max_age_secs=self.config.bundle_max_age_secs):
+                return None
+            val, resi_bytes = self._run_with_bundle(cached_bundle, step_fn)
+            cached_bundle.save_json_file(bpath)
+            return TieredExecutionResult(
+                value=val,
+                tier_used="tier1_cached_handoff",
+                resi_bytes_used=resi_bytes,
+                camoufox_launches=0,
+                bundle_path=bpath,
+            )
+        except Exception as exc:
+            if not _is_challenge_escalation_error(exc):
+                raise
+            _unlink_quietly(bpath)
+            return None
+
+    def _run_tier2(
+        self,
+        entry_url: str,
+        bpath: Path,
+        step_fn: Callable[[CurlCffiHandoffRunner], Any],
+    ) -> TieredExecutionResult:
+        if self.config.max_camoufox_escalations <= 0:
+            raise HybridFlowError("Camoufox escalation disabled (max_camoufox_escalations <= 0)")
+        launcher = self._bootstrap_fn or self._default_bootstrap
+        fresh_bundle = launcher(entry_url, self.config.resi_bootstrap_config)
+        fresh_bundle.save_json_file(bpath)
+        val, resi_bytes = self._run_with_bundle(fresh_bundle, step_fn)
         fresh_bundle.save_json_file(bpath)
         return TieredExecutionResult(
             value=val,
@@ -641,6 +652,20 @@ class TieredEscalationRunner:
             camoufox_launches=1,
             bundle_path=bpath,
         )
+
+    def execute(
+        self,
+        entry_url: str,
+        step_fn: Callable[[CurlCffiHandoffRunner], Any],
+    ) -> TieredExecutionResult:
+        provider, bpath = _resolve_target_scope(self.config, entry_url)
+        res = self._try_tier0(entry_url, provider, step_fn)
+        if res is not None:
+            return res
+        res = self._try_tier1(bpath, step_fn)
+        if res is not None:
+            return res
+        return self._run_tier2(entry_url, bpath, step_fn)
 
 
 class AsyncTieredEscalationRunner:
@@ -678,87 +703,83 @@ class AsyncTieredEscalationRunner:
                 api_headers=boot.api_headers,
             )
 
-    async def execute(
+    async def _run_with_bundle(
         self,
-        entry_url: str,
+        bundle: CurlCffiHandoffBundle,
         step_fn: Callable[[AsyncCurlCffiHandoffRunner], Any],
-    ) -> TieredExecutionResult:
-        cfg = self.config
-        provider = cfg.resi_bootstrap_config.provider if cfg.resi_bootstrap_config else "default"
-        country = cfg.resi_bootstrap_config.country if cfg.resi_bootstrap_config else None
-        bpath = _bundle_cache_path(cfg.bundle_cache_dir, entry_url, country, provider)
-
-        if cfg.tier0_proxy_url:
-            tier0_bundle = CurlCffiHandoffBundle(
-                user_agent=cfg.tier0_user_agent,
-                accept_language=cfg.tier0_accept_language,
-                cookies=[],
-                proxy_url=cfg.tier0_proxy_url,
-                proxy_id="tier0-non-resi",
-                session_id="tier0",
-                provider=provider,
-                origin_url=entry_url,
-            )
-            try:
-                async with AsyncCurlCffiHandoffRunner(
-                    tier0_bundle,
-                    session_factory=self.session_factory,
-                    session_pool=self.session_pool,
-                ) as runner:
-                    val = await step_fn(runner)
-                    runner.mark_succeeded()
-                return TieredExecutionResult(
-                    value=val,
-                    tier_used="tier0_non_resi",
-                    resi_bytes_used=0,
-                    camoufox_launches=0,
-                    bundle_path=None,
-                )
-            except Exception as exc:
-                if not _is_challenge_escalation_error(exc):
-                    raise
-
-        if bpath.is_file():
-            try:
-                cached_bundle = CurlCffiHandoffBundle.load_json_file(bpath)
-                if not cached_bundle.is_expired(max_age_secs=cfg.bundle_max_age_secs):
-                    async with AsyncCurlCffiHandoffRunner(
-                        cached_bundle,
-                        session_factory=self.session_factory,
-                        session_pool=self.session_pool,
-                    ) as runner:
-                        val = await step_fn(runner)
-                        runner.mark_succeeded()
-                        resi_bytes = runner.wire_bytes_estimated
-                    cached_bundle.save_json_file(bpath)
-                    return TieredExecutionResult(
-                        value=val,
-                        tier_used="tier1_cached_handoff",
-                        resi_bytes_used=resi_bytes,
-                        camoufox_launches=0,
-                        bundle_path=bpath,
-                    )
-            except Exception as exc:
-                if not _is_challenge_escalation_error(exc):
-                    raise
-                try:
-                    bpath.unlink(missing_ok=True)
-                except OSError:
-                    pass
-
-        if cfg.max_camoufox_escalations <= 0:
-            raise HybridFlowError("Camoufox escalation disabled (max_camoufox_escalations <= 0)")
-        launcher = self._bootstrap_fn or self._default_bootstrap
-        fresh_bundle = await launcher(entry_url, cfg.resi_bootstrap_config)
-        fresh_bundle.save_json_file(bpath)
+    ) -> Tuple[Any, int]:
         async with AsyncCurlCffiHandoffRunner(
-            fresh_bundle,
+            bundle,
             session_factory=self.session_factory,
             session_pool=self.session_pool,
         ) as runner:
             val = await step_fn(runner)
             runner.mark_succeeded()
-            resi_bytes = runner.wire_bytes_estimated
+            return val, runner.wire_bytes_estimated
+
+    async def _try_tier0(
+        self,
+        entry_url: str,
+        provider: str,
+        step_fn: Callable[[AsyncCurlCffiHandoffRunner], Any],
+    ) -> Optional[TieredExecutionResult]:
+        if not self.config.tier0_proxy_url:
+            return None
+        try:
+            val, _ = await self._run_with_bundle(
+                _make_tier0_bundle(self.config, entry_url, provider),
+                step_fn,
+            )
+            return TieredExecutionResult(
+                value=val,
+                tier_used="tier0_non_resi",
+                resi_bytes_used=0,
+                camoufox_launches=0,
+                bundle_path=None,
+            )
+        except Exception as exc:
+            if not _is_challenge_escalation_error(exc):
+                raise
+            return None
+
+    async def _try_tier1(
+        self,
+        bpath: Path,
+        step_fn: Callable[[AsyncCurlCffiHandoffRunner], Any],
+    ) -> Optional[TieredExecutionResult]:
+        if not bpath.is_file():
+            return None
+        try:
+            cached_bundle = CurlCffiHandoffBundle.load_json_file(bpath)
+            if cached_bundle.is_expired(max_age_secs=self.config.bundle_max_age_secs):
+                return None
+            val, resi_bytes = await self._run_with_bundle(cached_bundle, step_fn)
+            cached_bundle.save_json_file(bpath)
+            return TieredExecutionResult(
+                value=val,
+                tier_used="tier1_cached_handoff",
+                resi_bytes_used=resi_bytes,
+                camoufox_launches=0,
+                bundle_path=bpath,
+            )
+        except Exception as exc:
+            if not _is_challenge_escalation_error(exc):
+                raise
+            _unlink_quietly(bpath)
+            return None
+
+    async def _run_tier2(
+        self,
+        entry_url: str,
+        bpath: Path,
+        step_fn: Callable[[AsyncCurlCffiHandoffRunner], Any],
+    ) -> TieredExecutionResult:
+        if self.config.max_camoufox_escalations <= 0:
+            raise HybridFlowError("Camoufox escalation disabled (max_camoufox_escalations <= 0)")
+        launcher = self._bootstrap_fn or self._default_bootstrap
+        fresh_bundle = await launcher(entry_url, self.config.resi_bootstrap_config)
+        fresh_bundle.save_json_file(bpath)
+        val, resi_bytes = await self._run_with_bundle(fresh_bundle, step_fn)
         fresh_bundle.save_json_file(bpath)
         return TieredExecutionResult(
             value=val,
@@ -767,3 +788,17 @@ class AsyncTieredEscalationRunner:
             camoufox_launches=1,
             bundle_path=bpath,
         )
+
+    async def execute(
+        self,
+        entry_url: str,
+        step_fn: Callable[[AsyncCurlCffiHandoffRunner], Any],
+    ) -> TieredExecutionResult:
+        provider, bpath = _resolve_target_scope(self.config, entry_url)
+        res = await self._try_tier0(entry_url, provider, step_fn)
+        if res is not None:
+            return res
+        res = await self._try_tier1(bpath, step_fn)
+        if res is not None:
+            return res
+        return await self._run_tier2(entry_url, bpath, step_fn)

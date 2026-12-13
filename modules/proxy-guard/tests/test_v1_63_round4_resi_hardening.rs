@@ -566,6 +566,7 @@ fn r4_6_and_r4_7_playwright_scripts_and_facebook_upload_bypass_rules() {
         "captcha-delivery.com",
         "px-cloud.net",
         "SERVICE_WORKER_NOOP_STUB",
+        "workbox-(?!window\\b)",
         "IMMUTABLE_BUNDLE_RE",
     ] {
         assert!(pw_py.contains(needle), "playwright_py missing {needle}");
@@ -581,6 +582,7 @@ fn r4_6_and_r4_7_playwright_scripts_and_facebook_upload_bypass_rules() {
         "captcha-delivery.com",
         "px-cloud.net",
         "SERVICE_WORKER_NOOP_STUB",
+        "workbox-(?!window\\b)",
         "IMMUTABLE_BUNDLE_RE",
     ] {
         assert!(pw_ts.contains(needle), "playwright_ts missing {needle}");

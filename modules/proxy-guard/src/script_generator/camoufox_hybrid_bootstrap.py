@@ -1108,6 +1108,22 @@ def _rfc6265_path_matches(req_path: str, cookie_path: str) -> bool:
     return False
 
 
+_NON_STICKY_TILDE_EXEMPT_POOLS = frozenset(
+    {"static_ip", "static", "isp", "datacenter", "dc", "direct"}
+)
+
+
+def _is_tilde_user_missing_sticky_session(raw_user: str) -> bool:
+    if "~" not in raw_user:
+        return False
+    segs = raw_user.split("~")
+    pool_seg = segs[0].strip().lower()
+    if pool_seg.startswith("id-") or pool_seg in _NON_STICKY_TILDE_EXEMPT_POOLS:
+        return False
+    sess_seg = segs[2].strip() if len(segs) >= 3 else ""
+    return not sess_seg
+
+
 def _validate_sticky_handoff_proxy_url(proxy_url: Optional[str]) -> None:
     """Rejects rotating / non-sticky `:3128` proxy URLs before `curl_cffi` handoff (`R4-4`)."""
     if not proxy_url:
@@ -1115,7 +1131,7 @@ def _validate_sticky_handoff_proxy_url(proxy_url: Optional[str]) -> None:
     parts = urllib.parse.urlsplit(proxy_url)
     raw_user = urllib.parse.unquote(parts.username or "").strip()
     user_low = raw_user.lower()
-    if "~rr" in user_low or "round_robin" in user_low or "round-robin" in user_low:
+    if any(tok in user_low for tok in ("~rr", "round_robin", "round-robin")):
         raise HybridFlowError(
             f"Refusing curl_cffi handoff with rotating proxy username '{raw_user}'; "
             "cf_clearance requires a sticky Exit IP session."
@@ -1123,6 +1139,11 @@ def _validate_sticky_handoff_proxy_url(proxy_url: Optional[str]) -> None:
     if parts.port == 3128 and not raw_user:
         raise HybridFlowError(
             "Refusing curl_cffi handoff on Proxy Guard :3128 without a sticky session username."
+        )
+    if _is_tilde_user_missing_sticky_session(raw_user):
+        raise HybridFlowError(
+            f"Refusing curl_cffi handoff with non-sticky tilde username '{raw_user}'; "
+            "tilde-routed :3128 residential usernames require a 3rd '~<session_id>' sticky segment."
         )
 
 BROWSER_IDENTITY_EXTRACT_EVAL_JS: str = """
@@ -1606,6 +1627,84 @@ def _select_supported_curl_cffi_session(
     return sess, imp
 
 
+def _cookie_obj_to_dict(c: Any) -> Dict[str, Any]:
+    """Converts a single `http.cookiejar.Cookie` into a normalized bundle cookie dict."""
+    return {
+        "name": str(c.name),
+        "value": str(c.value or ""),
+        "domain": str(getattr(c, "domain", "") or ""),
+        "path": str(getattr(c, "path", "/") or "/"),
+        "secure": bool(getattr(c, "secure", False)),
+        "expires": float(c.expires) if getattr(c, "expires", None) else -1.0,
+    }
+
+
+def _extract_cookies_from_jar(jar: Any, origin_url: str) -> list[Dict[str, Any]]:
+    """Extracts normalized cookie dicts from a `curl_cffi` jar, `CookieJar`, or dict-like mock."""
+    underlying = getattr(jar, "jar", None)
+    cookie_jar = (
+        underlying
+        if isinstance(underlying, http.cookiejar.CookieJar)
+        else (jar if isinstance(jar, http.cookiejar.CookieJar) else None)
+    )
+    if cookie_jar is not None:
+        return [_cookie_obj_to_dict(c) for c in cookie_jar]
+    if not hasattr(jar, "items"):
+        return []
+    origin_host = (urllib.parse.urlsplit(origin_url).hostname or "").lower()
+    is_https = origin_url.lower().startswith("https://")
+    extracted: list[Dict[str, Any]] = []
+    for k, v in jar.items():
+        name = str(k or "").strip()
+        if not name:
+            continue
+        extracted.append(
+            {
+                "name": name,
+                "value": str(v or ""),
+                "domain": origin_host,
+                "path": "/",
+                "secure": is_https,
+                "expires": -1.0,
+            }
+        )
+    return extracted
+
+
+def _cookie_domains_match(existing_dom: str, item_dom: str) -> bool:
+    return (
+        not item_dom
+        or existing_dom == item_dom
+        or existing_dom.lstrip(".") == item_dom.lstrip(".")
+    )
+
+
+def _bundle_cookie_matches(existing: Dict[str, Any], name: str, dom_low: str, path: str) -> bool:
+    if str(existing.get("name") or "") != name:
+        return False
+    ex_dom = str(existing.get("domain") or "").lower()
+    ex_path = str(existing.get("path") or "/")
+    return _cookie_domains_match(ex_dom, dom_low) and (ex_path == path or not path)
+
+
+def _upsert_bundle_cookie(bundle_cookies: list[Dict[str, Any]], item: Dict[str, Any]) -> bool:
+    """Updates an existing matching `(name, domain, path)` cookie or appends a new one."""
+    name = item["name"]
+    dom_low = item["domain"].lower()
+    path = item["path"]
+    existing = next((c for c in bundle_cookies if _bundle_cookie_matches(c, name, dom_low, path)), None)
+    if existing is None:
+        bundle_cookies.append(item)
+        return True
+    exp = item["expires"]
+    changed = existing.get("value") != item["value"] or (exp > 0 and existing.get("expires") != exp)
+    if changed:
+        existing["value"] = item["value"]
+        if exp > 0:
+            existing["expires"] = exp
+    return changed
+
+
 class _BaseCurlCffiHandoffRunner:
     """Shared response parsing, Cloudflare re-challenge guard, and Proxy Guard telemetry."""
 
@@ -1743,82 +1842,8 @@ class _BaseCurlCffiHandoffRunner:
         jar = getattr(sess, "cookies", None) if sess is not None else None
         if jar is None:
             return 0
-        extracted: list[Dict[str, Any]] = []
-        underlying = getattr(jar, "jar", None)
-        if underlying is not None and isinstance(underlying, http.cookiejar.CookieJar):
-            for c in underlying:
-                dom = str(getattr(c, "domain", "") or "")
-                extracted.append(
-                    {
-                        "name": str(c.name),
-                        "value": str(c.value or ""),
-                        "domain": dom,
-                        "path": str(getattr(c, "path", "/") or "/"),
-                        "secure": bool(getattr(c, "secure", False)),
-                        "expires": float(c.expires) if getattr(c, "expires", None) else -1.0,
-                    }
-                )
-        elif isinstance(jar, http.cookiejar.CookieJar):
-            for c in jar:
-                dom = str(getattr(c, "domain", "") or "")
-                extracted.append(
-                    {
-                        "name": str(c.name),
-                        "value": str(c.value or ""),
-                        "domain": dom,
-                        "path": str(getattr(c, "path", "/") or "/"),
-                        "secure": bool(getattr(c, "secure", False)),
-                        "expires": float(c.expires) if getattr(c, "expires", None) else -1.0,
-                    }
-                )
-        elif hasattr(jar, "items"):
-            origin_host = (urllib.parse.urlsplit(self.bundle.origin_url).hostname or "").lower()
-            for k, v in jar.items():
-                name = str(k or "").strip()
-                if not name:
-                    continue
-                extracted.append(
-                    {
-                        "name": name,
-                        "value": str(v or ""),
-                        "domain": origin_host,
-                        "path": "/",
-                        "secure": self.bundle.origin_url.lower().startswith("https://"),
-                        "expires": -1.0,
-                    }
-                )
-        if not extracted:
-            return 0
-
-        updated = 0
-        for item in extracted:
-            name = item["name"]
-            dom_low = item["domain"].lower()
-            path = item["path"]
-            matched_idx: Optional[int] = None
-            for idx, existing in enumerate(self.bundle.cookies):
-                if str(existing.get("name") or "") != name:
-                    continue
-                ex_dom = str(existing.get("domain") or "").lower()
-                ex_path = str(existing.get("path") or "/")
-                if (not dom_low or ex_dom == dom_low or ex_dom.lstrip(".") == dom_low.lstrip(".")) and (
-                    ex_path == path or not path
-                ):
-                    matched_idx = idx
-                    break
-            if matched_idx is not None:
-                prev = self.bundle.cookies[matched_idx]
-                if prev.get("value") != item["value"] or (
-                    item["expires"] > 0 and prev.get("expires") != item["expires"]
-                ):
-                    prev["value"] = item["value"]
-                    if item["expires"] > 0:
-                        prev["expires"] = item["expires"]
-                    updated += 1
-            else:
-                self.bundle.cookies.append(item)
-                updated += 1
-        return updated
+        extracted = _extract_cookies_from_jar(jar, self.bundle.origin_url)
+        return sum(1 for item in extracted if _upsert_bundle_cookie(self.bundle.cookies, item))
 
     def _report_on_close_sync(self, exc_type: Any, exc_val: Any) -> None:
         if not self.bundle.gateway_base_url or self.bundle.proxy_id == "external-proxy":

@@ -250,10 +250,11 @@ class FacebookKeepAlivePool:
                 )
                 conn.set_tunnel(host, port, headers=tunnel_headers or None)
                 return conn
-            conn = http.client.HTTPConnection(p_host, p_port, timeout=timeout)
-            if tunnel_headers:
-                conn._proxy_auth_header = tunnel_headers["Proxy-Authorization"]  # type: ignore[attr-defined]
-            return conn
+            if p.scheme.lower() == "https":
+                return http.client.HTTPSConnection(
+                    p_host, p_port, timeout=timeout, context=self._ssl_context
+                )
+            return http.client.HTTPConnection(p_host, p_port, timeout=timeout)
         if scheme == "https":
             return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_context)
         return http.client.HTTPConnection(host, port, timeout=timeout)
@@ -299,8 +300,6 @@ class FacebookKeepAlivePool:
         cur_url = req.full_url
         method = req.get_method().upper()
         body_data = req.data
-        if hasattr(body_data, "read"):
-            body_data = body_data.read()
         headers = {k: v for k, v in req.header_items()}
         headers.setdefault("Connection", "keep-alive")
 
@@ -330,6 +329,14 @@ class FacebookKeepAlivePool:
             resp_headers = None
             resp_body = b""
 
+            is_stream = hasattr(body_data, "read")
+            stream_start_pos: Optional[int] = None
+            if is_stream and hasattr(body_data, "tell") and hasattr(body_data, "seek"):
+                try:
+                    stream_start_pos = body_data.tell()
+                except Exception:
+                    stream_start_pos = None
+
             for attempt in range(2):
                 conn, was_reused = self._acquire(scheme, host, port, proxy_url, timeout)
                 try:
@@ -351,7 +358,14 @@ class FacebookKeepAlivePool:
                 ):
                     self._close_conn(conn)
                     if was_reused and attempt == 0:
-                        continue
+                        if not is_stream:
+                            continue
+                        if stream_start_pos is not None:
+                            try:
+                                body_data.seek(stream_start_pos)
+                                continue
+                            except Exception:
+                                pass
                     raise
                 except Exception:
                     self._close_conn(conn)

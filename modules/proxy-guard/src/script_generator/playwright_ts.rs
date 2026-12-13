@@ -239,7 +239,7 @@ const FALLBACK_BLOCKED_EXTENSIONS = [
   '.woff2', '.woff', '.ttf', '.lottie', '.riv', '.map',
 ];
 const SERVICE_WORKER_NOOP_STUB = "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));";
-const SERVICE_WORKER_PATH_RE = /\/(?:sw|service-worker|workbox-[^/?#]+|ngsw-worker|firebase-messaging-sw)\.js(?:\?|$)/i;
+const SERVICE_WORKER_PATH_RE = /\/(?:sw|service-worker|workbox-(?!window\b)[^/?#]+|ngsw-worker|firebase-messaging-sw)\.js(?:\?|$)/i;
 const IMMUTABLE_BUNDLE_RE = /(?:\/_next\/static\/|[.-][0-9a-f]{8,32}\.(?:js|mjs|css|wasm)$)/i;
 const FALLBACK_BLOCKED_DOMAINS = [
   'hatch.metaaivm.com', 'gvt1.com', 'ciscobinary.openh264.org', 'scontent',
@@ -364,7 +364,7 @@ async function attachFallbackRouteBlocker(
     .join('|');
   const routePattern = cfg.blockBloat
     ? new RegExp(
-        `^https?://(?:[^/?#]*(?:${blockedHostsRe})[^/?#]*|[^/?#]+/[^?#]*(?:\\.(?:js|mjs|css|wasm|svg|png|jpe?g|webp|ico|mp4|webm|m3u8|mpd|m4s|ts|ogg|flac|wav|woff2?|ttf|lottie|riv|map)|/(?:sw|service-worker|workbox-[^/?#]+|ngsw-worker|firebase-messaging-sw)\\.js))(?:\\?[^#]*)?$`,
+        `^https?://(?:[^/?#]*(?:${blockedHostsRe})[^/?#]*|[^/?#]+/[^?#]*(?:\\.(?:js|mjs|css|wasm|svg|png|jpe?g|webp|ico|mp4|webm|m3u8|mpd|m4s|ts|ogg|flac|wav|woff2?|ttf|lottie|riv|map)|/(?:sw|service-worker|workbox-(?!window\\b)[^/?#]+|ngsw-worker|firebase-messaging-sw)\\.js))(?:\\?[^#]*)?$`,
         'i'
       )
     : /^https?:\/\/[^/?#]+\/[^?#]*\.(?:js|mjs|css|wasm|svg|png|jpe?g|webp|ico)(?:\?[^#]*)?$/i;

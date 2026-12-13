@@ -161,6 +161,47 @@ class TestKeepAliveAndProxyRouting(unittest.TestCase):
         self.assertEqual(view["upload_proxy_url"], "not set")
         self.assertTrue(view["bypass_proxy_for_uploads"])
 
+    def test_keepalive_pool_streams_file_like_body_without_unbounded_read(self) -> None:
+        server = _KeepAliveCountingServer(("127.0.0.1", 0), _KeepAliveHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        class _BoundedChunkStream:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+                self._pos = 0
+                self.chunk_reads = 0
+
+            def read(self, size: int = -1) -> bytes:
+                if size is None or size < 0:
+                    raise AssertionError("unbounded read() called")
+                self.chunk_reads += 1
+                chunk = self._payload[self._pos : self._pos + size]
+                self._pos += len(chunk)
+                return chunk
+
+        payload = b"V" * 24_576
+        stream = _BoundedChunkStream(payload)
+        pool = FacebookKeepAlivePool()
+        try:
+            url = f"http://127.0.0.1:{port}/upload-stream"
+            cfg = {"proxy_url": "", "upload_proxy_url": "", "bypass_proxy_for_uploads": True}
+            req = urllib.request.Request(
+                url,
+                data=stream,
+                headers={"Content-Length": str(len(payload)), "Content-Type": "application/octet-stream"},
+                method="POST",
+            )
+            with pool.open(req, timeout=5, cfg=cfg, allow_untrusted_hosts=True) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn('"ok":true', resp.read().decode("utf-8"))
+            self.assertGreaterEqual(stream.chunk_reads, 3)
+        finally:
+            pool.close_all()
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

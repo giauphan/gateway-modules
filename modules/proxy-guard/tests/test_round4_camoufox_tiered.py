@@ -193,7 +193,7 @@ class TestRound4CamoufoxAndTieredPool(unittest.TestCase):
             self.assertEqual(len(cf_bm), 1)
             self.assertEqual(cf_bm[0]["value"], "rotated_token_v2")
 
-        # 4. export_curl_cffi_handoff_sync rejects non-sticky round_robin proxy URL
+        # 4. export_curl_cffi_handoff_sync rejects non-sticky round_robin and 2-segment residential~US proxy URLs
         class _FakePage:
             def evaluate(self, js, args):
                 return {"userAgent": "Mozilla/5.0 Firefox/146.0", "acceptLanguage": "en-US", "originUrl": "https://example.com"}
@@ -202,12 +202,19 @@ class TestRound4CamoufoxAndTieredPool(unittest.TestCase):
             def cookies(self):
                 return []
 
+        fake_ctx = _FakeCtx()
+        fake_page = _FakePage()
+        rr_proxy = {"server": "http://127.0.0.1:3128", "username": "residential~US~rr", "password": "x"}
         with self.assertRaises(chb.HybridFlowError):
-            chb.export_curl_cffi_handoff_sync(
-                _FakeCtx(),
-                _FakePage(),
-                playwright_proxy={"server": "http://127.0.0.1:3128", "username": "residential~US~rr", "password": "x"},
-            )
+            chb.export_curl_cffi_handoff_sync(fake_ctx, fake_page, playwright_proxy=rr_proxy)
+
+        missing_sess_proxy = {"server": "http://127.0.0.1:3128", "username": "residential~US", "password": "x"}
+        with self.assertRaises(chb.HybridFlowError):
+            chb.export_curl_cffi_handoff_sync(fake_ctx, fake_page, playwright_proxy=missing_sess_proxy)
+
+        static_proxy = {"server": "http://127.0.0.1:3128", "username": "static_ip~US", "password": "x"}
+        exported_static = chb.export_curl_cffi_handoff_sync(fake_ctx, fake_page, playwright_proxy=static_proxy)
+        self.assertEqual(exported_static.proxy_url, "http://static_ip~US:x@127.0.0.1:3128")
 
     def test_sticky_curl_session_pool_reuses_single_session_and_evicts_on_rechallenge(self) -> None:
         created = 0
@@ -248,11 +255,29 @@ class TestRound4CamoufoxAndTieredPool(unittest.TestCase):
         self.assertEqual(pool.sessions_reused, 9)
         self.assertEqual(closed, 0)
 
+        # Verify reused pooled session clears prior account cookies before injecting new bundle cookies
+        with chb.CurlCffiHandoffRunner(bundle, session_factory=_CountingSession, session_pool=pool) as runner:
+            runner._session.cookies["account_token"] = "userA"
+        clean_bundle = chb.CurlCffiHandoffBundle(
+            user_agent="Mozilla/5.0 Firefox/135.0",
+            accept_language="en-US",
+            cookies=[],
+            proxy_url="http://residential~US~sticky1:x@127.0.0.1:3128",
+            origin_url="https://api.example.com",
+        )
+        with chb.CurlCffiHandoffRunner(clean_bundle, session_factory=_CountingSession, session_pool=pool) as runner:
+            self.assertNotIn("account_token", runner._session.cookies)
+        self.assertEqual(created, 1)
+
         # Trigger CloudflareRechallengeError -> session evicted & closed, next call creates a fresh one
         fail_next = True
-        with self.assertRaises(chb.CloudflareRechallengeError):
+
+        def _trigger_rechallenge() -> None:
             with chb.CurlCffiHandoffRunner(bundle, session_factory=_CountingSession, session_pool=pool) as runner:
                 runner.get_json("https://api.example.com/step")
+
+        with self.assertRaises(chb.CloudflareRechallengeError):
+            _trigger_rechallenge()
         self.assertEqual(closed, 1)
         self.assertEqual(pool.sessions_evicted, 1)
 
