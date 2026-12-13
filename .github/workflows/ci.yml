@@ -26,6 +26,7 @@ jobs:
           - daily-news
           - colab-cron
           - gemini-web-module
+          - muse-ai
     defaults:
       run:
         working-directory: modules/${{ matrix.module }}
@@ -42,6 +43,13 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: modules/${{ matrix.module }}
+
+      - name: Ensure FFmpeg for muse-ai media tests
+        if: matrix.module == 'muse-ai'
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
 
       - name: Check formatting
         run: cargo fmt --check
