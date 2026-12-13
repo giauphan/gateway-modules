@@ -168,7 +168,7 @@ async function refreshAll() {
       getJson('/config'), getJson('/metrics'), getJson(tasksPath), getJson('/workers/list'),
       getJson('/pipelines/list'), getJson('/cron/list'), getJson('/runs/list?limit=15'),
       getJson('/secrets/list'), getJson('/accounts/list'), getJson('/github-links/list'),
-      getJson('/github-runners/targets')
+      getJson('/github-runners/targets?live=1')
     ]);
     const authBanner = document.getElementById('auth-banner');
     if (authBanner) authBanner.style.display = 'none';

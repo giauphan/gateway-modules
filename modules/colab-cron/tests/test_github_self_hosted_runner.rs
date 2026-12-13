@@ -1258,6 +1258,22 @@ fn keep_alive_cross_process_lock_prevents_concurrent_stampede() -> Result<(), Bo
         "headless colab-cli boot must not set legacy cooldown_until"
     );
 
+    // Live target query (?live=1) must report real-time GitHub Active/Idle/Offline counts
+    let live_resp = handle_request(
+        &json!({
+            "method": "GET",
+            "path": "/github-runners/targets?live=1"
+        }),
+        &svc,
+    );
+    assert_eq!(live_resp.get("status").and_then(Value::as_u64), Some(200));
+    let live_body = parse_body_json(&live_resp)?;
+    let t0 = &live_body["targets"][0];
+    assert_eq!(t0["last_online_count"].as_u64(), Some(1));
+    assert_eq!(t0["live_counts"]["active"].as_u64(), Some(1));
+    assert_eq!(t0["live_counts"]["idle"].as_u64(), Some(0));
+    assert_eq!(t0["live_counts"]["offline"].as_u64(), Some(1));
+
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

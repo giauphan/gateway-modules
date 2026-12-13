@@ -45,6 +45,14 @@ pub struct SavedRunnerTarget {
     pub updated_at: u64,
 }
 
+/// Real-time GitHub Actions self-hosted runner counts queried live from GitHub API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveRunnerCounts {
+    pub active: usize,
+    pub idle: usize,
+    pub offline: usize,
+}
+
 /// Redacted API view of `SavedRunnerTarget` that never exposes raw registration tokens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedRunnerTargetSummary {
@@ -63,6 +71,8 @@ pub struct SavedRunnerTargetSummary {
     pub last_checked_at: Option<u64>,
     pub last_online_count: Option<usize>,
     pub last_heal_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_counts: Option<LiveRunnerCounts>,
     pub updated_at: u64,
 }
 
@@ -88,6 +98,7 @@ impl SavedRunnerTarget {
             last_checked_at: self.last_checked_at,
             last_online_count: self.last_online_count,
             last_heal_message: self.last_heal_message.clone(),
+            live_counts: None,
             updated_at: self.updated_at,
         }
     }

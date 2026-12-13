@@ -17,7 +17,7 @@ pub fn route(
     if clean_path.ends_with("/github-runners/targets") && method == "GET"
         || clean_path.ends_with("/github-runners/targets/list")
     {
-        return Some(handle_list_targets(service));
+        return Some(handle_list_targets(req, service));
     }
     if clean_path.ends_with("/github-runners/targets/upsert") {
         return Some(
@@ -70,8 +70,19 @@ pub fn route(
     None
 }
 
-fn handle_list_targets(service: &ColabCronService) -> Value {
-    match service.list_saved_runner_targets() {
+fn handle_list_targets(req: &Value, service: &ColabCronService) -> Value {
+    let raw_path = req.get("path").and_then(Value::as_str).unwrap_or("");
+    let raw_query = req.get("query").and_then(Value::as_str).unwrap_or("");
+    let want_live = raw_path.contains("live=1")
+        || raw_path.contains("live=true")
+        || raw_query.contains("live=1")
+        || raw_query.contains("live=true");
+    let res = if want_live {
+        service.list_saved_runner_targets_live()
+    } else {
+        service.list_saved_runner_targets()
+    };
+    match res {
         Ok(targets) => make_json_resp(200, &json!({ "status": "ok", "targets": targets })),
         Err(e) => domain_error_resp(&e),
     }
