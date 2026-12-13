@@ -135,6 +135,10 @@ CAMOUFOX_RADIO_SILENCE_PREFS: Dict[str, Any] = {
     "browser.newtabpage.activity-stream.showSponsoredTopSites": False,
     "network.captive-portal-service.enabled": False,
     "network.connectivity-service.enabled": False,
+    # R4-2: Prevent WebRTC/UDP proxy leaks and background window JS occlusion freezes
+    "media.peerconnection.ice.proxy_only_if_behind_proxy": True,
+    "media.peerconnection.ice.no_host": True,
+    "widget.windows.window_occlusion_tracking.enabled": False,
 }
 
 MEDIA_AUTOPLAY_GUARD_INIT_SCRIPT: str = """

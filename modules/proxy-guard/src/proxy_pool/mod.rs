@@ -469,6 +469,10 @@ impl ProxyPoolManagementPort for ProxyPool {
         self.exit_ip_cache.get(id, tok)
     }
 
+    fn get_any_live_exit_ip_for_proxy(&self, id: &str) -> Option<String> {
+        self.exit_ip_cache.get_any_live_for_proxy(id)
+    }
+
     fn invalidate_proxy_exit_ip(&self, id: &str, tok: Option<&str>) {
         self.exit_ip_cache.invalidate(id, tok);
     }

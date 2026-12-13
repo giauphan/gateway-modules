@@ -14,8 +14,47 @@ use crate::rpc::{make_error_resp, make_json_resp};
 use crate::service::ProxyGuardService;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const GROUP_TEST_CONCURRENCY: usize = 16;
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn can_use_passive_resi_health(
+    proxy: &UpstreamProxy,
+    now_secs: u64,
+    cached_ip: Option<&str>,
+) -> bool {
+    !proxy.is_auth_quarantined(now_secs)
+        && !proxy.is_in_cooldown(now_secs)
+        && proxy.failure_count == 0
+        && (cached_ip.is_some() || proxy.success_count > 0)
+}
+
+fn build_passive_resi_probe_result(
+    proxy: &UpstreamProxy,
+    target_url: &str,
+    cached_ip: Option<String>,
+) -> ProxyProbeResult {
+    ProxyProbeResult {
+        ok: true,
+        proxy_id: proxy.id.clone(),
+        proxy_url_masked: proxy.to_masked().url,
+        protocol: proxy.protocol.scheme().to_string(),
+        target_url: target_url.to_string(),
+        http_status: Some(200),
+        auth_error: false,
+        exit_ip: cached_ip,
+        latency_ms: 0,
+        body_preview: Some("passive-cache (0 RESI bytes)".to_string()),
+        error: None,
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProxyGroupHostTest {
@@ -204,6 +243,15 @@ pub fn handle_test_all_proxies(body: &Value, service: &ProxyGuardService) -> Val
         .get("record_health")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let force_resi_probe = body
+        .get("force_resi_probe")
+        .or_else(|| body.get("force_residential_probe"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let skip_residential = body
+        .get("skip_residential")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let enabled_proxies: Vec<UpstreamProxy> = service
         .list_proxies()
@@ -217,15 +265,38 @@ pub fn handle_test_all_proxies(body: &Value, service: &ProxyGuardService) -> Val
                 "status": "ok",
                 "total_tested": 0,
                 "healthy_count": 0,
+                "passive_cached_count": 0,
+                "skipped_residential_count": 0,
                 "results": []
             }),
         );
     }
 
+    let now_secs = now_epoch_secs();
+    let mut passive_results: Vec<Option<ProxyProbeResult>> = vec![None; enabled_proxies.len()];
+    let mut passive_cached_count: usize = 0;
+    let mut skipped_residential_count: usize = 0;
+
     // Flatten all concrete probe targets across enabled proxies onto a single bounded pool
     // so group proxies do not nest a second parallel thread pool.
     let mut flat_targets: Vec<(usize, UpstreamProxy)> = Vec::new();
     for (idx, proxy) in enabled_proxies.iter().enumerate() {
+        if proxy.is_residential_product() {
+            if skip_residential {
+                skipped_residential_count += 1;
+                continue;
+            }
+            if !force_resi_probe && target_url == DEFAULT_PROBE_TARGET_URL {
+                let cached_ip = service.get_any_live_exit_ip_for_proxy(&proxy.id);
+                if can_use_passive_resi_health(proxy, now_secs, cached_ip.as_deref()) {
+                    passive_results[idx] = Some(build_passive_resi_probe_result(
+                        proxy, target_url, cached_ip,
+                    ));
+                    passive_cached_count += 1;
+                    continue;
+                }
+            }
+        }
         for host in representative_group_hosts(proxy) {
             flat_targets.push((idx, proxy.materialize_host(&host)));
         }
@@ -294,7 +365,7 @@ pub fn handle_test_all_proxies(body: &Value, service: &ProxyGuardService) -> Val
         }
     }
 
-    if total_tasks > 0 && worker_errors.len() == total_tasks {
+    if total_tasks > 0 && worker_errors.len() == total_tasks && passive_cached_count == 0 {
         return make_error_resp(
             500,
             &format!(
@@ -306,7 +377,14 @@ pub fn handle_test_all_proxies(body: &Value, service: &ProxyGuardService) -> Val
 
     let mut results: Vec<ProxyProbeResult> = Vec::with_capacity(enabled_proxies.len());
     for (idx, proxy) in enabled_proxies.iter().enumerate() {
+        if let Some(passive) = passive_results[idx].take() {
+            results.push(passive);
+            continue;
+        }
         let host_results = &host_probes[idx];
+        if host_results.is_empty() {
+            continue;
+        }
         let (res, group_counts) = if proxy.group_size() > 1 {
             let (agg, healthy) = summarize_group_probe(proxy, target_url, host_results);
             (agg, Some((healthy, host_results.len())))
@@ -338,6 +416,8 @@ pub fn handle_test_all_proxies(body: &Value, service: &ProxyGuardService) -> Val
             "status": "ok",
             "total_tested": results.len(),
             "healthy_count": healthy_count,
+            "passive_cached_count": passive_cached_count,
+            "skipped_residential_count": skipped_residential_count,
             "worker_errors": worker_errors,
             "results": results
         }),

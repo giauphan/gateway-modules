@@ -367,8 +367,7 @@ pub(super) fn pipe_response_with_prefix<R: Read>(
         }
         total_rx = initial_chunk.len() as u64;
         let cap_exceeded = max_rx_bytes.is_some_and(|cap| total_rx > cap);
-        let quota_exceeded =
-            !cap_exceeded && live_quotas.is_some_and(|q| !q.try_deduct_live(total_rx));
+        let quota_exceeded = live_quotas.is_some_and(|q| !q.try_deduct_live(total_rx));
         if cap_exceeded || quota_exceeded {
             let reason = if quota_exceeded {
                 "resi-session-quota-exhausted"
@@ -399,8 +398,7 @@ pub(super) fn pipe_response_with_prefix<R: Read>(
                 }
                 total_rx = total_rx.saturating_add(n as u64);
                 let cap_exceeded = max_rx_bytes.is_some_and(|cap| total_rx > cap);
-                let quota_exceeded =
-                    !cap_exceeded && live_quotas.is_some_and(|q| !q.try_deduct_live(n as u64));
+                let quota_exceeded = live_quotas.is_some_and(|q| !q.try_deduct_live(n as u64));
                 if cap_exceeded || quota_exceeded {
                     captured = None;
                     abort_reason = Some(if quota_exceeded {

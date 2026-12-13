@@ -41,8 +41,21 @@ impl ScriptGenerator {
     }
 
     /// Generates the Hybrid Camoufox Bootstrap + Zero-Navigation In-Page `fetch()` Engine
-    /// Python module (Sticky `exit_ip` GeoIP Cache + Cost-per-Success `403` Circuit Breaker).
+    /// Python module (with `StickyCurlSessionPool`, `fetch_html_until_match`, and
+    /// `TieredEscalationRunner` bundled for single-file drop-in use).
     pub fn camoufox_hybrid_py() -> String {
-        include_str!("camoufox_hybrid_bootstrap.py").to_string()
+        let base = include_str!("camoufox_hybrid_bootstrap.py");
+        let tiered = include_str!("camoufox_tiered_pool.py").replacen(
+            "from __future__ import annotations\n",
+            "",
+            1,
+        );
+        format!("{base}\n\n# ── Bundled Tiered Pool & Escalation Extension ──\n{tiered}")
+    }
+
+    /// Generates the standalone `StickyCurlSessionPool`, `fetch_html_until_match`, and
+    /// `TieredEscalationRunner` Python module (`camoufox_tiered_py`).
+    pub fn camoufox_tiered_py() -> String {
+        include_str!("camoufox_tiered_pool.py").to_string()
     }
 }

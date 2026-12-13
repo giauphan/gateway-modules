@@ -90,6 +90,9 @@ export const FIREFOX_CAMOUFOX_PREFS: Record<string, boolean | number | string> =
   'browser.newtabpage.activity-stream.showSponsoredTopSites': false,
   'network.captive-portal-service.enabled': false,
   'network.connectivity-service.enabled': false,
+  'media.peerconnection.ice.proxy_only_if_behind_proxy': true,
+  'media.peerconnection.ice.no_host': true,
+  'widget.windows.window_occlusion_tracking.enabled': false,
 };
 
 const CDP_BLOCKED_VIDEO_AND_FONT_URLS: string[] = [
@@ -231,7 +234,13 @@ export async function launchWithProxyGuard(
   return context;
 }
 
-const FALLBACK_BLOCKED_EXTENSIONS = ['.mp4', '.webm', '.m3u8', '.mpd', '.m4s', '.ts', '.ogg', '.woff2', '.woff', '.ttf'];
+const FALLBACK_BLOCKED_EXTENSIONS = [
+  '.mp4', '.webm', '.m3u8', '.mpd', '.m4s', '.ts', '.ogg', '.flac', '.wav',
+  '.woff2', '.woff', '.ttf', '.lottie', '.riv', '.map',
+];
+const SERVICE_WORKER_NOOP_STUB = "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));";
+const SERVICE_WORKER_PATH_RE = /\/(?:sw|service-worker|workbox-(?!window\b)[^/?#]+|ngsw-worker|firebase-messaging-sw)\.js(?:\?|$)/i;
+const IMMUTABLE_BUNDLE_RE = /(?:\/_next\/static\/|[.-][0-9a-f]{8,32}\.(?:js|mjs|css|wasm)$)/i;
 const FALLBACK_BLOCKED_DOMAINS = [
   'hatch.metaaivm.com', 'gvt1.com', 'ciscobinary.openh264.org', 'scontent',
   'googlevideo.com', 'video.twimg.com', 'tiktokcdn.com', 'ttvnw.net', 'vimeocdn.com',
@@ -272,12 +281,15 @@ const SAFE_REPLAY_HEADERS = [
   'access-control-allow-methods', 'access-control-allow-headers', 'access-control-expose-headers',
   'cache-control', 'etag', 'last-modified',
 ];
-// Includes LexisNexis ThreatMetrix (`online-metrix.net`) & CAPTCHA hosts so anti-fraud fingerprinting is never blocked or cached
+// Includes LexisNexis ThreatMetrix (`online-metrix.net`), DataDome, PerimeterX, Kasada, FPJS & CAPTCHA hosts
 const NEVER_CACHE_DOMAINS = [
   'auth.meta.com', 'auth.muse.ai', 'api.muse.ai', 'auth.app.example', 'api.app.example',
   'm.stripe.com', 'm.stripe.network', 'api.stripe.com', 'challenges.cloudflare.com',
   'hcaptcha.com', 'recaptcha.net', 'arkoselabs.com', 'funcaptcha.com',
-  'online-metrix.net', 'services.sheerid.com', 'services.domain.example', 'dt.sheerid.com',
+  'online-metrix.net', 'captcha-delivery.com', 'datadome.co',
+  'perimeterx.net', 'px-cdn.net', 'px-cloud.net', 'px-client.net',
+  'kasada.io', 'fpjs.io', 'fptls.com',
+  'services.sheerid.com', 'services.domain.example', 'dt.sheerid.com',
   'accounts.google.com', 'one.google.com', 'duosecurity.com', 'safelinks.protection.outlook.com',
   'api.ipify.org', 'ipinfo.io', 'ip-api.com',
 ];
@@ -347,8 +359,14 @@ async function attachFallbackRouteBlocker(
   if (cfg.assetCacheDir) await fs.promises.mkdir(cfg.assetCacheDir, { recursive: true });
   const locallyFulfilled = new WeakSet<object>();
 
+  const blockedHostsRe = [...FALLBACK_BLOCKED_DOMAINS, ...FALLBACK_STUB_SCRIPTS]
+    .map((d) => d.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|');
   const routePattern = cfg.blockBloat
-    ? '**/*'
+    ? new RegExp(
+        `^https?://(?:[^/?#]*(?:${blockedHostsRe})[^/?#]*|[^/?#]+/[^?#]*(?:\\.(?:js|mjs|css|wasm|svg|png|jpe?g|webp|ico|mp4|webm|m3u8|mpd|m4s|ts|ogg|flac|wav|woff2?|ttf|lottie|riv|map)|/(?:sw|service-worker|workbox-(?!window\\b)[^/?#]+|ngsw-worker|firebase-messaging-sw)\\.js))(?:\\?[^#]*)?$`,
+        'i'
+      )
     : /^https?:\/\/[^/?#]+\/[^?#]*\.(?:js|mjs|css|wasm|svg|png|jpe?g|webp|ico)(?:\?[^#]*)?$/i;
   await context.route(routePattern, async (route: Route) => {
     const req = route.request();
@@ -361,6 +379,18 @@ async function attachFallbackRouteBlocker(
       return route.continue();
     }
     if (cfg.blockBloat) {
+      if (SERVICE_WORKER_PATH_RE.test(lowerUrl)) {
+        locallyFulfilled.add(req);
+        return route.fulfill({
+          status: 200,
+          headers: {
+            'content-type': 'application/javascript',
+            'service-worker-allowed': '/',
+            'cache-control': 'no-store',
+          },
+          body: SERVICE_WORKER_NOOP_STUB,
+        });
+      }
       if (FALLBACK_STUB_SCRIPTS.some((d) => host === d || host.endsWith('.' + d))) {
         locallyFulfilled.add(req);
         return route.fulfill({ status: 200, contentType: 'application/javascript', body: 'window.dataLayer=window.dataLayer||[];window.gtag=function(){};' });
@@ -376,11 +406,9 @@ async function attachFallbackRouteBlocker(
     }
     if (cfg.assetCacheDir && req.method() === 'GET' && isCacheableAssetUrl(host, cleanUrl)) {
       const rawReqHdrs = typeof req.allHeaders === 'function' ? await req.allHeaders() : req.headers();
-      const hasCreds = Object.keys(rawReqHdrs).some((k) => {
-        const lk = k.toLowerCase();
-        return (lk === 'authorization' || lk === 'cookie') && Boolean(rawReqHdrs[k]);
-      });
-      if (hasCreds) return route.continue();
+      const hasAuth = Object.keys(rawReqHdrs).some((k) => k.toLowerCase() === 'authorization' && Boolean(rawReqHdrs[k]));
+      const hasCookie = Object.keys(rawReqHdrs).some((k) => k.toLowerCase() === 'cookie' && Boolean(rawReqHdrs[k]));
+      if (hasAuth || (hasCookie && !IMMUTABLE_BUNDLE_RE.test(cleanUrl))) return route.continue();
 
       const key = crypto.createHash('sha256').update(url).digest('hex');
       const cacheFile = path.join(cfg.assetCacheDir, `${key}.bin`);
@@ -413,11 +441,9 @@ async function attachFallbackRouteBlocker(
         if (NEVER_CACHE_DOMAINS.some((d) => host === d || host.endsWith('.' + d))) return;
         if (!isCacheableAssetUrl(host, cleanUrl)) return;
         const rawReqHdrs = typeof req.allHeaders === 'function' ? await req.allHeaders() : req.headers();
-        const hasCreds = Object.keys(rawReqHdrs).some((k) => {
-          const lk = k.toLowerCase();
-          return (lk === 'authorization' || lk === 'cookie') && Boolean(rawReqHdrs[k]);
-        });
-        if (hasCreds) return;
+        const hasAuth = Object.keys(rawReqHdrs).some((k) => k.toLowerCase() === 'authorization' && Boolean(rawReqHdrs[k]));
+        const hasCookie = Object.keys(rawReqHdrs).some((k) => k.toLowerCase() === 'cookie' && Boolean(rawReqHdrs[k]));
+        if (hasAuth || (hasCookie && !IMMUTABLE_BUNDLE_RE.test(cleanUrl))) return;
         const rawRespHdrs = typeof resp.allHeaders === 'function' ? await resp.allHeaders() : resp.headers();
         const hdrs: Record<string, string> = {};
         for (const [k, v] of Object.entries(rawRespHdrs)) hdrs[k.toLowerCase()] = v;

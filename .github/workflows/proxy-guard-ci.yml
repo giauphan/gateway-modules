@@ -79,6 +79,9 @@ jobs:
       - name: Run full test suite (locked)
         run: cargo test --locked --all-targets --all-features
 
+      - name: Run Python Camoufox Dual-Tier & Tiered Pool unit tests
+        run: python3 -m unittest tests/test_round4_camoufox_tiered.py -v
+
       - name: Run proxy probe, group, stream-guard, and RESI policy regression suite
         run: |
           cargo test --locked --test test_proxy_probe
