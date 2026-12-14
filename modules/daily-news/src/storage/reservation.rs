@@ -6,5 +6,6 @@
 
 pub use crate::domain::handoff_reservation::{
     check_reservation_claimable, compute_lease_expiry, create_handoff_reservation,
-    current_epoch_seconds, normalize_idempotency_key, validate_reservation_commit,
+    current_epoch_seconds, normalize_idempotency_key, validate_commit_idempotency_record,
+    validate_reservation_commit,
 };

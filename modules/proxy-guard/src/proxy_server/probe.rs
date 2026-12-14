@@ -110,7 +110,12 @@ fn connect_proxy_with_timeout(
     proxy: &UpstreamProxy,
     timeout: Duration,
 ) -> Result<TcpStream, String> {
-    let addr_str = format!("{}:{}", proxy.host, proxy.port);
+    let host_clean = proxy.host.trim().trim_matches(['[', ']']);
+    let addr_str = if host_clean.contains(':') {
+        format!("[{host_clean}]:{}", proxy.port)
+    } else {
+        format!("{host_clean}:{}", proxy.port)
+    };
     let addrs = resolve_cached_addrs(&addr_str)
         .ok_or_else(|| format!("Failed to resolve proxy host '{}'", proxy.host))?;
 

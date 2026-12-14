@@ -440,7 +440,13 @@ impl ColabCronService {
         for idx in 0..count {
             let mut item_spec = spec.clone();
             item_spec.repo_full_name.clone_from(&repo);
-            item_spec.runner_name = format!("{base_name}-{}", idx + 1);
+            let suffix = format!("-{}", idx + 1);
+            let max_prefix = 64usize.saturating_sub(suffix.len());
+            let prefix = base_name
+                .get(..max_prefix)
+                .unwrap_or(&base_name)
+                .trim_end_matches('-');
+            item_spec.runner_name = format!("{prefix}{suffix}");
             item_spec.registration_token = Some(reg.token.clone());
             item_spec.account_id = account_pool.get(idx % account_pool.len().max(1)).cloned();
             launched.push(self.launch_github_runner_on_colab(&item_spec, auto_provision)?);

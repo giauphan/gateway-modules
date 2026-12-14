@@ -190,6 +190,11 @@ impl DailyNewsService {
         if tr.is_empty() {
             return Err("Idempotency key cannot be empty".to_string());
         }
+        if action.trim().eq_ignore_ascii_case("commit_handoff") {
+            return Err(
+                "Action 'commit_handoff' is reserved for internal handoff commits".to_string(),
+            );
+        }
         self.storage
             .register_idempotency_key(tr, candidate_id, action)
     }

@@ -153,25 +153,54 @@ impl MuseStandaloneService {
 
     pub fn update_config_json(&self, patch: &Value) -> io::Result<Value> {
         let cfg_path = self.base_dir.join("config.json");
-        let mut disk_json: Value = fs::read_to_string(&cfg_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({}));
-        if let (Some(dst), Some(src)) = (disk_json.as_object_mut(), patch.as_object()) {
-            for (k, v) in src {
-                if let Some(s) = v.as_str() {
-                    if s.ends_with("?[credentials masked]") || s == "****" || s.contains('…') {
-                        continue;
+        {
+            let _guard = self
+                .persist_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut disk_json: Value = fs::read_to_string(&cfg_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
+            if let (Some(dst), Some(src)) = (disk_json.as_object_mut(), patch.as_object()) {
+                for (k, v) in src {
+                    if let Some(s) = v.as_str() {
+                        if s.ends_with("?[credentials masked]")
+                            || s == "****"
+                            || s.contains('…')
+                            || s.contains("[REDACTED]")
+                        {
+                            continue;
+                        }
                     }
+                    dst.insert(k.clone(), v.clone());
                 }
-                dst.insert(k.clone(), v.clone());
             }
-        }
-        let formatted = serde_json::to_string_pretty(&disk_json)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        fs::write(&cfg_path, formatted)?;
-        if let Ok(mut guard) = self.last_config_mtime.lock() {
-            *guard = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+            let formatted = serde_json::to_string_pretty(&disk_json)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let tmp_path = self
+                .base_dir
+                .join(format!(".config.json.tmp.{}", uuid::Uuid::new_v4()));
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp_path)?;
+                f.write_all(formatted.as_bytes())?;
+                f.sync_all()?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::write(&tmp_path, &formatted)?;
+            }
+            fs::rename(&tmp_path, &cfg_path)?;
+            if let Ok(mut guard) = self.last_config_mtime.lock() {
+                *guard = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+            }
         }
 
         let mut next = (*self.config_store.snapshot()).clone();
@@ -192,7 +221,13 @@ impl MuseStandaloneService {
             next.museai_pool_wait_timeout_secs,
         );
         self.pool.upsert_default_from_config(&next);
-        let _ = self.account_store.save_all_accounts(&self.pool.accounts());
+        if let Err(e) = self.persist_pool() {
+            crate::runtime::logger::log_message(
+                "WARN",
+                "museai_service",
+                &format!("Failed to persist account pool during config reload: {e}"),
+            );
+        }
         self.config_store.replace(next);
     }
 

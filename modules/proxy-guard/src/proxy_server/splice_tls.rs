@@ -68,7 +68,8 @@ pub(super) fn bidirectional_splice_tls_with_policy(
     let mut tx_bytes = 0u64;
     let mut rx_bytes = 0u64;
     let mut client_eof = false;
-    let mut upstream_eof = false;
+    let mut upstream_tcp_eof = false;
+    let mut upstream_tls_drained = false;
     let mut client_write_closed = false;
     let mut tls_close_sent = false;
     let mut last_activity = Instant::now();
@@ -79,7 +80,8 @@ pub(super) fn bidirectional_splice_tls_with_policy(
     let mut streak = 0u8;
     let mut hello_buf = TlsClientHelloBuffer::new();
 
-    while !(client_eof && !upstream.conn.wants_write() && upstream_eof && rx_pos >= rx_len) {
+    while !(client_eof && !upstream.conn.wants_write() && upstream_tls_drained && rx_pos >= rx_len)
+    {
         let mut did_work = false;
 
         // 1. Drain any pending TLS ciphertext to upstream without blocking reads in either direction.
@@ -181,7 +183,7 @@ pub(super) fn bidirectional_splice_tls_with_policy(
             if rx_pos >= rx_len {
                 rx_pos = 0;
                 rx_len = 0;
-                if upstream_eof && !client_write_closed {
+                if upstream_tls_drained && !client_write_closed {
                     flush_tcp_quiet(client);
                     shutdown_tcp_quiet(client, Shutdown::Write);
                     client_write_closed = true;
@@ -190,11 +192,11 @@ pub(super) fn bidirectional_splice_tls_with_policy(
         }
 
         // 4. Read upstream TLS -> client plaintext when RX buffer is drained.
-        if !upstream_eof && rx_pos >= rx_len {
-            if upstream.conn.wants_read() {
+        if !upstream_tls_drained && rx_pos >= rx_len {
+            if !upstream_tcp_eof && upstream.conn.wants_read() {
                 match upstream.conn.read_tls(&mut upstream.sock) {
                     Ok(0) => {
-                        upstream_eof = true;
+                        upstream_tcp_eof = true;
                         did_work = true;
                     }
                     Ok(_) => {
@@ -215,7 +217,8 @@ pub(super) fn bidirectional_splice_tls_with_policy(
             match upstream.conn.reader().read(&mut rx_buf) {
                 Ok(0) => {
                     // rustls returns Ok(0) on clean TLS close_notify EOF; propagate to client write half.
-                    upstream_eof = true;
+                    upstream_tcp_eof = true;
+                    upstream_tls_drained = true;
                     did_work = true;
                     if !client_write_closed {
                         flush_tcp_quiet(client);
@@ -251,9 +254,22 @@ pub(super) fn bidirectional_splice_tls_with_policy(
                         rx_len = 0;
                     }
                 }
-                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                    // If upstream TCP already hit EOF without close_notify and rustls has no more
+                    // buffered plaintext, mark drained and close client write half immediately.
+                    if upstream_tcp_eof {
+                        upstream_tls_drained = true;
+                        did_work = true;
+                        if !client_write_closed {
+                            flush_tcp_quiet(client);
+                            shutdown_tcp_quiet(client, Shutdown::Write);
+                            client_write_closed = true;
+                        }
+                    }
+                }
                 Err(_) => {
-                    upstream_eof = true;
+                    upstream_tcp_eof = true;
+                    upstream_tls_drained = true;
                     if !client_write_closed {
                         flush_tcp_quiet(client);
                         shutdown_tcp_quiet(client, Shutdown::Write);

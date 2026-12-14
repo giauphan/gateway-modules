@@ -171,7 +171,7 @@ pub fn read_refreshed_account_token_in(base_dir: &Path, account: &ColabAccount) 
 /// Default-directory wrapper around [`read_refreshed_account_token_in`].
 #[must_use]
 pub fn read_refreshed_account_token(account: &ColabAccount) -> Option<String> {
-    let base_dir = std::env::temp_dir().join("colab-cron-cli");
+    let base_dir = default_colab_cli_base_dir();
     read_refreshed_account_token_in(&base_dir, account)
 }
 
@@ -225,6 +225,62 @@ fn preserve_fresher_disk_token(
     }
 }
 
+fn write_secret_file_0600(path: &Path, bytes: &[u8]) -> Result<(), DomainError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| DomainError::Storage("secret file path has no parent".to_string()))?;
+    let tmp = parent.join(format!(".tmp-secret-{}", uuid::Uuid::new_v4().simple()));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| DomainError::Storage(format!("create secret temp file failed: {e}")))?;
+        if let Err(e) = f.write_all(bytes) {
+            if let Err(rm_err) = fs::remove_file(&tmp) {
+                eprintln!("colab-cron: warning: cleanup secret temp file failed: {rm_err}");
+            }
+            return Err(DomainError::Storage(format!(
+                "write secret temp file failed: {e}"
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, bytes)
+            .map_err(|e| DomainError::Storage(format!("write secret temp file failed: {e}")))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        if let Err(rm_err) = fs::remove_file(&tmp) {
+            eprintln!("colab-cron: warning: cleanup secret temp file failed: {rm_err}");
+        }
+        DomainError::Storage(format!("commit secret file failed: {e}"))
+    })
+}
+
+pub(crate) fn default_colab_cli_base_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("colab-cron-cli");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join(".local")
+                .join("state")
+                .join("colab-cron-cli");
+        }
+    }
+    std::env::temp_dir().join("colab-cron-cli")
+}
+
 fn write_account_token_json(
     home_dir: &Path,
     account: &ColabAccount,
@@ -270,13 +326,9 @@ fn write_account_token_json(
     });
     let bytes = serde_json::to_vec_pretty(&payload)
         .map_err(|e| DomainError::Storage(format!("serialize token.json failed: {e}")))?;
-    fs::write(&token_path, bytes)
-        .map_err(|e| DomainError::Storage(format!("write token.json failed: {e}")))?;
-    restrict_mode(&token_path, 0o600);
-    if let Err(e) = fs::write(&seeded_marker_path, ram_token) {
+    write_secret_file_0600(&token_path, &bytes)?;
+    if let Err(e) = write_secret_file_0600(&seeded_marker_path, ram_token.as_bytes()) {
         eprintln!("colab-cron: warning: write .seeded_token marker failed: {e}");
-    } else {
-        restrict_mode(&seeded_marker_path, 0o600);
     }
     Ok(())
 }
@@ -424,7 +476,13 @@ pub fn execute_script_via_colab_cli(
             "google-colab-cli ('colab') not found in PATH or ~/.local/bin/colab".to_string(),
         )
     })?;
-    let base_dir = std::env::temp_dir().join("colab-cron-cli");
+    let base_dir = default_colab_cli_base_dir();
+    if let Err(e) = fs::create_dir_all(&base_dir) {
+        return Err(DomainError::Storage(format!(
+            "create colab-cli base dir failed: {e}"
+        )));
+    }
+    restrict_mode(&base_dir, 0o700);
     execute_script_via_colab_cli_with_bin(
         &bin,
         &base_dir,
@@ -475,9 +533,7 @@ pub fn execute_script_via_colab_cli_with_bin(
         sess_slug,
         uuid::Uuid::new_v4().simple()
     ));
-    fs::write(&boot_path, python_script)
-        .map_err(|e| DomainError::Storage(format!("write boot script failed: {e}")))?;
-    restrict_mode(&boot_path, 0o600);
+    write_secret_file_0600(&boot_path, python_script.as_bytes())?;
     let boot_arg = boot_path.to_string_lossy().to_string();
 
     let result = if session_exists_in_config(&sessions_file, &sess_slug) {

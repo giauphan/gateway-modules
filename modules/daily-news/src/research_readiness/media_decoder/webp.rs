@@ -67,7 +67,12 @@ pub fn validate_webp_vp8x(bytes: &[u8], chunk_size: usize) -> bool {
     if width == 0 || height == 0 {
         return false;
     }
-    let sub_pos = 20 + chunk_size + (chunk_size % 2);
+    let Some(sub_pos) = 20usize
+        .checked_add(chunk_size)
+        .and_then(|n| n.checked_add(chunk_size % 2))
+    else {
+        return false;
+    };
     has_webp_sub_chunk(bytes, sub_pos)
 }
 
@@ -76,17 +81,23 @@ pub fn decode_webp_stream(bytes: &[u8]) -> bool {
         return false;
     }
     let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    if riff_size < 12 || bytes.len() + 1 < riff_size + 8 {
+    let Some(min_riff_bytes) = riff_size.checked_add(8) else {
+        return false;
+    };
+    if riff_size < 12 || bytes.len().saturating_add(1) < min_riff_bytes {
         return false;
     }
     let chunk_tag = &bytes[12..16];
     let chunk_size = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
-    if 20 + chunk_size > bytes.len() {
+    let Some(chunk_end) = 20usize.checked_add(chunk_size) else {
+        return false;
+    };
+    if chunk_end > bytes.len() {
         return false;
     }
     match chunk_tag {
-        b"VP8 " => validate_webp_vp8_payload(&bytes[20..20 + chunk_size]),
-        b"VP8L" => validate_webp_vp8l_payload(&bytes[20..20 + chunk_size]),
+        b"VP8 " => validate_webp_vp8_payload(&bytes[20..chunk_end]),
+        b"VP8L" => validate_webp_vp8l_payload(&bytes[20..chunk_end]),
         b"VP8X" => validate_webp_vp8x(bytes, chunk_size),
         _ => false,
     }

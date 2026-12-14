@@ -136,7 +136,9 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
             }
         }
         pool_populated = !new_proxies.is_empty();
-        let _ = service.replace_proxies(new_proxies);
+        if let Err(e) = service.replace_proxies(new_proxies) {
+            return make_error_resp(500, &e);
+        }
     }
 
     // 2. Fallback single proxy url or structured 4-field proxy (server_address/host, port, account/username, password)
@@ -170,7 +172,9 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
                         apply_default_country(p, default_country.as_deref(), force_cc_username)
                     })
                     .collect();
-                let _ = service.add_proxies_batch(adapted);
+                if let Err(e) = service.add_proxies_batch(adapted) {
+                    return make_error_resp(500, &e);
+                }
             }
         } else if has_structured_input {
             let expanded = match parse_proxy_input_with_mode(body, group_mode) {
@@ -191,7 +195,9 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
     if let Some(strat_str) = body.get("rotation_strategy").and_then(|v| v.as_str()) {
         let strat =
             ProxyRotationStrategy::parse(strat_str).unwrap_or(ProxyRotationStrategy::RoundRobin);
-        let _ = service.set_strategy(strat);
+        if let Err(e) = service.set_strategy(strat) {
+            return make_error_resp(500, &e);
+        }
     }
 
     // 4. Rule toggles
@@ -204,13 +210,17 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
     ];
     for (key, cat) in toggles {
         if let Some(b) = body.get(key).and_then(|v| v.as_bool()) {
-            let _ = service.toggle_category(cat, b);
+            if let Err(e) = service.toggle_category(cat, b) {
+                return make_error_resp(500, &e);
+            }
         }
     }
 
     // 5. Cost per GB
     if let Some(cost) = body.get("cost_per_gb_usd").and_then(|v| v.as_f64()) {
-        let _ = service.set_cost_per_gb(cost);
+        if let Err(e) = service.set_cost_per_gb(cost) {
+            return make_error_resp(500, &e);
+        }
     }
 
     // 6. Optional default route & HTTP response cache config

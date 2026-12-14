@@ -25,6 +25,14 @@ pub fn parse_har_file(
             "HAR file path cannot be empty".to_string(),
         ));
     }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(DomainError::Validation(
+            "HAR path must not contain '..' traversal segments".to_string(),
+        ));
+    }
     let ext_ok = path
         .extension()
         .and_then(|e| e.to_str())

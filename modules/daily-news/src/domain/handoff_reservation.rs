@@ -98,3 +98,25 @@ pub fn validate_reservation_commit(
 
     Ok(false)
 }
+
+/// Validates an existing idempotency record during a `commit_handoff` operation.
+/// Returns `Ok(true)` when the record matches `(candidate_id, "commit_handoff")`,
+/// or `Err` when the key belongs to a different action or candidate.
+pub fn validate_commit_idempotency_record(
+    key: &str,
+    candidate_id: &str,
+    existing_candidate_id: &str,
+    existing_action: &str,
+) -> Result<bool, String> {
+    if existing_candidate_id == candidate_id && existing_action == "commit_handoff" {
+        return Ok(true);
+    }
+    if existing_candidate_id == candidate_id {
+        return Err(format!(
+            "Idempotency key '{key}' already registered for action '{existing_action}', cannot reuse for commit_handoff"
+        ));
+    }
+    Err(format!(
+        "Idempotency key '{key}' already registered for candidate '{existing_candidate_id}', cannot reuse for '{candidate_id}'"
+    ))
+}

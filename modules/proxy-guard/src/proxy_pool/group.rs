@@ -122,7 +122,18 @@ impl ProxyPool {
             .read()
             .map(|guard| guard.iter().any(|p| p.id == group_id))
             .unwrap_or(false);
-        if !is_live {
+        self.next_group_host_index_with_live(group_id, count, is_live)
+    }
+
+    /// Lock-free (with respect to `self.proxies`) variant for callers already holding
+    /// a `self.proxies.read()` guard, preventing reentrant `RwLock` deadlocks.
+    pub(super) fn next_group_host_index_with_live(
+        &self,
+        group_id: &str,
+        count: usize,
+        is_live: bool,
+    ) -> usize {
+        if count <= 1 || !is_live {
             return 0;
         }
         if let Ok(mut map) = self.group_rr_counters.lock() {
@@ -196,6 +207,18 @@ impl ProxyPool {
         query: &ProxySelectionQuery,
         strategy: ProxyRotationStrategy,
     ) -> UpstreamProxy {
+        self.materialize_selected_proxy_with_proxies(selected, query, strategy, None)
+    }
+
+    /// Materializes a Group/Range Proxy without re-acquiring `self.proxies.read()` when the caller
+    /// already holds a read guard snapshot (`locked_proxies = Some(slice)`).
+    pub(super) fn materialize_selected_proxy_with_proxies(
+        &self,
+        selected: UpstreamProxy,
+        query: &ProxySelectionQuery,
+        strategy: ProxyRotationStrategy,
+        locked_proxies: Option<&[UpstreamProxy]>,
+    ) -> UpstreamProxy {
         let hosts = self.healthy_hosts_for_group(&selected, query);
         if hosts.len() <= 1 {
             if let Some(only) = hosts.first() {
@@ -205,6 +228,16 @@ impl ProxyPool {
             }
             return selected;
         }
+
+        let next_idx = |group_id: &str, count: usize| -> usize {
+            match locked_proxies {
+                Some(slice) => {
+                    let is_live = slice.iter().any(|p| p.id == group_id);
+                    self.next_group_host_index_with_live(group_id, count, is_live)
+                }
+                None => self.next_group_host_index(group_id, count),
+            }
+        };
 
         if strategy == ProxyRotationStrategy::StickySession {
             let key = sticky_session_key(query);
@@ -221,7 +254,7 @@ impl ProxyPool {
                 }
             }
 
-            let idx = self.next_group_host_index(&selected.id, hosts.len());
+            let idx = next_idx(&selected.id, hosts.len());
             let mut chosen = hosts[idx].clone();
             if let Ok(mut sessions) = self.sticky_sessions.write() {
                 if let Some(existing) = sessions.get_mut(&key) {
@@ -246,7 +279,7 @@ impl ProxyPool {
             return selected.materialize_host(&chosen);
         }
 
-        let idx = self.next_group_host_index(&selected.id, hosts.len());
+        let idx = next_idx(&selected.id, hosts.len());
         selected.materialize_host(&hosts[idx])
     }
 }

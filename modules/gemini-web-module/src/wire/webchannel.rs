@@ -275,17 +275,28 @@ fn read_webchannel_frame<R: BufRead>(
         read_total = read_total.saturating_add(take);
     }
     // Google WebChannel occasionally counts characters/UTF-16 units rather than UTF-8 bytes.
-    // If multi-byte UTF-8 text leaves the JSON array incomplete, continue reading until balanced.
-    while read_total < max_bytes && serde_json::from_slice::<Value>(buf).is_err() {
-        let mut byte = [0u8; 1];
-        let n = reader
-            .read(&mut byte)
-            .map_err(|e| format!("Failed completing UTF-8 WebChannel frame: {e}"))?;
-        if n == 0 {
-            break;
+    // If multi-byte UTF-8 text leaves the JSON array incomplete, continue reading with a bounded
+    // overshoot and only attempt JSON parsing at potential array/line boundaries (`]` / `\n`)
+    // to prevent O(N^2) CPU exhaustion on malformed streams.
+    let overshoot_limit = target
+        .saturating_mul(4)
+        .max(target.saturating_add(4096))
+        .min(max_bytes);
+    if serde_json::from_slice::<Value>(buf).is_err() {
+        while read_total < overshoot_limit {
+            let mut byte = [0u8; 1];
+            let n = reader
+                .read(&mut byte)
+                .map_err(|e| format!("Failed completing UTF-8 WebChannel frame: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            buf.push(byte[0]);
+            read_total = read_total.saturating_add(1);
+            if matches!(byte[0], b']' | b'\n') && serde_json::from_slice::<Value>(buf).is_ok() {
+                break;
+            }
         }
-        buf.push(byte[0]);
-        read_total = read_total.saturating_add(1);
     }
     Ok(read_total)
 }

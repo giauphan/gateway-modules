@@ -105,17 +105,17 @@ def _open_video_stream(
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
-                os.close(fd)
                 raise ValueError("video_path must point to a regular file")
             if st.st_size <= 0:
-                os.close(fd)
                 raise ValueError("Video file must not be empty")
             file_obj = os.fdopen(fd, "rb")
+            fd = -1
         except Exception:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             raise
         with file_obj:
             yield file_obj, st.st_size

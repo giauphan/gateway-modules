@@ -162,7 +162,7 @@ def resolve_effective_proxy_url(url: str, cfg: Optional[Dict[str, Any]] = None) 
         upload_proxy = str(eff_cfg.get("upload_proxy_url") or "").strip()
         if upload_proxy:
             return upload_proxy
-        if bool(eff_cfg.get("bypass_proxy_for_uploads", True)):
+        if parse_bool(eff_cfg.get("bypass_proxy_for_uploads", True), strict=False):
             return None
         return str(eff_cfg.get("proxy_url") or "").strip() or None
     configured_proxy = str(eff_cfg.get("proxy_url") or "").strip()
@@ -172,7 +172,47 @@ def resolve_effective_proxy_url(url: str, cfg: Optional[Dict[str, Any]] = None) 
     if host in ("127.0.0.1", "localhost", "::1"):
         return None
     env_proxy = (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "").strip()
-    return env_proxy or None
+    if not env_proxy:
+        return None
+    try:
+        return validate_optional_proxy_url(env_proxy, "HTTPS_PROXY") or None
+    except ValueError:
+        return None
+
+
+_MAX_POOL_KEYS = 32
+_MAX_OK_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+class _HttpsProxyTunnelConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that wraps the proxy leg in TLS before sending HTTP CONNECT."""
+
+    def __init__(
+        self,
+        proxy_host: str,
+        proxy_port: int,
+        *,
+        timeout: int,
+        context: ssl.SSLContext,
+    ) -> None:
+        super().__init__(proxy_host, proxy_port, timeout=timeout, context=context)
+        self._proxy_tls_context = context
+
+    def connect(self) -> None:
+        raw_sock = self._create_connection(
+            (self.host, self.port), self.timeout, self.source_address
+        )
+        try:
+            self.sock = self._proxy_tls_context.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            raw_sock.close()
+            raise
+        if self._tunnel_host:
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
 
 
 class FacebookKeepAlivePool:
@@ -203,6 +243,22 @@ class FacebookKeepAlivePool:
         except Exception:
             pass
 
+    def _prune_expired_locked(self, now: float) -> None:
+        stale_keys = []
+        for k, bucket in self._idle.items():
+            kept = []
+            for conn, ts in bucket:
+                if (now - ts) < self.idle_ttl_secs and conn.sock is not None:
+                    kept.append((conn, ts))
+                else:
+                    self._close_conn(conn)
+            if kept:
+                self._idle[k] = kept
+            else:
+                stale_keys.append(k)
+        for k in stale_keys:
+            del self._idle[k]
+
     def _acquire(
         self,
         scheme: str,
@@ -214,10 +270,17 @@ class FacebookKeepAlivePool:
         key = (scheme, host, port, proxy_url or "")
         now = time.monotonic()
         with self._lock:
+            self._prune_expired_locked(now)
             bucket = self._idle.get(key)
             while bucket:
                 conn, ts = bucket.pop()
                 if (now - ts) < self.idle_ttl_secs and conn.sock is not None:
+                    conn.timeout = timeout
+                    try:
+                        conn.sock.settimeout(timeout)
+                    except OSError:
+                        self._close_conn(conn)
+                        continue
                     self.connections_reused += 1
                     return conn, True
                 self._close_conn(conn)
@@ -237,7 +300,8 @@ class FacebookKeepAlivePool:
         if proxy_url:
             p = urllib.parse.urlsplit(proxy_url)
             p_host = p.hostname or ""
-            p_port = p.port or (443 if p.scheme.lower() == "https" else 80)
+            p_scheme = p.scheme.lower()
+            p_port = p.port or (443 if p_scheme == "https" else 80)
             tunnel_headers: Dict[str, str] = {}
             if p.username is not None or p.password is not None:
                 user = urllib.parse.unquote(p.username or "")
@@ -245,12 +309,17 @@ class FacebookKeepAlivePool:
                 token = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
                 tunnel_headers["Proxy-Authorization"] = f"Basic {token}"
             if scheme == "https":
-                conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-                    p_host, p_port, timeout=timeout, context=self._ssl_context
-                )
+                if p_scheme == "https":
+                    conn: http.client.HTTPConnection = _HttpsProxyTunnelConnection(
+                        p_host, p_port, timeout=timeout, context=self._ssl_context
+                    )
+                else:
+                    conn = http.client.HTTPSConnection(
+                        p_host, p_port, timeout=timeout, context=self._ssl_context
+                    )
                 conn.set_tunnel(host, port, headers=tunnel_headers or None)
                 return conn
-            if p.scheme.lower() == "https":
+            if p_scheme == "https":
                 return http.client.HTTPSConnection(
                     p_host, p_port, timeout=timeout, context=self._ssl_context
                 )
@@ -275,6 +344,11 @@ class FacebookKeepAlivePool:
         key = (scheme, host, port, proxy_url or "")
         now = time.monotonic()
         with self._lock:
+            self._prune_expired_locked(now)
+            if key not in self._idle and len(self._idle) >= _MAX_POOL_KEYS:
+                evict_key = next(iter(self._idle))
+                for old_conn, _ in self._idle.pop(evict_key, []):
+                    self._close_conn(old_conn)
             bucket = self._idle.setdefault(key, [])
             if len(bucket) >= self.max_per_key:
                 old_conn, _ = bucket.pop(0)
@@ -342,12 +416,16 @@ class FacebookKeepAlivePool:
                 try:
                     conn.request(method, req_target, body=body_data, headers=send_headers)
                     raw_resp = conn.getresponse()
-                    resp_body = raw_resp.read()
                     status = raw_resp.status
                     reason = raw_resp.reason
                     resp_headers = raw_resp.headers
+                    max_read = _MAX_HTTP_ERROR_BYTES if status >= 400 else _MAX_OK_RESPONSE_BYTES
+                    resp_body = raw_resp.read(max_read + 1)
+                    truncated = len(resp_body) > max_read
+                    if truncated:
+                        resp_body = resp_body[:max_read]
                     conn_hdr = (resp_headers.get("Connection") or "").lower()
-                    reusable = (not raw_resp.will_close) and ("close" not in conn_hdr)
+                    reusable = (not truncated) and (not raw_resp.will_close) and ("close" not in conn_hdr)
                     self._release(scheme, host, port, proxy_url, conn, reusable=reusable)
                     break
                 except (
@@ -355,6 +433,7 @@ class FacebookKeepAlivePool:
                     http.client.BadStatusLine,
                     BrokenPipeError,
                     ConnectionResetError,
+                    ssl.SSLEOFError,
                 ):
                     self._close_conn(conn)
                     if was_reused and attempt == 0:
@@ -374,13 +453,14 @@ class FacebookKeepAlivePool:
             if status in (301, 302, 303, 307, 308):
                 location = resp_headers.get("Location") if resp_headers is not None else None
                 if not location:
-                    break
+                    return _PooledHttpResponse(status, reason, resp_headers, resp_body, cur_url)
                 resolved_url = urllib.parse.urljoin(cur_url, str(location))
-                if not allow_untrusted_hosts:
-                    try:
-                        validate_outbound_url(resolved_url, require_facebook_domain=True)
-                    except ValueError as exc:
-                        raise urllib.error.URLError(f"Blocked unsafe redirect target: {exc}") from exc
+                try:
+                    validate_outbound_url(
+                        resolved_url, require_facebook_domain=not allow_untrusted_hosts
+                    )
+                except ValueError as exc:
+                    raise urllib.error.URLError(f"Blocked unsafe redirect target: {exc}") from exc
                 next_host = (urllib.parse.urlsplit(resolved_url).hostname or "").lower()
                 if next_host != host:
                     for hk in list(headers.keys()):
@@ -417,13 +497,13 @@ def _validate_request_security(req: urllib.request.Request) -> None:
         reject_crlf(val, f"header '{key}'")
 
 
-def _safe_urlopen(req_or_url: Any, timeout: int = 30):
+def _safe_urlopen(req_or_url: Any, timeout: int = 30, cfg: Optional[Dict[str, Any]] = None):
     """Validates request URL/headers and executes via Keep-Alive pool (preserving mock urlopen hooks)."""
     req = req_or_url if isinstance(req_or_url, urllib.request.Request) else urllib.request.Request(str(req_or_url))
     _validate_request_security(req)
     if urllib.request.urlopen is not _ORIG_URLOPEN:
         return urllib.request.urlopen(req, timeout=timeout)
-    return _KEEP_ALIVE_POOL.open(req, timeout=timeout)
+    return _KEEP_ALIVE_POOL.open(req, timeout=timeout, cfg=cfg)
 
 
 def get_config_path() -> Path:
@@ -546,7 +626,12 @@ def save_module_config(updates: Dict[str, Any]) -> Dict[str, Any]:
         }
         id_keys = {"user_id", "actor_id", "target_id", "business_id", "c_user"}
 
-        for k, v in updates.items():
+        # Process identity keys before `xs` so `c_user=<uid>; xs=...;` never uses a stale/empty user_id.
+        ordered_items = sorted(
+            updates.items(),
+            key=lambda kv: 1 if kv[0] == "xs" else 0,
+        )
+        for k, v in ordered_items:
             if k not in allowed_keys or v is None:
                 continue
             if k in ("enabled", "auto_translate", "bypass_proxy_for_uploads"):
@@ -904,7 +989,9 @@ class StandardFacebookTransport:
             validate_outbound_url(url, require_facebook_domain=True)
             req = urllib.request.Request(url, data=data, headers=headers, method="POST")
             with _safe_urlopen(req, timeout=timeout) as resp:
-                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+                _status, parsed, err = _decode_upstream_json(resp, require_dict=False)
+                if err is not None:
+                    return err
                 return parsed if isinstance(parsed, dict) else {"data": parsed}
         except urllib.error.HTTPError as exc:
             body = read_bounded_http_error(exc)

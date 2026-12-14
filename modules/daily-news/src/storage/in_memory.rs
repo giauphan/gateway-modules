@@ -200,21 +200,15 @@ impl StoragePort for InMemoryStorageAdapter {
             .write()
             .map_err(|e| format!("Lock error: {e}"))?;
 
+        let mut replay_matched = false;
         if let Some(key) = idempotency_key {
             if let Some(record) = idemp_guard.get(key) {
-                if record.candidate_id == candidate_id && record.action == "commit_handoff" {
-                    return Ok(true);
-                }
-                if record.candidate_id == candidate_id {
-                    return Err(format!(
-                        "Idempotency key '{key}' already registered for action '{}', cannot reuse for commit_handoff",
-                        record.action
-                    ));
-                }
-                return Err(format!(
-                    "Idempotency key '{key}' already registered for candidate '{}', cannot reuse for '{candidate_id}'",
-                    record.candidate_id
-                ));
+                replay_matched = super::reservation::validate_commit_idempotency_record(
+                    key,
+                    candidate_id,
+                    &record.candidate_id,
+                    &record.action,
+                )?;
             }
         }
 
@@ -229,6 +223,9 @@ impl StoragePort for InMemoryStorageAdapter {
 
         let now = super::reservation::current_epoch_seconds();
         if super::reservation::validate_reservation_commit(res, candidate_id, token, now)? {
+            if replay_matched {
+                return Ok(true);
+            }
             if let Some(key) = idempotency_key {
                 idemp_guard.insert(
                     key.to_string(),

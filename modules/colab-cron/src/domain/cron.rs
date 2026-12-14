@@ -295,7 +295,7 @@ fn parse_field_segment(
     full_expr: &str,
     values: &mut Vec<u8>,
 ) -> Result<(), DomainError> {
-    let (range_part, step) = if let Some((l, r)) = seg.split_once('/') {
+    let (range_part, has_step, step) = if let Some((l, r)) = seg.split_once('/') {
         let st = r
             .trim()
             .parse::<u8>()
@@ -305,9 +305,9 @@ fn parse_field_segment(
                 expression: full_expr.to_string(),
                 reason: format!("invalid step in '{seg}'"),
             })?;
-        (l.trim(), st)
+        (l.trim(), true, st)
     } else {
-        (seg, 1)
+        (seg, false, 1)
     };
 
     if range_part == "*" {
@@ -342,7 +342,11 @@ fn parse_field_segment(
             reason: format!("invalid value '{seg}'"),
         }
     })?;
-    values.push(single);
+    if has_step {
+        push_stepped_range(values, single, max, step);
+    } else {
+        values.push(single);
+    }
     Ok(())
 }
 
