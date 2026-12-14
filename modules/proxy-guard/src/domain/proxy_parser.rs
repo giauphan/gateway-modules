@@ -90,7 +90,7 @@ pub fn countries_match(a: &str, b: &str) -> bool {
 
 pub(crate) fn infer_provider_host_country(host: &str) -> Option<String> {
     let lower = host.trim().to_ascii_lowercase();
-    if lower.ends_with(".surfshark.com") {
+    if lower.ends_with(".surfshark.com") || lower.ends_with(".totallyacdn.com") {
         let first_label = lower.split('.').next()?;
         let (cc_prefix, _) = first_label.split_once('-')?;
         if cc_prefix.len() == 2 && cc_prefix.bytes().all(|b| b.is_ascii_alphabetic()) {
