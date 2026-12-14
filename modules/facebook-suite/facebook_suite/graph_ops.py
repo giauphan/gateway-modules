@@ -225,10 +225,13 @@ def publish_feed_status(
         },
         method="POST",
     )
+    from .client import _decode_upstream_json
     safe_open = _urlopen()
     try:
-        with safe_open(req, timeout=15) as r:
-            parsed = json.loads(r.read().decode("utf-8", errors="replace"))
+        with safe_open(req, timeout=15, cfg=cfg) as r:
+            _status, parsed, err = _decode_upstream_json(r, require_dict=False)
+            if err is not None:
+                return err
             return parsed if isinstance(parsed, dict) else {"data": parsed}
     except urllib.error.HTTPError as exc:
         return {
@@ -277,10 +280,13 @@ def delete_object(
         headers={"Authorization": f"Bearer {clean_token}"},
         method="DELETE",
     )
+    from .client import _decode_upstream_json
     safe_open = _urlopen()
     try:
-        with safe_open(req, timeout=15) as r:
-            parsed = json.loads(r.read().decode("utf-8", errors="replace"))
+        with safe_open(req, timeout=15, cfg=cfg) as r:
+            _status, parsed, err = _decode_upstream_json(r, require_dict=False)
+            if err is not None:
+                return err
             return parsed if isinstance(parsed, dict) else {"data": parsed}
     except urllib.error.HTTPError as exc:
         return {

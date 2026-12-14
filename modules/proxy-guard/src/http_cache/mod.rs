@@ -292,7 +292,7 @@ impl HttpResponseCache {
                     return false;
                 }
             } else if crate::proxy_server::utils::is_chunked_transfer_encoding(header_bytes)
-                && !body_bytes.windows(5).any(|w| w == b"0\r\n\r\n")
+                && !crate::proxy_server::is_chunked_body_complete(body_bytes)
             {
                 return false;
             }

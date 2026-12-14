@@ -278,11 +278,7 @@ fn execute_tool(
                 let (code, _) = crate::http::io_error_to_http_status(e.kind());
                 (code, e.to_string())
             })?;
-            let mut val =
-                crate::providers::museai::video::video_job_response(rec).map_err(|e| {
-                    let (code, _) = crate::http::io_error_to_http_status(e.kind());
-                    (code, e.to_string())
-                })?;
+            let mut val = crate::providers::museai::video::video_job_status_json(&rec);
             crate::providers::museai::video::enrich_video_response_with_scenes(id, &mut val);
             Ok(val)
         }
@@ -316,7 +312,9 @@ fn execute_tool(
             let accounts: Vec<MuseAccount> = serde_json::from_value(raw_arr)
                 .map_err(|e| (400, format!("Invalid accounts: {e}")))?;
             let added = service.pool().upsert_accounts(accounts);
-            let _ = service.persist_pool();
+            service
+                .persist_pool()
+                .map_err(|e| (500, format!("Failed to persist accounts: {e}")))?;
             Ok(json!({
                 "added": added,
                 "total_accounts": service.pool().account_count(),
@@ -330,7 +328,9 @@ fn execute_tool(
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| (400, "missing 'id'".to_string()))?;
             let removed = service.pool().remove_account(id);
-            let _ = service.persist_pool();
+            service
+                .persist_pool()
+                .map_err(|e| (500, format!("Failed to persist accounts: {e}")))?;
             Ok(json!({ "id": id, "removed": removed }))
         }
         "cleanup_threads" => {

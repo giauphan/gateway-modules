@@ -284,7 +284,7 @@ impl<'a> UpstreamPoolRouter<'a> {
                 let (resi_budget, max_tx_bytes, session_quota, ip_quota) =
                     if assoc.is_residential && !allow_heavy {
                         let sq = service.resi_session_quota_bucket(
-                            self.default_query.session_id.as_deref(),
+                            self.default_query.effective_session_id(),
                             client_ip,
                         );
                         let iq = service.resi_ip_quota_bucket(client_ip);
@@ -457,7 +457,11 @@ impl DirectUdpRelay {
             return;
         };
 
+        const MAX_ALLOWED_UDP_PEERS: usize = 2048;
         if let Ok(mut guard) = self.allowed_peers.write() {
+            if guard.len() >= MAX_ALLOWED_UDP_PEERS && !guard.contains(&target_addr) {
+                guard.clear();
+            }
             guard.insert(target_addr);
         }
 
@@ -558,12 +562,11 @@ pub(super) fn handle_socks5_udp_associate(
     if let Err(e) = client_udp.set_read_timeout(Some(UDP_POLL_INTERVAL)) {
         eprintln!("[proxy-guard] Warning: Failed to set SOCKS5 UDP read timeout: {e}");
     }
-    if let Err(e) = client_tcp.set_nonblocking(true) {
-        eprintln!("[proxy-guard] Warning: Failed to set SOCKS5 TCP control nonblocking: {e}");
-    }
-
     if !send_socks5_reply_addr(client_tcp, REP_SUCCEEDED, bound_addr) {
         return;
+    }
+    if let Err(e) = client_tcp.set_nonblocking(true) {
+        eprintln!("[proxy-guard] Warning: Failed to set SOCKS5 TCP control nonblocking: {e}");
     }
 
     let initial_client_udp_peer = match (client_peer_ip, hint.expected_port) {

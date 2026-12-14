@@ -412,7 +412,9 @@ fn handle_accounts_collection(
             }
         };
         let added = service.pool().upsert_accounts(accounts);
-        let _ = service.persist_pool();
+        if let Err(e) = service.persist_pool() {
+            return make_json_resp(500, json!({ "error": format!("Failed to persist accounts: {e}") }));
+        }
         return make_json_resp(
             200,
             json!({
@@ -515,22 +517,24 @@ fn handle_account_item(
         let body = parse_json_body_with_query(req, query).unwrap_or_else(|_| json!({}));
         let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
         let ok = service.pool().set_account_enabled(id, enabled);
-        let _ = service.persist_pool();
-        return if ok {
-            make_json_resp(200, json!({ "id": id, "enabled": enabled }))
-        } else {
-            make_json_resp(404, json!({ "error": "Account not found" }))
-        };
+        if ok {
+            if let Err(e) = service.persist_pool() {
+                return make_json_resp(500, json!({ "error": format!("Failed to persist accounts: {e}") }));
+            }
+            return make_json_resp(200, json!({ "id": id, "enabled": enabled }));
+        }
+        return make_json_resp(404, json!({ "error": "Account not found" }));
     }
     let id = rest.trim_matches('/');
     if is_delete {
         let removed = service.pool().remove_account(id);
-        let _ = service.persist_pool();
-        return if removed {
-            make_json_resp(200, json!({ "id": id, "removed": true }))
-        } else {
-            make_json_resp(404, json!({ "error": "Account not found" }))
-        };
+        if removed {
+            if let Err(e) = service.persist_pool() {
+                return make_json_resp(500, json!({ "error": format!("Failed to persist accounts: {e}") }));
+            }
+            return make_json_resp(200, json!({ "id": id, "removed": true }));
+        }
+        return make_json_resp(404, json!({ "error": "Account not found" }));
     }
     if is_put || is_patch || is_post {
         let body = match parse_json_body_with_query(req, query) {
@@ -578,13 +582,17 @@ fn handle_account_item(
         }
         if let Some(p) = body.get("proxy_url").and_then(Value::as_str) {
             let trimmed = p.trim();
-            existing.proxy_url = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            if !trimmed.contains("[REDACTED]") {
+                existing.proxy_url = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
         }
         if let Some(en) = body.get("enabled").and_then(Value::as_bool) {
             existing.enabled = en;
         }
         service.pool().upsert_accounts(vec![existing]);
-        let _ = service.persist_pool();
+        if let Err(e) = service.persist_pool() {
+            return make_json_resp(500, json!({ "error": format!("Failed to persist accounts: {e}") }));
+        }
         return make_json_resp(
             200,
             json!({ "id": id, "updated": true, "accounts": service.pool().summaries() }),

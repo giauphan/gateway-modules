@@ -299,8 +299,10 @@ pub fn is_chunked_transfer_encoding(header_bytes: &[u8]) -> bool {
     };
     for line in s.lines() {
         if let Some((name, val)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("transfer-encoding") {
-                return val.to_ascii_lowercase().contains("chunked");
+            if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                return true;
             }
         }
     }

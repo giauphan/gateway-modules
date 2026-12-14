@@ -242,10 +242,10 @@ pub fn load_config_from_env_and_disk(base_dir: &Path) -> Config {
     if let Ok(v) = std::env::var("GW_MUSEAI_PROXY_URL") {
         cfg.museai_proxy_url = v.trim().to_string();
     }
-    if let Ok(v) = std::env::var("GW_MUSEAI_ACCOUNTS") {
-        if !v.trim().is_empty() {
-            cfg.museai_accounts = parse_muse_accounts_env(&v, &cfg.museai_base_url);
-        }
+    let accounts_raw = std::env::var("GW_MUSEAI_ACCOUNTS").unwrap_or_default();
+    let cookies_raw = std::env::var("GW_MUSEAI_COOKIES").unwrap_or_default();
+    if !accounts_raw.trim().is_empty() || !cookies_raw.trim().is_empty() {
+        cfg.museai_accounts = parse_muse_accounts_env(&accounts_raw, &cookies_raw);
     }
     if let Ok(v) = std::env::var("GW_MUSEAI_THREAD_RETENTION_SECS") {
         if let Ok(n) = v.trim().parse::<u64>() {
@@ -291,7 +291,10 @@ pub fn apply_json_overrides(cfg: &mut Config, val: &Value) {
     }
     if let Some(p) = val.get("proxy_url").or_else(|| val.get("museai_proxy_url")) {
         if let Some(s) = p.as_str() {
-            cfg.museai_proxy_url = s.trim().to_string();
+            let trimmed = s.trim();
+            if !trimmed.contains("[REDACTED]") {
+                cfg.museai_proxy_url = trimmed.to_string();
+            }
         }
     }
     if let Some(n) = json_u64(

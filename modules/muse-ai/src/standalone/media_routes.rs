@@ -134,14 +134,15 @@ pub(crate) fn handle_video_item(
             return make_json_resp(400, json!({ "error": "missing 'prompt'" }));
         };
         return match crate::providers::museai::lifecycle::update_job_prompt(job_id, prompt) {
-            Ok(rec) => match crate::providers::museai::video::video_job_response(rec) {
-                Ok(mut val) => {
-                    rewrite_mount_urls(&mut val, mount);
-                    attach_all_media_full_urls(&mut val, req);
-                    make_json_resp(200, val)
-                }
-                Err(e) => make_json_resp(409, json!({ "error": e.to_string() })),
-            },
+            Ok(rec) => {
+                let mut val = crate::providers::museai::video::video_job_status_json(&rec);
+                crate::providers::museai::video::enrich_video_response_with_scenes(
+                    job_id, &mut val,
+                );
+                rewrite_mount_urls(&mut val, mount);
+                attach_all_media_full_urls(&mut val, req);
+                make_json_resp(200, val)
+            }
             Err(e) => {
                 let (code, _) = crate::http::io_error_to_http_status(e.kind());
                 make_json_resp(code, json!({ "error": e.to_string() }))
@@ -256,15 +257,13 @@ pub(crate) fn handle_video_item(
     }
 
     match crate::providers::museai::load_video_job(rest) {
-        Ok(rec) => match crate::providers::museai::video::video_job_response(rec) {
-            Ok(mut val) => {
-                crate::providers::museai::video::enrich_video_response_with_scenes(rest, &mut val);
-                rewrite_mount_urls(&mut val, mount);
-                attach_all_media_full_urls(&mut val, req);
-                make_json_resp(200, val)
-            }
-            Err(e) => make_json_resp(409, json!({ "error": e.to_string() })),
-        },
+        Ok(rec) => {
+            let mut val = crate::providers::museai::video::video_job_status_json(&rec);
+            crate::providers::museai::video::enrich_video_response_with_scenes(rest, &mut val);
+            rewrite_mount_urls(&mut val, mount);
+            attach_all_media_full_urls(&mut val, req);
+            make_json_resp(200, val)
+        }
         Err(e) => {
             let (code, _) = crate::http::io_error_to_http_status(e.kind());
             make_json_resp(code, json!({ "error": e.to_string() }))

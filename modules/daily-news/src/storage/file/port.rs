@@ -164,21 +164,22 @@ impl StoragePort for FileStorageAdapter {
         };
         self.with_lock(|| {
             let mut idemp_records = self.load_idempotency_map()?;
+            let mut replay_matched = false;
             if let Some(key) = idempotency_key {
                 if let Some(record) = idemp_records.get(key) {
                     if record.candidate_id == candidate_id && record.action == "commit_handoff" {
-                        return Ok(true);
-                    }
-                    if record.candidate_id == candidate_id {
+                        replay_matched = true;
+                    } else if record.candidate_id == candidate_id {
                         return Err(format!(
                             "Idempotency key '{key}' already registered for action '{}', cannot reuse for commit_handoff",
                             record.action
                         ));
+                    } else {
+                        return Err(format!(
+                            "Idempotency key '{key}' already registered for candidate '{}', cannot reuse for '{candidate_id}'",
+                            record.candidate_id
+                        ));
                     }
-                    return Err(format!(
-                        "Idempotency key '{key}' already registered for candidate '{}', cannot reuse for '{candidate_id}'",
-                        record.candidate_id
-                    ));
                 }
             }
 
@@ -189,6 +190,9 @@ impl StoragePort for FileStorageAdapter {
 
             let now = reservation::current_epoch_seconds();
             if reservation::validate_reservation_commit(res, candidate_id, token, now)? {
+                if replay_matched {
+                    return Ok(true);
+                }
                 if let Some(key) = idempotency_key {
                     idemp_records.insert(
                         key.to_string(),

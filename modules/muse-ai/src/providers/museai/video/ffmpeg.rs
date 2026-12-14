@@ -57,7 +57,7 @@ fn spawn_pipe_reader<R: io::Read + Send + 'static>(pipe: Option<R>) -> thread::J
     })
 }
 
-fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
+pub(crate) fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

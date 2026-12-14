@@ -102,7 +102,14 @@ impl ProxyPool {
                         let mat = base_proxy.materialize_host(&h);
                         (mat.id == leased_id || mat.concrete_id() == leased_id).then_some(mat)
                     })
-                    .unwrap_or_else(|| self.materialize_selected_proxy(base_proxy, query, strategy))
+                    .unwrap_or_else(|| {
+                        self.materialize_selected_proxy_with_proxies(
+                            base_proxy,
+                            query,
+                            strategy,
+                            Some(guard),
+                        )
+                    })
             } else {
                 base_proxy
             };

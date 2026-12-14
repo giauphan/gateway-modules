@@ -334,6 +334,7 @@ impl StoragePort for SqliteStorageAdapter {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| format!("Failed to start commit transaction: {e}"))?;
 
+        let mut replay_matched = false;
         if let Some(key) = normalized_key {
             let existing: Result<(String, String), _> = tx.query_row(
                 "SELECT candidate_id, action FROM idempotency_keys WHERE key = ?",
@@ -342,16 +343,16 @@ impl StoragePort for SqliteStorageAdapter {
             );
             if let Ok((reg_cid, reg_action)) = existing {
                 if reg_cid == candidate_id && reg_action == "commit_handoff" {
-                    return Ok(true);
-                }
-                if reg_cid == candidate_id {
+                    replay_matched = true;
+                } else if reg_cid == candidate_id {
                     return Err(format!(
                         "Idempotency key '{key}' already registered for action '{reg_action}', cannot reuse for commit_handoff"
                     ));
+                } else {
+                    return Err(format!(
+                        "Idempotency key '{key}' already registered for candidate '{reg_cid}', cannot reuse for '{candidate_id}'"
+                    ));
                 }
-                return Err(format!(
-                    "Idempotency key '{key}' already registered for candidate '{reg_cid}', cannot reuse for '{candidate_id}'"
-                ));
             }
         }
 
@@ -378,6 +379,10 @@ impl StoragePort for SqliteStorageAdapter {
             return Err(format!(
                 "Invalid reservation token for candidate '{candidate_id}'"
             ));
+        }
+
+        if replay_matched && status == "PUBLISHED" {
+            return Ok(true);
         }
 
         let now = current_epoch_seconds();

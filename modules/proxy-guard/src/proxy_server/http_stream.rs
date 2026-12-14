@@ -232,7 +232,7 @@ impl ChunkedBodyTracker {
     }
 }
 
-pub(super) fn is_chunked_body_complete(body: &[u8]) -> bool {
+pub(crate) fn is_chunked_body_complete(body: &[u8]) -> bool {
     let mut tracker = ChunkedBodyTracker::new();
     matches!(tracker.feed(body), Ok(true))
 }
@@ -446,11 +446,9 @@ pub(super) fn read_bounded_response<R: Read>(
                 }
             }
             Err(_) => {
-                return if buf.is_empty() {
-                    BoundedResponseRead::IoError
-                } else {
-                    BoundedResponseRead::Complete(buf)
-                };
+                // Never treat a truncated I/O error (timeout/reset) as a Complete response,
+                // otherwise close-delimited responses could poison the HTTP cache.
+                return BoundedResponseRead::IoError;
             }
         }
     }

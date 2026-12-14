@@ -6,6 +6,81 @@ use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+/// Formats any [`VideoJobRecord`] for status polling (`GET /v1/videos/{id}`,
+/// `PATCH /v1/videos/{id}/prompt`, and MCP `get_video_job`) as a `200 OK` JSON
+/// payload across all lifecycle states (`submitting`, `pending`, `running`,
+/// `completed`, `failed`, `approval_required`, `submission_unknown`), without
+/// triggering `POST /v1/create-video` idempotency conflict errors.
+pub fn video_job_status_json(
+    record: &super::super::lifecycle::VideoJobRecord,
+) -> serde_json::Value {
+    let mut status = record.status.as_str();
+    let mut video_url = record.video_url.as_str();
+    let mut output_verified = record.output_verified;
+    let mut media_validated = record.media_validated;
+    let mut error_code = "VIDEO_GENERATION_FAILED";
+    let mut error_msg: Option<String> = record
+        .error
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(crate::providers::museai::media::sanitize_api_error);
+
+    if status == "completed"
+        && !crate::providers::museai::media::is_valid_video_output_url(video_url)
+    {
+        status = "failed";
+        video_url = "";
+        output_verified = false;
+        media_validated = false;
+        error_code = "VIDEO_OUTPUT_CONTRACT_VIOLATION";
+        if error_msg.is_none() {
+            error_msg = Some(
+                "Video output contract violation: completed job missing valid video URL"
+                    .to_string(),
+            );
+        }
+    } else if status == "failed" {
+        video_url = "";
+        output_verified = false;
+        media_validated = false;
+        if error_msg.is_none() {
+            error_msg = Some("Video generation failed".to_string());
+        }
+    }
+
+    let mut response = serde_json::json!({
+        "id": record.job_id,
+        "object": "video.generation",
+        "created": record.created_at,
+        "provider": "muse_chat",
+        "status": status,
+        "approval_status": record.approval_status,
+        "approval_id": record.approval_id,
+        "output_verified": output_verified,
+        "media_validated": media_validated,
+        "video_url": video_url,
+        "prompt": record.prompt,
+        "model": record.model,
+        "requested_model": record.requested_model,
+        "aspect_ratio": record.aspect_ratio,
+        "duration": record.duration,
+        "thread_id": record.thread_id,
+        "revisions": record.revisions,
+        "last_activity_at": record.last_activity_at,
+    });
+    if status == "completed" || status == "artifact_reported" {
+        enrich_video_json_with_telegram_metadata(record, &mut response);
+    }
+    if let Some(ref err) = error_msg {
+        response["error"] = serde_json::json!({
+            "message": err,
+            "code": error_code
+        });
+        response["error_message"] = serde_json::Value::String(err.clone());
+    }
+    response
+}
+
 pub fn video_job_response(
     existing: super::super::lifecycle::VideoJobRecord,
 ) -> io::Result<serde_json::Value> {

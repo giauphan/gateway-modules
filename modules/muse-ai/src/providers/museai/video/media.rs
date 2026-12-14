@@ -324,7 +324,17 @@ pub fn write_vm_file_over_noise(
 
 fn download_attachment_with_proxy(url: &str, proxy_url: Option<&str>) -> Option<Vec<u8>> {
     use std::io::Read;
-    let agent = crate::providers::museai::transport::ureq_agent_for_proxy(url, proxy_url).ok()?;
+    // Disable HTTP redirects to prevent SSRF bypasses (302 -> private/metadata IP).
+    let agent = crate::runtime::http_pool::pooled_http_agent(
+        crate::runtime::http_pool::HttpAgentOptions {
+            bypass_proxy: proxy_url.is_none(),
+            proxy_url,
+            timeout_global: Some(std::time::Duration::from_secs(30)),
+            max_redirects: 0,
+            http_status_as_error: true,
+        },
+    )
+    .ok()?;
     let response = agent.get(url).call().ok()?;
     let mut reader = response
         .into_body()

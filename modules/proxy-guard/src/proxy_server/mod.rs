@@ -10,6 +10,7 @@ mod http_dial;
 mod http_media_guard;
 mod http_response;
 mod http_stream;
+pub(crate) use http_stream::is_chunked_body_complete;
 pub mod probe;
 mod sni_peek;
 pub mod socks5;

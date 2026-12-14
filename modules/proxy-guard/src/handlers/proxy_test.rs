@@ -241,6 +241,27 @@ pub fn execute_proxy_test_report(
     {
         let parsed = UpstreamProxy::parse(raw_url, None, None, None)
             .map_err(|e| (400, format!("Invalid proxy URL: {e}")))?;
+        let host_clean = parsed
+            .host
+            .trim()
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let is_metadata_or_link_local = host_clean == "metadata.google.internal"
+            || host_clean.ends_with(".internal")
+            || host_clean.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+                std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+                std::net::IpAddr::V6(v6) => {
+                    let seg0 = v6.segments()[0];
+                    (seg0 & 0xffc0) == 0xfe80 || v6.is_unspecified()
+                }
+            });
+        if is_metadata_or_link_local {
+            return Err((
+                400,
+                "Proxy URL host blocked by SSRF protection (metadata/link-local)".to_string(),
+            ));
+        }
         (parsed.clone(), parsed, false)
     } else if let Some(id) = requested_id_opt {
         let found = resolve_proxy_for_test_id(service.list_proxies(), id)

@@ -12,7 +12,7 @@ use super::upstream_stream::{
     bidirectional_splice_tls_with_policy, bidirectional_splice_with_policy, peek_tls_client_hello,
     should_defer_raw_ip_sni_dial, shutdown_tcp_quiet, TunnelBudgetPolicy, UpstreamStream,
 };
-use super::utils::{extract_tls_client_hello_sni, split_host_port};
+use super::utils::split_host_port;
 use crate::domain::{
     infer_provider_from_host, is_ech_outer_sni_for_named_tunnel, is_resi_allowed_for_provider,
     is_shared_captcha_host, ProxySelectionQuery, RequestLogEntry, RuleAction,
@@ -99,9 +99,14 @@ pub(super) fn splice_established_tunnel(
 
     let tunnel_host = split_host_port(&tunnel.host_port, 443).0.to_string();
 
-    // Zero-MITM TLS SNI guard on pipelined/peeked ClientHello (catches mismatched SNI at 0 upstream bytes)
+    // Zero-MITM TLS SNI guard on pipelined/peeked ClientHello (catches mismatched SNI at 0 upstream bytes).
+    // Reassemble fragmented pipelined ClientHello records before forwarding any bytes upstream so a
+    // partial pipelined TLS record cannot bypass the SNI guard.
     if !client_prefix.is_empty() {
-        if let Some(sni_host) = extract_tls_client_hello_sni(client_prefix) {
+        let Some((initial_bytes, peeked_sni)) = peek_tls_client_hello(client, client_prefix) else {
+            return;
+        };
+        if let Some(sni_host) = peeked_sni {
             if is_mismatched_sni_disallowed(
                 service,
                 &sni_host,
@@ -114,7 +119,7 @@ pub(super) fn splice_established_tunnel(
                 return;
             }
         }
-        let prefix_len = client_prefix.len() as u64;
+        let prefix_len = initial_bytes.len() as u64;
         if let Some(ref pol) = budget_policy {
             if let Err(reason) = pol.account_tx(prefix_len, prefix_len) {
                 service.record_upstream_transfer(&tunnel.pool_label, total_tx, total_rx);
@@ -134,7 +139,7 @@ pub(super) fn splice_established_tunnel(
         }
         if tunnel
             .upstream
-            .write_all(client_prefix)
+            .write_all(&initial_bytes)
             .and_then(|()| tunnel.upstream.flush())
             .is_err()
         {
