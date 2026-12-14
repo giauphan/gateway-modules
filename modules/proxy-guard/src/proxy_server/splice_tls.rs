@@ -80,7 +80,8 @@ pub(super) fn bidirectional_splice_tls_with_policy(
     let mut streak = 0u8;
     let mut hello_buf = TlsClientHelloBuffer::new();
 
-    while !(client_eof && !upstream.conn.wants_write() && upstream_tls_drained && rx_pos >= rx_len) {
+    while !(client_eof && !upstream.conn.wants_write() && upstream_tls_drained && rx_pos >= rx_len)
+    {
         let mut did_work = false;
 
         // 1. Drain any pending TLS ciphertext to upstream without blocking reads in either direction.

@@ -203,19 +203,12 @@ impl StoragePort for InMemoryStorageAdapter {
         let mut replay_matched = false;
         if let Some(key) = idempotency_key {
             if let Some(record) = idemp_guard.get(key) {
-                if record.candidate_id == candidate_id && record.action == "commit_handoff" {
-                    replay_matched = true;
-                } else if record.candidate_id == candidate_id {
-                    return Err(format!(
-                        "Idempotency key '{key}' already registered for action '{}', cannot reuse for commit_handoff",
-                        record.action
-                    ));
-                } else {
-                    return Err(format!(
-                        "Idempotency key '{key}' already registered for candidate '{}', cannot reuse for '{candidate_id}'",
-                        record.candidate_id
-                    ));
-                }
+                replay_matched = super::reservation::validate_commit_idempotency_record(
+                    key,
+                    candidate_id,
+                    &record.candidate_id,
+                    &record.action,
+                )?;
             }
         }
 

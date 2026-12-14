@@ -167,19 +167,12 @@ impl StoragePort for FileStorageAdapter {
             let mut replay_matched = false;
             if let Some(key) = idempotency_key {
                 if let Some(record) = idemp_records.get(key) {
-                    if record.candidate_id == candidate_id && record.action == "commit_handoff" {
-                        replay_matched = true;
-                    } else if record.candidate_id == candidate_id {
-                        return Err(format!(
-                            "Idempotency key '{key}' already registered for action '{}', cannot reuse for commit_handoff",
-                            record.action
-                        ));
-                    } else {
-                        return Err(format!(
-                            "Idempotency key '{key}' already registered for candidate '{}', cannot reuse for '{candidate_id}'",
-                            record.candidate_id
-                        ));
-                    }
+                    replay_matched = reservation::validate_commit_idempotency_record(
+                        key,
+                        candidate_id,
+                        &record.candidate_id,
+                        &record.action,
+                    )?;
                 }
             }
 
@@ -239,11 +232,17 @@ impl StoragePort for FileStorageAdapter {
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default()
             } else {
-                self.inner.consumed.read().map(|g| g.clone()).unwrap_or_default()
+                self.inner
+                    .consumed
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default()
             };
             consumed_set.insert(candidate_id.to_string());
 
-            let tmp_c = self.state_dir.join(format!("consumed.{}.tmp", uuid::Uuid::new_v4()));
+            let tmp_c = self
+                .state_dir
+                .join(format!("consumed.{}.tmp", uuid::Uuid::new_v4()));
             let cj = serde_json::to_string_pretty(&consumed_set)
                 .map_err(|e| format!("Failed to serialize consumed set: {e}"))?;
             fs::write(&tmp_c, cj).map_err(|e| {

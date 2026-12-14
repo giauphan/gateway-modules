@@ -342,17 +342,12 @@ impl StoragePort for SqliteStorageAdapter {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             );
             if let Ok((reg_cid, reg_action)) = existing {
-                if reg_cid == candidate_id && reg_action == "commit_handoff" {
-                    replay_matched = true;
-                } else if reg_cid == candidate_id {
-                    return Err(format!(
-                        "Idempotency key '{key}' already registered for action '{reg_action}', cannot reuse for commit_handoff"
-                    ));
-                } else {
-                    return Err(format!(
-                        "Idempotency key '{key}' already registered for candidate '{reg_cid}', cannot reuse for '{candidate_id}'"
-                    ));
-                }
+                replay_matched = super::super::reservation::validate_commit_idempotency_record(
+                    key,
+                    candidate_id,
+                    &reg_cid,
+                    &reg_action,
+                )?;
             }
         }
 

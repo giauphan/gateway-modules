@@ -413,7 +413,10 @@ fn handle_accounts_collection(
         };
         let added = service.pool().upsert_accounts(accounts);
         if let Err(e) = service.persist_pool() {
-            return make_json_resp(500, json!({ "error": format!("Failed to persist accounts: {e}") }));
+            return make_json_resp(
+                500,
+                json!({ "error": format!("Failed to persist accounts: {e}") }),
+            );
         }
         return make_json_resp(
             200,
@@ -519,7 +522,10 @@ fn handle_account_item(
         let ok = service.pool().set_account_enabled(id, enabled);
         if ok {
             if let Err(e) = service.persist_pool() {
-                return make_json_resp(500, json!({ "error": format!("Failed to persist accounts: {e}") }));
+                return make_json_resp(
+                    500,
+                    json!({ "error": format!("Failed to persist accounts: {e}") }),
+                );
             }
             return make_json_resp(200, json!({ "id": id, "enabled": enabled }));
         }
@@ -530,7 +536,10 @@ fn handle_account_item(
         let removed = service.pool().remove_account(id);
         if removed {
             if let Err(e) = service.persist_pool() {
-                return make_json_resp(500, json!({ "error": format!("Failed to persist accounts: {e}") }));
+                return make_json_resp(
+                    500,
+                    json!({ "error": format!("Failed to persist accounts: {e}") }),
+                );
             }
             return make_json_resp(200, json!({ "id": id, "removed": true }));
         }
@@ -591,7 +600,10 @@ fn handle_account_item(
         }
         service.pool().upsert_accounts(vec![existing]);
         if let Err(e) = service.persist_pool() {
-            return make_json_resp(500, json!({ "error": format!("Failed to persist accounts: {e}") }));
+            return make_json_resp(
+                500,
+                json!({ "error": format!("Failed to persist accounts: {e}") }),
+            );
         }
         return make_json_resp(
             200,

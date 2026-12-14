@@ -229,10 +229,7 @@ fn write_secret_file_0600(path: &Path, bytes: &[u8]) -> Result<(), DomainError> 
     let parent = path
         .parent()
         .ok_or_else(|| DomainError::Storage("secret file path has no parent".to_string()))?;
-    let tmp = parent.join(format!(
-        ".tmp-secret-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let tmp = parent.join(format!(".tmp-secret-{}", uuid::Uuid::new_v4().simple()));
     #[cfg(unix)]
     {
         use std::io::Write;

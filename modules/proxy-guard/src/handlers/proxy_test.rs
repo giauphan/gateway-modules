@@ -249,13 +249,15 @@ pub fn execute_proxy_test_report(
             .to_ascii_lowercase();
         let is_metadata_or_link_local = host_clean == "metadata.google.internal"
             || host_clean.ends_with(".internal")
-            || host_clean.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
-                std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
-                std::net::IpAddr::V6(v6) => {
-                    let seg0 = v6.segments()[0];
-                    (seg0 & 0xffc0) == 0xfe80 || v6.is_unspecified()
-                }
-            });
+            || host_clean
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| match ip {
+                    std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+                    std::net::IpAddr::V6(v6) => {
+                        let seg0 = v6.segments()[0];
+                        (seg0 & 0xffc0) == 0xfe80 || v6.is_unspecified()
+                    }
+                });
         if is_metadata_or_link_local {
             return Err((
                 400,
