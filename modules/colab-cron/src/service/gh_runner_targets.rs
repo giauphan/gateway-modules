@@ -211,7 +211,7 @@ impl ColabCronService {
                 ephemeral: input.ephemeral,
                 github_secret_name: secret_name,
                 registration_token: clean_token,
-                keep_alive: input.keep_alive.unwrap_or(false),
+                keep_alive: input.keep_alive.unwrap_or(true),
                 check_interval_secs: input
                     .check_interval_secs
                     .unwrap_or(DEFAULT_KEEP_ALIVE_INTERVAL_SECS)

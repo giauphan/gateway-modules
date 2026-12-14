@@ -18,6 +18,7 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const KEEPALIVE_LOCK_FILE: &str = "colab-cron-keepalive.lock";
 const KEEPALIVE_LOCK_STALE_SECS: u64 = 300;
@@ -188,15 +189,10 @@ impl ColabCronService {
             return Ok(report);
         }
 
-        // Claim due targets immediately in storage before slow network/CLI calls so sibling
-        // worker processes never re-enter cleanup/boot on the same cycle after lease release.
-        let due_ids: HashSet<String> = due_targets.iter().map(|t| t.id.clone()).collect();
-        if let Err(e) = self.claim_due_targets(&due_ids, now) {
-            eprintln!("colab-cron: warning: failed to claim due keep-alive targets: {e}");
-        }
-
         // Step 1: Automatically reclaim trash/expired Colab sessions & offline GitHub runners
-        // before attempting to replenish missing runner slots.
+        // before attempting to replenish missing runner slots. Note: `KeepAliveLease` already
+        // prevents sibling workers from overlapping; we stamp `last_checked_at` in
+        // `record_target_heal_status` at the end so a mid-boot SIGKILL recovers immediately.
         let mut clean_prefix = String::new();
         match self.cleanup_all_colab_sessions(true) {
             Ok(clean) => {
@@ -313,10 +309,9 @@ impl ColabCronService {
             );
         }
 
-        let mut healed = 0usize;
-        let mut last_err: Option<String> = None;
+        let mut missing_slots = Vec::with_capacity(desired.saturating_sub(matching_online));
         for slot in 0..desired {
-            if matching_online + healed >= desired {
+            if matching_online + missing_slots.len() >= desired {
                 break;
             }
             let candidate_name = format!("{}-{}", target.runner_name, slot + 1);
@@ -324,20 +319,37 @@ impl ColabCronService {
                 n.eq_ignore_ascii_case(&candidate_name)
                     || (desired == 1 && n.eq_ignore_ascii_case(&target.runner_name))
             });
-            if slot_already_online {
-                continue;
-            }
-            match self.boot_slot_with_failover(
-                target,
-                &candidate_name,
-                account_pool,
-                exhausted_accounts,
-                rr_idx,
-            ) {
-                Ok(()) => healed += 1,
-                Err(err) => last_err = Some(err),
+            if !slot_already_online {
+                missing_slots.push(candidate_name);
             }
         }
+
+        let (healed, last_err) =
+            if missing_slots.len() > 1 && account_pool.len() > 1 && target.account_id.is_none() {
+                self.boot_missing_slots_parallel(
+                    target,
+                    &missing_slots,
+                    account_pool,
+                    exhausted_accounts,
+                    rr_idx,
+                )
+            } else {
+                let mut h = 0usize;
+                let mut err_opt: Option<String> = None;
+                for candidate_name in &missing_slots {
+                    match self.boot_slot_with_failover(
+                        target,
+                        candidate_name,
+                        account_pool,
+                        exhausted_accounts,
+                        rr_idx,
+                    ) {
+                        Ok(()) => h += 1,
+                        Err(err) => err_opt = Some(err),
+                    }
+                }
+                (h, err_opt)
+            };
 
         let msg = if let Some(err) = last_err {
             format!(
@@ -349,6 +361,59 @@ impl ColabCronService {
             )
         };
         (Some(matching_online), healed, msg)
+    }
+
+    fn boot_missing_slots_parallel(
+        &self,
+        target: &SavedRunnerTarget,
+        missing_slots: &[String],
+        account_pool: &[String],
+        exhausted_accounts: &mut HashSet<String>,
+        rr_idx: &mut usize,
+    ) -> (usize, Option<String>) {
+        // Boot missing slots in parallel across the account pool so healing 6-8 runners
+        // finishes in ~20s instead of ~160s (avoiding gateway worker idle recycling).
+        let shared_exhausted = Mutex::new(exhausted_accounts.clone());
+        let base_rr = *rr_idx;
+        let outcomes: Vec<Result<(), String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = missing_slots
+                .iter()
+                .enumerate()
+                .map(|(offset, candidate_name)| {
+                    let start_idx = base_rr.wrapping_add(offset);
+                    let exhausted_ref = &shared_exhausted;
+                    s.spawn(move || {
+                        self.boot_slot_with_shared_failover(
+                            target,
+                            candidate_name,
+                            account_pool,
+                            exhausted_ref,
+                            start_idx,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("runner boot worker thread panicked".into()))
+                })
+                .collect()
+        });
+        *rr_idx = base_rr.wrapping_add(missing_slots.len());
+        if let Ok(guard) = shared_exhausted.lock() {
+            exhausted_accounts.extend(guard.iter().cloned());
+        }
+        let mut healed = 0usize;
+        let mut last_err: Option<String> = None;
+        for outcome in outcomes {
+            match outcome {
+                Ok(()) => healed += 1,
+                Err(err) => last_err = Some(err),
+            }
+        }
+        (healed, last_err)
     }
 
     fn boot_slot_with_failover(
@@ -415,21 +480,60 @@ impl ColabCronService {
         Err(last_err)
     }
 
-    fn claim_due_targets(
+    fn boot_slot_with_shared_failover(
         &self,
-        due_ids: &HashSet<String>,
-        checked_at: u64,
-    ) -> Result<(), DomainError> {
-        self.mutate_and_persist(|state| {
-            let mut changed = false;
-            for t in &mut state.saved_runner_targets {
-                if due_ids.contains(&t.id) {
-                    t.last_checked_at = Some(checked_at);
-                    changed = true;
+        target: &SavedRunnerTarget,
+        candidate_name: &str,
+        account_pool: &[String],
+        exhausted_accounts: &Mutex<HashSet<String>>,
+        start_idx: usize,
+    ) -> Result<(), String> {
+        let len = account_pool.len();
+        if len == 0 {
+            return Err("no eligible Colab account available".to_string());
+        }
+        let start = start_idx % len;
+        let mut last_err = String::from("all enabled Colab accounts are full or in cooldown");
+        for offset in 0..len {
+            let acct_id = &account_pool[(start + offset) % len];
+            let is_exhausted = exhausted_accounts
+                .lock()
+                .is_ok_and(|guard| guard.contains(acct_id));
+            if is_exhausted {
+                continue;
+            }
+            let spec = GitHubRunnerSpec {
+                repo_full_name: target.repo_full_name.clone(),
+                runner_name: candidate_name.to_string(),
+                labels: target.labels.clone(),
+                ephemeral: target.ephemeral,
+                gpu: target.gpu.clone(),
+                account_id: Some(acct_id.clone()),
+                github_secret_name: target.github_secret_name.clone(),
+                registration_token: None,
+            };
+            match self.launch_github_runner_on_colab(&spec, true) {
+                Ok(res) if res.dispatched_task_id.is_some() => return Ok(()),
+                Ok(res) => {
+                    if is_account_exhausted_error(&res.status_message) {
+                        if let Ok(mut guard) = exhausted_accounts.lock() {
+                            guard.insert(acct_id.clone());
+                        }
+                    }
+                    last_err = res.status_message;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if is_account_exhausted_error(&msg) {
+                        if let Ok(mut guard) = exhausted_accounts.lock() {
+                            guard.insert(acct_id.clone());
+                        }
+                    }
+                    last_err = msg;
                 }
             }
-            Ok(((), changed))
-        })
+        }
+        Err(last_err)
     }
 
     fn record_target_heal_status(

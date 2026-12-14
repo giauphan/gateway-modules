@@ -1157,7 +1157,8 @@ fn keep_alive_auto_cleans_and_fails_over_across_accounts_until_enough() -> Resul
 
     // 3. Verify all 3 missing slots (2, 3, 4) booted by failing over from acct-full to acct-ok-*
     let booted = mock_colab.booted.lock().map_err(|_| "poisoned")?.clone();
-    let booted_names: Vec<&str> = booted.iter().map(|(_, n)| n.as_str()).collect();
+    let mut booted_names: Vec<&str> = booted.iter().map(|(_, n)| n.as_str()).collect();
+    booted_names.sort_unstable();
     assert_eq!(
         booted_names,
         vec![

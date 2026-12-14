@@ -421,7 +421,7 @@ giauphan/gateway-modules = AYYYY_TOKEN_2
             <input id="ghr-name" placeholder="Runner Name (optional)" oninput="saveGhRunnerTemplateLocal()">
             <input id="ghr-labels" value="self-hosted,linux,colab,cpu" placeholder="Labels (comma-sep)" oninput="saveGhRunnerTemplateLocal()">
             <label style="font-size:12px;"><input type="checkbox" id="ghr-autoprov" checked> Auto-Provision Colab</label>
-            <label style="font-size:12px;"><input type="checkbox" id="ghr-keepalive"> ♻ Keep Alive 24/7 (PAT)</label>
+            <label style="font-size:12px;"><input type="checkbox" id="ghr-keepalive" checked> ♻ Keep Alive 24/7 (PAT)</label>
             <label style="font-size:12px;"><input type="checkbox" id="ghr-ephemeral"> Ephemeral (1 job)</label>
           </div>
           <div class="row" style="margin-bottom:0;">
