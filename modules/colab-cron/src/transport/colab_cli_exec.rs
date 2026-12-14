@@ -28,7 +28,7 @@ const COLAB_CLI_SCOPES: &[&str] = &[
     "https://www.googleapis.com/auth/drive.file",
 ];
 
-fn sanitize_slug(raw: &str, fallback: &str) -> String {
+pub(crate) fn sanitize_slug(raw: &str, fallback: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(48));
     for ch in raw.chars() {
         if out.len() >= 48 {

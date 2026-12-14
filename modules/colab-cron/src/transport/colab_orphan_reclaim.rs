@@ -5,8 +5,10 @@
 //! (`GET` XSRF token -> `POST` unassign) using the account's logged-in OAuth bearer token.
 
 use crate::domain::{ColabAccount, DomainError};
+use crate::transport::colab_cli_exec::sanitize_slug;
 use crate::transport::oauth::{discover_colab_cli_oauth_client, url_encode_component};
 use crate::transport::process_runner::{run_command_with_timeout, DEFAULT_COLAB_SESSIONS_TIMEOUT};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -354,6 +356,83 @@ pub fn cleanup_account_colab_sessions(
     )
 }
 
+fn read_session_names_from_file(path: &Path) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let Ok(raw) = fs::read_to_string(path) else {
+        return names;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return names;
+    };
+    if let Some(map) = val.get("sessions").and_then(serde_json::Value::as_object) {
+        for key in map.keys() {
+            names.insert(key.to_ascii_lowercase());
+        }
+    } else if let Some(map) = val.as_object() {
+        for key in map.keys() {
+            names.insert(key.to_ascii_lowercase());
+        }
+    }
+    names
+}
+
+fn collect_all_tracked_session_names(base_dir: &Path) -> HashSet<String> {
+    let mut all = HashSet::new();
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return all;
+    };
+    for entry in entries.flatten() {
+        let sessions_path = entry.path().join("sessions.json");
+        if sessions_path.is_file() {
+            all.extend(read_session_names_from_file(&sessions_path));
+        }
+    }
+    all
+}
+
+/// Returns true only when it is provably safe to unassign unnamed `[?]` Colab endpoints without
+/// risking killing a live GitHub Actions runner that is missing or stale in `sessions.json`.
+fn can_safely_prune_orphans(
+    base_dir: &Path,
+    sessions_file: &Path,
+    parsed: &[ParsedColabSession],
+    protected_online_names: &[String],
+) -> bool {
+    if protected_online_names.is_empty() {
+        return true;
+    }
+    if !sessions_file.is_file() {
+        return false;
+    }
+    let all_tracked = collect_all_tracked_session_names(base_dir);
+    for online in protected_online_names {
+        let lower = online.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        let slug = sanitize_slug(online, "");
+        if !all_tracked.contains(&lower) && (slug.is_empty() || !all_tracked.contains(&slug)) {
+            return false;
+        }
+    }
+    let local_tracked = read_session_names_from_file(sessions_file);
+    let live_named: HashSet<String> = parsed
+        .iter()
+        .filter_map(|s| s.name.as_deref())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    for tracked_name in &local_tracked {
+        let is_protected_online = protected_online_names.iter().any(|p| {
+            p.eq_ignore_ascii_case(tracked_name)
+                || sanitize_slug(p, "").eq_ignore_ascii_case(tracked_name)
+        });
+        if is_protected_online && !live_named.contains(tracked_name) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Testable / DI-friendly entrypoint for Colab session cleanup using an explicit `colab` binary,
 /// CLI state base directory, and Colab API domain.
 ///
@@ -374,7 +453,6 @@ pub fn cleanup_account_colab_sessions_in(
         oauth_client,
     )?;
     let sessions_file = home_dir.join("sessions.json");
-    let has_sessions_registry = sessions_file.is_file();
     let sessions_arg = sessions_file.to_string_lossy().to_string();
 
     let mut sessions_cmd = Command::new(bin);
@@ -400,6 +478,8 @@ pub fn cleanup_account_colab_sessions_in(
     let Some(mut token) = read_fresh_access_token(&home_dir, account) else {
         return Ok((0, 0, Vec::new()));
     };
+    let allow_orphan_prune =
+        can_safely_prune_orphans(base_dir, &sessions_file, &parsed, protected_online_names);
 
     let mut refreshed_once = false;
     let mut orphans_reclaimed = 0usize;
@@ -409,10 +489,7 @@ pub fn cleanup_account_colab_sessions_in(
     for sess in parsed {
         let is_orphan = sess.name.is_none();
         let should_prune = if is_orphan {
-            // Fail safe: if `sessions.json` does not exist yet (e.g. first tick after upgrading
-            // state directory) while GitHub reports online runners, do not blindly unassign `[?]`
-            // endpoints because they may belong to live runners not yet recorded in `sessions.json`.
-            has_sessions_registry || protected_online_names.is_empty()
+            allow_orphan_prune
         } else if prune_offline_named {
             let name = sess.name.as_deref().unwrap_or("");
             let is_online = protected_online_names
