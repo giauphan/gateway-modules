@@ -98,23 +98,20 @@ pub fn is_ech_outer_sni_for_named_tunnel(sni_host: &str, tunnel_host: &str) -> b
     tunnel_low != "cloudflare-ech.com" && !tunnel_low.ends_with(".cloudflare-ech.com")
 }
 
-/// Infers a canonical provider key from a target `host` or `host:port` when the client
-/// did not supply an explicit provider tag. Returns `None` for bare IP addresses or
-/// single-label hostnames.
-pub fn infer_provider_from_host(raw_host: &str) -> Option<Cow<'_, str>> {
-    let host = extract_clean_host(raw_host)?;
-
-    let lower: Cow<'_, str> = if host.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(host.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(host)
-    };
-
+/// Matches well-known platform domains (and their subdomains/CDNs) to canonical provider keys.
+fn match_known_provider(lower: &str) -> Option<&'static str> {
     if lower == "domain.example" || lower.ends_with(".domain.example") {
-        return Some(Cow::Borrowed("domain"));
+        return Some("domain");
     }
-    if lower == "app.example" || lower.ends_with(".app.example") {
-        return Some(Cow::Borrowed("muse"));
+    if lower == "app.example"
+        || lower.ends_with(".app.example")
+        || lower == "muse.ai"
+        || lower.ends_with(".muse.ai")
+    {
+        return Some("muse");
+    }
+    if lower == "sheerid.com" || lower.ends_with(".sheerid.com") {
+        return Some("sheerid");
     }
     if lower == "meta.com"
         || lower.ends_with(".meta.com")
@@ -131,7 +128,7 @@ pub fn infer_provider_from_host(raw_host: &str) -> Option<Cow<'_, str>> {
         || lower == "fbsbx.com"
         || lower.ends_with(".fbsbx.com")
     {
-        return Some(Cow::Borrowed("meta"));
+        return Some("meta");
     }
     if lower == "youtube.com"
         || lower.ends_with(".youtube.com")
@@ -141,21 +138,21 @@ pub fn infer_provider_from_host(raw_host: &str) -> Option<Cow<'_, str>> {
         || lower.ends_with(".ytimg.com")
         || lower == "youtu.be"
     {
-        return Some(Cow::Borrowed("youtube"));
+        return Some("youtube");
     }
     if lower == "netflix.com"
         || lower.ends_with(".netflix.com")
         || lower == "nflxvideo.net"
         || lower.ends_with(".nflxvideo.net")
     {
-        return Some(Cow::Borrowed("netflix"));
+        return Some("netflix");
     }
     if lower == "twitch.tv"
         || lower.ends_with(".twitch.tv")
         || lower == "ttvnw.net"
         || lower.ends_with(".ttvnw.net")
     {
-        return Some(Cow::Borrowed("twitch"));
+        return Some("twitch");
     }
     if lower == "tiktok.com"
         || lower.ends_with(".tiktok.com")
@@ -166,14 +163,32 @@ pub fn infer_provider_from_host(raw_host: &str) -> Option<Cow<'_, str>> {
         || lower == "byteoversea.com"
         || lower.ends_with(".byteoversea.com")
     {
-        return Some(Cow::Borrowed("tiktok"));
+        return Some("tiktok");
     }
+    if lower == "spotify.com" || lower.ends_with(".spotify.com") {
+        return Some("spotify");
+    }
+    if lower == "apple.com" || lower.ends_with(".apple.com") {
+        return Some("apple");
+    }
+    if lower == "microsoft.com"
+        || lower.ends_with(".microsoft.com")
+        || lower == "live.com"
+        || lower.ends_with(".live.com")
+    {
+        return Some("microsoft");
+    }
+    if lower == "linkedin.com" || lower.ends_with(".linkedin.com") {
+        return Some("linkedin");
+    }
+    if lower == "github.com" || lower.ends_with(".github.com") {
+        return Some("github");
+    }
+    None
+}
 
-    let labels: Vec<&str> = lower.split('.').filter(|s| !s.is_empty()).collect();
-    if labels.len() < 2 {
-        return None;
-    }
-    let idx = if labels.len() >= 3
+fn registrable_start_label_index(labels: &[&str]) -> usize {
+    if labels.len() >= 3
         && matches!(
             labels[labels.len() - 2],
             "co" | "com" | "net" | "org" | "gov" | "edu" | "ac" | "mil" | "or" | "ne" | "go"
@@ -183,7 +198,30 @@ pub fn infer_provider_from_host(raw_host: &str) -> Option<Cow<'_, str>> {
         labels.len() - 3
     } else {
         labels.len() - 2
+    }
+}
+
+/// Infers a canonical provider key from a target `host` or `host:port` when the client
+/// did not supply an explicit provider tag. Returns `None` for bare IP addresses or
+/// single-label hostnames.
+pub fn infer_provider_from_host(raw_host: &str) -> Option<Cow<'_, str>> {
+    let host = extract_clean_host(raw_host)?;
+
+    let lower: Cow<'_, str> = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
     };
+
+    if let Some(known) = match_known_provider(lower.as_ref()) {
+        return Some(Cow::Borrowed(known));
+    }
+
+    let labels: Vec<&str> = lower.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    let idx = registrable_start_label_index(&labels);
 
     let target = labels[idx];
     match lower {
@@ -193,6 +231,88 @@ pub fn infer_provider_from_host(raw_host: &str) -> Option<Cow<'_, str>> {
         }
         Cow::Owned(_) => Some(Cow::Owned(target.to_string())),
     }
+}
+
+/// Strips optional URL scheme (`http://`, `https://`, `ws://`, `wss://`), `userinfo@`,
+/// and path/query/fragment from a raw URL or `host[:port]` string, returning the host segment.
+fn extract_host_from_url_or_host(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "ws" | "wss"
+        ) {
+            rest
+        } else {
+            return None;
+        }
+    } else {
+        trimmed
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp)
+        .trim();
+    if host_port.is_empty() {
+        return None;
+    }
+    extract_clean_host(host_port)
+}
+
+/// Infers a normalized provider bucket from a full URL (`https://my.sheerid.com/verify/123`)
+/// or hostname (`api.custom-shop.io:443`).
+///
+/// - Maps known platforms to canonical short keys (`"sheerid"`, `"muse"`, `"meta"`, ...).
+/// - Ignores shared CAPTCHA/anti-fraud hosts, bare IP literals, and single-label hosts.
+/// - Falls back to lowercase eTLD+1 (e.g. `"acme-store.io"`, `"service.co.uk"`) for custom domains.
+pub fn infer_provider_from_url_or_host(raw: &str) -> Option<Cow<'_, str>> {
+    let host = extract_host_from_url_or_host(raw)?;
+    if is_shared_captcha_host(host) {
+        return None;
+    }
+    let lower: Cow<'_, str> = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    };
+    if let Some(known) = match_known_provider(lower.as_ref()) {
+        return Some(Cow::Borrowed(known));
+    }
+    let labels: Vec<&str> = lower.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    let idx = registrable_start_label_index(&labels);
+    let start_label = labels[idx];
+    match lower {
+        Cow::Borrowed(b) => {
+            let offset = start_label.as_ptr() as usize - b.as_ptr() as usize;
+            b.get(offset..).map(Cow::Borrowed)
+        }
+        Cow::Owned(_) => Some(Cow::Owned(labels[idx..].join("."))),
+    }
+}
+
+/// Resolves `(provider, provider_inferred)` from an optional explicit provider string
+/// and an optional target URL / domain / host hint.
+pub fn resolve_explicit_or_inferred_provider(
+    explicit: Option<&str>,
+    target_hint: Option<&str>,
+) -> (Option<String>, bool) {
+    if let Some(exp) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return (Some(exp.to_ascii_lowercase()), false);
+    }
+    if let Some(inferred) = target_hint.and_then(infer_provider_from_url_or_host) {
+        return (Some(inferred.into_owned()), true);
+    }
+    (None, false)
 }
 
 /// Validates and normalizes a single provider identifier (trimmed, ASCII lowercase).

@@ -5,6 +5,7 @@
 use super::client_blocks::is_proxy_blocked_for_client_ids;
 use super::identity::{now_epoch_secs, same_proxy_identity, UNHEALTHY_FAILURE_THRESHOLD};
 use super::provider_distribution::ProviderDistributionSnapshot;
+use super::provider_rr::{best_provider_clean_score, is_candidate_provider_degraded};
 use crate::domain::{
     countries_match, extract_country_from_username, is_proxy_allowed_for_resi_policy,
     normalize_iso_country, CleanProxyTier, ProxyProductTier, ProxyRotationStrategy,
@@ -253,6 +254,79 @@ pub(super) fn pick_least_recently_used_with_cursor(
         .filter(|p| key_for(p) == min_key)
         .collect();
     Some(tied[cursor % tied.len()].clone())
+}
+
+/// Top CleanScore tolerance band for provider-aware smart round-robin when `CleanPrefer` is active.
+const PROVIDER_RR_CLEAN_BAND_DELTA: u8 = 12;
+
+/// Provider-aware smart Round-Robin selector:
+/// 1. Clean Gate: skips candidates degraded on this provider (falling back to all `active` only if every candidate is degraded),
+///    and applies the Top CleanScore Band (`best - 12`) when `CleanPrefer` is requested.
+/// 2. In-flight anti-collision: prefers proxies not held by another worker on the same provider and with `0` active TCP slots.
+/// 3. Strict per-provider LRU: rotates evenly by `(in_use, signal_penalty, provider_only_failures, active_slots, last_leased_seq)`,
+///    breaking ties with the per-provider `rr_cursor`.
+pub(super) fn select_provider_aware_round_robin(
+    active: &[&UpstreamProxy],
+    provider_snap: &ProviderDistributionSnapshot,
+    active_slots: &HashMap<String, usize>,
+    rr_cursor: usize,
+    clean_tier: CleanProxyTier,
+) -> Option<UpstreamProxy> {
+    if active.is_empty() {
+        return None;
+    }
+
+    let mut pool: Vec<&UpstreamProxy> = active
+        .iter()
+        .copied()
+        .filter(|p| !is_candidate_provider_degraded(provider_snap, p))
+        .collect();
+    if pool.is_empty() {
+        pool = active.to_vec();
+    }
+
+    if clean_tier == CleanProxyTier::CleanPrefer {
+        if let Some(best_score) = pool
+            .iter()
+            .map(|p| best_provider_clean_score(provider_snap, p))
+            .max()
+        {
+            let floor = best_score.saturating_sub(PROVIDER_RR_CLEAN_BAND_DELTA);
+            let band: Vec<&UpstreamProxy> = pool
+                .iter()
+                .copied()
+                .filter(|p| best_provider_clean_score(provider_snap, p) >= floor)
+                .collect();
+            if !band.is_empty() {
+                pool = band;
+            }
+        }
+    }
+
+    let idle_pool: Vec<&UpstreamProxy> = pool
+        .iter()
+        .copied()
+        .filter(|p| {
+            !provider_snap.in_inflight_by_other_worker(p)
+                && active_slots.get(&p.id).copied().unwrap_or(0) == 0
+        })
+        .collect();
+    if !idle_pool.is_empty() {
+        pool = idle_pool;
+    }
+
+    let key_for = |p: &UpstreamProxy| {
+        (
+            provider_snap.in_inflight_by_other_worker(p),
+            provider_snap.signal_penalty(p),
+            provider_snap.provider_only_failure_count(p),
+            active_slots.get(&p.id).copied().unwrap_or(0),
+            provider_snap.last_leased_seq(p),
+        )
+    };
+    let min_key = pool.iter().map(|p| key_for(p)).min()?;
+    let tied: Vec<&UpstreamProxy> = pool.into_iter().filter(|p| key_for(p) == min_key).collect();
+    Some(tied[rr_cursor % tied.len()].clone())
 }
 
 pub(super) struct FallbackContext<'a> {

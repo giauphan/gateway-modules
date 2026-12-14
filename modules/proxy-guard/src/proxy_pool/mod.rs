@@ -13,6 +13,7 @@ mod identity;
 mod lease_affinity;
 mod mutations;
 mod provider_distribution;
+mod provider_rr;
 mod runtime_settings;
 mod selection;
 mod sticky;

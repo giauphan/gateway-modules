@@ -5,7 +5,8 @@
 //! fingerprint/WAF blocks (`LEAK-6`), caches verified sticky `exit_ip` values (`LEAK-4`),
 //! and deduplicates cumulative session bandwidth reports.
 
-use crate::domain::{ProxyReportMetrics, RequestLogEntry};
+use super::proxy_pool::extract_or_infer_provider_from_json;
+use crate::domain::{ProxyFeedbackSignal, ProxyReportMetrics, RequestLogEntry};
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::rpc::{make_error_resp, make_json_resp};
 use crate::service::{current_utc_time_str, ProxyGuardService};
@@ -71,14 +72,12 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let provider = body
-        .get("provider")
-        .or_else(|| body.get("service"))
-        .or_else(|| body.get("target_provider"))
+    let (provider, provider_inferred) = extract_or_infer_provider_from_json(body);
+    let explicit_signal = body
+        .get("signal")
+        .or_else(|| body.get("outcome"))
         .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+        .and_then(ProxyFeedbackSignal::parse);
     let caller_scope = session_id.as_deref().or(client_ip.as_deref());
 
     let failure_reason = explicit_error.clone().or_else(|| {
@@ -123,12 +122,36 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
     if !success && is_auth_error {
         service.record_proxy_auth_failure_with_reason(id, failure_reason.as_deref());
         service.invalidate_proxy_exit_ip(id, None);
+    } else if !success && explicit_signal.is_some() {
+        if let Some(sig) = explicit_signal {
+            service.record_proxy_feedback_signal(
+                id,
+                provider.as_deref(),
+                sig,
+                client_ip.as_deref(),
+                session_id.as_deref(),
+            );
+        }
+        if force_global {
+            if is_rate_limited {
+                service.record_proxy_rate_limit_cooldown(
+                    id,
+                    cooldown_code,
+                    failure_reason.as_deref(),
+                );
+            } else {
+                service.record_proxy_failure_with_reason(id, failure_reason.as_deref());
+            }
+        }
     } else if is_provider_scoped_cooldown {
         if let Some(ref prov) = provider {
             service.record_provider_rate_limit_cooldown(id, prov);
         }
     } else if !success && is_rate_limited {
         service.record_proxy_rate_limit_cooldown(id, cooldown_code, failure_reason.as_deref());
+        if let Some(ref prov) = provider {
+            service.record_provider_proxy_outcome(id, prov, false);
+        }
     } else if is_client_scoped_failure {
         if let Some(ref cip) = client_ip {
             service.record_proxy_client_failure(
@@ -143,6 +166,9 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         }
     } else if !success {
         service.record_proxy_failure_with_reason(id, failure_reason.as_deref());
+        if let Some(ref prov) = provider {
+            service.record_provider_proxy_outcome(id, prov, false);
+        }
     }
     if !success {
         if let Some(ref prov) = provider {
@@ -318,6 +344,7 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             "provider_scoped": is_provider_scoped_cooldown,
             "client_scoped": is_client_scoped_failure,
             "provider": provider,
+            "provider_inferred": provider_inferred,
             "upstream_bytes_used": upstream_used_bytes,
             "estimated_upstream_bytes": estimated_upstream_bytes,
             "upstream_unmetered": upstream_unmetered,

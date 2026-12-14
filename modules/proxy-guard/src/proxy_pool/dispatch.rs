@@ -208,9 +208,18 @@ impl ProxyPool {
             sel
         };
 
-        let materialized = self.materialize_selected_proxy(selected, query, strategy);
+        let materialized =
+            self.materialize_selected_proxy(selected, query, strategy, Some(&provider_snap));
+        let lease_target_id = materialized.concrete_id();
         self.provider_dist
-            .record_lease(&materialized.id, query.provider.as_deref());
+            .record_lease(&lease_target_id, query.provider.as_deref());
+        if query.round_robin && query.provider.is_some() {
+            self.provider_dist.reserve_round_robin_inflight(
+                &lease_target_id,
+                query.provider.as_deref(),
+                &caller_key,
+            );
+        }
         self.record_active_lease_for_proxy(&caller_key, query, &materialized);
         let pref_pinned_tok = (!query.round_robin
             && strategy != ProxyRotationStrategy::RoundRobin
@@ -273,9 +282,18 @@ impl ProxyPool {
         };
         if let Some(fallback) = select_fallback_candidate(&guard, failed_id, query, &fallback_ctx) {
             drop(guard);
-            let mat = self.materialize_selected_proxy(fallback, query, strategy);
+            let mat =
+                self.materialize_selected_proxy(fallback, query, strategy, Some(&provider_snap));
+            let lease_target_id = mat.concrete_id();
             self.provider_dist
-                .record_lease(&mat.id, query.provider.as_deref());
+                .record_lease(&lease_target_id, query.provider.as_deref());
+            if query.round_robin && query.provider.is_some() {
+                self.provider_dist.reserve_round_robin_inflight(
+                    &lease_target_id,
+                    query.provider.as_deref(),
+                    &caller_key,
+                );
+            }
             self.record_active_lease_for_proxy(&caller_key, query, &mat);
             let effective_session = self.resolve_effective_session_token(&mat, query, strategy);
             return if let Some(token) = effective_session {
@@ -307,10 +325,22 @@ impl ProxyPool {
             })
             .cloned()?;
         drop(guard);
-        let mat =
-            self.materialize_selected_proxy(group_match, query, ProxyRotationStrategy::RoundRobin);
+        let mat = self.materialize_selected_proxy(
+            group_match,
+            query,
+            ProxyRotationStrategy::RoundRobin,
+            Some(&provider_snap),
+        );
+        let lease_target_id = mat.concrete_id();
         self.provider_dist
-            .record_lease(&mat.id, query.provider.as_deref());
+            .record_lease(&lease_target_id, query.provider.as_deref());
+        if query.round_robin && query.provider.is_some() {
+            self.provider_dist.reserve_round_robin_inflight(
+                &lease_target_id,
+                query.provider.as_deref(),
+                &caller_key,
+            );
+        }
         let effective_session = self.resolve_effective_session_token(&mat, query, strategy);
         if let Some(token) = effective_session {
             Some(mat.with_sticky_session_for(&token, query.country.as_deref()))
@@ -350,12 +380,20 @@ impl ProxyPool {
         }
         self.persist_provider_health_if_due(delta > 0);
         if let Ok(guard) = self.proxies.read() {
+            let snap = self.provider_dist.snapshot_for_provider(provider, "");
             if let Some(p) = guard
                 .iter()
                 .find(|p| p.id == id || same_proxy_identity(p, id))
             {
-                let snap = self.provider_dist.snapshot_for_provider(provider, "");
                 return snap.clean_score(p);
+            }
+            for p in guard.iter().filter(|p| p.group_size() > 1) {
+                for host in p.concrete_hosts() {
+                    let concrete = p.materialize_host(&host).with_concrete_lease_id();
+                    if concrete.id.eq_ignore_ascii_case(id) || same_proxy_identity(&concrete, id) {
+                        return snap.clean_score(&concrete);
+                    }
+                }
             }
         }
         if delta > 0 {

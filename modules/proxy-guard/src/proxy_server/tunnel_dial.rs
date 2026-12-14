@@ -388,6 +388,18 @@ fn record_connect_failure(
                     GROUP_HOST_FAILURE_QUARANTINE_SECS,
                 )],
             );
+            let concrete_id = proxy.concrete_id();
+            if let Some(ref prov) = query.provider {
+                if let Some(ref cip) = query.client_ip {
+                    service.record_proxy_client_failure(
+                        &concrete_id,
+                        cip,
+                        Some(prov),
+                        Some("Upstream group host CONNECT dial/handshake failed"),
+                    );
+                }
+                service.record_provider_proxy_outcome(&concrete_id, prov, false);
+            }
         }
         other => {
             let reason = match other {
@@ -440,7 +452,7 @@ fn dial_named_pool_connect_tunnel<'a>(
             Ok((stream, leftover)) => {
                 service.record_proxy_result(&current.id, true);
                 if let Some(ref prov) = attempt_query.provider {
-                    service.record_provider_proxy_outcome(&current.id, prov, true);
+                    service.record_provider_proxy_outcome(&current.concrete_id(), prov, true);
                 }
                 return Some((
                     stream,
