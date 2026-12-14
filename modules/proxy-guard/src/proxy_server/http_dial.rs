@@ -164,8 +164,21 @@ pub(super) fn dial_named_pool_upstream<'a>(
             Ok(stream) => return Some((stream, proxy, slot_guard)),
             Err(reason) => {
                 drop(slot_guard);
-                record_http_upstream_failure(service, &proxy.id, &local_query, &reason);
-                local_query.exclude_ids.push(proxy.id.clone());
+                local_query.preferred_id = None;
+                if proxy.is_group_proxy_member() {
+                    service
+                        .record_group_host_health(&proxy.id, &[(proxy.host.clone(), false, 300)]);
+                    if let Some(ref prov) = local_query.provider {
+                        service.invalidate_client_provider_lease(
+                            local_query.client_ip.as_deref(),
+                            local_query.session_id.as_deref(),
+                            prov,
+                        );
+                    }
+                } else {
+                    record_http_upstream_failure(service, &proxy.id, &local_query, &reason);
+                    local_query.exclude_ids.push(proxy.id.clone());
+                }
             }
         }
     }

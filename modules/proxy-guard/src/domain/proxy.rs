@@ -257,6 +257,17 @@ impl UpstreamProxy {
         self.concrete_hosts().len()
     }
 
+    /// Returns `true` when this proxy is either an unmaterialized Group/Range Proxy or a concrete
+    /// host materialized from one (`self.id` still carries the range template host).
+    pub fn is_group_proxy_member(&self) -> bool {
+        if self.group_size() > 1 {
+            return true;
+        }
+        self.id.split(':').next().is_some_and(|id_host| {
+            super::proxy_range::expand_host_range(id_host).is_ok_and(|v| v.len() > 1)
+        })
+    }
+
     /// Materializes a concrete node [`UpstreamProxy`] from a Group/Range template while
     /// preserving `self.id` so health reporting and counters aggregate on the Group record.
     pub fn materialize_host(&self, concrete_host: &str) -> Self {

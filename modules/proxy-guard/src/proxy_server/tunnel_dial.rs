@@ -362,17 +362,33 @@ fn try_dial_connect_proxy(
     }
 }
 
+const GROUP_HOST_FAILURE_QUARANTINE_SECS: u64 = 300;
+
 fn record_connect_failure(
     service: &ProxyGuardService,
-    proxy_id: &str,
+    proxy: &UpstreamProxy,
     err: ConnectError,
     query: &ProxySelectionQuery,
 ) {
     match err {
         ConnectError::Auth407 => service.record_proxy_auth_failure_with_reason(
-            proxy_id,
+            &proxy.id,
             Some("HTTP 407 Proxy Authentication Required (CONNECT)"),
         ),
+        other if proxy.is_group_proxy_member() => {
+            // Quarantine only the single failed concrete host inside the Group Proxy so healthy
+            // sibling hosts in the same group remain immediately available for failover instead
+            // of blacklisting the entire Group ID for 5 minutes.
+            let _ = other;
+            service.record_group_host_health(
+                &proxy.id,
+                &[(
+                    proxy.host.clone(),
+                    false,
+                    GROUP_HOST_FAILURE_QUARANTINE_SECS,
+                )],
+            );
+        }
         other => {
             let reason = match other {
                 ConnectError::TlsFailed(msg) => Cow::Owned(msg),
@@ -382,11 +398,11 @@ fn record_connect_failure(
             };
             if let Some(ref prov) = query.provider {
                 if let Some(ref cip) = query.client_ip {
-                    service.record_proxy_client_failure(proxy_id, cip, Some(prov), Some(&reason));
+                    service.record_proxy_client_failure(&proxy.id, cip, Some(prov), Some(&reason));
                 }
-                service.record_provider_proxy_outcome(proxy_id, prov, false);
+                service.record_provider_proxy_outcome(&proxy.id, prov, false);
             } else {
-                service.record_proxy_failure_with_reason(proxy_id, Some(&reason));
+                service.record_proxy_failure_with_reason(&proxy.id, Some(&reason));
             }
         }
     }
@@ -435,8 +451,13 @@ fn dial_named_pool_connect_tunnel<'a>(
             }
             Err(err) => {
                 drop(slot_guard);
-                record_connect_failure(service, &current.id, err, &attempt_query);
-                attempt_query.exclude_ids.push(current.id.clone());
+                let is_group_host_failure =
+                    current.is_group_proxy_member() && err != ConnectError::Auth407;
+                record_connect_failure(service, &current, err, &attempt_query);
+                attempt_query.preferred_id = None;
+                if !is_group_host_failure {
+                    attempt_query.exclude_ids.push(current.id.clone());
+                }
                 current = service.select_fallback(&current.id, &attempt_query)?;
             }
         }
@@ -515,5 +536,75 @@ mod tests {
             b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
         );
         assert_eq!(err_407, Err(ConnectError::Auth407));
+    }
+
+    #[test]
+    fn test_group_proxy_single_host_failure_quarantines_only_bad_host_and_keeps_group_alive() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pg_group_failover_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let storage = std::sync::Arc::new(crate::storage::FileStorageAdapter::new(&tmp));
+        let pool = std::sync::Arc::new(crate::proxy_pool::ProxyPool::new(
+            std::sync::Arc::clone(&storage) as std::sync::Arc<_>,
+            ProxyRotationStrategy::RoundRobin,
+        ));
+        let service = ProxyGuardService::new(
+            std::sync::Arc::clone(&storage) as std::sync::Arc<_>,
+            std::sync::Arc::clone(&storage) as std::sync::Arc<_>,
+            pool,
+            3.5,
+        );
+        let group = UpstreamProxy::parse(
+            "https://user1:pass1@ch-[001-002].totallyacdn.com:443",
+            None,
+            None,
+            Some(vec!["static_ip".to_string()]),
+        )
+        .expect("parse totallyacdn range group proxy");
+        assert_eq!(group.country.as_deref(), Some("CH"));
+        assert_eq!(group.group_size(), 2);
+        service
+            .add_proxy(group.clone())
+            .expect("register group proxy");
+
+        let query = ProxySelectionQuery {
+            pool: Some("static_ip".to_string()),
+            client_ip: Some("203.0.113.10".to_string()),
+            provider: Some("muse".to_string()),
+            ..Default::default()
+        };
+        let failed_host_proxy = group.materialize_host("ch-001.totallyacdn.com");
+        assert!(failed_host_proxy.is_group_proxy_member());
+        record_connect_failure(&service, &failed_host_proxy, ConnectError::Other, &query);
+
+        // Group must remain available for the same (client_ip, provider) and route to healthy sibling host.
+        let selected = service
+            .select_proxy(&query)
+            .expect("group proxy must not be blacklisted on single-host failure");
+        assert_eq!(selected.host, "ch-002.totallyacdn.com");
+
+        let fallback = service
+            .select_fallback(&group.id, &query)
+            .expect("same-group failover must pick healthy sibling host");
+        assert_eq!(fallback.host, "ch-002.totallyacdn.com");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_totallyacdn_host_country_inference() {
+        let cases = [
+            ("https://u:p@jp-010.totallyacdn.com:443", Some("JP")),
+            ("https://u:p@fr-032.totallyacdn.com:443", Some("FR")),
+            ("https://u:p@uk-029.totallyacdn.com:443", Some("GB")),
+            ("https://u:p@us-central-160.totallyacdn.com:443", Some("US")),
+        ];
+        for (url, expected) in cases {
+            let p = UpstreamProxy::parse(url, Some("static_ip"), None, None).expect("parse");
+            assert_eq!(p.country.as_deref(), expected, "url={url}");
+        }
     }
 }
