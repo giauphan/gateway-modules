@@ -72,26 +72,42 @@ impl ColabCronService {
             .as_ref()
             .map(|(cid, csec)| (cid.as_str(), csec.as_str()));
         let mut report = SessionCleanupReport::default();
-        for acct in &accounts {
-            // Revalidate GitHub online runners immediately before each account's Colab cleanup
+        if !accounts.is_empty() {
+            // Snapshot GitHub online runners once, then scan all Colab accounts concurrently so
+            // cleanup completes in ~4s instead of N * 4s (preventing gateway worker timeouts).
             let (protected_online, _, can_prune_named) =
                 self.collect_github_runner_cleanup_snapshot(&targets, prune_offline_named);
-            report.accounts_scanned += 1;
-            match self.colab_api.cleanup_trash_sessions(
-                acct,
-                &protected_online,
-                can_prune_named,
-                oauth_ref,
-            ) {
-                Ok((orphans, offline, acct_errors)) => {
-                    report.orphans_reclaimed += orphans;
-                    report.offline_named_reclaimed += offline;
-                    report.errors.extend(acct_errors);
+            let results: Vec<_> = std::thread::scope(|s| {
+                let handles: Vec<_> = accounts
+                    .iter()
+                    .map(|acct| {
+                        let protected_ref = &protected_online;
+                        s.spawn(move || {
+                            let res = self.colab_api.cleanup_trash_sessions(
+                                acct,
+                                protected_ref,
+                                can_prune_named,
+                                oauth_ref,
+                            );
+                            (acct, res)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+            for (acct, res) in results {
+                report.accounts_scanned += 1;
+                match res {
+                    Ok((orphans, offline, acct_errors)) => {
+                        report.orphans_reclaimed += orphans;
+                        report.offline_named_reclaimed += offline;
+                        report.errors.extend(acct_errors);
+                    }
+                    Err(e) => report.errors.push(format!("{}: {e}", acct.id)),
                 }
-                Err(e) => report.errors.push(format!("{}: {e}", acct.id)),
+                // Persist any OAuth access_token refreshed by `colab sessions` or 401 unassign retry (`BUG-5`).
+                self.sync_refreshed_account_token(acct);
             }
-            // Persist any OAuth access_token refreshed by `colab sessions` or 401 unassign retry (`BUG-5`).
-            self.sync_refreshed_account_token(acct);
         }
 
         // Revalidate GitHub runner statuses right before deleting offline Colab-owned registrations

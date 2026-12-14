@@ -357,7 +357,13 @@ async function saveGhRunnerTarget() {
       return;
     }
     payload.count = Math.max(1, Math.min(16, Number((document.getElementById('ghr-count') || {}).value || 1) || 1));
-    payload.keep_alive = Boolean((document.getElementById('ghr-keepalive') || {}).checked);
+    const kaEl = document.getElementById('ghr-keepalive');
+    if (kaEl) {
+      const existing = LAST_SAVED_GH_TARGETS.find(x => (x.repo_full_name || '').toLowerCase() === payload.repo_full_name.toLowerCase());
+      if (!existing || kaEl.checked) {
+        payload.keep_alive = Boolean(kaEl.checked);
+      }
+    }
     const res = await postJson('/github-runners/targets/upsert', payload);
     toast(`Saved ${res.target.repo_full_name} (x${res.target.count} ${res.target.gpu}) to DB`);
     await refreshAll();
