@@ -225,7 +225,7 @@ fn preserve_fresher_disk_token(
     }
 }
 
-fn write_secret_file_0600(path: &Path, bytes: &[u8]) -> Result<(), DomainError> {
+pub(crate) fn write_secret_file_0600(path: &Path, bytes: &[u8]) -> Result<(), DomainError> {
     let parent = path
         .parent()
         .ok_or_else(|| DomainError::Storage("secret file path has no parent".to_string()))?;
@@ -460,6 +460,51 @@ fn run_colab_exec(
     })
 }
 
+pub(crate) fn ensure_default_colab_cli_base_dir() -> Result<PathBuf, DomainError> {
+    let base_dir = default_colab_cli_base_dir();
+    if let Err(e) = fs::create_dir_all(&base_dir) {
+        return Err(DomainError::Storage(format!(
+            "create colab-cli base dir failed: {e}"
+        )));
+    }
+    restrict_mode(&base_dir, 0o700);
+    Ok(base_dir)
+}
+
+fn record_session_boot_marker(home_dir: &Path, sess_slug: &str) {
+    let marker = home_dir.join(format!(".booted_{sess_slug}"));
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Err(e) = fs::write(&marker, now_secs.to_string()) {
+        eprintln!(
+            "colab-cron: warning: failed to write boot marker '{}': {e}",
+            marker.display()
+        );
+    }
+}
+
+/// Returns true if `session_name` was booted in `home_dir` within the last `grace_secs` seconds.
+#[must_use]
+pub(crate) fn is_session_recently_booted(
+    home_dir: &Path,
+    session_name: &str,
+    grace_secs: u64,
+) -> bool {
+    let sess_slug = sanitize_slug(session_name, "gh-runner");
+    let marker = home_dir.join(format!(".booted_{sess_slug}"));
+    let Ok(raw) = fs::read_to_string(&marker) else {
+        return false;
+    };
+    let Ok(booted_at) = raw.trim().parse::<u64>() else {
+        return false;
+    };
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    now_secs.saturating_sub(booted_at) < grace_secs
+}
+
 /// Provisions (or reuses an existing live) Google Colab session via `colab new` / `colab exec`.
 ///
 /// # Errors
@@ -476,13 +521,7 @@ pub fn execute_script_via_colab_cli(
             "google-colab-cli ('colab') not found in PATH or ~/.local/bin/colab".to_string(),
         )
     })?;
-    let base_dir = default_colab_cli_base_dir();
-    if let Err(e) = fs::create_dir_all(&base_dir) {
-        return Err(DomainError::Storage(format!(
-            "create colab-cli base dir failed: {e}"
-        )));
-    }
-    restrict_mode(&base_dir, 0o700);
+    let base_dir = ensure_default_colab_cli_base_dir()?;
     execute_script_via_colab_cli_with_bin(
         &bin,
         &base_dir,
@@ -563,6 +602,10 @@ pub fn execute_script_via_colab_cli_with_bin(
         run_colab_new_with_orphan_reclaim(bin, &home_dir, &sessions_arg, &sess_slug, gpu, account)
             .and_then(|()| run_colab_exec(bin, &home_dir, &sessions_arg, &sess_slug, &boot_arg))
     };
+
+    if result.is_ok() {
+        record_session_boot_marker(&home_dir, &sess_slug);
+    }
 
     // Always delete the temp boot script containing the registration token
     if let Err(e) = fs::remove_file(&boot_path) {

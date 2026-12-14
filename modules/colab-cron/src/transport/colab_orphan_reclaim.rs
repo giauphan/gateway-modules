@@ -13,6 +13,7 @@ use std::process::Command;
 use std::time::Duration;
 
 const COLAB_WEB_DOMAIN: &str = "https://colab.research.google.com";
+const SESSION_BOOT_GRACE_SECS: u64 = 120;
 
 /// Parsed entry from `colab sessions` output: `(session_name_if_named, endpoint_id)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,7 +224,9 @@ fn try_refresh_token_json(home_dir: &Path) -> Option<String> {
             );
         }
         if let Ok(bytes) = serde_json::to_vec_pretty(&val) {
-            if let Err(e) = fs::write(&token_path, bytes) {
+            if let Err(e) =
+                crate::transport::colab_cli_exec::write_secret_file_0600(&token_path, &bytes)
+            {
                 eprintln!("colab-cron: warning: failed to update token.json after refresh: {e}");
             }
         }
@@ -325,7 +328,8 @@ pub(crate) fn reclaim_orphan_sessions(
 }
 
 /// Scans `account` via `colab sessions`, reclaims all `[?]` orphans, and (if `prune_offline_named`)
-/// also terminates named sessions not present in `protected_online_names` (never touching online runners).
+/// also terminates named sessions not present in `protected_online_names` (never touching online
+/// or freshly booted runners).
 ///
 /// # Errors
 /// Returns `DomainError::Dispatch` if `colab` CLI is missing or `colab sessions` fails.
@@ -338,15 +342,42 @@ pub fn cleanup_account_colab_sessions(
     let bin = crate::transport::colab_cli_exec::find_colab_cli_bin().ok_or_else(|| {
         DomainError::Dispatch("google-colab-cli ('colab') not found on host".to_string())
     })?;
+    let base_dir = crate::transport::colab_cli_exec::ensure_default_colab_cli_base_dir()?;
+    cleanup_account_colab_sessions_in(
+        &bin,
+        &base_dir,
+        COLAB_WEB_DOMAIN,
+        account,
+        protected_online_names,
+        prune_offline_named,
+        oauth_client,
+    )
+}
+
+/// Testable / DI-friendly entrypoint for Colab session cleanup using an explicit `colab` binary,
+/// CLI state base directory, and Colab API domain.
+///
+/// # Errors
+/// Returns `DomainError` if credentials cannot be prepared or `colab sessions` fails.
+pub fn cleanup_account_colab_sessions_in(
+    bin: &Path,
+    base_dir: &Path,
+    colab_domain: &str,
+    account: &ColabAccount,
+    protected_online_names: &[String],
+    prune_offline_named: bool,
+    oauth_client: Option<(&str, &str)>,
+) -> Result<(usize, usize, Vec<String>), DomainError> {
     let home_dir = crate::transport::colab_cli_exec::prepare_account_cli_home(
-        &std::env::temp_dir().join("colab-cron-cli"),
+        base_dir,
         account,
         oauth_client,
     )?;
     let sessions_file = home_dir.join("sessions.json");
+    let has_sessions_registry = sessions_file.is_file();
     let sessions_arg = sessions_file.to_string_lossy().to_string();
 
-    let mut sessions_cmd = Command::new(&bin);
+    let mut sessions_cmd = Command::new(bin);
     sessions_cmd.env("HOME", &home_dir).args([
         "--auth=oauth2",
         "--config",
@@ -378,32 +409,40 @@ pub fn cleanup_account_colab_sessions(
     for sess in parsed {
         let is_orphan = sess.name.is_none();
         let should_prune = if is_orphan {
-            true
+            // Fail safe: if `sessions.json` does not exist yet (e.g. first tick after upgrading
+            // state directory) while GitHub reports online runners, do not blindly unassign `[?]`
+            // endpoints because they may belong to live runners not yet recorded in `sessions.json`.
+            has_sessions_registry || protected_online_names.is_empty()
         } else if prune_offline_named {
             let name = sess.name.as_deref().unwrap_or("");
-            !protected_online_names
+            let is_online = protected_online_names
                 .iter()
-                .any(|p| p.eq_ignore_ascii_case(name))
+                .any(|p| p.eq_ignore_ascii_case(name));
+            let is_booting = crate::transport::colab_cli_exec::is_session_recently_booted(
+                &home_dir,
+                name,
+                SESSION_BOOT_GRACE_SECS,
+            );
+            !is_online && !is_booting
         } else {
             false
         };
         if !should_prune {
             continue;
         }
-        let unassign_res =
-            match unassign_colab_endpoint_at(COLAB_WEB_DOMAIN, &token, &sess.endpoint) {
-                Ok(()) => Ok(()),
-                Err(e) if !refreshed_once && e.to_string().contains("401") => {
-                    refreshed_once = true;
-                    if let Some(new_tok) = try_refresh_token_json(&home_dir) {
-                        token = new_tok;
-                        unassign_colab_endpoint_at(COLAB_WEB_DOMAIN, &token, &sess.endpoint)
-                    } else {
-                        Err(e)
-                    }
+        let unassign_res = match unassign_colab_endpoint_at(colab_domain, &token, &sess.endpoint) {
+            Ok(()) => Ok(()),
+            Err(e) if !refreshed_once && e.to_string().contains("401") => {
+                refreshed_once = true;
+                if let Some(new_tok) = try_refresh_token_json(&home_dir) {
+                    token = new_tok;
+                    unassign_colab_endpoint_at(colab_domain, &token, &sess.endpoint)
+                } else {
+                    Err(e)
                 }
-                Err(e) => Err(e),
-            };
+            }
+            Err(e) => Err(e),
+        };
         if let Err(e) = unassign_res {
             errors.push(format!(
                 "{}: unassign '{}' failed: {e}",
