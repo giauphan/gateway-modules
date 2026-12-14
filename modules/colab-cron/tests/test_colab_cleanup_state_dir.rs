@@ -143,7 +143,8 @@ fn cleanup_protects_online_and_recently_booted_sessions_while_reclaiming_orphans
 ";
     let fake_bin = write_fake_colab_cli(&dir, sessions_stdout)?;
 
-    // Boot worker-2 in `base_dir` so `sessions.json` and `.booted_colab-cpu-worker-2` exist.
+    // Boot worker-2 in `base_dir` so `.booted_colab-cpu-worker-2` exists, and ensure `sessions.json`
+    // tracks both worker-1 (online) and worker-2 (booting) so genuine `[?]` orphans can be reclaimed.
     let boot_out = execute_script_via_colab_cli_with_bin(
         &fake_bin,
         &base_dir,
@@ -154,6 +155,10 @@ fn cleanup_protects_online_and_recently_booted_sessions_while_reclaiming_orphans
         None,
     )?;
     assert!(boot_out.contains("STARTED"));
+    fs::write(
+        base_dir.join("acct-live").join("sessions.json"),
+        r#"{"colab-cpu-worker-1":{"endpoint":"m-s-online-1"},"colab-cpu-worker-2":{"endpoint":"m-s-booting-2"}}"#,
+    )?;
 
     // Expect ONLY 2 unassign calls: m-s-stale-3 (offline named) + m-s-orphan-99 ([?] orphan).
     // m-s-online-1 is online on GitHub, and m-s-booting-2 is within the 120s boot grace window.
@@ -228,6 +233,69 @@ fn cleanup_skips_blind_orphan_prune_when_sessions_json_missing_and_runners_onlin
     assert_eq!(orphans2, 2);
     assert_eq!(offline2, 0);
     assert_eq!(unassigned.lock().map_err(|_| "lock poisoned")?.len(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn cleanup_skips_orphan_prune_when_sessions_json_is_partial_or_stale() -> Result<(), Box<dyn Error>>
+{
+    let dir = std::env::temp_dir().join(format!(
+        "colab_cron_cleanup_partial_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&dir)?;
+    let base_dir = dir.join("partial-state");
+    let acct = test_account("acct-partial")?;
+    let acct_dir = base_dir.join("acct-partial");
+    fs::create_dir_all(&acct_dir)?;
+
+    // Case 1: `sessions.json` only knows `colab-cpu-worker-2`, while GitHub reports both
+    // `colab-cpu-worker-1` and `colab-cpu-worker-2` online (`colab-cpu-worker-1` appears as `[?]`).
+    fs::write(
+        acct_dir.join("sessions.json"),
+        r#"{"colab-cpu-worker-2":{"endpoint":"m-s-live-2"}}"#,
+    )?;
+    let sessions_stdout = "[colab-cpu-worker-2] m-s-live-2 (CPU)\n[?] m-s-live-1-untracked (CPU)\n";
+    let fake_bin = write_fake_colab_cli(&dir, sessions_stdout)?;
+
+    let (orphans, offline, errors) = cleanup_account_colab_sessions_in(
+        &fake_bin,
+        &base_dir,
+        "http://127.0.0.1:9",
+        &acct,
+        &[
+            "colab-cpu-worker-1".to_string(),
+            "colab-cpu-worker-2".to_string(),
+        ],
+        true,
+        None,
+    )?;
+    assert!(errors.is_empty(), "unexpected cleanup errors: {errors:?}");
+    assert_eq!(orphans, 0);
+    assert_eq!(offline, 0);
+
+    // Case 2: `sessions.json` tracks `colab-cpu-worker-1`, but with a stale endpoint so
+    // `colab sessions` does not list `[colab-cpu-worker-1]` and only shows `[?] m-s-reassigned`.
+    fs::write(
+        acct_dir.join("sessions.json"),
+        r#"{"colab-cpu-worker-1":{"endpoint":"m-s-old-dead"}}"#,
+    )?;
+    let stale_bin = write_fake_colab_cli(&dir, "[?] m-s-reassigned-live (CPU)\n")?;
+    let (orphans2, offline2, errors2) = cleanup_account_colab_sessions_in(
+        &stale_bin,
+        &base_dir,
+        "http://127.0.0.1:9",
+        &acct,
+        &["colab-cpu-worker-1".to_string()],
+        true,
+        None,
+    )?;
+    assert!(errors2.is_empty(), "unexpected cleanup errors: {errors2:?}");
+    assert_eq!(orphans2, 0);
+    assert_eq!(offline2, 0);
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
