@@ -18,6 +18,52 @@ use std::time::SystemTime;
 pub const MODULE_ID: &str = "muse-ai";
 pub const DEFAULT_MOUNT_PREFIX: &str = "/custom/muse-ai";
 
+fn apply_account_json_patch(existing: &mut MuseAccount, body: &Value) {
+    if let Some(l) = body
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        existing.label = l.to_string();
+    }
+    if let Some(b) = body
+        .get("base_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        existing.base_url = b.trim_end_matches('/').to_string();
+    }
+    if let Some(ws) = body.get("ws_url").and_then(Value::as_str).map(str::trim) {
+        let is_masked = ws.ends_with("?[credentials masked]")
+            || (!existing.ws_url.is_empty() && ws == safe_ws_url(&existing.ws_url));
+        if !is_masked {
+            existing.ws_url = ws.to_string();
+        }
+    }
+    if let Some(vm) = body.get("vm_id").and_then(Value::as_str) {
+        existing.vm_id = vm.trim().to_string();
+    }
+    if let Some(c) = body
+        .get("cookie")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('…') && *s != "****")
+    {
+        existing.cookie = c.to_string();
+    }
+    if let Some(p) = body.get("proxy_url").and_then(Value::as_str) {
+        let trimmed = p.trim();
+        if !trimmed.contains("[REDACTED]") {
+            existing.proxy_url = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+    }
+    if let Some(en) = body.get("enabled").and_then(Value::as_bool) {
+        existing.enabled = en;
+    }
+}
+
 pub struct MuseStandaloneService {
     base_dir: PathBuf,
     config_store: ConfigStore,
@@ -31,10 +77,9 @@ pub struct MuseStandaloneService {
 
 impl MuseStandaloneService {
     pub fn new(base_dir: PathBuf) -> io::Result<Self> {
+        let fallback_state = base_dir.join("data").join("state");
         if std::env::var("GW_STATE_DIR").is_err() {
-            let state_dir = base_dir.join("data").join("state");
-            let _ = fs::create_dir_all(&state_dir);
-            std::env::set_var("GW_STATE_DIR", &state_dir);
+            let _ = fs::create_dir_all(&fallback_state);
         }
 
         let cfg = load_config_from_env_and_disk(&base_dir);
@@ -127,8 +172,23 @@ impl MuseStandaloneService {
     }
 
     /// Hot-reloads `config.json` if modified on disk by `toolcase-gateway` Dashboard UI.
+    /// Serialized under `persist_lock -> last_config_mtime` so reloads never clobber concurrent API edits.
     pub fn refresh_config_if_changed(&self) -> Arc<Config> {
         let cfg_path = self.base_dir.join("config.json");
+        let fast_mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+        let unchanged = self
+            .last_config_mtime
+            .lock()
+            .ok()
+            .is_some_and(|g| *g == fast_mtime || fast_mtime.is_none());
+        if unchanged {
+            return self.config_store.snapshot();
+        }
+
+        let _persist_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current_mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
         let should_reload = if let Ok(mut guard) = self.last_config_mtime.lock() {
             if *guard != current_mtime && current_mtime.is_some() {
@@ -142,7 +202,7 @@ impl MuseStandaloneService {
         };
         if should_reload {
             let fresh = load_config_from_env_and_disk(&self.base_dir);
-            self.apply_runtime_config(fresh);
+            self.apply_runtime_config_locked(fresh);
         }
         self.config_store.snapshot()
     }
@@ -154,7 +214,7 @@ impl MuseStandaloneService {
     pub fn update_config_json(&self, patch: &Value) -> io::Result<Value> {
         let cfg_path = self.base_dir.join("config.json");
         {
-            let _guard = self
+            let _persist_guard = self
                 .persist_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -164,16 +224,15 @@ impl MuseStandaloneService {
                 .unwrap_or_else(|| json!({}));
             if let (Some(dst), Some(src)) = (disk_json.as_object_mut(), patch.as_object()) {
                 for (k, v) in src {
-                    if let Some(s) = v.as_str() {
-                        if s.ends_with("?[credentials masked]")
+                    let is_masked = v.as_str().is_some_and(|s| {
+                        s.ends_with("?[credentials masked]")
                             || s == "****"
                             || s.contains('…')
                             || s.contains("[REDACTED]")
-                        {
-                            continue;
-                        }
+                    });
+                    if !is_masked {
+                        dst.insert(k.clone(), v.clone());
                     }
-                    dst.insert(k.clone(), v.clone());
                 }
             }
             let formatted = serde_json::to_string_pretty(&disk_json)
@@ -197,19 +256,22 @@ impl MuseStandaloneService {
             {
                 fs::write(&tmp_path, &formatted)?;
             }
-            fs::rename(&tmp_path, &cfg_path)?;
+            if let Err(err) = fs::rename(&tmp_path, &cfg_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
             if let Ok(mut guard) = self.last_config_mtime.lock() {
                 *guard = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
             }
-        }
 
-        let mut next = (*self.config_store.snapshot()).clone();
-        apply_json_overrides(&mut next, patch);
-        self.apply_runtime_config(next);
+            let mut next = (*self.config_store.snapshot()).clone();
+            apply_json_overrides(&mut next, patch);
+            self.apply_runtime_config_locked(next);
+        }
         Ok(self.masked_config_view())
     }
 
-    fn apply_runtime_config(&self, next: Config) {
+    fn apply_runtime_config_locked(&self, next: Config) {
         self.pool.update_limits(
             next.museai_max_concurrent_per_account,
             next.museai_account_cooldown_secs,
@@ -220,8 +282,17 @@ impl MuseStandaloneService {
             RotationStrategy::parse(&next.museai_rotation_strategy).unwrap_or_default(),
             next.museai_pool_wait_timeout_secs,
         );
+        self.queue.update_limits(
+            next.museai_queue_workers.max(1),
+            next.museai_max_queue_depth.max(16),
+        );
+        self.image_queue.update_limits(
+            next.museai_queue_workers.max(4),
+            next.museai_max_queue_depth.max(64),
+        );
         self.pool.upsert_default_from_config(&next);
-        if let Err(e) = self.persist_pool() {
+        let accounts = self.pool.accounts();
+        if let Err(e) = self.account_store.save_all_accounts(&accounts) {
             crate::runtime::logger::log_message(
                 "WARN",
                 "museai_service",
@@ -249,6 +320,8 @@ impl MuseStandaloneService {
             "round_robin_enabled": cfg.museai_round_robin_enabled,
             "rotation_strategy": cfg.museai_rotation_strategy,
             "pool_wait_timeout_secs": cfg.museai_pool_wait_timeout_secs,
+            "queue_workers": cfg.museai_queue_workers,
+            "max_queue_depth": cfg.museai_max_queue_depth,
             "auto_cleanup_threads": cfg.museai_auto_cleanup_threads,
             "thread_retention_secs": cfg.museai_thread_retention_secs,
             "approval_mode": cfg.muse_approval.mode.as_str(),
@@ -264,6 +337,62 @@ impl MuseStandaloneService {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let accounts = self.pool.accounts();
         self.account_store.save_all_accounts(&accounts)
+    }
+
+    /// Atomically upserts accounts into `MuseAccountPool` and persists the snapshot to SQLite.
+    pub fn upsert_accounts_and_persist(&self, accounts: Vec<MuseAccount>) -> io::Result<usize> {
+        let _guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let added = self.pool.upsert_accounts(accounts);
+        let snapshot = self.pool.accounts();
+        self.account_store.save_all_accounts(&snapshot)?;
+        Ok(added)
+    }
+
+    /// Atomically toggles an account's `enabled` state and persists to SQLite.
+    pub fn set_account_enabled_and_persist(&self, id: &str, enabled: bool) -> io::Result<bool> {
+        let _guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.pool.set_account_enabled(id, enabled) {
+            return Ok(false);
+        }
+        let snapshot = self.pool.accounts();
+        self.account_store.save_all_accounts(&snapshot)?;
+        Ok(true)
+    }
+
+    /// Atomically removes an account by ID and persists to SQLite.
+    pub fn remove_account_and_persist(&self, id: &str) -> io::Result<bool> {
+        let _guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.pool.remove_account(id) {
+            return Ok(false);
+        }
+        let snapshot = self.pool.accounts();
+        self.account_store.save_all_accounts(&snapshot)?;
+        Ok(true)
+    }
+
+    /// Atomically applies a JSON field patch to an existing account and persists to SQLite.
+    pub fn update_account_and_persist(&self, id: &str, patch: &Value) -> io::Result<bool> {
+        let _guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mut existing) = self.pool.accounts().into_iter().find(|a| a.id == id) else {
+            return Ok(false);
+        };
+        apply_account_json_patch(&mut existing, patch);
+        self.pool.upsert_accounts(vec![existing]);
+        let snapshot = self.pool.accounts();
+        self.account_store.save_all_accounts(&snapshot)?;
+        Ok(true)
     }
 
     pub fn import_har_bytes(
@@ -321,8 +450,7 @@ impl MuseStandaloneService {
             proxy_url: (!cfg.museai_proxy_url.is_empty()).then(|| cfg.museai_proxy_url.clone()),
             enabled: true,
         };
-        let added = self.pool.upsert_accounts(vec![acc]);
-        self.persist_pool()?;
+        let added = self.upsert_accounts_and_persist(vec![acc])?;
 
         Ok(json!({
             "status": "imported",

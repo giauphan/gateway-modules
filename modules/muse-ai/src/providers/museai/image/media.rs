@@ -274,6 +274,19 @@ pub fn probe_local_image_info(job_id: &str) -> Option<LocalImageInfo> {
     })
 }
 
+fn jpeg_transcode_lock(job_id: &str) -> &'static std::sync::Mutex<()> {
+    const STRIPES: usize = 64;
+    static LOCKS: std::sync::OnceLock<[std::sync::Mutex<()>; STRIPES]> = std::sync::OnceLock::new();
+    let stripes = LOCKS.get_or_init(|| std::array::from_fn(|_| std::sync::Mutex::new(())));
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in job_id.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let idx = usize::try_from(hash & ((STRIPES - 1) as u64)).unwrap_or(0);
+    &stripes[idx]
+}
+
 /// Converts a stored non-JPEG image (e.g. Muse `.webp`) to a cached JPEG for Telegram `sendPhoto`.
 pub fn ensure_jpeg_image_variant(job_id: &str) -> io::Result<std::path::PathBuf> {
     if !super::lifecycle::is_valid_job_id(job_id) {
@@ -293,6 +306,12 @@ pub fn ensure_jpeg_image_variant(job_id: &str) -> io::Result<std::path::PathBuf>
     }
     let dir = media_dir();
     let jpg_path = dir.join(format!("{job_id}.converted.jpg"));
+    if jpg_path.is_file() && fs::metadata(&jpg_path).is_ok_and(|m| m.len() > 0) {
+        return Ok(jpg_path);
+    }
+    let _singleflight = jpeg_transcode_lock(job_id)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if jpg_path.is_file() && fs::metadata(&jpg_path).is_ok_and(|m| m.len() > 0) {
         return Ok(jpg_path);
     }

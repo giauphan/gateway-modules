@@ -225,6 +225,11 @@ fn main() {
     }
 
     let base_dir = resolve_base_dir();
+    if std::env::var("GW_STATE_DIR").is_err() {
+        let default_state = base_dir.join("data").join("state");
+        let _ = std::fs::create_dir_all(&default_state);
+        std::env::set_var("GW_STATE_DIR", &default_state);
+    }
 
     if args.iter().any(|a| a == "--daemon-worker") {
         let service = init_service_or_exit(base_dir.clone());

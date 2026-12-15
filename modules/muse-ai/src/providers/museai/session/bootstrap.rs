@@ -288,6 +288,52 @@ fn fetch_session_metadata(
 }
 
 pub fn bootstrap_museai_config(config: &Config) -> io::Result<Config> {
+    use crate::providers::museai::chat::proxy_routing::{
+        configured_static_proxy_urls, expand_failover_attempts, is_proxy_transport_error,
+        mark_proxy_cooldown, order_proxies_round_robin, parse_proxy_list, sanitize_proxy_for_log,
+    };
+
+    let mut candidates = order_proxies_round_robin(&parse_proxy_list(&config.museai_proxy_url));
+    for fallback in order_proxies_round_robin(&configured_static_proxy_urls()) {
+        if !candidates.contains(&fallback) {
+            candidates.push(fallback);
+        }
+    }
+    let attempts = expand_failover_attempts(candidates);
+    if attempts.is_empty() {
+        return bootstrap_museai_config_single(config);
+    }
+    if attempts.len() == 1 && attempts[0] == config.museai_proxy_url.trim() {
+        return bootstrap_museai_config_single(config);
+    }
+
+    let total = attempts.len();
+    let mut last_err: Option<io::Error> = None;
+    for (idx, candidate) in attempts.iter().enumerate() {
+        let mut attempt_cfg = config.clone();
+        attempt_cfg.museai_proxy_url = candidate.clone();
+        match bootstrap_museai_config_single(&attempt_cfg) {
+            Ok(bootstrapped) => return Ok(bootstrapped),
+            Err(err) if is_proxy_transport_error(&err) => {
+                mark_proxy_cooldown(candidate);
+                if idx + 1 < total {
+                    debug_log(&format!(
+                        "Note: Muse bootstrap proxy {} failed ({err}); rotating to next proxy ({}/{total})",
+                        sanitize_proxy_for_log(candidate),
+                        idx + 2,
+                    ));
+                }
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::other("Muse.ai session bootstrap failed across all configured proxy candidates")
+    }))
+}
+
+fn bootstrap_museai_config_single(config: &Config) -> io::Result<Config> {
     let base_url = if config.museai_base_url.is_empty() {
         "https://muse.ai"
     } else {

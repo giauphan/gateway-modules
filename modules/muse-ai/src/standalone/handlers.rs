@@ -8,7 +8,6 @@ use super::rpc::{
     parse_json_body_with_query,
 };
 use super::service::{rewrite_mount_urls, MuseStandaloneService, MODULE_ID};
-use crate::features::har::safe_ws_url;
 use crate::providers::museai::accounts::MuseAccount;
 use crate::providers::museai::media::ArtifactWait;
 use serde_json::{json, Value};
@@ -411,13 +410,15 @@ fn handle_accounts_collection(
                 )
             }
         };
-        let added = service.pool().upsert_accounts(accounts);
-        if let Err(e) = service.persist_pool() {
-            return make_json_resp(
-                500,
-                json!({ "error": format!("Failed to persist accounts: {e}") }),
-            );
-        }
+        let added = match service.upsert_accounts_and_persist(accounts) {
+            Ok(n) => n,
+            Err(e) => {
+                return make_json_resp(
+                    500,
+                    json!({ "error": format!("Failed to persist accounts: {e}") }),
+                )
+            }
+        };
         return make_json_resp(
             200,
             json!({
@@ -519,96 +520,42 @@ fn handle_account_item(
         }
         let body = parse_json_body_with_query(req, query).unwrap_or_else(|_| json!({}));
         let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-        let ok = service.pool().set_account_enabled(id, enabled);
-        if ok {
-            if let Err(e) = service.persist_pool() {
-                return make_json_resp(
-                    500,
-                    json!({ "error": format!("Failed to persist accounts: {e}") }),
-                );
-            }
-            return make_json_resp(200, json!({ "id": id, "enabled": enabled }));
-        }
-        return make_json_resp(404, json!({ "error": "Account not found" }));
+        return match service.set_account_enabled_and_persist(id, enabled) {
+            Ok(true) => make_json_resp(200, json!({ "id": id, "enabled": enabled })),
+            Ok(false) => make_json_resp(404, json!({ "error": "Account not found" })),
+            Err(e) => make_json_resp(
+                500,
+                json!({ "error": format!("Failed to persist accounts: {e}") }),
+            ),
+        };
     }
     let id = rest.trim_matches('/');
     if is_delete {
-        let removed = service.pool().remove_account(id);
-        if removed {
-            if let Err(e) = service.persist_pool() {
-                return make_json_resp(
-                    500,
-                    json!({ "error": format!("Failed to persist accounts: {e}") }),
-                );
-            }
-            return make_json_resp(200, json!({ "id": id, "removed": true }));
-        }
-        return make_json_resp(404, json!({ "error": "Account not found" }));
+        return match service.remove_account_and_persist(id) {
+            Ok(true) => make_json_resp(200, json!({ "id": id, "removed": true })),
+            Ok(false) => make_json_resp(404, json!({ "error": "Account not found" })),
+            Err(e) => make_json_resp(
+                500,
+                json!({ "error": format!("Failed to persist accounts: {e}") }),
+            ),
+        };
     }
     if is_put || is_patch || is_post {
         let body = match parse_json_body_with_query(req, query) {
             Ok(b) => b,
             Err(e) => return make_json_resp(400, json!({ "error": e })),
         };
-        let Some(mut existing) = service.pool().accounts().into_iter().find(|a| a.id == id) else {
-            return make_json_resp(404, json!({ "error": "Account not found" }));
-        };
-        if let Some(l) = body
-            .get("label")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            existing.label = l.to_string();
-        }
-        if let Some(b) = body
-            .get("base_url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            existing.base_url = b.trim_end_matches('/').to_string();
-        }
-        if let Some(ws) = body.get("ws_url").and_then(Value::as_str).map(str::trim) {
-            let is_masked = ws.ends_with("?[credentials masked]")
-                || (!existing.ws_url.is_empty() && ws == safe_ws_url(&existing.ws_url));
-            if !is_masked {
-                existing.ws_url = ws.to_string();
-            }
-        }
-        if let Some(vm) = body.get("vm_id").and_then(Value::as_str) {
-            existing.vm_id = vm.trim().to_string();
-        }
-        if let Some(c) = body
-            .get("cookie")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !c.contains('…') && c != "****" {
-                existing.cookie = c.to_string();
-            }
-        }
-        if let Some(p) = body.get("proxy_url").and_then(Value::as_str) {
-            let trimmed = p.trim();
-            if !trimmed.contains("[REDACTED]") {
-                existing.proxy_url = (!trimmed.is_empty()).then(|| trimmed.to_string());
-            }
-        }
-        if let Some(en) = body.get("enabled").and_then(Value::as_bool) {
-            existing.enabled = en;
-        }
-        service.pool().upsert_accounts(vec![existing]);
-        if let Err(e) = service.persist_pool() {
-            return make_json_resp(
+        return match service.update_account_and_persist(id, &body) {
+            Ok(true) => make_json_resp(
+                200,
+                json!({ "id": id, "updated": true, "accounts": service.pool().summaries() }),
+            ),
+            Ok(false) => make_json_resp(404, json!({ "error": "Account not found" })),
+            Err(e) => make_json_resp(
                 500,
                 json!({ "error": format!("Failed to persist accounts: {e}") }),
-            );
-        }
-        return make_json_resp(
-            200,
-            json!({ "id": id, "updated": true, "accounts": service.pool().summaries() }),
-        );
+            ),
+        };
     }
     make_method_not_allowed_resp("PUT, PATCH, DELETE")
 }

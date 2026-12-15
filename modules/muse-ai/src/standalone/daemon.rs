@@ -17,8 +17,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::thread;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -27,6 +27,7 @@ const DAEMON_QUEUE_DEPTH: usize = 1024;
 const DEFAULT_DAEMON_IDLE_SECS: u64 = 900;
 const SPAWN_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
 const RELAY_IO_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_DAEMON_RESP_BYTES: usize = 96 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DaemonInfo {
@@ -110,6 +111,34 @@ fn remove_daemon_info_if_token(base_dir: &Path, expected_token: &str) {
     }
 }
 
+fn read_daemon_http_body<R: BufRead>(
+    reader: &mut R,
+    content_len: Option<usize>,
+) -> io::Result<Vec<u8>> {
+    if let Some(len) = content_len {
+        if len > MAX_DAEMON_RESP_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "daemon HTTP response exceeds 96 MiB frame ceiling",
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf)?;
+        return Ok(buf);
+    }
+    let mut resp_body = Vec::new();
+    reader
+        .take((MAX_DAEMON_RESP_BYTES + 1) as u64)
+        .read_to_end(&mut resp_body)?;
+    if resp_body.len() > MAX_DAEMON_RESP_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "daemon HTTP response exceeds 96 MiB frame ceiling",
+        ));
+    }
+    Ok(resp_body)
+}
+
 fn send_daemon_http(
     info: &DaemonInfo,
     method: &str,
@@ -146,14 +175,19 @@ fn send_daemon_http(
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(502);
 
+    let mut content_len: Option<usize> = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
             break;
         }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse::<usize>().ok();
+            }
+        }
     }
-    let mut resp_body = Vec::new();
-    reader.read_to_end(&mut resp_body)?;
+    let resp_body = read_daemon_http_body(&mut reader, content_len)?;
     Ok((status, resp_body))
 }
 
@@ -184,7 +218,7 @@ pub fn shutdown_daemon_if_running(base_dir: &Path) -> bool {
         Duration::from_secs(2),
     )
     .is_ok_and(|(code, _)| code == 200);
-    let _ = fs::remove_file(daemon_info_path(base_dir));
+    remove_daemon_info_if_token(base_dir, &info.token);
     ok
 }
 
@@ -194,20 +228,34 @@ fn clear_stale_spawn_lock(lock_dir: &Path) {
         .ok()
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age > Duration::from_secs(10));
-    if is_stale {
-        let _ = fs::remove_dir_all(lock_dir);
+    if !is_stale {
+        return;
+    }
+    let Some(parent) = lock_dir.parent() else {
+        return;
+    };
+    let trash_dir = parent.join(format!(".stale-daemon-lock-{}", Uuid::new_v4().simple()));
+    if fs::rename(lock_dir, &trash_dir).is_ok() {
+        let _ = fs::remove_dir_all(&trash_dir);
     }
 }
 
 fn spawn_detached_daemon_process(base_dir: &Path) -> io::Result<()> {
     let exe = std::env::current_exe()?;
+    let state_dir = resolve_state_dir(base_dir);
     let mut cmd = Command::new(exe);
     cmd.arg("--daemon-worker")
         .env("MUSE_AI_BASE_DIR", base_dir)
+        .env("GW_STATE_DIR", state_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let _child = cmd.spawn()?;
+    let mut child = cmd.spawn()?;
+    let _ = thread::Builder::new()
+        .name("muse-daemon-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(())
 }
 
@@ -301,24 +349,64 @@ pub fn relay_rpc_request(
     Err(io::Error::other("daemon RPC relay exhausted retries"))
 }
 
-fn handle_daemon_client(
-    stream: &mut TcpStream,
-    service: &MuseStandaloneService,
-    expected_token: &str,
-    base_dir: &Path,
-    bind_addr: &str,
-    stop_flag: &AtomicBool,
-    last_activity: &AtomicU64,
-) -> io::Result<()> {
+struct DaemonRuntimeCtx {
+    service: Arc<MuseStandaloneService>,
+    token: String,
+    base_dir: PathBuf,
+    bind_addr: String,
+    stop_flag: AtomicBool,
+    stop_lock: Mutex<()>,
+    stop_cv: Condvar,
+    last_activity: AtomicU64,
+    in_flight_rpcs: AtomicUsize,
+}
+
+impl DaemonRuntimeCtx {
+    fn request_stop(&self) {
+        remove_daemon_info_if_token(&self.base_dir, &self.token);
+        self.stop_flag.store(true, Ordering::Release);
+        let _g = self
+            .stop_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.stop_cv.notify_all();
+        let _ = TcpStream::connect(&self.bind_addr);
+    }
+}
+
+struct InFlightRpcGuard {
+    ctx: Arc<DaemonRuntimeCtx>,
+}
+
+impl InFlightRpcGuard {
+    fn acquire(ctx: &Arc<DaemonRuntimeCtx>) -> Self {
+        ctx.in_flight_rpcs.fetch_add(1, Ordering::AcqRel);
+        ctx.last_activity.store(now_epoch_secs(), Ordering::Release);
+        Self {
+            ctx: Arc::clone(ctx),
+        }
+    }
+}
+
+impl Drop for InFlightRpcGuard {
+    fn drop(&mut self) {
+        self.ctx
+            .last_activity
+            .store(now_epoch_secs(), Ordering::Release);
+        self.ctx.in_flight_rpcs.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn handle_daemon_client(stream: &mut TcpStream, ctx: &DaemonRuntimeCtx) -> io::Result<()> {
     let req = match crate::http::read_request(stream) {
         Ok(r) => r,
         Err(e) => return crate::http::write_error(stream, 400, "Bad Request", &e.to_string()),
     };
     let provided = crate::http::header_value(&req.headers, "x-muse-daemon-token").unwrap_or("");
-    if !constant_time_eq(provided.as_bytes(), expected_token.as_bytes()) {
+    if !constant_time_eq(provided.as_bytes(), ctx.token.as_bytes()) {
         return crate::http::write_error(stream, 401, "Unauthorized", "invalid daemon token");
     }
-    last_activity.store(now_epoch_secs(), Ordering::Release);
+    ctx.last_activity.store(now_epoch_secs(), Ordering::Release);
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/_internal/ping") => {
@@ -331,11 +419,10 @@ fn handle_daemon_client(
             crate::http::write_json_ok(stream, &body)
         }
         ("POST", "/_internal/shutdown") => {
-            remove_daemon_info_if_token(base_dir, expected_token);
-            stop_flag.store(true, Ordering::Release);
-            let _ = crate::http::write_json_ok(stream, r#"{"ok":true,"shutting_down":true}"#);
-            let _ = TcpStream::connect(bind_addr);
-            Ok(())
+            let res = crate::http::write_json_ok(stream, r#"{"ok":true,"shutting_down":true}"#);
+            let _ = stream.flush();
+            ctx.request_stop();
+            res
         }
         ("POST", "/_internal/rpc") => {
             let rpc_val: Value = match serde_json::from_slice(&req.body) {
@@ -349,8 +436,8 @@ fn handle_daemon_client(
                     return crate::http::write_json_ok(stream, &s);
                 }
             };
-            let resp = handle_request(&rpc_val, service);
-            last_activity.store(now_epoch_secs(), Ordering::Release);
+            let resp = handle_request(&rpc_val, &ctx.service);
+            ctx.last_activity.store(now_epoch_secs(), Ordering::Release);
             let encoded = serde_json::to_string(&resp)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             crate::http::write_json_ok(stream, &encoded)
@@ -359,46 +446,37 @@ fn handle_daemon_client(
     }
 }
 
-struct DaemonRuntimeCtx {
-    service: Arc<MuseStandaloneService>,
-    token: String,
-    base_dir: PathBuf,
-    bind_addr: String,
-    stop_flag: Arc<AtomicBool>,
-    last_activity: Arc<AtomicU64>,
-    in_flight_rpcs: Arc<AtomicUsize>,
-}
-
-struct InFlightRpcGuard {
-    counter: Arc<AtomicUsize>,
-}
-
-impl Drop for InFlightRpcGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-fn spawn_daemon_idle_watchdog(ctx: Arc<DaemonRuntimeCtx>) {
+fn spawn_daemon_idle_watchdog(ctx: Arc<DaemonRuntimeCtx>) -> Option<JoinHandle<()>> {
     let idle_ttl = daemon_idle_ttl_secs();
-    let _ = thread::Builder::new()
+    thread::Builder::new()
         .name("muse-daemon-idle".into())
         .spawn(move || {
+            let mut guard = ctx
+                .stop_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             while !ctx.stop_flag.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_secs(2));
+                let (next_guard, _) = ctx
+                    .stop_cv
+                    .wait_timeout(guard, Duration::from_secs(2))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+                if ctx.stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
                 let idle_for =
                     now_epoch_secs().saturating_sub(ctx.last_activity.load(Ordering::Acquire));
                 if idle_for >= idle_ttl
                     && ctx.in_flight_rpcs.load(Ordering::Acquire) == 0
                     && ctx.service.is_idle()
                 {
-                    remove_daemon_info_if_token(&ctx.base_dir, &ctx.token);
-                    ctx.stop_flag.store(true, Ordering::Release);
-                    let _ = TcpStream::connect(&ctx.bind_addr);
-                    break;
+                    drop(guard);
+                    ctx.request_stop();
+                    return;
                 }
             }
-        });
+        })
+        .ok()
 }
 
 fn dispatch_daemon_connection(
@@ -408,28 +486,20 @@ fn dispatch_daemon_connection(
 ) {
     let _ = stream.set_read_timeout(Some(RELAY_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(RELAY_IO_TIMEOUT));
-    let slot = Arc::new(std::sync::Mutex::new(Some(stream)));
+    // Increment in_flight_rpcs BEFORE enqueue so the idle watchdog never shuts down
+    // while an accepted connection is waiting in the worker queue.
+    let rpc_guard = InFlightRpcGuard::acquire(ctx);
+    let slot = Arc::new(Mutex::new(Some(stream)));
     let worker_slot = Arc::clone(&slot);
     let worker_ctx = Arc::clone(ctx);
     let enqueued = worker_pool.enqueue(move || {
-        worker_ctx.in_flight_rpcs.fetch_add(1, Ordering::AcqRel);
-        let _rpc_guard = InFlightRpcGuard {
-            counter: Arc::clone(&worker_ctx.in_flight_rpcs),
-        };
+        let _active_rpc = rpc_guard;
         let taken = worker_slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(mut conn) = taken {
-            let _ = handle_daemon_client(
-                &mut conn,
-                &worker_ctx.service,
-                &worker_ctx.token,
-                &worker_ctx.base_dir,
-                &worker_ctx.bind_addr,
-                &worker_ctx.stop_flag,
-                &worker_ctx.last_activity,
-            );
+            let _ = handle_daemon_client(&mut conn, &worker_ctx);
         }
     });
     if enqueued.is_err() {
@@ -451,6 +521,7 @@ fn dispatch_daemon_connection(
 /// Runs the singleton loopback daemon loop (`muse-ai --daemon-worker`).
 pub fn run_daemon_worker(base_dir: PathBuf, service: Arc<MuseStandaloneService>) -> io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
+    let _ = listener.set_nonblocking(false);
     let bind_addr = listener.local_addr()?.to_string();
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let info = DaemonInfo {
@@ -466,23 +537,31 @@ pub fn run_daemon_worker(base_dir: PathBuf, service: Arc<MuseStandaloneService>)
         token,
         base_dir,
         bind_addr,
-        stop_flag: Arc::new(AtomicBool::new(false)),
-        last_activity: Arc::new(AtomicU64::new(now_epoch_secs())),
-        in_flight_rpcs: Arc::new(AtomicUsize::new(0)),
+        stop_flag: AtomicBool::new(false),
+        stop_lock: Mutex::new(()),
+        stop_cv: Condvar::new(),
+        last_activity: AtomicU64::new(now_epoch_secs()),
+        in_flight_rpcs: AtomicUsize::new(0),
     });
     let worker_pool = MuseJobQueue::new_recoverable(DAEMON_WORKERS, DAEMON_QUEUE_DEPTH);
-    spawn_daemon_idle_watchdog(Arc::clone(&ctx));
+    let watchdog_handle = spawn_daemon_idle_watchdog(Arc::clone(&ctx));
 
     for incoming in listener.incoming() {
         if ctx.stop_flag.load(Ordering::Acquire) {
             break;
         }
         if let Ok(stream) = incoming {
+            if ctx.stop_flag.load(Ordering::Acquire) {
+                break;
+            }
             dispatch_daemon_connection(&worker_pool, &ctx, stream);
         }
     }
 
-    remove_daemon_info_if_token(&ctx.base_dir, &ctx.token);
+    ctx.request_stop();
+    if let Some(handle) = watchdog_handle {
+        let _ = handle.join();
+    }
     let _ = worker_pool.wait_until_idle(Duration::from_secs(5));
     let _ = crate::providers::museai::webhook::wait_for_webhooks_idle(Duration::from_secs(2));
     Ok(())
