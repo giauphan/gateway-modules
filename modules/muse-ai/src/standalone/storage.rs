@@ -210,25 +210,22 @@ fn json_bool(obj: &Value, keys: &[&str]) -> Option<bool> {
     None
 }
 
-/// Loads `Config` by merging defaults -> environment variables -> `config.json` in `base_dir`.
-pub fn load_config_from_env_and_disk(base_dir: &Path) -> Config {
-    let _ = dotenvy::from_path(base_dir.join(".env"));
-    let mut cfg = Config::default();
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
 
-    if let Ok(v) = std::env::var("GW_MUSEAI_BASE_URL") {
-        if !v.trim().is_empty() {
-            cfg.museai_base_url = v.trim().trim_end_matches('/').to_string();
-        }
+fn apply_env_endpoint_overrides(cfg: &mut Config) {
+    if let Some(v) = env_non_empty("GW_MUSEAI_BASE_URL") {
+        cfg.museai_base_url = v.trim_end_matches('/').to_string();
     }
-    if let Ok(v) = std::env::var("GW_MUSEAI_COOKIE") {
-        if !v.trim().is_empty() {
-            cfg.museai_cookie = v.trim().to_string();
-        }
+    if let Some(v) = env_non_empty("GW_MUSEAI_COOKIE") {
+        cfg.museai_cookie = v;
     }
-    if let Ok(v) = std::env::var("GW_MUSEAI_WS_URL") {
-        if !v.trim().is_empty() {
-            cfg.museai_ws_url = v.trim().to_string();
-        }
+    if let Some(v) = env_non_empty("GW_MUSEAI_WS_URL") {
+        cfg.museai_ws_url = v;
     }
     if let Ok(v) = std::env::var("GW_MUSEAI_ACCESS_TOKEN") {
         cfg.museai_access_token = v.trim().to_string();
@@ -242,16 +239,34 @@ pub fn load_config_from_env_and_disk(base_dir: &Path) -> Config {
     if let Ok(v) = std::env::var("GW_MUSEAI_PROXY_URL") {
         cfg.museai_proxy_url = v.trim().to_string();
     }
+}
+
+fn apply_env_pool_overrides(cfg: &mut Config) {
     let accounts_raw = std::env::var("GW_MUSEAI_ACCOUNTS").unwrap_or_default();
     let cookies_raw = std::env::var("GW_MUSEAI_COOKIES").unwrap_or_default();
     if !accounts_raw.trim().is_empty() || !cookies_raw.trim().is_empty() {
         cfg.museai_accounts = parse_muse_accounts_env(&accounts_raw, &cookies_raw);
     }
-    if let Ok(v) = std::env::var("GW_MUSEAI_THREAD_RETENTION_SECS") {
-        if let Ok(n) = v.trim().parse::<u64>() {
-            cfg.museai_thread_retention_secs = n;
-        }
+    if let Some(n) = env_non_empty("GW_MUSEAI_THREAD_RETENTION_SECS").and_then(|v| v.parse().ok()) {
+        cfg.museai_thread_retention_secs = n;
     }
+    if let Some(n) = env_non_empty("GW_MUSEAI_QUEUE_WORKERS").and_then(|v| v.parse::<usize>().ok())
+    {
+        cfg.museai_queue_workers = n.clamp(1, 512);
+    }
+    if let Some(n) =
+        env_non_empty("GW_MUSEAI_MAX_QUEUE_DEPTH").and_then(|v| v.parse::<usize>().ok())
+    {
+        cfg.museai_max_queue_depth = n.max(16);
+    }
+}
+
+/// Loads `Config` by merging defaults -> environment variables -> `config.json` in `base_dir`.
+pub fn load_config_from_env_and_disk(base_dir: &Path) -> Config {
+    let _ = dotenvy::from_path(base_dir.join(".env"));
+    let mut cfg = Config::default();
+    apply_env_endpoint_overrides(&mut cfg);
+    apply_env_pool_overrides(&mut cfg);
 
     let config_json_path = base_dir.join("config.json");
     if let Ok(raw) = fs::read_to_string(&config_json_path) {
@@ -262,41 +277,47 @@ pub fn load_config_from_env_and_disk(base_dir: &Path) -> Config {
     cfg
 }
 
-pub fn apply_json_overrides(cfg: &mut Config, val: &Value) {
+fn is_unmasked_secret(s: &str) -> bool {
+    !s.contains('…') && s != "****"
+}
+
+fn apply_json_endpoint_overrides(cfg: &mut Config, val: &Value) {
     if let Some(s) = json_str(val, &["base_url", "museai_base_url"]) {
         cfg.museai_base_url = s.trim_end_matches('/').to_string();
     }
-    if let Some(s) = json_str(val, &["cookie", "museai_cookie"]) {
-        if !s.contains('…') && s != "****" {
-            cfg.museai_cookie = s.to_string();
-        }
+    if let Some(s) = json_str(val, &["cookie", "museai_cookie"]).filter(|s| is_unmasked_secret(s)) {
+        cfg.museai_cookie = s.to_string();
     }
-    if let Some(s) = json_str(val, &["ws_url", "museai_ws_url"]) {
-        if !s.ends_with("?[credentials masked]") {
-            cfg.museai_ws_url = s.to_string();
-        }
+    if let Some(s) = json_str(val, &["ws_url", "museai_ws_url"])
+        .filter(|s| !s.ends_with("?[credentials masked]"))
+    {
+        cfg.museai_ws_url = s.to_string();
     }
     if let Some(s) = json_str(val, &["vm_id", "museai_vm_id"]) {
         cfg.museai_vm_id = s.to_string();
     }
-    if let Some(s) = json_str(val, &["access_token", "museai_access_token"]) {
-        if !s.contains('…') && s != "****" {
-            cfg.museai_access_token = s.to_string();
-        }
+    if let Some(s) =
+        json_str(val, &["access_token", "museai_access_token"]).filter(|s| is_unmasked_secret(s))
+    {
+        cfg.museai_access_token = s.to_string();
     }
-    if let Some(s) = json_str(val, &["notary_token", "museai_notary_token"]) {
-        if !s.contains('…') && s != "****" {
-            cfg.museai_notary_token = s.to_string();
-        }
+    if let Some(s) =
+        json_str(val, &["notary_token", "museai_notary_token"]).filter(|s| is_unmasked_secret(s))
+    {
+        cfg.museai_notary_token = s.to_string();
     }
-    if let Some(p) = val.get("proxy_url").or_else(|| val.get("museai_proxy_url")) {
-        if let Some(s) = p.as_str() {
-            let trimmed = s.trim();
-            if !trimmed.contains("[REDACTED]") {
-                cfg.museai_proxy_url = trimmed.to_string();
-            }
-        }
+    if let Some(trimmed) = val
+        .get("proxy_url")
+        .or_else(|| val.get("museai_proxy_url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.contains("[REDACTED]"))
+    {
+        cfg.museai_proxy_url = trimmed.to_string();
     }
+}
+
+fn apply_json_pool_and_queue_overrides(cfg: &mut Config, val: &Value) {
     if let Some(n) = json_u64(
         val,
         &[
@@ -330,6 +351,15 @@ pub fn apply_json_overrides(cfg: &mut Config, val: &Value) {
     ) {
         cfg.museai_pool_wait_timeout_secs = n.max(1);
     }
+    if let Some(n) = json_u64(val, &["queue_workers", "museai_queue_workers"]) {
+        cfg.museai_queue_workers = usize::try_from(n).unwrap_or(8).clamp(1, 512);
+    }
+    if let Some(n) = json_u64(val, &["max_queue_depth", "museai_max_queue_depth"]) {
+        cfg.museai_max_queue_depth = usize::try_from(n).unwrap_or(500).max(16);
+    }
+}
+
+fn apply_json_lifecycle_overrides(cfg: &mut Config, val: &Value) {
     if let Some(b) = json_bool(
         val,
         &["auto_cleanup_threads", "museai_auto_cleanup_threads"],
@@ -351,9 +381,17 @@ pub fn apply_json_overrides(cfg: &mut Config, val: &Value) {
     if let Some(s) = json_str(val, &["approval_mode"]) {
         cfg.muse_approval.mode = parse_muse_approval_mode(s);
     }
-    if let Some(arr) = val.get("accounts").and_then(Value::as_array) {
-        if let Ok(parsed) = serde_json::from_value::<Vec<MuseAccount>>(Value::Array(arr.clone())) {
-            cfg.museai_accounts = parsed;
-        }
+    if let Some(parsed) = val
+        .get("accounts")
+        .and_then(Value::as_array)
+        .and_then(|arr| serde_json::from_value::<Vec<MuseAccount>>(Value::Array(arr.clone())).ok())
+    {
+        cfg.museai_accounts = parsed;
     }
+}
+
+pub fn apply_json_overrides(cfg: &mut Config, val: &Value) {
+    apply_json_endpoint_overrides(cfg, val);
+    apply_json_pool_and_queue_overrides(cfg, val);
+    apply_json_lifecycle_overrides(cfg, val);
 }

@@ -311,9 +311,8 @@ fn execute_tool(
                 .ok_or_else(|| (400, "missing 'accounts' array".to_string()))?;
             let accounts: Vec<MuseAccount> = serde_json::from_value(raw_arr)
                 .map_err(|e| (400, format!("Invalid accounts: {e}")))?;
-            let added = service.pool().upsert_accounts(accounts);
-            service
-                .persist_pool()
+            let added = service
+                .upsert_accounts_and_persist(accounts)
                 .map_err(|e| (500, format!("Failed to persist accounts: {e}")))?;
             Ok(json!({
                 "added": added,
@@ -327,9 +326,8 @@ fn execute_tool(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| (400, "missing 'id'".to_string()))?;
-            let removed = service.pool().remove_account(id);
-            service
-                .persist_pool()
+            let removed = service
+                .remove_account_and_persist(id)
                 .map_err(|e| (500, format!("Failed to persist accounts: {e}")))?;
             Ok(json!({ "id": id, "removed": removed }))
         }

@@ -2,12 +2,15 @@
 //! (`/v1/images/{id}[/content?format=jpg]`, `/v1/videos/{id}[/content|/download|/thumbnail|/prompt]`).
 
 use super::rpc::{
-    extract_headers_vec, make_binary_resp, make_json_resp, make_method_not_allowed_resp,
-    make_redirect_resp, parse_json_body_with_query,
+    extract_header, extract_headers_vec, make_binary_resp, make_json_resp,
+    make_method_not_allowed_resp, make_redirect_resp, parse_json_body_with_query,
 };
 use super::service::rewrite_mount_urls;
 use base64::Engine as _;
 use serde_json::{json, Value};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
 
 pub(crate) fn attach_external_full_url(
     payload: &mut Value,
@@ -45,6 +48,110 @@ pub(crate) fn attach_all_media_full_urls(payload: &mut Value, req: &Value) {
     attach_external_full_url(payload, req, "thumbnail_url", "full_thumbnail_url");
 }
 
+/// Parses a single RFC 9110 `bytes=...` range specification against `total_len`.
+pub fn parse_single_byte_range(raw_header: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = raw_header
+        .trim()
+        .strip_prefix("bytes=")
+        .or_else(|| raw_header.trim().strip_prefix("BYTES="))?
+        .trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (left, right) = spec.split_once('-')?;
+    let (left, right) = (left.trim(), right.trim());
+    if left.is_empty() {
+        let suffix: u64 = right.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+    let start: u64 = left.parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if right.is_empty() {
+        total_len - 1
+    } else {
+        right.parse::<u64>().ok()?.min(total_len - 1)
+    };
+    if start > end {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn read_file_slice(path: &Path, start: u64, len: u64) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    let cap = usize::try_from(len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "requested byte range too large",
+        )
+    })?;
+    let mut buf = Vec::with_capacity(cap.min(8 * 1024 * 1024));
+    file.take(len).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn io_err_resp(err: io::Error) -> Value {
+    let (code, _) = crate::http::io_error_to_http_status(err.kind());
+    make_json_resp(code, json!({ "error": err.to_string() }))
+}
+
+fn serve_local_media_file(
+    path: &Path,
+    mime: &str,
+    base_headers: &[(&str, String)],
+    req: &Value,
+    is_head: bool,
+) -> Value {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => return io_err_resp(e),
+    };
+    let total_len = meta.len();
+    let mut headers: Vec<(&str, String)> = base_headers.to_vec();
+
+    if let Some(range_hdr) = extract_header(req, "range").filter(|s| !s.trim().is_empty()) {
+        match parse_single_byte_range(&range_hdr, total_len) {
+            Some((start, end)) => {
+                let slice_len = end - start + 1;
+                headers.push(("content-range", format!("bytes {start}-{end}/{total_len}")));
+                headers.push(("content-length", slice_len.to_string()));
+                if is_head {
+                    return make_binary_resp(206, mime, &[], &headers);
+                }
+                return match read_file_slice(path, start, slice_len) {
+                    Ok(bytes) => make_binary_resp(206, mime, &bytes, &headers),
+                    Err(e) => io_err_resp(e),
+                };
+            }
+            None => {
+                headers.push(("content-range", format!("bytes */{total_len}")));
+                return make_binary_resp(416, mime, &[], &headers);
+            }
+        }
+    }
+
+    headers.push(("content-length", total_len.to_string()));
+    if is_head {
+        return make_binary_resp(200, mime, &[], &headers);
+    }
+    match fs::read(path) {
+        Ok(bytes) => make_binary_resp(200, mime, &bytes, &headers),
+        Err(e) => io_err_resp(e),
+    }
+}
+
 pub(crate) fn handle_image_item(
     rest: &str,
     query: &str,
@@ -56,57 +163,195 @@ pub(crate) fn handle_image_item(
     if !is_get && !is_head {
         return make_method_not_allowed_resp("GET, HEAD");
     }
-    if let Some(job_id) = rest.strip_suffix("/content") {
-        let wants_jpeg = query.split('&').any(|kv| {
-            kv.eq_ignore_ascii_case("format=jpg") || kv.eq_ignore_ascii_case("format=jpeg")
-        });
-        let load_res = if wants_jpeg {
-            crate::providers::museai::image::media::ensure_jpeg_image_variant(job_id)
-                .and_then(|p| std::fs::read(p).map(|b| (b, "image/jpeg")))
-        } else {
-            crate::providers::museai::load_image_media(job_id)
-        };
-        match load_res {
-            Ok((bytes, mime)) => {
-                if query.contains("format=json") {
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    return make_json_resp(
-                        200,
-                        json!({
-                            "id": job_id,
-                            "mime_type": mime,
-                            "size_bytes": bytes.len(),
-                            "data_uri": format!("data:{mime};base64,{b64}")
-                        }),
-                    );
-                }
-                let body = if is_head { &[][..] } else { bytes.as_slice() };
-                make_binary_resp(
-                    200,
-                    mime,
-                    body,
-                    &[("cache-control", "public, max-age=3600".into())],
-                )
-            }
-            Err(e) => {
-                let (code, _) = crate::http::io_error_to_http_status(e.kind());
-                make_json_resp(code, json!({ "error": e.to_string() }))
-            }
-        }
-    } else {
-        match crate::providers::museai::load_image_job(rest) {
+    let Some(job_id) = rest.strip_suffix("/content") else {
+        return match crate::providers::museai::load_image_job(rest) {
             Ok(rec) => {
                 let mut val = crate::providers::museai::image_job_response(&rec);
                 rewrite_mount_urls(&mut val, mount);
                 attach_all_media_full_urls(&mut val, req);
                 make_json_resp(200, val)
             }
-            Err(e) => {
-                let (code, _) = crate::http::io_error_to_http_status(e.kind());
-                make_json_resp(code, json!({ "error": e.to_string() }))
+            Err(e) => io_err_resp(e),
+        };
+    };
+
+    let wants_jpeg = query
+        .split('&')
+        .any(|kv| kv.eq_ignore_ascii_case("format=jpg") || kv.eq_ignore_ascii_case("format=jpeg"));
+    let resolved = if wants_jpeg {
+        crate::providers::museai::image::media::ensure_jpeg_image_variant(job_id)
+            .map(|p| (p, "image/jpeg"))
+    } else if !crate::providers::museai::image::lifecycle::is_valid_job_id(job_id) {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid job id",
+        ))
+    } else {
+        crate::providers::museai::find_image_media(job_id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("image media not found for job: {job_id}"),
+            )
+        })
+    };
+
+    let (path, mime) = match resolved {
+        Ok(pair) => pair,
+        Err(e) => return io_err_resp(e),
+    };
+
+    if query.contains("format=json") {
+        return match fs::read(&path) {
+            Ok(bytes) => {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                make_json_resp(
+                    200,
+                    json!({
+                        "id": job_id,
+                        "mime_type": mime,
+                        "size_bytes": bytes.len(),
+                        "data_uri": format!("data:{mime};base64,{b64}")
+                    }),
+                )
             }
+            Err(e) => io_err_resp(e),
+        };
+    }
+
+    serve_local_media_file(
+        &path,
+        mime,
+        &[
+            ("accept-ranges", "bytes".into()),
+            ("cache-control", "public, max-age=3600".into()),
+        ],
+        req,
+        is_head,
+    )
+}
+
+fn handle_video_prompt_patch(job_id: &str, query: &str, req: &Value, mount: &str) -> Value {
+    let body = match parse_json_body_with_query(req, query) {
+        Ok(b) => b,
+        Err(e) => return make_json_resp(400, json!({ "error": e })),
+    };
+    let Some(prompt) = body
+        .get("prompt")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return make_json_resp(400, json!({ "error": "missing 'prompt'" }));
+    };
+    match crate::providers::museai::lifecycle::update_job_prompt(job_id, prompt) {
+        Ok(rec) => {
+            let mut val = crate::providers::museai::video::video_job_status_json(&rec);
+            crate::providers::museai::video::enrich_video_response_with_scenes(job_id, &mut val);
+            rewrite_mount_urls(&mut val, mount);
+            attach_all_media_full_urls(&mut val, req);
+            make_json_resp(200, val)
+        }
+        Err(e) => io_err_resp(e),
+    }
+}
+
+fn handle_video_thumbnail_route(job_id: &str, query: &str, req: &Value, is_head: bool) -> Value {
+    let Ok(media_path) = crate::providers::museai::video::checked_video_media_path(job_id) else {
+        return make_json_resp(400, json!({ "error": "invalid video job id" }));
+    };
+    if !media_path.is_file() {
+        return make_json_resp(
+            404,
+            json!({ "error": "video media not found for thumbnail" }),
+        );
+    }
+    let thumb_path = media_path.with_extension("thumb.jpg");
+    let ready_thumb = match crate::providers::museai::video::ensure_video_thumbnail_jpeg(
+        &media_path,
+        &thumb_path,
+    ) {
+        Ok(p) => p,
+        Err(e) => return io_err_resp(e),
+    };
+    if query.contains("format=json") {
+        return match fs::read(&ready_thumb) {
+            Ok(bytes) => {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                make_json_resp(
+                    200,
+                    json!({
+                        "id": job_id,
+                        "mime_type": "image/jpeg",
+                        "size_bytes": bytes.len(),
+                        "body_b64": b64
+                    }),
+                )
+            }
+            Err(e) => io_err_resp(e),
+        };
+    }
+    serve_local_media_file(
+        &ready_thumb,
+        "image/jpeg",
+        &[
+            ("accept-ranges", "bytes".into()),
+            ("cache-control", "public, max-age=3600".into()),
+        ],
+        req,
+        is_head,
+    )
+}
+
+fn handle_video_content_route(
+    job_id: &str,
+    is_download: bool,
+    query: &str,
+    req: &Value,
+    is_head: bool,
+) -> Value {
+    let Ok(media_path) = crate::providers::museai::video::checked_video_media_path(job_id) else {
+        return make_json_resp(400, json!({ "error": "invalid video job id" }));
+    };
+    if media_path.is_file() {
+        if query.contains("format=json") {
+            return match fs::read(&media_path) {
+                Ok(bytes) => {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    make_json_resp(
+                        200,
+                        json!({
+                            "id": job_id,
+                            "mime_type": "video/mp4",
+                            "size_bytes": bytes.len(),
+                            "body_b64": b64
+                        }),
+                    )
+                }
+                Err(e) => io_err_resp(e),
+            };
+        }
+        let disp = if is_download {
+            format!("attachment; filename=\"{job_id}.mp4\"")
+        } else {
+            format!("inline; filename=\"{job_id}.mp4\"")
+        };
+        return serve_local_media_file(
+            &media_path,
+            "video/mp4",
+            &[
+                ("content-disposition", disp),
+                ("accept-ranges", "bytes".into()),
+                ("cache-control", "public, max-age=3600".into()),
+            ],
+            req,
+            is_head,
+        );
+    }
+    if let Ok(job) = crate::providers::museai::load_video_job(job_id) {
+        if job.video_url.starts_with("https://") {
+            return make_redirect_resp(&job.video_url);
         }
     }
+    make_json_resp(404, json!({ "error": "video media not found" }))
 }
 
 pub(crate) fn handle_video_item(
@@ -122,32 +367,7 @@ pub(crate) fn handle_video_item(
         if !is_patch {
             return make_method_not_allowed_resp("PATCH");
         }
-        let body = match parse_json_body_with_query(req, query) {
-            Ok(b) => b,
-            Err(e) => return make_json_resp(400, json!({ "error": e })),
-        };
-        let Some(prompt) = body
-            .get("prompt")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        else {
-            return make_json_resp(400, json!({ "error": "missing 'prompt'" }));
-        };
-        return match crate::providers::museai::lifecycle::update_job_prompt(job_id, prompt) {
-            Ok(rec) => {
-                let mut val = crate::providers::museai::video::video_job_status_json(&rec);
-                crate::providers::museai::video::enrich_video_response_with_scenes(
-                    job_id, &mut val,
-                );
-                rewrite_mount_urls(&mut val, mount);
-                attach_all_media_full_urls(&mut val, req);
-                make_json_resp(200, val)
-            }
-            Err(e) => {
-                let (code, _) = crate::http::io_error_to_http_status(e.kind());
-                make_json_resp(code, json!({ "error": e.to_string() }))
-            }
-        };
+        return handle_video_prompt_patch(job_id, query, req, mount);
     }
 
     if !is_get && !is_head {
@@ -155,105 +375,15 @@ pub(crate) fn handle_video_item(
     }
 
     if let Some(job_id) = rest.strip_suffix("/thumbnail") {
-        let Ok(media_path) = crate::providers::museai::video::checked_video_media_path(job_id)
-        else {
-            return make_json_resp(400, json!({ "error": "invalid video job id" }));
-        };
-        if !media_path.is_file() {
-            return make_json_resp(
-                404,
-                json!({ "error": "video media not found for thumbnail" }),
-            );
-        }
-        let thumb_path = media_path.with_extension("thumb.jpg");
-        return match crate::providers::museai::video::ensure_video_thumbnail_jpeg(
-            &media_path,
-            &thumb_path,
-        )
-        .and_then(std::fs::read)
-        {
-            Ok(bytes) => {
-                if query.contains("format=json") {
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    return make_json_resp(
-                        200,
-                        json!({
-                            "id": job_id,
-                            "mime_type": "image/jpeg",
-                            "size_bytes": bytes.len(),
-                            "body_b64": b64
-                        }),
-                    );
-                }
-                let body = if is_head { &[][..] } else { bytes.as_slice() };
-                make_binary_resp(
-                    200,
-                    "image/jpeg",
-                    body,
-                    &[("cache-control", "public, max-age=3600".into())],
-                )
-            }
-            Err(e) => make_json_resp(500, json!({ "error": e.to_string() })),
-        };
+        return handle_video_thumbnail_route(job_id, query, req, is_head);
     }
 
-    let (maybe_content_id, is_download) = if let Some(id) = rest.strip_suffix("/download") {
-        (Some(id), true)
-    } else if let Some(id) = rest.strip_suffix("/content") {
-        (
-            Some(id),
-            query.contains("download=1") || query.contains("download=true"),
-        )
-    } else {
-        (None, false)
-    };
-
-    if let Some(job_id) = maybe_content_id {
-        let Ok(media_path) = crate::providers::museai::video::checked_video_media_path(job_id)
-        else {
-            return make_json_resp(400, json!({ "error": "invalid video job id" }));
-        };
-        if media_path.is_file() {
-            match std::fs::read(&media_path) {
-                Ok(bytes) => {
-                    if query.contains("format=json") {
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                        return make_json_resp(
-                            200,
-                            json!({
-                                "id": job_id,
-                                "mime_type": "video/mp4",
-                                "size_bytes": bytes.len(),
-                                "body_b64": b64
-                            }),
-                        );
-                    }
-                    let disp = if is_download {
-                        format!("attachment; filename=\"{job_id}.mp4\"")
-                    } else {
-                        format!("inline; filename=\"{job_id}.mp4\"")
-                    };
-                    let body = if is_head { &[][..] } else { bytes.as_slice() };
-                    return make_binary_resp(
-                        200,
-                        "video/mp4",
-                        body,
-                        &[
-                            ("content-disposition", disp),
-                            ("accept-ranges", "bytes".into()),
-                            ("cache-control", "public, max-age=3600".into()),
-                        ],
-                    );
-                }
-                Err(e) => return make_json_resp(500, json!({ "error": e.to_string() })),
-            }
-        }
-        if let Ok(job) = crate::providers::museai::load_video_job(job_id) {
-            if job.video_url.starts_with("https://") {
-                return make_redirect_resp(&job.video_url);
-            }
-        }
-        return make_json_resp(404, json!({ "error": "video media not found" }));
+    if let Some(job_id) = rest.strip_suffix("/download") {
+        return handle_video_content_route(job_id, true, query, req, is_head);
+    }
+    if let Some(job_id) = rest.strip_suffix("/content") {
+        let is_dl = query.contains("download=1") || query.contains("download=true");
+        return handle_video_content_route(job_id, is_dl, query, req, is_head);
     }
 
     match crate::providers::museai::load_video_job(rest) {
@@ -264,9 +394,6 @@ pub(crate) fn handle_video_item(
             attach_all_media_full_urls(&mut val, req);
             make_json_resp(200, val)
         }
-        Err(e) => {
-            let (code, _) = crate::http::io_error_to_http_status(e.kind());
-            make_json_resp(code, json!({ "error": e.to_string() }))
-        }
+        Err(e) => io_err_resp(e),
     }
 }

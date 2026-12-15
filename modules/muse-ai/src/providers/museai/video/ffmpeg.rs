@@ -270,8 +270,27 @@ pub fn load_or_probe_local_video_metadata(video_path: &Path) -> Option<VideoMedi
     cache_local_video_metadata(video_path)
 }
 
+fn thumbnail_transcode_lock(thumb_path: &Path) -> &'static std::sync::Mutex<()> {
+    const STRIPES: usize = 64;
+    static LOCKS: std::sync::OnceLock<[std::sync::Mutex<()>; STRIPES]> = std::sync::OnceLock::new();
+    let stripes = LOCKS.get_or_init(|| std::array::from_fn(|_| std::sync::Mutex::new(())));
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in thumb_path.to_string_lossy().as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let idx = usize::try_from(hash & ((STRIPES - 1) as u64)).unwrap_or(0);
+    &stripes[idx]
+}
+
 /// Generates or returns a cached Telegram-compatible JPEG thumbnail (`<= 320px`, `< 200 KB`).
 pub fn ensure_video_thumbnail_jpeg(video_path: &Path, thumb_path: &Path) -> io::Result<PathBuf> {
+    if thumb_path.is_file() && fs::metadata(thumb_path).is_ok_and(|m| m.len() > 0) {
+        return Ok(thumb_path.to_path_buf());
+    }
+    let _singleflight = thumbnail_transcode_lock(thumb_path)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if thumb_path.is_file() && fs::metadata(thumb_path).is_ok_and(|m| m.len() > 0) {
         return Ok(thumb_path.to_path_buf());
     }

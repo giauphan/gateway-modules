@@ -1,5 +1,5 @@
 //! Optional native TCP HTTP server (`--serve 127.0.0.1:<port>`) for `local-http` mode,
-//! enabling >30s blocking `?wait=true` generation and direct binary MP4/PNG streaming.
+//! enabling >30s blocking `?wait=true` generation and direct binary MP4/PNG Range/HEAD streaming.
 
 use super::handlers::handle_request;
 use super::service::MuseStandaloneService;
@@ -11,14 +11,23 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
-const HTTP_SERVER_WORKERS: usize = 32;
+const MIN_HTTP_SERVER_WORKERS: usize = 32;
+const MAX_HTTP_SERVER_WORKERS: usize = 128;
 const HTTP_SERVER_QUEUE_DEPTH: usize = 512;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(300);
 
+fn desired_http_workers(service: &MuseStandaloneService) -> usize {
+    let cfg = service.config();
+    cfg.museai_queue_workers
+        .saturating_mul(4)
+        .clamp(MIN_HTTP_SERVER_WORKERS, MAX_HTTP_SERVER_WORKERS)
+}
+
 pub fn serve_http(bind_addr: &str, service: Arc<MuseStandaloneService>) -> io::Result<()> {
     let listener = TcpListener::bind(bind_addr)?;
-    let worker_pool = MuseJobQueue::new_recoverable(HTTP_SERVER_WORKERS, HTTP_SERVER_QUEUE_DEPTH);
+    let worker_pool =
+        MuseJobQueue::new_recoverable(desired_http_workers(&service), HTTP_SERVER_QUEUE_DEPTH);
     eprintln!(
         "[muse-ai] local-http server listening on http://{bind_addr} (v{})",
         env!("CARGO_PKG_VERSION")
@@ -29,6 +38,10 @@ pub fn serve_http(bind_addr: &str, service: Arc<MuseStandaloneService>) -> io::R
         };
         let _ = stream.set_read_timeout(Some(HTTP_READ_TIMEOUT));
         let _ = stream.set_write_timeout(Some(HTTP_WRITE_TIMEOUT));
+        let target_workers = desired_http_workers(&service);
+        if worker_pool.worker_count() != target_workers {
+            worker_pool.update_limits(target_workers, HTTP_SERVER_QUEUE_DEPTH);
+        }
         let svc = Arc::clone(&service);
         let slot = Arc::new(std::sync::Mutex::new(Some(stream)));
         let worker_slot = Arc::clone(&slot);
@@ -68,6 +81,7 @@ pub fn handle_tcp_connection(
             return crate::http::write_error(stream, 400, "Bad Request", &e.to_string());
         }
     };
+    let is_head = req.method.eq_ignore_ascii_case("HEAD");
     let b64 = base64::engine::general_purpose::STANDARD.encode(&req.body);
     let rpc_req = json!({
         "method": req.method,
@@ -77,10 +91,14 @@ pub fn handle_tcp_connection(
         "body_b64": b64,
     });
     let resp = handle_request(&rpc_req, service);
-    write_rpc_response_to_tcp(stream, &resp)
+    write_rpc_response_to_tcp(stream, &resp, is_head)
 }
 
-fn write_rpc_response_to_tcp(stream: &mut TcpStream, resp: &Value) -> io::Result<()> {
+fn write_rpc_response_to_tcp(
+    stream: &mut TcpStream,
+    resp: &Value,
+    is_head: bool,
+) -> io::Result<()> {
     let status = resp
         .get("status")
         .and_then(Value::as_u64)
@@ -100,26 +118,38 @@ fn write_rpc_response_to_tcp(stream: &mut TcpStream, resp: &Value) -> io::Result
 
     let mut header_block = format!("HTTP/1.1 {status} {reason}\r\n");
     let mut has_ct = false;
+    let mut explicit_cl: Option<usize> = None;
     if let Some(map) = resp.get("headers").and_then(Value::as_object) {
         for (k, v) in map {
-            if let Some(vs) = v.as_str() {
-                if !vs.contains(['\r', '\n', '\0']) {
-                    if k.eq_ignore_ascii_case("content-type") {
-                        has_ct = true;
-                    }
-                    header_block.push_str(&format!("{k}: {vs}\r\n"));
-                }
+            let Some(vs) = v.as_str() else {
+                continue;
+            };
+            if vs.contains(['\r', '\n', '\0']) {
+                continue;
             }
+            if k.eq_ignore_ascii_case("content-type") {
+                has_ct = true;
+            } else if k.eq_ignore_ascii_case("content-length") {
+                explicit_cl = vs.trim().parse::<usize>().ok();
+                continue;
+            }
+            header_block.push_str(&format!("{k}: {vs}\r\n"));
         }
     }
     if !has_ct {
         header_block.push_str("Content-Type: application/json\r\n");
     }
-    header_block.push_str(&format!(
-        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+    let content_len = if is_head {
+        explicit_cl.unwrap_or(raw_bytes.len())
+    } else {
         raw_bytes.len()
+    };
+    header_block.push_str(&format!(
+        "Content-Length: {content_len}\r\nConnection: close\r\n\r\n"
     ));
     stream.write_all(header_block.as_bytes())?;
-    stream.write_all(&raw_bytes)?;
+    if !is_head && !raw_bytes.is_empty() {
+        stream.write_all(&raw_bytes)?;
+    }
     stream.flush()
 }
