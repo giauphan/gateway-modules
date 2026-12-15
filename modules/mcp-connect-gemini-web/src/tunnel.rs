@@ -156,7 +156,10 @@ impl CloudflareTunnelManager {
         if let Some(token) = trimmed_token {
             cmd.args(["tunnel", "--no-autoupdate", "run", "--token", token]);
         } else {
-            cmd.args(["tunnel", "--no-autoupdate", "--url", local_url]);
+            cmd.args(["tunnel", "--no-autoupdate"]);
+            #[cfg(unix)]
+            cmd.args(["--config", "/dev/null"]);
+            cmd.args(["--url", local_url]);
         }
 
         let mut child = cmd.spawn().map_err(|e| {
