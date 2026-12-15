@@ -306,10 +306,25 @@ function renderSavedGhRunnerTargets(targets) {
     const liveInfo = lc
       ? ` · <span class="badge ${online >= t.count ? 'b-ok' : 'b-warn'}">${esc(online)}/${esc(t.count)} live</span> <small>(${esc(lc.active || 0)} active, ${esc(lc.idle || 0)} idle, ${esc(lc.offline || 0)} offline)</small>`
       : (online != null ? ` · <small>${esc(online)}/${esc(t.count)} online</small>` : '');
+    const slotEntries = Object.entries(t.slot_accounts || {});
+    let accountsInfo = '';
+    if (slotEntries.length) {
+      const byAcct = new Map();
+      for (const [slotName, acctId] of slotEntries) {
+        const m = String(slotName).match(/-(\d+)$/);
+        const tag = m ? `#${m[1]}` : slotName;
+        if (!byAcct.has(acctId)) byAcct.set(acctId, []);
+        byAcct.get(acctId).push(tag);
+      }
+      const parts = Array.from(byAcct.entries()).map(([acctId, tags]) => `<code>${esc(acctId)}</code> (${esc(tags.join(', '))})`);
+      accountsInfo = `<br><small>Accounts: ${parts.join(', ')}</small>`;
+    } else if (t.account_id) {
+      accountsInfo = `<br><small>Accounts: <code>${esc(t.account_id)}</code></small>`;
+    }
     return `
     <tr>
       <td><b>${esc(t.repo_full_name)}</b>${t.keep_alive ? ' <span class="badge b-ok">♻ 24/7</span>' : ''}${t.has_registration_token ? ' <span class="badge b-info">Token</span>' : ' <span class="badge b-muted">PAT</span>'}<br><small>${esc(t.runner_name)}${t.last_heal_message ? ` · ${esc(t.last_heal_message)}` : ''}</small></td>
-      <td><b>x${esc(t.count)}</b> · <span class="badge b-info">${esc(t.gpu)}</span>${liveInfo}${t.account_id ? ` · <small>${esc(t.account_id)}</small>` : ''}</td>
+      <td><b>x${esc(t.count)}</b> · <span class="badge b-info">${esc(t.gpu)}</span>${liveInfo}${accountsInfo}</td>
       <td>
         <button class="ok" onclick="launchSavedGhTarget('${escJs(t.id)}')">🚀 Launch</button>
         <button class="sec" onclick="toggleSavedGhKeepAlive('${escJs(t.id)}', ${!t.keep_alive})">${t.keep_alive ? '⏸ Stop 24/7' : '♻ 24/7'}</button>
@@ -325,6 +340,9 @@ async function toggleSavedGhKeepAlive(id, enable) {
     const res = await postJson('/github-runners/targets/toggle-keepalive', { id, keep_alive: Boolean(enable) });
     toast(`${res.target.repo_full_name}: 24/7 Watchdog ${res.target.keep_alive ? 'ENABLED' : 'PAUSED'}`);
     await refreshAll();
+    if (res.target && res.target.keep_alive) {
+      postJson('/github-runners/targets/heal', { force: false }).then(() => refreshAll()).catch(() => {});
+    }
   } catch (e) { toast('Error: ' + e.message); }
 }
 
@@ -367,6 +385,9 @@ async function saveGhRunnerTarget() {
     const res = await postJson('/github-runners/targets/upsert', payload);
     toast(`Saved ${res.target.repo_full_name} (x${res.target.count} ${res.target.gpu}) to DB`);
     await refreshAll();
+    if (res.target && res.target.keep_alive) {
+      postJson('/github-runners/targets/heal', { force: false }).then(() => refreshAll()).catch(() => {});
+    }
   } catch (e) { toast('Error: ' + e.message); }
 }
 
@@ -382,6 +403,9 @@ async function saveMultiRepoGhTargets() {
     const res = await postJson('/github-runners/targets/bulk-upsert', payload);
     toast(`Saved ${res.saved} repo/org target(s) to SQLite DB`);
     await refreshAll();
+    if ((res.targets || []).some(t => t.keep_alive)) {
+      postJson('/github-runners/targets/heal', { force: false }).then(() => refreshAll()).catch(() => {});
+    }
   } catch (e) { toast('Error: ' + e.message); }
 }
 

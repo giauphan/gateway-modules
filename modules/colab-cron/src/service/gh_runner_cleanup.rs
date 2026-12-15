@@ -107,35 +107,95 @@ impl ColabCronService {
                 }
                 // Persist any OAuth access_token refreshed by `colab sessions` or 401 unassign retry (`BUG-5`).
                 self.sync_refreshed_account_token(acct);
+                self.sync_account_tracked_sessions(acct);
             }
         }
 
+        self.delete_offline_colab_github_runners(&targets, prune_offline_named, &mut report)?;
+        Ok(report)
+    }
+
+    fn delete_offline_colab_github_runners(
+        &self,
+        targets: &[crate::domain::SavedRunnerTarget],
+        prune_offline_named: bool,
+        report: &mut SessionCleanupReport,
+    ) -> Result<(), DomainError> {
         // Revalidate GitHub runner statuses right before deleting offline Colab-owned registrations
         let (_, offline_gh_runners, can_delete_gh) =
-            self.collect_github_runner_cleanup_snapshot(&targets, prune_offline_named);
-        if can_delete_gh {
-            let secrets = {
-                let guard = self
-                    .state
-                    .read()
-                    .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-                guard.secrets_map()
-            };
-            for (repo, secret_name, runner_id) in offline_gh_runners {
-                if let Some(pat) = secrets.get(&secret_name) {
-                    match self
-                        .github_actions
-                        .delete_repo_runner(&repo, runner_id, pat)
-                    {
-                        Ok(()) => report.github_offline_removed += 1,
-                        Err(e) => report
-                            .errors
-                            .push(format!("github:{repo}#{runner_id}: {e}")),
-                    }
+            self.collect_github_runner_cleanup_snapshot(targets, prune_offline_named);
+        if !can_delete_gh {
+            return Ok(());
+        }
+        let secrets = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+            guard.secrets_map()
+        };
+        for (repo, secret_name, runner_id) in offline_gh_runners {
+            if let Some(pat) = secrets.get(&secret_name) {
+                match self
+                    .github_actions
+                    .delete_repo_runner(&repo, runner_id, pat)
+                {
+                    Ok(()) => report.github_offline_removed += 1,
+                    Err(e) => report
+                        .errors
+                        .push(format!("github:{repo}#{runner_id}: {e}")),
                 }
             }
         }
-        Ok(report)
+        Ok(())
+    }
+
+    pub(crate) fn sync_account_tracked_sessions(&self, account: &crate::domain::ColabAccount) {
+        let Some(live_names) = self.colab_api.read_tracked_sessions(account) else {
+            return;
+        };
+        let now = self.now();
+        let acct_id = account.id.clone();
+        let live_pairs: Vec<(String, Option<bool>)> =
+            live_names.iter().map(|n| (n.clone(), None)).collect();
+        if let Err(e) = self.mutate_and_persist(|state| {
+            let mut changed = false;
+            if let Some(acc) = state.colab_accounts.iter_mut().find(|a| a.id == acct_id) {
+                let before = acc.active_runtime_names.clone();
+                acc.resync_active_runtimes(&live_pairs);
+                if acc.active_runtime_names != before {
+                    acc.updated_at = now;
+                    changed = true;
+                }
+            }
+            let acct_id_str = acct_id.as_str();
+            for target in &mut state.saved_runner_targets {
+                let before_len = target.slot_accounts.len();
+                target.slot_accounts.retain(|slot, owner| {
+                    owner != acct_id_str || live_names.iter().any(|n| n.eq_ignore_ascii_case(slot))
+                });
+                if target.slot_accounts.len() != before_len {
+                    changed = true;
+                }
+                let desired = target.count.max(1);
+                for name in &live_names {
+                    if is_target_slot_name(name, &target.runner_name, desired)
+                        && target.slot_accounts.get(name).map(String::as_str) != Some(acct_id_str)
+                    {
+                        target
+                            .slot_accounts
+                            .insert(name.clone(), acct_id_str.to_string());
+                        changed = true;
+                    }
+                }
+            }
+            Ok(((), changed))
+        }) {
+            eprintln!(
+                "colab-cron: warning: failed to sync tracked sessions for '{}': {e}",
+                account.id
+            );
+        }
     }
 
     fn collect_github_runner_cleanup_snapshot(

@@ -433,6 +433,34 @@ fn can_safely_prune_orphans(
     true
 }
 
+fn session_label(sess: &ParsedColabSession) -> String {
+    sess.name
+        .clone()
+        .unwrap_or_else(|| format!("orphan:{}", sess.endpoint))
+}
+
+fn unassign_with_token_refresh(
+    colab_domain: &str,
+    home_dir: &Path,
+    token: &mut String,
+    refreshed_once: &mut bool,
+    endpoint: &str,
+) -> Result<(), DomainError> {
+    match unassign_colab_endpoint_at(colab_domain, token, endpoint) {
+        Ok(()) => Ok(()),
+        Err(e) if !*refreshed_once && e.to_string().contains("401") => {
+            *refreshed_once = true;
+            if let Some(new_tok) = try_refresh_token_json(home_dir) {
+                *token = new_tok;
+                unassign_colab_endpoint_at(colab_domain, token, endpoint)
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Testable / DI-friendly entrypoint for Colab session cleanup using an explicit `colab` binary,
 /// CLI state base directory, and Colab API domain.
 ///
@@ -447,6 +475,10 @@ pub fn cleanup_account_colab_sessions_in(
     prune_offline_named: bool,
     oauth_client: Option<(&str, &str)>,
 ) -> Result<(usize, usize, Vec<String>), DomainError> {
+    let acct_lock = crate::transport::colab_cli_exec::lock_account_cli(account.id.as_str());
+    let _acct_guard = acct_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home_dir = crate::transport::colab_cli_exec::prepare_account_cli_home(
         base_dir,
         account,
@@ -476,6 +508,8 @@ pub fn cleanup_account_colab_sessions_in(
     }
     let parsed = parse_colab_sessions_output(&String::from_utf8_lossy(&out.stdout));
     let Some(mut token) = read_fresh_access_token(&home_dir, account) else {
+        let surviving: Vec<String> = parsed.iter().map(session_label).collect();
+        crate::transport::colab_cli_exec::write_live_sessions_snapshot(&home_dir, &surviving);
         return Ok((0, 0, Vec::new()));
     };
     let allow_orphan_prune =
@@ -485,6 +519,7 @@ pub fn cleanup_account_colab_sessions_in(
     let mut orphans_reclaimed = 0usize;
     let mut offline_reclaimed = 0usize;
     let mut errors = Vec::new();
+    let mut surviving_sessions = Vec::with_capacity(parsed.len());
 
     for sess in parsed {
         let is_orphan = sess.name.is_none();
@@ -505,33 +540,32 @@ pub fn cleanup_account_colab_sessions_in(
             false
         };
         if !should_prune {
+            surviving_sessions.push(session_label(&sess));
             continue;
         }
-        let unassign_res = match unassign_colab_endpoint_at(colab_domain, &token, &sess.endpoint) {
-            Ok(()) => Ok(()),
-            Err(e) if !refreshed_once && e.to_string().contains("401") => {
-                refreshed_once = true;
-                if let Some(new_tok) = try_refresh_token_json(&home_dir) {
-                    token = new_tok;
-                    unassign_colab_endpoint_at(colab_domain, &token, &sess.endpoint)
-                } else {
-                    Err(e)
-                }
-            }
-            Err(e) => Err(e),
-        };
-        if let Err(e) = unassign_res {
+        if let Err(e) = unassign_with_token_refresh(
+            colab_domain,
+            &home_dir,
+            &mut token,
+            &mut refreshed_once,
+            &sess.endpoint,
+        ) {
             errors.push(format!(
                 "{}: unassign '{}' failed: {e}",
                 account.id, sess.endpoint
             ));
+            surviving_sessions.push(session_label(&sess));
             continue;
         }
         if is_orphan {
             orphans_reclaimed += 1;
         } else {
             offline_reclaimed += 1;
+            if let Some(ref name) = sess.name {
+                crate::transport::colab_cli_exec::prune_session_from_config(&sessions_file, name);
+            }
         }
     }
+    crate::transport::colab_cli_exec::write_live_sessions_snapshot(&home_dir, &surviving_sessions);
     Ok((orphans_reclaimed, offline_reclaimed, errors))
 }

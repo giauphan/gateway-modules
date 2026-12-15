@@ -274,6 +274,12 @@ pub trait ColabApiPort: Send + Sync {
     fn read_refreshed_access_token(&self, _account: &ColabAccount) -> Option<String> {
         None
     }
+
+    /// Reads tracked live Colab session names persisted for `account` (from `.live_sessions.json`
+    /// or `sessions.json` fallback).
+    fn read_tracked_sessions(&self, _account: &ColabAccount) -> Option<Vec<String>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

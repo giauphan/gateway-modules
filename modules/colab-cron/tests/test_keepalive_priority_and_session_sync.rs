@@ -1,0 +1,393 @@
+use colab_cron::domain::{
+    AccountId, ColabAccount, ColabAuthMode, DomainError, GpuType, REGISTRATION_TOKEN_FRESH_TTL_SECS,
+};
+use colab_cron::handlers::handle_request;
+use colab_cron::ports::{
+    ClockPort, ColabApiPort, ColabRuntimeInfo, GitHubActionsPort, GitHubActionsRunnerInfo,
+    GitHubRegistrationToken, NoopDispatcher,
+};
+use colab_cron::service::gh_runner_targets::SaveRunnerTargetInput;
+use colab_cron::service::ColabCronService;
+use colab_cron::storage::FileStorageAdapter;
+use colab_cron::transport::colab_cli_exec::{
+    execute_script_via_colab_cli_with_bin, read_tracked_account_sessions_in,
+};
+use serde_json::{json, Value};
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+struct MutableClock(Arc<AtomicU64>);
+
+impl ClockPort for MutableClock {
+    fn now_secs(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+struct RecordingColabApi {
+    boots: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl ColabApiPort for RecordingColabApi {
+    fn list_runtimes(&self, _account: &ColabAccount) -> Result<Vec<ColabRuntimeInfo>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    fn create_runtime(
+        &self,
+        _account: &ColabAccount,
+        _gpu: &GpuType,
+        _request_id: &str,
+    ) -> Result<ColabRuntimeInfo, DomainError> {
+        Err(DomainError::Dispatch("unused in test".to_string()))
+    }
+
+    fn delete_runtime(
+        &self,
+        _account: &ColabAccount,
+        _runtime_name: &str,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    fn check_auth_status(&self, _account: &ColabAccount) -> Result<String, DomainError> {
+        Ok("ok".to_string())
+    }
+
+    fn execute_script_on_session(
+        &self,
+        account: &ColabAccount,
+        session_name: &str,
+        _gpu: &GpuType,
+        _python_script: &str,
+        _oauth_client: Option<(&str, &str)>,
+    ) -> Result<String, DomainError> {
+        if let Ok(mut guard) = self.boots.lock() {
+            guard.push((account.id.as_str().to_string(), session_name.to_string()));
+        }
+        Ok(format!("booted:{session_name}"))
+    }
+}
+
+struct MockGitHubApi {
+    fresh_token: String,
+}
+
+impl GitHubActionsPort for MockGitHubApi {
+    fn create_registration_token(
+        &self,
+        _repo_full_name: &str,
+        _github_pat: &str,
+    ) -> Result<GitHubRegistrationToken, DomainError> {
+        Ok(GitHubRegistrationToken {
+            token: self.fresh_token.clone(),
+            expires_at: "2026-12-31T00:00:00Z".to_string(),
+        })
+    }
+
+    fn list_repo_runners(
+        &self,
+        _repo_full_name: &str,
+        _github_pat: &str,
+    ) -> Result<Vec<GitHubActionsRunnerInfo>, DomainError> {
+        Ok(Vec::new())
+    }
+}
+
+fn make_temp_dir(label: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let dir = std::env::temp_dir().join(format!(
+        "colab_cron_v1175_{label}_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+type BootLog = Arc<Mutex<Vec<(String, String)>>>;
+type TestHarness = (ColabCronService, Arc<AtomicU64>, BootLog, PathBuf);
+
+fn build_test_service(
+    label: &str,
+    now_secs: u64,
+    fresh_token: &str,
+) -> Result<TestHarness, Box<dyn Error>> {
+    let dir = make_temp_dir(label)?;
+    let storage = Arc::new(FileStorageAdapter::try_new(&dir)?);
+    let dispatcher = Arc::new(NoopDispatcher);
+    let clock_val = Arc::new(AtomicU64::new(now_secs));
+    let boots = Arc::new(Mutex::new(Vec::new()));
+    let svc = ColabCronService::new(
+        storage,
+        dispatcher.clone(),
+        dispatcher,
+        Arc::new(MutableClock(Arc::clone(&clock_val))),
+    )?
+    .with_colab_api(Arc::new(RecordingColabApi {
+        boots: Arc::clone(&boots),
+    }))
+    .with_github_actions(Arc::new(MockGitHubApi {
+        fresh_token: fresh_token.to_string(),
+    }));
+    Ok((svc, clock_val, boots, dir))
+}
+
+fn make_account(id: &str) -> Result<ColabAccount, Box<dyn Error>> {
+    Ok(ColabAccount {
+        id: AccountId::parse(id)?,
+        email: Some(format!("{id}@example.com")),
+        colab_profile: id.to_string(),
+        auth_mode: ColabAuthMode::OAuthToken,
+        access_token: Some(format!("ya29.{id}")),
+        refresh_token: Some(format!("1//ref-{id}")),
+        preferred_gpu: GpuType::Cpu,
+        subscription_tier: "free".to_string(),
+        compute_units: None,
+        high_ram: false,
+        background_execution: false,
+        enabled: true,
+        active_runtime_names: Vec::new(),
+        active_gpu_runtime_names: Vec::new(),
+        active_gpu_sessions: 0,
+        cooldown_until: None,
+        last_verified_at: None,
+        created_at: 1_760_000_000,
+        updated_at: 1_760_000_000,
+    })
+}
+
+fn save_target_input(repo: &str, runner: &str, reg_tok: Option<&str>) -> SaveRunnerTargetInput {
+    SaveRunnerTargetInput {
+        id: None,
+        repo_full_name: repo.to_string(),
+        runner_name: runner.to_string(),
+        labels: vec!["self-hosted".to_string(), "colab".to_string()],
+        gpu: GpuType::Cpu,
+        count: 1,
+        account_id: None,
+        ephemeral: false,
+        github_secret_name: "GITHUB_TOKEN".to_string(),
+        registration_token: reg_tok.map(str::to_string),
+        keep_alive: Some(true),
+        check_interval_secs: Some(120),
+    }
+}
+
+#[test]
+fn unchecked_target_heals_before_checked_and_updates_sessions_and_slots(
+) -> Result<(), Box<dyn Error>> {
+    let (svc, clock, boots, dir) =
+        build_test_service("keepalive_priority", 1_760_000_000, "A_FRESH_TOK_1")?;
+    svc.set_secret("GITHUB_TOKEN", "ghp_test_pat_12345")?;
+    svc.upsert_colab_account(make_account("acct-a")?)?;
+    svc.upsert_colab_account(make_account("acct-b")?)?;
+
+    svc.upsert_saved_runner_target(&save_target_input("acme/checked", "checked-worker", None))?;
+    let first_report = svc.reconcile_saved_runner_targets(true)?;
+    assert_eq!(first_report.healed_runners, 1);
+
+    if let Ok(mut guard) = boots.lock() {
+        guard.clear();
+    }
+    svc.upsert_saved_runner_target(&save_target_input(
+        "acme/unchecked",
+        "unchecked-worker",
+        None,
+    ))?;
+    clock.fetch_add(300, Ordering::SeqCst);
+
+    let report = svc.reconcile_saved_runner_targets(false)?;
+    assert_eq!(report.checked_targets, 2);
+    assert_eq!(report.healed_runners, 2);
+
+    let recorded: Vec<String> = boots
+        .lock()
+        .map_err(|_| "lock poisoned")?
+        .iter()
+        .map(|(_, s)| s.clone())
+        .collect();
+    assert_eq!(recorded, vec!["unchecked-worker-1", "checked-worker-1"]);
+
+    let accounts = svc.list_colab_accounts()?;
+    let total_active: u32 = accounts
+        .iter()
+        .map(|a| a.session_policy.active_sessions)
+        .sum();
+    assert_eq!(total_active, 2);
+
+    let targets = svc.list_saved_runner_targets()?;
+    let unchecked = targets
+        .iter()
+        .find(|t| t.repo_full_name == "acme/unchecked")
+        .ok_or("missing unchecked target")?;
+    assert!(unchecked.slot_accounts.contains_key("unchecked-worker-1"));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn launch_saved_target_mints_fresh_pat_over_expired_static_token() -> Result<(), Box<dyn Error>> {
+    let (svc, clock, _boots, dir) =
+        build_test_service("fresh_pat_launch", 1_760_000_000, "A_FRESH_PAT_TOKEN_999")?;
+    svc.set_secret("GITHUB_TOKEN", "ghp_test_pat_99999")?;
+    svc.upsert_colab_account(make_account("acct-launch")?)?;
+
+    let saved = svc.upsert_saved_runner_target(&save_target_input(
+        "acme/stale-tok",
+        "stale-worker",
+        Some("A_EXPIRED_STATIC_TOKEN_111"),
+    ))?;
+    assert!(saved.has_registration_token);
+
+    clock.fetch_add(REGISTRATION_TOKEN_FRESH_TTL_SECS + 10, Ordering::SeqCst);
+
+    let req = json!({
+        "method": "POST",
+        "path": "/github-runners/targets/launch",
+        "body": json!({ "id": saved.id, "auto_provision": true }).to_string(),
+    });
+    let resp = handle_request(&req, &svc);
+    assert_eq!(resp.get("status").and_then(Value::as_u64), Some(200));
+    let body_raw = resp
+        .get("body")
+        .and_then(Value::as_str)
+        .ok_or("missing body")?;
+    let body: Value = serde_json::from_str(body_raw)?;
+    let cell = body["launched"][0]["bundle"]["colab_cell_snippet"]
+        .as_str()
+        .ok_or("missing colab_cell_snippet")?;
+    assert!(cell.contains("A_FRESH_PAT_TOKEN_999"));
+    assert!(!cell.contains("A_EXPIRED_STATIC_TOKEN_111"));
+
+    let refreshed = svc
+        .list_saved_runner_targets()?
+        .into_iter()
+        .find(|t| t.id == saved.id)
+        .ok_or("missing target after launch")?;
+    assert!(!refreshed.has_registration_token);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, body: &str) -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, body)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_colab_cli_exec_same_account_preserves_all_four_sessions() -> Result<(), Box<dyn Error>>
+{
+    let root = make_temp_dir("concurrent_same_acct")?;
+    let fake_bin = root.join("fake-colab");
+    let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+cfg=""
+sub=""
+sess=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --config) cfg="$2"; shift 2 ;;
+    new|exec) sub="$1"; shift ;;
+    -s) sess="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ "$sub" = "new" ]; then
+  existing=""
+  if [ -f "$cfg" ]; then
+    existing="$(cat "$cfg")"
+  fi
+  sleep 0.04
+  keys="$(printf '%s' "$existing" | grep -oE '"slot-[0-9]+"' | tr -d '"' || true)"
+  out='{"sessions":{'
+  first=1
+  for k in $keys "$sess"; do
+    [ -z "$k" ] && continue
+    if [ "$first" -eq 0 ]; then out="$out,"; fi
+    out="$out\"$k\":{\"endpoint\":\"ep-$k\"}"
+    first=0
+  done
+  out="$out}}"
+  printf '%s' "$out" > "$cfg"
+  echo "Created $sess"
+  exit 0
+fi
+if [ "$sub" = "exec" ]; then
+  echo "OK:$sess"
+  exit 0
+fi
+exit 1
+"#;
+    write_executable(&fake_bin, script)?;
+
+    let account = make_account("shared-acct")?;
+    let base_dir = root.join("cli-homes");
+    let slots = ["slot-1", "slot-2", "slot-3", "slot-4"];
+
+    let results: Vec<Result<String, DomainError>> = std::thread::scope(|s| {
+        let handles: Vec<_> = slots
+            .iter()
+            .map(|slot| {
+                let bin_ref = &fake_bin;
+                let base_ref = &base_dir;
+                let acct_ref = &account;
+                s.spawn(move || {
+                    execute_script_via_colab_cli_with_bin(
+                        bin_ref,
+                        base_ref,
+                        acct_ref,
+                        slot,
+                        &GpuType::Cpu,
+                        "print('hi')",
+                        Some(("cid", "csec")),
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(DomainError::Dispatch("thread panicked".into())))
+            })
+            .collect()
+    });
+    for res in results {
+        assert!(res.is_ok(), "expected Ok, got {res:?}");
+    }
+
+    let sessions_raw = fs::read_to_string(base_dir.join("shared-acct").join("sessions.json"))?;
+    let sessions_val: Value = serde_json::from_str(&sessions_raw)?;
+    let sessions_obj = sessions_val
+        .get("sessions")
+        .and_then(Value::as_object)
+        .ok_or("missing sessions object")?;
+    assert_eq!(sessions_obj.len(), 4);
+    for slot in slots {
+        assert!(
+            sessions_obj.contains_key(slot),
+            "missing {slot} in sessions.json"
+        );
+    }
+
+    let tracked =
+        read_tracked_account_sessions_in(&base_dir, &account).ok_or("missing tracked sessions")?;
+    assert_eq!(tracked.len(), 4);
+    for slot in slots {
+        assert!(
+            tracked.iter().any(|s| s == slot),
+            "missing {slot} in tracked sessions"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}

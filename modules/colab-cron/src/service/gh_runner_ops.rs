@@ -313,11 +313,17 @@ impl ColabCronService {
                 guard
                     .colab_accounts
                     .iter()
-                    .find(|a| {
+                    .filter(|a| {
                         a.enabled
                             && a.access_token
                                 .as_deref()
                                 .is_some_and(|t| !t.trim().is_empty())
+                    })
+                    .min_by_key(|a| {
+                        (
+                            !a.effective_session_policy().can_provision_more,
+                            a.active_runtime_names.len(),
+                        )
                     })
                     .cloned()
             }
@@ -361,7 +367,54 @@ impl ColabCronService {
         // reclaimer into ClusterState/SQLite so sessions stay alive across 60-minute expiries (`BUG-5`).
         self.sync_refreshed_account_token(&account);
         let exec_out = exec_res?;
+        self.record_headless_session_and_slot(
+            account.id.as_str(),
+            &spec.repo_full_name,
+            &bundle.runner_name,
+            !spec.gpu.is_cpu(),
+        );
         Ok((account.id.as_str().to_string(), exec_out))
+    }
+
+    fn record_headless_session_and_slot(
+        &self,
+        account_id: &str,
+        repo_full_name: &str,
+        runner_name: &str,
+        is_gpu: bool,
+    ) {
+        let now = self.now();
+        if let Err(e) = self.mutate_and_persist(|state| {
+            let mut changed = false;
+            for acct in &mut state.colab_accounts {
+                if acct.id.as_str() == account_id {
+                    acct.record_runtime_provisioned(runner_name.to_string(), is_gpu);
+                    acct.updated_at = now;
+                    changed = true;
+                } else if acct
+                    .active_runtime_names
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(runner_name))
+                {
+                    acct.record_runtime_deleted(runner_name);
+                    acct.updated_at = now;
+                    changed = true;
+                }
+            }
+            for target in &mut state.saved_runner_targets {
+                if target.repo_full_name.eq_ignore_ascii_case(repo_full_name) {
+                    target
+                        .slot_accounts
+                        .insert(runner_name.to_string(), account_id.to_string());
+                    changed = true;
+                }
+            }
+            Ok(((), changed))
+        }) {
+            eprintln!(
+                "colab-cron: warning: failed to record headless session '{runner_name}' on '{account_id}': {e}"
+            );
+        }
     }
 
     pub(crate) fn sync_refreshed_account_token(&self, account: &crate::domain::ColabAccount) {
@@ -426,9 +479,26 @@ impl ColabCronService {
         let account_pool: Vec<String> = if let Some(ref explicit) = spec.account_id {
             vec![explicit.clone()]
         } else {
-            self.list_colab_accounts()?
+            let all_enabled: Vec<_> = self
+                .list_colab_accounts()?
                 .into_iter()
                 .filter(|a| a.enabled)
+                .collect();
+            let mut pool: Vec<_> = all_enabled
+                .iter()
+                .filter(|a| a.has_access_token)
+                .cloned()
+                .collect();
+            if pool.is_empty() {
+                pool = all_enabled;
+            }
+            pool.sort_by_key(|a| {
+                (
+                    !a.session_policy.can_provision_more,
+                    a.session_policy.active_sessions,
+                )
+            });
+            pool.into_iter()
                 .map(|a| a.id.as_str().to_string())
                 .collect()
         };
