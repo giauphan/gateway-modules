@@ -24,6 +24,7 @@ pub fn run_http_server<R: CommandRunner + 'static>(
     service: &Arc<BridgeService<R>>,
 ) -> io::Result<()> {
     let listener = TcpListener::bind(bind_addr)?;
+    let _ = service.mark_http_listener_started();
     let local_addr = listener.local_addr()?;
     let cfg = service.config_snapshot();
     let secret = service.secret_snapshot();
@@ -45,6 +46,37 @@ pub fn run_http_server<R: CommandRunner + 'static>(
     eprintln!("[agy-mcp-bridge] Paste into Gemini Web  : https://<YOUR-HTTPS-DOMAIN>/mcp/{secret}");
 
     serve_listener(&listener, service)
+}
+
+/// Ensures the local Streamable HTTP server is listening in a background thread
+/// so a local Cloudflare Tunnel can forward to `http://<host>:<port>` even when
+/// running in Toolcase Gateway `stdio-stream` mode.
+///
+/// # Errors
+/// Returns an error if binding fails for a reason other than `AddrInUse`.
+pub fn ensure_background_http_server<R: CommandRunner + 'static>(
+    service: &Arc<BridgeService<R>>,
+) -> Result<(), String> {
+    if !service.mark_http_listener_started() {
+        return Ok(());
+    }
+    let cfg = service.config_snapshot();
+    let bind_addr = format!("{}:{}", cfg.host, cfg.port);
+    match TcpListener::bind(&bind_addr) {
+        Ok(listener) => {
+            let svc = Arc::clone(service);
+            thread::spawn(move || {
+                if let Err(e) = serve_listener(&listener, &svc) {
+                    eprintln!("[agy-mcp-bridge] background HTTP server error: {e}");
+                }
+            });
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => Ok(()),
+        Err(e) => Err(format!(
+            "Failed to bind local HTTP server on {bind_addr}: {e}"
+        )),
+    }
 }
 
 /// Accepts connections on a pre-bound [`TcpListener`] (also used by integration tests).

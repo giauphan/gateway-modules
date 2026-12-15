@@ -7,7 +7,9 @@ use crate::domain::{
     SERVER_INSTRUCTIONS, SERVICE_NAME,
 };
 use crate::ports::CommandRunner;
+use crate::tunnel::{CloudflareTunnelManager, TunnelStatus};
 use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Core application service coordinating MCP Streamable HTTP & Toolcase Gateway calls.
@@ -15,6 +17,8 @@ pub struct BridgeService<R: CommandRunner> {
     config: RwLock<BridgeConfig>,
     secret: RwLock<String>,
     runner: Arc<R>,
+    tunnel: CloudflareTunnelManager,
+    http_listener_started: AtomicBool,
 }
 
 impl<R: CommandRunner> BridgeService<R> {
@@ -24,7 +28,61 @@ impl<R: CommandRunner> BridgeService<R> {
             config: RwLock::new(config),
             secret: RwLock::new(secret),
             runner,
+            tunnel: CloudflareTunnelManager::new(),
+            http_listener_started: AtomicBool::new(false),
         }
+    }
+
+    pub fn mark_http_listener_started(&self) -> bool {
+        !self.http_listener_started.swap(true, Ordering::AcqRel)
+    }
+
+    #[must_use]
+    pub fn cloudflare_status(&self, include_raw_secret_url: bool) -> TunnelStatus {
+        let cfg = self.config_snapshot();
+        let sec = self.secret_snapshot();
+        self.tunnel.status(
+            &cfg.cloudflared_bin,
+            &cfg.local_http_url(),
+            &sec,
+            include_raw_secret_url,
+        )
+    }
+
+    /// Starts the local Cloudflare Tunnel using either explicit overrides or saved config.
+    ///
+    /// # Errors
+    /// Returns an error string if `cloudflared` cannot be spawned.
+    pub fn start_cloudflare_tunnel(
+        &self,
+        token_override: Option<&str>,
+        hostname_override: Option<&str>,
+    ) -> Result<TunnelStatus, String> {
+        let cfg = self.config_snapshot();
+        let sec = self.secret_snapshot();
+        let token = token_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(cfg.cloudflare_tunnel_token.as_deref());
+        let hostname = hostname_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(cfg.cloudflare_public_hostname.as_deref());
+        self.tunnel.start(
+            &cfg.cloudflared_bin,
+            &cfg.local_http_url(),
+            token,
+            hostname,
+            &sec,
+        )
+    }
+
+    #[must_use]
+    pub fn stop_cloudflare_tunnel(&self) -> TunnelStatus {
+        let cfg = self.config_snapshot();
+        let sec = self.secret_snapshot();
+        self.tunnel
+            .stop(&cfg.cloudflared_bin, &cfg.local_http_url(), &sec)
     }
 
     #[must_use]
@@ -181,8 +239,41 @@ impl<R: CommandRunner> BridgeService<R> {
             "agy_server_status" => self.execute_server_status(arguments),
             "agy_ask_readonly" => self.execute_agy_headless(arguments, true),
             "agy_run_task" => self.execute_agy_headless(arguments, false),
+            "agy_cloudflare_tunnel" => self.execute_cloudflare_tunnel_tool(arguments),
             other => Err(DomainError::UnknownTool(format!("Unknown tool: {other}"))),
         }
+    }
+
+    fn execute_cloudflare_tunnel_tool(
+        &self,
+        arguments: &Map<String, Value>,
+    ) -> Result<Value, DomainError> {
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .map_or("status", str::trim);
+
+        let status = match action {
+            "status" => self.cloudflare_status(false),
+            "start" => {
+                let token = arguments.get("tunnel_token").and_then(Value::as_str);
+                let hostname = arguments.get("public_hostname").and_then(Value::as_str);
+                self.start_cloudflare_tunnel(token, hostname)
+                    .map_err(DomainError::Execution)?
+            }
+            "stop" => self.stop_cloudflare_tunnel(),
+            other => {
+                return Err(DomainError::InvalidParam(format!(
+                    "Invalid action '{other}' (expected status, start, or stop)"
+                )));
+            }
+        };
+
+        let pretty = serde_json::to_string_pretty(&status).unwrap_or_default();
+        Ok(json!({
+            "isError": false,
+            "content": [{ "type": "text", "text": pretty }]
+        }))
     }
 
     fn execute_server_status(&self, arguments: &Map<String, Value>) -> Result<Value, DomainError> {

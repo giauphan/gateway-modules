@@ -1,8 +1,8 @@
 //! Infrastructure Adapter: Secret key lifecycle (`0600` file persistence) and config loading.
 
 use crate::domain::{
-    BridgeConfig, DEFAULT_HOST, DEFAULT_MAX_OUTPUT_CHARS, DEFAULT_MAX_TIMEOUT_SEC, DEFAULT_PORT,
-    DEFAULT_TIMEOUT_SEC,
+    BridgeConfig, DEFAULT_CLOUDFLARED_BIN, DEFAULT_HOST, DEFAULT_MAX_OUTPUT_CHARS,
+    DEFAULT_MAX_TIMEOUT_SEC, DEFAULT_PORT, DEFAULT_TIMEOUT_SEC,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -133,6 +133,22 @@ fn find_in_path(binary_name: &str) -> Option<String> {
     None
 }
 
+/// Locates `cloudflared` in `AGY_CLOUDFLARED_BIN`, `PATH`, or `/usr/local/bin/cloudflared`.
+#[must_use]
+pub fn resolve_cloudflared_bin() -> String {
+    if let Some(bin) = env_non_empty("AGY_CLOUDFLARED_BIN") {
+        return bin;
+    }
+    if let Some(found) = find_in_path(DEFAULT_CLOUDFLARED_BIN) {
+        return found;
+    }
+    let usr_local = Path::new("/usr/local/bin/cloudflared");
+    if usr_local.is_file() {
+        return usr_local.display().to_string();
+    }
+    DEFAULT_CLOUDFLARED_BIN.to_string()
+}
+
 /// Loads [`BridgeConfig`] from `config.json` (if present in `base_dir`) overlaid with environment variables.
 #[must_use]
 pub fn load_bridge_config(base_dir: &Path) -> BridgeConfig {
@@ -193,6 +209,32 @@ pub fn load_bridge_config(base_dir: &Path) -> BridgeConfig {
         .or_else(|| file_cfg.as_ref().map(|c| c.allow_skip_permissions))
         .unwrap_or(false);
 
+    let cloudflared_bin = env_non_empty("AGY_CLOUDFLARED_BIN")
+        .or_else(|| {
+            file_cfg
+                .as_ref()
+                .map(|c| c.cloudflared_bin.clone())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(resolve_cloudflared_bin);
+
+    let cloudflare_tunnel_token = env_non_empty("AGY_CF_TUNNEL_TOKEN").or_else(|| {
+        file_cfg
+            .as_ref()
+            .and_then(|c| c.cloudflare_tunnel_token.clone())
+    });
+
+    let cloudflare_public_hostname = env_non_empty("AGY_CF_PUBLIC_HOSTNAME").or_else(|| {
+        file_cfg
+            .as_ref()
+            .and_then(|c| c.cloudflare_public_hostname.clone())
+    });
+
+    let cloudflare_auto_start = env_non_empty("AGY_CLOUDFLARE_ENABLED")
+        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        .or_else(|| file_cfg.as_ref().map(|c| c.cloudflare_auto_start))
+        .unwrap_or(false);
+
     let mcp_secret = file_cfg.and_then(|c| c.mcp_secret);
 
     BridgeConfig {
@@ -206,6 +248,10 @@ pub fn load_bridge_config(base_dir: &Path) -> BridgeConfig {
         max_timeout_sec,
         allow_skip_permissions,
         mcp_secret,
+        cloudflared_bin,
+        cloudflare_tunnel_token,
+        cloudflare_public_hostname,
+        cloudflare_auto_start,
     }
 }
 
