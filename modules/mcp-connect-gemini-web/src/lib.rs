@@ -8,4 +8,5 @@ pub mod ports;
 pub mod runner;
 pub mod secret;
 pub mod service;
+pub mod tunnel;
 pub mod ui;

@@ -113,6 +113,8 @@ impl ReasoningEffort {
     }
 }
 
+pub const DEFAULT_CLOUDFLARED_BIN: &str = "cloudflared";
+
 /// Runtime configuration for the MCP bridge (loaded from env / `config.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeConfig {
@@ -127,6 +129,18 @@ pub struct BridgeConfig {
     pub allow_skip_permissions: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_secret: Option<String>,
+    #[serde(default = "default_cloudflared_bin")]
+    pub cloudflared_bin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare_tunnel_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare_public_hostname: Option<String>,
+    #[serde(default)]
+    pub cloudflare_auto_start: bool,
+}
+
+fn default_cloudflared_bin() -> String {
+    DEFAULT_CLOUDFLARED_BIN.to_string()
 }
 
 impl BridgeConfig {
@@ -185,9 +199,13 @@ impl BridgeConfig {
         Ok(target)
     }
 
-    /// Returns a redacted copy safe for HTTP JSON responses (never exposes `mcp_secret`).
+    /// Returns a redacted copy safe for HTTP JSON responses (never exposes secrets).
     #[must_use]
     pub fn redacted_json(&self, secret_configured: bool, secret_preview: &str) -> Value {
+        let cf_token_configured = self
+            .cloudflare_tunnel_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         json!({
             "host": self.host,
             "port": self.port,
@@ -200,7 +218,17 @@ impl BridgeConfig {
             "allow_skip_permissions": self.allow_skip_permissions,
             "secret_configured": secret_configured,
             "secret_preview": secret_preview,
+            "cloudflared_bin": self.cloudflared_bin,
+            "cloudflare_tunnel_token_configured": cf_token_configured,
+            "cloudflare_public_hostname": self.cloudflare_public_hostname,
+            "cloudflare_auto_start": self.cloudflare_auto_start,
         })
+    }
+
+    /// Returns the local HTTP origin URL (`http://<host>:<port>`).
+    #[must_use]
+    pub fn local_http_url(&self) -> String {
+        format!("http://{}:{}", self.host, self.port)
     }
 }
 
@@ -311,14 +339,48 @@ pub fn truncate_text(text: &str, limit: usize) -> Cow<'_, str> {
     ))
 }
 
-/// Returns the canonical MCP `tools/list` schema matching `agy_mcp_server.py`.
+/// Returns the canonical MCP `tools/list` schema.
 #[must_use]
 pub fn tools_schema(default_timeout_sec: u64, max_timeout_sec: u64) -> Value {
     json!([
         server_status_tool_schema(),
         ask_readonly_tool_schema(default_timeout_sec, max_timeout_sec),
-        run_task_tool_schema(default_timeout_sec, max_timeout_sec)
+        run_task_tool_schema(default_timeout_sec, max_timeout_sec),
+        cloudflare_tunnel_tool_schema()
     ])
+}
+
+fn cloudflare_tunnel_tool_schema() -> Value {
+    json!({
+        "name": "agy_cloudflare_tunnel",
+        "description": "Manages the local Cloudflare Tunnel (cloudflared) exposing this MCP bridge over HTTPS for Gemini Web Connected Apps.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "start", "stop"],
+                    "description": "Tunnel lifecycle action (default: status)."
+                },
+                "tunnel_token": {
+                    "type": "string",
+                    "description": "Optional Cloudflare Named Tunnel token (omit for zero-account Quick Tunnel)."
+                },
+                "public_hostname": {
+                    "type": "string",
+                    "description": "Optional custom HTTPS hostname for Named Tunnel display."
+                }
+            },
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "Manage Local Cloudflare Tunnel",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": true
+        }
+    })
 }
 
 fn server_status_tool_schema() -> Value {

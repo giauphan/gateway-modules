@@ -9,6 +9,7 @@ use mcp_connect_gemini_web::handlers::handle_request;
 use mcp_connect_gemini_web::http_server::serve_listener;
 use mcp_connect_gemini_web::ports::CommandRunner;
 use mcp_connect_gemini_web::service::BridgeService;
+use mcp_connect_gemini_web::tunnel::{extract_trycloudflare_url, normalize_https_hostname};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -88,6 +89,10 @@ fn make_test_config(root: &Path, allow_skip: bool) -> BridgeConfig {
         max_timeout_sec: 600,
         allow_skip_permissions: allow_skip,
         mcp_secret: None,
+        cloudflared_bin: "cloudflared".to_string(),
+        cloudflare_tunnel_token: None,
+        cloudflare_public_hostname: None,
+        cloudflare_auto_start: false,
     }
 }
 
@@ -204,12 +209,12 @@ fn service_tools_and_jsonrpc_dispatch() {
     assert_eq!(init_val["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(init_val["result"]["serverInfo"]["name"], "agy-vps-bridge");
 
-    // tools/list returns 3 tools
+    // tools/list returns 4 tools (including agy_cloudflare_tunnel)
     let list_resp = service
         .dispatch_jsonrpc(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
         .unwrap_or_default();
     let tools = list_resp["result"]["tools"].as_array().map_or(0, Vec::len);
-    assert_eq!(tools, 3);
+    assert_eq!(tools, 4);
 
     // agy_server_status
     let status_resp = service
@@ -284,7 +289,11 @@ fn gateway_stdio_stream_handlers_work() {
         timed_out: false,
     }));
     let secret = "gw-secret-token-abcdef123456";
-    let service = BridgeService::new(make_test_config(&root, false), secret.to_string(), runner);
+    let service = Arc::new(BridgeService::new(
+        make_test_config(&root, false),
+        secret.to_string(),
+        runner,
+    ));
 
     // Health
     let health = handle_request(
@@ -293,6 +302,24 @@ fn gateway_stdio_stream_handlers_work() {
         &root,
     );
     assert_eq!(health["status"], 200);
+
+    // Cloudflare status & stop endpoints
+    let cf_status = handle_request(
+        &json!({ "method": "GET", "path": "/custom/mcp-connect-gemini-web/cloudflare/status" }),
+        &service,
+        &root,
+    );
+    assert_eq!(cf_status["status"], 200);
+    let cf_body: Value =
+        serde_json::from_str(cf_status["body"].as_str().unwrap_or("{}")).unwrap_or_default();
+    assert_eq!(cf_body["running"], false);
+
+    let cf_stop = handle_request(
+        &json!({ "method": "POST", "path": "/custom/mcp-connect-gemini-web/cloudflare/stop" }),
+        &service,
+        &root,
+    );
+    assert_eq!(cf_stop["status"], 200);
 
     // UI
     let ui = handle_request(
@@ -423,4 +450,55 @@ fn send_raw_http(addr: std::net::SocketAddr, request: &str) -> String {
     let mut response = String::new();
     let _ = stream.read_to_string(&mut response);
     response
+}
+
+#[test]
+fn cloudflare_url_extraction_and_tool_status() {
+    let sample = "2026-12-15T10:50:00Z INF |  https://bright-river-42.trycloudflare.com  |";
+    assert_eq!(
+        extract_trycloudflare_url(sample),
+        Some("https://bright-river-42.trycloudflare.com".to_string())
+    );
+    assert_eq!(extract_trycloudflare_url("https://evil.example.com"), None);
+    assert_eq!(
+        extract_trycloudflare_url("https://bad_sub.trycloudflare.com"),
+        None
+    );
+
+    assert_eq!(
+        normalize_https_hostname("mcp.example.com/"),
+        "https://mcp.example.com"
+    );
+    assert_eq!(
+        normalize_https_hostname("https://mcp.example.com/"),
+        "https://mcp.example.com"
+    );
+
+    let root = make_temp_dir("cf_tool");
+    let runner = Arc::new(MockRunner::new(CommandOutput {
+        exit_code: 0,
+        stdout: "ok".to_string(),
+        stderr: String::new(),
+        timed_out: false,
+    }));
+    let service = BridgeService::new(
+        make_test_config(&root, false),
+        "cf-test-secret-0123456789".to_string(),
+        runner,
+    );
+    let resp = service
+        .dispatch_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": "agy_cloudflare_tunnel", "arguments": { "action": "status" } }
+        }))
+        .unwrap_or_default();
+    assert_eq!(resp["result"]["isError"], false);
+    assert!(resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("\"running\": false"));
+
+    let _ = std::fs::remove_dir_all(&root);
 }

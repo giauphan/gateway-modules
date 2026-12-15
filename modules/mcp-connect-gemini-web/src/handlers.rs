@@ -1,13 +1,14 @@
 //! Interface Adapter: Toolcase Gateway `stdio-stream` HTTP/JSON-RPC route dispatcher.
 
 use crate::domain::{DomainError, GATEWAY_MOUNT_PREFIX, MODULE_ID, MOUNT_PREFIX, SERVICE_NAME};
-use crate::http_server::evaluate_mcp_http_request;
+use crate::http_server::{ensure_background_http_server, evaluate_mcp_http_request};
 use crate::ports::CommandRunner;
 use crate::secret::save_config_file;
 use crate::service::BridgeService;
 use crate::ui::render_dashboard_html;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const BUNDLED_SETTINGS_JSON: &str = include_str!("../settings.json");
 
@@ -87,9 +88,9 @@ pub fn make_method_not_allowed_resp(allowed: &str) -> Value {
 
 /// Dispatches a single Toolcase Gateway `stdio-stream` JSON-RPC frame.
 #[must_use]
-pub fn handle_request<R: CommandRunner>(
+pub fn handle_request<R: CommandRunner + 'static>(
     req: &Value,
-    service: &BridgeService<R>,
+    service: &Arc<BridgeService<R>>,
     base_dir: &Path,
 ) -> Value {
     let raw_path = req.get("path").and_then(Value::as_str).unwrap_or("/");
@@ -157,6 +158,9 @@ pub fn handle_request<R: CommandRunner>(
                 .unwrap_or_else(|_| json!({ "raw": BUNDLED_SETTINGS_JSON }));
             make_json_resp(200, &parsed)
         }
+        "/cloudflare/status" | "/cloudflare/start" | "/cloudflare/stop" => {
+            handle_cloudflare_route(route, method, query, req, service)
+        }
         "/tools/list" => {
             if !is_get && !is_post {
                 return make_method_not_allowed_resp("GET, POST");
@@ -180,7 +184,65 @@ pub fn handle_request<R: CommandRunner>(
     }
 }
 
+fn handle_cloudflare_route<R: CommandRunner + 'static>(
+    route: &str,
+    method: &str,
+    query: &str,
+    req: &Value,
+    service: &Arc<BridgeService<R>>,
+) -> Value {
+    match route {
+        "/cloudflare/status" => {
+            if !method.eq_ignore_ascii_case("GET") {
+                return make_method_not_allowed_resp("GET");
+            }
+            let reveal = query
+                .split('&')
+                .any(|p| p == "reveal=1" || p == "reveal=true");
+            let status = service.cloudflare_status(reveal);
+            make_json_resp(200, &serde_json::to_value(status).unwrap_or_default())
+        }
+        "/cloudflare/start" => {
+            if !method.eq_ignore_ascii_case("POST") {
+                return make_method_not_allowed_resp("POST");
+            }
+            handle_cloudflare_start(req, service)
+        }
+        "/cloudflare/stop" => {
+            if !method.eq_ignore_ascii_case("POST") {
+                return make_method_not_allowed_resp("POST");
+            }
+            let status = service.stop_cloudflare_tunnel();
+            make_json_resp(200, &serde_json::to_value(status).unwrap_or_default())
+        }
+        _ => make_json_resp(
+            404,
+            &json!({ "error": format!("Route not found: {route}") }),
+        ),
+    }
+}
+
+fn handle_cloudflare_start<R: CommandRunner + 'static>(
+    req: &Value,
+    service: &Arc<BridgeService<R>>,
+) -> Value {
+    let body = match parse_json_body(req) {
+        Ok(v) => v,
+        Err(e) => return make_json_resp(400, &json!({ "error": e })),
+    };
+    if let Err(e) = ensure_background_http_server(service) {
+        return make_json_resp(500, &json!({ "error": e }));
+    }
+    let token = body.get("tunnel_token").and_then(Value::as_str);
+    let hostname = body.get("public_hostname").and_then(Value::as_str);
+    match service.start_cloudflare_tunnel(token, hostname) {
+        Ok(status) => make_json_resp(200, &serde_json::to_value(status).unwrap_or_default()),
+        Err(e) => make_json_resp(500, &json!({ "error": e })),
+    }
+}
+
 fn handle_health<R: CommandRunner>(service: &BridgeService<R>) -> Value {
+    let cf = service.cloudflare_status(false);
     make_json_resp(
         200,
         &json!({
@@ -189,7 +251,8 @@ fn handle_health<R: CommandRunner>(service: &BridgeService<R>) -> Value {
             "module_id": MODULE_ID,
             "service": SERVICE_NAME,
             "version": env!("CARGO_PKG_VERSION"),
-            "config": service.redacted_config_json()
+            "config": service.redacted_config_json(),
+            "cloudflare": cf
         }),
     )
 }
@@ -268,6 +331,7 @@ fn handle_update_config<R: CommandRunner>(
     if let Some(allow_skip) = obj.get("allow_skip_permissions").and_then(Value::as_bool) {
         cfg.allow_skip_permissions = allow_skip;
     }
+    apply_cloudflare_config_fields(obj, &mut cfg);
 
     let new_secret = obj
         .get("mcp_secret")
@@ -287,6 +351,40 @@ fn handle_update_config<R: CommandRunner>(
         200,
         &json!({ "ok": true, "config": service.redacted_config_json() }),
     )
+}
+
+fn apply_cloudflare_config_fields(obj: &Map<String, Value>, cfg: &mut crate::domain::BridgeConfig) {
+    if let Some(cf_bin) = obj
+        .get("cloudflared_bin")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        if !cf_bin.is_empty() {
+            cfg.cloudflared_bin = cf_bin.to_string();
+        }
+    }
+    if let Some(cf_token) = obj.get("cloudflare_tunnel_token").and_then(Value::as_str) {
+        let trimmed = cf_token.trim();
+        cfg.cloudflare_tunnel_token = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(cf_host) = obj
+        .get("cloudflare_public_hostname")
+        .and_then(Value::as_str)
+    {
+        let trimmed = cf_host.trim();
+        cfg.cloudflare_public_hostname = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(cf_auto) = obj.get("cloudflare_auto_start").and_then(Value::as_bool) {
+        cfg.cloudflare_auto_start = cf_auto;
+    }
 }
 
 fn handle_gateway_tool_call<R: CommandRunner>(

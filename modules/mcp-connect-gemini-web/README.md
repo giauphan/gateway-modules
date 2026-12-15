@@ -11,10 +11,13 @@ Built as a zero-Python, Clean Architecture Rust replacement for [`giauphan-kingk
 - **Dual Runtime Modes**:
   - **Toolcase Gateway (`stdio-stream`)**: Default mode when launched via `./run.sh`. Mounts under `/custom/mcp-connect-gemini-web` with embedded zero-CDN UI (`/ui`), `/health`, `/config`, `/settings`, Gateway MCP `/tools/list` + `/tools/call`, and Streamable HTTP `/mcp/<secret>`.
   - **Standalone HTTP Server (`--serve`)**: Drop-in replacement for `agy_mcp_server.py` listening on `127.0.0.1:8788` (configurable via `AGY_MCP_HOST` / `AGY_MCP_PORT` or `--host` / `--port`).
-- **3 MCP Tools**:
+- **4 MCP Tools**:
   - `agy_server_status` (read-only): reports `agy --version`, `agy remote-control status`, top non-hidden directories under `AGY_ALLOWED_ROOT`, and `git status -sb`.
   - `agy_ask_readonly` (read-only): executes `agy -p ... --output-format json --mode plan` without modifying files.
   - `agy_run_task`: executes `agy -p ... --output-format json` in an allowed workspace, returning `conversation_id` for follow-ups.
+  - `agy_cloudflare_tunnel`: inspects, starts, or stops the built-in local `cloudflared` HTTPS tunnel (Quick `*.trycloudflare.com` or Named Tunnel).
+- **Built-In Local Cloudflare Tunnel (`cloudflared`)**:
+  - Run `./mcp-connect-gemini-web --serve --cloudflare` (or click **Start Cloudflare Tunnel** in `/custom/mcp-connect-gemini-web/ui` or call `POST /cloudflare/start`) to automatically start the local HTTP server + `cloudflared` and get a ready-to-paste `https://<...>.trycloudflare.com/mcp/<SECRET>` URL for Gemini Web!
 - **Security Hardening**:
   - Constant-time secret verification (`ring::constant_time`) for both `/mcp/<SECRET>` path tokens and `Authorization: Bearer <SECRET>`.
   - Unauthorized requests fail closed with `404 Not Found`.
@@ -33,8 +36,8 @@ cd modules/mcp-connect-gemini-web
 cargo build --release --locked
 cp target/release/mcp-connect-gemini-web ./mcp-connect-gemini-web
 
-# Start standalone MCP Streamable HTTP server on 127.0.0.1:8788
-AGY_ALLOWED_ROOT=/home/ubuntu ./mcp-connect-gemini-web --serve
+# Start standalone MCP Streamable HTTP server + automatic local Cloudflare HTTPS tunnel
+AGY_ALLOWED_ROOT=/home/ubuntu ./mcp-connect-gemini-web --serve --cloudflare
 ```
 
 ### Systemd User Service (`~/.config/systemd/user/agy-mcp-bridge.service`)
@@ -86,3 +89,7 @@ systemctl --user enable --now agy-mcp-bridge.service
 | `AGY_ALLOW_SKIP_PERMISSIONS` | `0` | Set to `1` to allow `auto_approve=true` |
 | `AGY_MCP_SECRET` | auto-generated | Explicit secret token (overrides key file) |
 | `AGY_MCP_KEY_FILE` | `~/.config/agy-mcp-bridge/secret.key` | Secret key file path (`0600`) |
+| `AGY_CLOUDFLARED_BIN` | `PATH` or `/usr/local/bin/cloudflared` | Path to local `cloudflared` binary |
+| `AGY_CLOUDFLARE_ENABLED` | `0` | Set to `1` to auto-start `cloudflared` in `--serve` mode |
+| `AGY_CF_TUNNEL_TOKEN` | *(empty)* | Optional Cloudflare Named Tunnel token (empty = Quick Tunnel) |
+| `AGY_CF_PUBLIC_HOSTNAME` | *(empty)* | Optional custom HTTPS hostname for Named Tunnel URL display |

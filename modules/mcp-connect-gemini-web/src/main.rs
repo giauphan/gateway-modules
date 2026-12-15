@@ -93,6 +93,7 @@ fn print_help() {
     println!("Usage: {MODULE_ID} [options]");
     println!("  (no args)            Run Toolcase Gateway stdio-stream JSON-RPC loop");
     println!("  --serve, serve       Run standalone MCP Streamable HTTP server");
+    println!("  --cloudflare         Auto-start local cloudflared HTTPS tunnel (Quick or Named)");
     println!(
         "  --host <ADDR>        Override standalone bind host (default: AGY_MCP_HOST / 127.0.0.1)"
     );
@@ -113,6 +114,7 @@ fn main() {
     }
 
     let serve_mode = args.iter().any(|a| a == "--serve" || a == "serve");
+    let cli_cloudflare = args.iter().any(|a| a == "--cloudflare");
     let mut host_override: Option<String> = None;
     let mut port_override: Option<u16> = None;
     let mut idx = 1;
@@ -151,10 +153,36 @@ fn main() {
     };
 
     let bind_addr = format!("{}:{}", config.host, config.port);
+    let enable_cloudflare = cli_cloudflare || config.cloudflare_auto_start;
     let runner = Arc::new(SystemCommandRunner::new());
     let service = Arc::new(BridgeService::new(config, secret, runner));
 
     if serve_mode {
+        if enable_cloudflare {
+            let svc_cf = Arc::clone(&service);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                match svc_cf.start_cloudflare_tunnel(None, None) {
+                    Ok(status) => {
+                        if let Some(url) = status.gemini_mcp_url {
+                            eprintln!(
+                                "[agy-mcp-bridge] Cloudflare Tunnel READY — Paste into Gemini Web:\n  {url}"
+                            );
+                        } else if let Some(pub_url) = status.public_url {
+                            eprintln!("[agy-mcp-bridge] Cloudflare Tunnel active: {pub_url}");
+                        } else {
+                            eprintln!(
+                                "[agy-mcp-bridge] Cloudflare Tunnel started (pid {:?})",
+                                status.pid
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[agy-mcp-bridge] Cloudflare Tunnel start failed: {e}");
+                    }
+                }
+            });
+        }
         if let Err(e) = run_http_server(&bind_addr, &service) {
             eprintln!("[{MODULE_ID}] FATAL: HTTP server failed on {bind_addr}: {e}");
             std::process::exit(1);
@@ -165,7 +193,7 @@ fn main() {
     run_stdio_loop(&service, &base_dir);
 }
 
-fn run_stdio_loop(service: &BridgeService<SystemCommandRunner>, base_dir: &std::path::Path) {
+fn run_stdio_loop(service: &Arc<BridgeService<SystemCommandRunner>>, base_dir: &std::path::Path) {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();

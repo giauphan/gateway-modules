@@ -7,5 +7,7 @@
   "max_output_chars": 24000,
   "default_timeout_sec": 240,
   "max_timeout_sec": 600,
-  "allow_skip_permissions": false
+  "allow_skip_permissions": false,
+  "cloudflared_bin": "cloudflared",
+  "cloudflare_auto_start": false
 }

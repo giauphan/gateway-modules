@@ -2,7 +2,7 @@
   "id": "mcp-connect-gemini-web",
   "name": "MCP Connect Gemini Web",
   "short_name": "Agy MCP Bridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "namespace": "/custom/mcp-connect-gemini-web",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -10,6 +10,7 @@
     "mcp",
     "streamable_http",
     "agy_bridge",
+    "cloudflare_tunnel",
     "tasks"
   ],
   "icon": "🔌",
@@ -92,6 +93,36 @@
         "secret": true,
         "placeholder": "Leave empty to auto-load ~/.config/agy-mcp-bridge/secret.key",
         "description": "43-char URL-safe secret authenticating /mcp/<secret> and Bearer tokens"
+      },
+      {
+        "key": "cloudflared_bin",
+        "label": "cloudflared Binary Path",
+        "type": "text",
+        "default": "cloudflared",
+        "placeholder": "/usr/local/bin/cloudflared",
+        "description": "Path to local cloudflared binary for HTTPS tunneling"
+      },
+      {
+        "key": "cloudflare_tunnel_token",
+        "label": "Cloudflare Named Tunnel Token (Optional)",
+        "type": "password",
+        "secret": true,
+        "placeholder": "Leave empty for zero-account Quick Tunnel (*.trycloudflare.com)",
+        "description": "Optional Cloudflare Tunnel token for a permanent custom domain"
+      },
+      {
+        "key": "cloudflare_public_hostname",
+        "label": "Cloudflare Public Hostname (Optional)",
+        "type": "text",
+        "placeholder": "mcp.example.com",
+        "description": "Optional custom HTTPS hostname displayed for Named Tunnel URLs"
+      },
+      {
+        "key": "cloudflare_auto_start",
+        "label": "Auto-Start Cloudflare Tunnel",
+        "type": "boolean",
+        "default": false,
+        "description": "Automatically launch local cloudflared when starting in --serve mode"
       }
     ]
   },
@@ -208,6 +239,36 @@
         "readOnlyHint": false,
         "destructiveHint": true,
         "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "agy_cloudflare_tunnel",
+      "description": "Manages the local Cloudflare Tunnel (cloudflared) exposing this MCP bridge over HTTPS for Gemini Web Connected Apps.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["status", "start", "stop"],
+            "description": "Tunnel lifecycle action (default: status)."
+          },
+          "tunnel_token": {
+            "type": "string",
+            "description": "Optional Cloudflare Named Tunnel token (omit for zero-account Quick Tunnel)."
+          },
+          "public_hostname": {
+            "type": "string",
+            "description": "Optional custom HTTPS hostname for Named Tunnel display."
+          }
+        },
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Manage Local Cloudflare Tunnel",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
         "openWorldHint": true
       }
     }
