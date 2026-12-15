@@ -8,6 +8,7 @@ use mcp_connect_gemini_web::domain::{
 use mcp_connect_gemini_web::handlers::handle_request;
 use mcp_connect_gemini_web::http_server::serve_listener;
 use mcp_connect_gemini_web::ports::CommandRunner;
+use mcp_connect_gemini_web::runner::SystemCommandRunner;
 use mcp_connect_gemini_web::service::BridgeService;
 use mcp_connect_gemini_web::tunnel::{extract_trycloudflare_url, normalize_https_hostname};
 use serde_json::{json, Value};
@@ -66,6 +67,26 @@ impl CommandRunner for MockRunner {
             guard.push(args.to_vec());
         }
         Ok(self.agy_output.clone())
+    }
+
+    fn run_allowed_cmd(
+        &self,
+        program: &str,
+        args: &[String],
+        _cwd: &Path,
+        _timeout_sec: u64,
+    ) -> Result<CommandOutput, DomainError> {
+        let mut full = vec![program.to_string()];
+        full.extend(args.iter().cloned());
+        if let Ok(mut guard) = self.captured_args.lock() {
+            guard.push(full.clone());
+        }
+        Ok(CommandOutput {
+            exit_code: 0,
+            stdout: format!("ran: {}", full.join(" ")),
+            stderr: String::new(),
+            timed_out: false,
+        })
     }
 
     fn list_top_dirs(&self, _root: &Path, _limit: usize) -> Vec<String> {
@@ -209,12 +230,12 @@ fn service_tools_and_jsonrpc_dispatch() {
     assert_eq!(init_val["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(init_val["result"]["serverInfo"]["name"], "agy-vps-bridge");
 
-    // tools/list returns 5 tools (including agy_cloudflare_tunnel and agy_write_files)
+    // tools/list returns 6 tools (including agy_cloudflare_tunnel, agy_write_files, agy_run_command)
     let list_resp = service
         .dispatch_jsonrpc(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
         .unwrap_or_default();
     let tools = list_resp["result"]["tools"].as_array().map_or(0, Vec::len);
-    assert_eq!(tools, 5);
+    assert_eq!(tools, 6);
 
     // agy_server_status
     let status_resp = service
@@ -605,6 +626,70 @@ fn agy_write_files_creates_nested_folder_and_blocks_traversal() {
         }))
         .unwrap_or_default();
     assert_eq!(bad_git["error"]["code"], -32602);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn agy_run_command_executes_and_blocks_dangerous_commands() {
+    let root = make_temp_dir("run_cmd");
+    let runner = Arc::new(SystemCommandRunner::new());
+    let service = BridgeService::new(
+        make_test_config(&root, false),
+        "cmd-test-secret-0123456789".to_string(),
+        runner,
+    );
+
+    // 1. Safe real command succeeds
+    let ok_resp = service
+        .dispatch_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "agy_run_command",
+                "arguments": { "command": "echo hello-vps-123" }
+            }
+        }))
+        .unwrap_or_default();
+    assert_eq!(ok_resp["result"]["isError"], false);
+    assert!(ok_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("hello-vps-123"));
+
+    // 2. Non-allowlisted binaries, shell operators, disallowed subcommands, and secret paths are blocked
+    for blocked in [
+        "sudo ls",
+        "rm -rf /",
+        "bash -c 'echo hi'",
+        "curl https://example.com",
+        "echo ok && ls",
+        "echo ok | cat",
+        "echo $(whoami)",
+        "git push origin main",
+        "git reset --hard",
+        "cargo publish",
+        "python3 -c 'import os'",
+        "cat ~/.ssh/id_rsa",
+        "cat ~/.config/agy-mcp-bridge/secret.key",
+    ] {
+        let resp = service
+            .dispatch_jsonrpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "agy_run_command",
+                    "arguments": { "command": blocked }
+                }
+            }))
+            .unwrap_or_default();
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected blocked command: {blocked}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }
