@@ -346,101 +346,104 @@ fn server_status_tool_schema() -> Value {
 }
 
 fn ask_readonly_tool_schema(default_timeout_sec: u64, max_timeout_sec: u64) -> Value {
-    json!({
-        "name": "agy_ask_readonly",
-        "description": "Runs Antigravity CLI (agy -p) in read-only 'plan' mode to analyze code, review diffs, debug logs, or design implementation plans without modifying files.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "prompt": {
-                    "type": "string",
-                    "description": "Question or analysis instruction for agy."
-                },
-                "workdir": {
-                    "type": "string",
-                    "description": "Optional workspace path relative to allowed root."
-                },
-                "conversation_id": {
-                    "type": "string",
-                    "description": "Optional conversation_id from an earlier turn to resume context."
-                },
-                "model": {
-                    "type": "string",
-                    "description": "Optional agy model slug (e.g. 'gemini-4-neon-high')."
-                },
-                "effort": {
-                    "type": "string",
-                    "enum": ["low", "medium", "high", "xhigh", "max"],
-                    "description": "Optional reasoning effort level."
-                },
-                "timeout_sec": {
-                    "type": "integer",
-                    "minimum": MIN_TIMEOUT_SEC,
-                    "maximum": max_timeout_sec,
-                    "description": format!("Timeout in seconds (default {default_timeout_sec}).")
-                }
-            },
-            "required": ["prompt"],
-            "additionalProperties": false
-        },
-        "annotations": {
-            "title": "Ask Antigravity (Read-Only Plan Mode)",
-            "readOnlyHint": true,
-            "destructiveHint": false,
-            "idempotentHint": true,
-            "openWorldHint": false
-        }
-    })
+    agy_prompt_tool_schema(
+        "agy_ask_readonly",
+        "Runs Antigravity CLI (agy -p) in read-only 'plan' mode to analyze code, review diffs, debug logs, or design implementation plans without modifying files.",
+        "Question or analysis instruction for agy.",
+        "Optional conversation_id from an earlier turn to resume context.",
+        "Optional agy model slug (e.g. 'gemini-4-neon-high').",
+        "Ask Antigravity (Read-Only Plan Mode)",
+        true,
+        default_timeout_sec,
+        max_timeout_sec,
+    )
 }
 
 fn run_task_tool_schema(default_timeout_sec: u64, max_timeout_sec: u64) -> Value {
+    agy_prompt_tool_schema(
+        "agy_run_task",
+        "Executes an agentic coding or shell task via `agy -p` inside a workspace on server-vps-compute. Returns the agent response and `conversation_id` for follow-ups.",
+        "Actionable task instruction for Antigravity CLI.",
+        "Optional conversation_id from a prior agy tool call to continue.",
+        "Optional agy model slug.",
+        "Run Antigravity Task on VPS",
+        false,
+        default_timeout_sec,
+        max_timeout_sec,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn agy_prompt_tool_schema(
+    name: &str,
+    description: &str,
+    prompt_desc: &str,
+    conv_desc: &str,
+    model_desc: &str,
+    title: &str,
+    readonly: bool,
+    default_timeout_sec: u64,
+    max_timeout_sec: u64,
+) -> Value {
+    let mut props = serde_json::Map::with_capacity(7);
+    props.insert(
+        "prompt".to_string(),
+        json!({ "type": "string", "description": prompt_desc }),
+    );
+    props.insert(
+        "workdir".to_string(),
+        json!({ "type": "string", "description": "Optional workspace path relative to allowed root." }),
+    );
+    props.insert(
+        "conversation_id".to_string(),
+        json!({ "type": "string", "description": conv_desc }),
+    );
+    props.insert(
+        "model".to_string(),
+        json!({ "type": "string", "description": model_desc }),
+    );
+    props.insert(
+        "effort".to_string(),
+        json!({
+            "type": "string",
+            "enum": ["low", "medium", "high", "xhigh", "max"],
+            "description": "Optional reasoning effort level."
+        }),
+    );
+    if !readonly {
+        props.insert(
+            "auto_approve".to_string(),
+            json!({
+                "type": "boolean",
+                "description": "If true and AGY_ALLOW_SKIP_PERMISSIONS=1 is enabled on the server, passes --dangerously-skip-permissions. Otherwise uses settings.json policy."
+            }),
+        );
+    }
+    props.insert(
+        "timeout_sec".to_string(),
+        json!({
+            "type": "integer",
+            "minimum": MIN_TIMEOUT_SEC,
+            "maximum": max_timeout_sec,
+            "description": format!("Timeout in seconds (default {default_timeout_sec}).")
+        }),
+    );
+
     json!({
-        "name": "agy_run_task",
-        "description": "Executes an agentic coding or shell task via `agy -p` inside a workspace on server-vps-compute. Returns the agent response and `conversation_id` for follow-ups.",
+        "name": name,
+        "description": description,
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "prompt": {
-                    "type": "string",
-                    "description": "Actionable task instruction for Antigravity CLI."
-                },
-                "workdir": {
-                    "type": "string",
-                    "description": "Optional workspace path relative to allowed root."
-                },
-                "conversation_id": {
-                    "type": "string",
-                    "description": "Optional conversation_id from a prior agy tool call to continue."
-                },
-                "model": {
-                    "type": "string",
-                    "description": "Optional agy model slug."
-                },
-                "effort": {
-                    "type": "string",
-                    "enum": ["low", "medium", "high", "xhigh", "max"],
-                    "description": "Optional reasoning effort level."
-                },
-                "auto_approve": {
-                    "type": "boolean",
-                    "description": "If true and AGY_ALLOW_SKIP_PERMISSIONS=1 is enabled on the server, passes --dangerously-skip-permissions. Otherwise uses settings.json policy."
-                },
-                "timeout_sec": {
-                    "type": "integer",
-                    "minimum": MIN_TIMEOUT_SEC,
-                    "maximum": max_timeout_sec,
-                    "description": format!("Timeout in seconds (default {default_timeout_sec}).")
-                }
-            },
+            "properties": Value::Object(props),
             "required": ["prompt"],
             "additionalProperties": false
         },
         "annotations": {
-            "title": "Run Antigravity Task on VPS",
-            "readOnlyHint": false,
-            "destructiveHint": true,
-            "idempotentHint": false,
-            "openWorldHint": true
+            "title": title,
+            "readOnlyHint": readonly,
+            "destructiveHint": !readonly,
+            "idempotentHint": readonly,
+            "openWorldHint": !readonly
         }
     })
 }
