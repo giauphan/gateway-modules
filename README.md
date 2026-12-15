@@ -61,7 +61,7 @@ gateway-modules/
 | **`gemini-web-module`** | **Gemini Web Module** | `0.3.8` | `/custom/gemini-web` | `chat_completions`, `models`, `tasks`, `conversations`, `mcp` | [`modules/gemini-web-module`](modules/gemini-web-module) |
 | **`colab-cron`** | **Colab CI/CD & Cron Orchestrator** | `1.17.5` | `/custom/colab-cron` | `cron`, `cicd`, `colab_cluster`, `tasks`, `mcp`, `persistent_stdio`, `models`, `chat_completions` | [`modules/colab-cron`](modules/colab-cron) |
 | **`muse-ai`** | **Muse AI Standalone Module** | `0.2.3` | `/custom/muse-ai` | `chat_completions`, `chat`, `models`, `image`, `video`, `threads`, `cron`, `mcp`, `persistent_stdio` | [`modules/muse-ai`](modules/muse-ai) |
-| **`mcp-connect-gemini-web`** | **MCP Connect Gemini Web** | `1.3.0` | `/custom/mcp-connect-gemini-web` | `mcp`, `streamable_http`, `agy_bridge`, `cloudflare_tunnel`, `tasks` | [`modules/mcp-connect-gemini-web`](modules/mcp-connect-gemini-web) |
+| **`mcp-connect-gemini-web`** | **MCP Connect Gemini Web** | `1.4.0` | `/custom/mcp-connect-gemini-web` | `mcp`, `streamable_http`, `agy_bridge`, `cloudflare_tunnel`, `tasks` | [`modules/mcp-connect-gemini-web`](modules/mcp-connect-gemini-web) |
 
 ### Module Highlights: `muse-ai`
 - **Encrypted Noise XX CVM Transport & Active WS Heartbeat**: Native Rust WebSocket + Noise XX handshake with 64 MiB chunked service frame reassembly, HTTP CONNECT proxy tunneling (`proxy-guard` compatible), and 20s active WebSocket `Ping` keepalive frames during 60–180s video renders.
