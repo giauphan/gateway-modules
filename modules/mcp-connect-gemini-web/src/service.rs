@@ -366,11 +366,10 @@ fn format_agy_output(
         let response_body = parsed_obj
             .get("response")
             .or_else(|| parsed_obj.get("error"))
-            .map(|v| match v {
+            .map_or_else(String::new, |v| match v {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
-            })
-            .unwrap_or_default();
+            });
 
         let mut header_parts = Vec::with_capacity(4);
         header_parts.push(format!("workdir: {}", workdir.display()));
