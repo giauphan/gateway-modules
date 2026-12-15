@@ -39,7 +39,7 @@ const ALLOWED_DIRECT_BINARIES: [&str; 24] = [
     "mkdir",
 ];
 
-const ALLOWED_GIT_SUBCOMMANDS: [&str; 12] = [
+const ALLOWED_GIT_SUBCOMMANDS: [&str; 16] = [
     "status",
     "diff",
     "log",
@@ -49,9 +49,13 @@ const ALLOWED_GIT_SUBCOMMANDS: [&str; 12] = [
     "ls-files",
     "check-ignore",
     "fetch",
+    "pull",
+    "push",
     "add",
     "commit",
     "switch",
+    "checkout",
+    "worktree",
 ];
 
 const BLOCKED_ARG_SUBSTRINGS: [&str; 9] = [
@@ -142,16 +146,7 @@ fn approve_binary_and_subcommand(program: &str, args: &[String]) -> Result<(), D
             }
             Ok(())
         }
-        "git" => {
-            let sub = args.first().map_or("", String::as_str);
-            if !ALLOWED_GIT_SUBCOMMANDS.contains(&sub) {
-                return Err(DomainError::InvalidParam(format!(
-                    "git subcommand '{sub}' is not allowed (allowed: {})",
-                    ALLOWED_GIT_SUBCOMMANDS.join(", ")
-                )));
-            }
-            Ok(())
-        }
+        "git" => approve_git_subcommand(args),
         "python3" => {
             let ok = match args {
                 [flag] if flag == "--version" || flag == "-V" => true,
@@ -174,27 +169,72 @@ fn approve_binary_and_subcommand(program: &str, args: &[String]) -> Result<(), D
             }
             Ok(())
         }
-        "gh" => {
-            let ok = matches!(
-                args,
-                [a, b, ..]
-                    if matches!(
-                        (a.as_str(), b.as_str()),
-                        ("run" | "pr" | "issue", "view" | "list") | ("pr", "checks")
-                    )
-            );
-            if !ok {
-                return Err(DomainError::InvalidParam(
-                    "gh is restricted to read-only run/pr/issue view|list and pr checks"
-                        .to_string(),
-                ));
-            }
-            Ok(())
-        }
+        "gh" => approve_gh_subcommand(args),
         other => Err(DomainError::InvalidParam(format!(
-            "Command '{other}' is not in the allowlist (allowed: cargo, rustc, rustup, rustfmt, git [safe subcommands], pytest, python3 [-m pytest/unittest], npm, pnpm, yarn, go, gh [read-only], rg, fd, jq, ls, pwd, wc, stat, head, tail, cat, find, grep, file, sha256sum, echo, mkdir)"
+            "Command '{other}' is not in the allowlist (allowed: cargo, rustc, rustup, rustfmt, git [safe subcommands incl. non-force push/pull/checkout/worktree], pytest, python3 [-m pytest/unittest], npm, pnpm, yarn, go, gh [run/pr/issue + pr create/merge], rg, fd, jq, ls, pwd, wc, stat, head, tail, cat, find, grep, file, sha256sum, echo, mkdir)"
         ))),
     }
+}
+
+fn approve_git_subcommand(args: &[String]) -> Result<(), DomainError> {
+    let sub = args.first().map_or("", String::as_str);
+    if !ALLOWED_GIT_SUBCOMMANDS.contains(&sub) {
+        return Err(DomainError::InvalidParam(format!(
+            "git subcommand '{sub}' is not allowed (allowed: {})",
+            ALLOWED_GIT_SUBCOMMANDS.join(", ")
+        )));
+    }
+    let rest = &args[1..];
+    match sub {
+        "push" => {
+            for arg in rest {
+                if arg == "-f"
+                    || arg == "--force"
+                    || arg == "--force-with-lease"
+                    || arg.starts_with("--force-with-lease=")
+                    || arg == "--force-if-includes"
+                    || arg == "--mirror"
+                    || arg.starts_with('+')
+                {
+                    return Err(DomainError::InvalidParam(format!(
+                        "git push flag/refspec '{arg}' is blocked by security policy (force-push is disallowed)"
+                    )));
+                }
+            }
+        }
+        "checkout" if rest.iter().any(|a| a == "--") => {
+            return Err(DomainError::InvalidParam(
+                "git checkout -- is blocked by security policy (use branch checkout only)"
+                    .to_string(),
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn approve_gh_subcommand(args: &[String]) -> Result<(), DomainError> {
+    let ok = matches!(
+        args,
+        [a, b, ..]
+            if matches!(
+                (a.as_str(), b.as_str()),
+                ("run" | "issue", "view" | "list")
+                    | ("pr", "view" | "list" | "checks" | "create" | "merge" | "edit" | "comment")
+            )
+    );
+    if !ok {
+        return Err(DomainError::InvalidParam(
+            "gh is restricted to run/issue view|list and pr view|list|checks|create|merge|edit|comment"
+                .to_string(),
+        ));
+    }
+    if args.get(1).is_some_and(|s| s == "merge") && args.iter().any(|a| a == "--admin") {
+        return Err(DomainError::InvalidParam(
+            "gh pr merge --admin is blocked by security policy".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Splits a command line into argv tokens while strictly rejecting unquoted shell

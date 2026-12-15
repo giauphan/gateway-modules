@@ -1,5 +1,6 @@
 //! Integration tests for `mcp-connect-gemini-web`.
 
+use mcp_connect_gemini_web::cmd_guard::parse_and_approve_command;
 use mcp_connect_gemini_web::domain::{
     is_mcp_request_authorized, mask_secret_preview, negotiate_protocol_version, redact_mcp_path,
     truncate_text, BridgeConfig, CommandOutput, DomainError, ReasoningEffort, SafeSlug,
@@ -658,7 +659,22 @@ fn agy_run_command_executes_and_blocks_dangerous_commands() {
         .unwrap_or("")
         .contains("hello-vps-123"));
 
-    // 2. Non-allowlisted binaries, shell operators, disallowed subcommands, and secret paths are blocked
+    // 1b. Safe non-force git push/pull/checkout/worktree and gh pr create/merge are approved
+    for allowed in [
+        "git push -u origin feat/my-branch",
+        "git pull --ff-only origin main",
+        "git checkout main",
+        "git worktree list",
+        "gh pr create --fill",
+        "gh pr merge --merge --delete-branch",
+    ] {
+        assert!(
+            parse_and_approve_command(allowed).is_ok(),
+            "expected allowed command: {allowed}"
+        );
+    }
+
+    // 2. Non-allowlisted binaries, shell operators, force-push, disallowed subcommands, and secret paths are blocked
     for blocked in [
         "sudo ls",
         "rm -rf /",
@@ -667,8 +683,13 @@ fn agy_run_command_executes_and_blocks_dangerous_commands() {
         "echo ok && ls",
         "echo ok | cat",
         "echo $(whoami)",
-        "git push origin main",
+        "git push --force origin main",
+        "git push -f origin main",
+        "git push --force-with-lease origin feat/x",
+        "git push origin +main",
+        "git checkout -- README.md",
         "git reset --hard",
+        "gh pr merge --admin 68",
         "cargo publish",
         "python3 -c 'import os'",
         "cat ~/.ssh/id_rsa",
