@@ -1,0 +1,11 @@
+{
+  "host": "127.0.0.1",
+  "port": 8788,
+  "agy_bin": "agy",
+  "allowed_root": "/home/ubuntu",
+  "default_workdir": "/home/ubuntu/gateway-modules",
+  "max_output_chars": 24000,
+  "default_timeout_sec": 240,
+  "max_timeout_sec": 600,
+  "allow_skip_permissions": false
+}

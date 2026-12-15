@@ -1,0 +1,11 @@
+//! Native Rust MCP Streamable HTTP bridge wrapping Antigravity CLI (`agy`)
+//! for Google Gemini Web Connected Apps & Toolcase Gateway.
+
+pub mod domain;
+pub mod handlers;
+pub mod http_server;
+pub mod ports;
+pub mod runner;
+pub mod secret;
+pub mod service;
+pub mod ui;

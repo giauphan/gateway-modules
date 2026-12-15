@@ -1,0 +1,215 @@
+{
+  "id": "mcp-connect-gemini-web",
+  "name": "MCP Connect Gemini Web",
+  "short_name": "Agy MCP Bridge",
+  "version": "1.0.0",
+  "namespace": "/custom/mcp-connect-gemini-web",
+  "entrypoint": "run.sh",
+  "protocol": "stdio-stream",
+  "capabilities": [
+    "mcp",
+    "streamable_http",
+    "agy_bridge",
+    "tasks"
+  ],
+  "icon": "🔌",
+  "config_schema": {
+    "title": "MCP Connect Gemini Web Configuration",
+    "module_id": "mcp-connect-gemini-web",
+    "namespace": "/custom/mcp-connect-gemini-web",
+    "fields": [
+      {
+        "key": "host",
+        "label": "Standalone HTTP Bind Host",
+        "type": "text",
+        "default": "127.0.0.1",
+        "placeholder": "127.0.0.1",
+        "description": "Bind address when running in standalone --serve mode"
+      },
+      {
+        "key": "port",
+        "label": "Standalone HTTP Port",
+        "type": "number",
+        "default": 8788,
+        "description": "TCP port when running in standalone --serve mode"
+      },
+      {
+        "key": "agy_bin",
+        "label": "Antigravity CLI Binary Path",
+        "type": "text",
+        "default": "agy",
+        "placeholder": "/home/ubuntu/.local/bin/agy",
+        "description": "Path to the agy binary (defaults to PATH lookup or ~/.local/bin/agy)"
+      },
+      {
+        "key": "allowed_root",
+        "label": "Allowed Workspace Root",
+        "type": "text",
+        "default": "/home/ubuntu",
+        "placeholder": "/home/ubuntu",
+        "description": "Canonical parent directory boundary enforced for all workdir requests"
+      },
+      {
+        "key": "default_workdir",
+        "label": "Default Workspace Directory",
+        "type": "text",
+        "default": "/home/ubuntu/gateway-modules",
+        "placeholder": "/home/ubuntu/gateway-modules",
+        "description": "Default workspace directory inside allowed_root"
+      },
+      {
+        "key": "max_output_chars",
+        "label": "Max Output Characters",
+        "type": "number",
+        "default": 24000,
+        "description": "Head+tail truncation ceiling for Connected Apps responses"
+      },
+      {
+        "key": "default_timeout_sec",
+        "label": "Default Timeout (seconds)",
+        "type": "number",
+        "default": 240,
+        "description": "Default agy -p execution timeout in seconds"
+      },
+      {
+        "key": "max_timeout_sec",
+        "label": "Max Timeout (seconds)",
+        "type": "number",
+        "default": 600,
+        "description": "Hard ceiling for agy -p execution timeout in seconds"
+      },
+      {
+        "key": "allow_skip_permissions",
+        "label": "Allow --dangerously-skip-permissions",
+        "type": "boolean",
+        "default": false,
+        "description": "When enabled, agy_run_task with auto_approve=true passes --dangerously-skip-permissions"
+      },
+      {
+        "key": "mcp_secret",
+        "label": "MCP Secret Token",
+        "type": "password",
+        "secret": true,
+        "placeholder": "Leave empty to auto-load ~/.config/agy-mcp-bridge/secret.key",
+        "description": "43-char URL-safe secret authenticating /mcp/<secret> and Bearer tokens"
+      }
+    ]
+  },
+  "tools": [
+    {
+      "name": "agy_server_status",
+      "description": "Checks Antigravity CLI version, remote-control daemon state, available project folders under the allowed root, and git status of a target workspace.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workdir": {
+            "type": "string",
+            "description": "Optional workspace directory name or path inside the allowed root (for example 'gateway-modules')."
+          }
+        },
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Check VPS & Antigravity Status",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "agy_ask_readonly",
+      "description": "Runs Antigravity CLI (agy -p) in read-only 'plan' mode to analyze code, review diffs, debug logs, or design implementation plans without modifying files.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "description": "Question or analysis instruction for agy."
+          },
+          "workdir": {
+            "type": "string",
+            "description": "Optional workspace path relative to allowed root."
+          },
+          "conversation_id": {
+            "type": "string",
+            "description": "Optional conversation_id from an earlier turn to resume context."
+          },
+          "model": {
+            "type": "string",
+            "description": "Optional agy model slug (e.g. 'gemini-4-neon-high')."
+          },
+          "effort": {
+            "type": "string",
+            "enum": ["low", "medium", "high", "xhigh", "max"],
+            "description": "Optional reasoning effort level."
+          },
+          "timeout_sec": {
+            "type": "integer",
+            "minimum": 15,
+            "maximum": 600,
+            "description": "Timeout in seconds (default 240)."
+          }
+        },
+        "required": ["prompt"],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Ask Antigravity (Read-Only Plan Mode)",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "agy_run_task",
+      "description": "Executes an agentic coding or shell task via `agy -p` inside a workspace on server-vps-compute. Returns the agent response and `conversation_id` for follow-ups.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "description": "Actionable task instruction for Antigravity CLI."
+          },
+          "workdir": {
+            "type": "string",
+            "description": "Optional workspace path relative to allowed root."
+          },
+          "conversation_id": {
+            "type": "string",
+            "description": "Optional conversation_id from a prior agy tool call to continue."
+          },
+          "model": {
+            "type": "string",
+            "description": "Optional agy model slug."
+          },
+          "effort": {
+            "type": "string",
+            "enum": ["low", "medium", "high", "xhigh", "max"],
+            "description": "Optional reasoning effort level."
+          },
+          "auto_approve": {
+            "type": "boolean",
+            "description": "If true and AGY_ALLOW_SKIP_PERMISSIONS=1 is enabled on the server, passes --dangerously-skip-permissions. Otherwise uses settings.json policy."
+          },
+          "timeout_sec": {
+            "type": "integer",
+            "minimum": 15,
+            "maximum": 600,
+            "description": "Timeout in seconds (default 240)."
+          }
+        },
+        "required": ["prompt"],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Run Antigravity Task on VPS",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    }
+  ]
+}
