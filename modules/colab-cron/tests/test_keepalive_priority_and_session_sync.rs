@@ -9,9 +9,11 @@ use colab_cron::ports::{
 use colab_cron::service::gh_runner_targets::SaveRunnerTargetInput;
 use colab_cron::service::ColabCronService;
 use colab_cron::storage::FileStorageAdapter;
+use colab_cron::transport::colab_cli_auth::clean_colab_cli_error_detail;
 use colab_cron::transport::colab_cli_exec::{
     execute_script_via_colab_cli_with_bin, read_tracked_account_sessions_in,
 };
+use colab_cron::transport::colab_orphan_reclaim::cleanup_account_colab_sessions_in;
 use serde_json::{json, Value};
 use std::error::Error;
 use std::fs;
@@ -72,8 +74,51 @@ impl ColabApiPort for RecordingColabApi {
     }
 }
 
+struct ExhaustedColabApi;
+
+impl ColabApiPort for ExhaustedColabApi {
+    fn list_runtimes(&self, _account: &ColabAccount) -> Result<Vec<ColabRuntimeInfo>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    fn create_runtime(
+        &self,
+        _account: &ColabAccount,
+        _gpu: &GpuType,
+        _request_id: &str,
+    ) -> Result<ColabRuntimeInfo, DomainError> {
+        Err(DomainError::Dispatch("skip v1beta".to_string()))
+    }
+
+    fn delete_runtime(
+        &self,
+        _account: &ColabAccount,
+        _runtime_name: &str,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    fn check_auth_status(&self, _account: &ColabAccount) -> Result<String, DomainError> {
+        Ok("ok".to_string())
+    }
+
+    fn execute_script_on_session(
+        &self,
+        _account: &ColabAccount,
+        session_name: &str,
+        _gpu: &GpuType,
+        _python_script: &str,
+        _oauth_client: Option<(&str, &str)>,
+    ) -> Result<String, DomainError> {
+        Err(DomainError::Dispatch(format!(
+            "colab new -s {session_name} failed: Warning: Could not read the OAuth token from the OS keyring (No recommended backend). [colab] Allocation refused (precondition failed)."
+        )))
+    }
+}
+
 struct MockGitHubApi {
     fresh_token: String,
+    online_runners: Vec<String>,
 }
 
 impl GitHubActionsPort for MockGitHubApi {
@@ -93,13 +138,25 @@ impl GitHubActionsPort for MockGitHubApi {
         _repo_full_name: &str,
         _github_pat: &str,
     ) -> Result<Vec<GitHubActionsRunnerInfo>, DomainError> {
-        Ok(Vec::new())
+        Ok(self
+            .online_runners
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| GitHubActionsRunnerInfo {
+                id: u64::try_from(idx).unwrap_or(0) + 1,
+                name: name.clone(),
+                os: "Linux".to_string(),
+                status: "online".to_string(),
+                busy: false,
+                labels: vec!["self-hosted".to_string(), "colab".to_string()],
+            })
+            .collect())
     }
 }
 
 fn make_temp_dir(label: &str) -> Result<PathBuf, Box<dyn Error>> {
     let dir = std::env::temp_dir().join(format!(
-        "colab_cron_v1175_{label}_{}",
+        "colab_cron_v1176_{label}_{}",
         uuid::Uuid::new_v4().simple()
     ));
     fs::create_dir_all(&dir)?;
@@ -130,6 +187,7 @@ fn build_test_service(
     }))
     .with_github_actions(Arc::new(MockGitHubApi {
         fresh_token: fresh_token.to_string(),
+        online_runners: Vec::new(),
     }));
     Ok((svc, clock_val, boots, dir))
 }
@@ -389,5 +447,222 @@ exit 1
     }
 
     let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn colab_cli_uses_headless_adc_when_refresh_credentials_present_and_oauth2_fallback_otherwise(
+) -> Result<(), Box<dyn Error>> {
+    let root = make_temp_dir("adc_vs_oauth2")?;
+    let env_log = root.join("env.log");
+    let fake_bin = root.join("fake-colab");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+printf 'ARGS=%s|ADC=%s|KR=%s\n' "$*" "${{GOOGLE_APPLICATION_CREDENTIALS:-}}" "${{PYTHON_KEYRING_BACKEND:-}}" >> "{log}"
+cfg=""
+sub=""
+sess=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --config) cfg="$2"; shift 2 ;;
+    new|exec) sub="$1"; shift ;;
+    -s) sess="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ "$sub" = "new" ]; then
+  printf '{{"sessions":{{"%s":{{"endpoint":"ep-%s"}}}}}}' "$sess" "$sess" > "$cfg"
+fi
+echo "OK"
+"#,
+        log = env_log.display()
+    );
+    write_executable(&fake_bin, &script)?;
+
+    let base_dir = root.join("homes");
+    let full_acct = make_account("adc-acct")?;
+    let _ = execute_script_via_colab_cli_with_bin(
+        &fake_bin,
+        &base_dir,
+        &full_acct,
+        "adc-slot-1",
+        &GpuType::Cpu,
+        "print('adc')",
+        Some(("cid-adc", "csec-adc")),
+    )?;
+
+    let token_json_path = base_dir
+        .join("adc-acct")
+        .join(".config/colab-cli/token.json");
+    let token_val: Value = serde_json::from_str(&fs::read_to_string(&token_json_path)?)?;
+    assert_eq!(
+        token_val.get("type").and_then(Value::as_str),
+        Some("authorized_user")
+    );
+
+    let mut no_refresh_acct = make_account("oauth2-acct")?;
+    no_refresh_acct.refresh_token = None;
+    let _ = execute_script_via_colab_cli_with_bin(
+        &fake_bin,
+        &base_dir,
+        &no_refresh_acct,
+        "oauth2-slot-1",
+        &GpuType::Cpu,
+        "print('oauth2')",
+        Some(("cid-adc", "csec-adc")),
+    )?;
+
+    let log_text = fs::read_to_string(&env_log)?;
+    let lines: Vec<&str> = log_text.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert!(lines[0].contains("--auth=adc"));
+    assert!(lines[0].contains(&format!("ADC={}|", token_json_path.display())));
+    assert!(lines[0].contains("KR=keyring.backends.null.Keyring"));
+    assert!(lines[2].contains("--auth=oauth2"));
+    assert!(lines[2].contains("ADC=|"));
+
+    let noisy = "Warning: Could not read the OAuth token from the OS keyring (No recommended backend).\nWarning: Could not save the OAuth token to the OS keyring (No recommended backend).\nYou will be asked to sign in again on the next command.\nUnlock or configure your keyring, or use --auth=adc.\n[colab] Allocation refused (precondition failed).";
+    assert_eq!(
+        clean_colab_cli_error_detail(noisy),
+        "[colab] Allocation refused (precondition failed)."
+    );
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_account_orphan_cleanup_reclaims_untracked_second_account_when_first_tracks_online_runners(
+) -> Result<(), Box<dyn Error>> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let root = make_temp_dir("multi_acct_orphan")?;
+    let base_dir = root.join("state");
+    fs::create_dir_all(base_dir.join("acct-1"))?;
+    fs::write(
+        base_dir.join("acct-1").join("sessions.json"),
+        r#"{"sessions":{"colab-rust-ci-1":{"endpoint":"m-s-live-1"}}}"#,
+    )?;
+
+    let fake_bin = root.join("fake-colab");
+    write_executable(
+        &fake_bin,
+        "#!/bin/sh\necho '[?] m-s-orphan-acct2 (CPU)'\nexit 0\n",
+    )?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let handle = std::thread::spawn(move || -> Vec<String> {
+        let mut unassigned = Vec::new();
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let body = if first.starts_with("GET ") {
+                ")]}'\n{\"token\":\"xsrf-ok\"}"
+            } else {
+                unassigned.push(first.to_string());
+                "{}"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+        unassigned
+    });
+
+    let acct2 = make_account("acct-2")?;
+    let (orphans, offline, errors) = cleanup_account_colab_sessions_in(
+        &fake_bin,
+        &base_dir,
+        &format!("http://{addr}"),
+        &acct2,
+        &["colab-rust-ci-1".to_string()],
+        true,
+        Some(("cid", "csec")),
+    )?;
+    let unassigned = handle.join().map_err(|_| "server panicked")?;
+    assert!(errors.is_empty());
+    assert_eq!(orphans, 1);
+    assert_eq!(offline, 0);
+    assert_eq!(unassigned.len(), 1);
+    assert!(unassigned[0].contains("/tun/m/unassign/m-s-orphan-acct2"));
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn keepalive_reconcile_clears_stale_token_badge_and_summarizes_412_capacity_cleanly(
+) -> Result<(), Box<dyn Error>> {
+    let dir = make_temp_dir("clean_412_and_badge")?;
+    let storage = Arc::new(FileStorageAdapter::try_new(&dir)?);
+    let dispatcher = Arc::new(NoopDispatcher);
+    let clock_val = Arc::new(AtomicU64::new(1_760_000_000));
+    let svc = ColabCronService::new(
+        storage,
+        dispatcher.clone(),
+        dispatcher,
+        Arc::new(MutableClock(Arc::clone(&clock_val))),
+    )?
+    .with_colab_api(Arc::new(ExhaustedColabApi))
+    .with_github_actions(Arc::new(MockGitHubApi {
+        fresh_token: "A_FRESH_TOK_412".to_string(),
+        online_runners: vec![
+            "colab-rust-ci-1".to_string(),
+            "colab-rust-ci-2".to_string(),
+            "colab-rust-ci-3".to_string(),
+        ],
+    }));
+
+    svc.set_secret("GITHUB_TOKEN", "ghp_test_pat_412")?;
+    svc.upsert_colab_account(make_account("acct-full")?)?;
+
+    let mut input = save_target_input(
+        "giauphan/my-video-agent",
+        "colab-rust-ci",
+        Some("A_OLD_EXPIRED_REG_TOKEN"),
+    );
+    input.count = 4;
+    let saved = svc.upsert_saved_runner_target(&input)?;
+    assert!(saved.has_registration_token);
+
+    clock_val.fetch_add(REGISTRATION_TOKEN_FRESH_TTL_SECS + 30, Ordering::SeqCst);
+    let report = svc.reconcile_saved_runner_targets(true)?;
+    assert_eq!(report.checked_targets, 1);
+    assert_eq!(report.healed_runners, 0);
+
+    let updated = svc
+        .list_saved_runner_targets()?
+        .into_iter()
+        .find(|t| t.id == saved.id)
+        .ok_or("missing target")?;
+    assert!(
+        !updated.has_registration_token,
+        "expired static registration_token must clear once PAT keepalive succeeds"
+    );
+    let msg = updated
+        .last_heal_message
+        .as_deref()
+        .ok_or("missing last_heal_message")?;
+    assert!(msg.contains("3/4 online"), "unexpected message: {msg}");
+    assert!(msg.contains("HTTP 412"), "unexpected message: {msg}");
+    assert!(!msg.contains("OS keyring"), "keyring leak in: {msg}");
+    assert!(
+        !msg.contains("Download the .ipynb"),
+        "interactive boilerplate leak in: {msg}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

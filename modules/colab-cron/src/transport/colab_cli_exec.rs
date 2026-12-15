@@ -1,19 +1,26 @@
 //! Headless Google Colab Session Provisioning & Script Execution via `google-colab-cli` (`colab`).
 //!
-//! Writes an isolated per-account `token.json` under a temporary `$HOME/.config/colab-cli/`,
-//! creates a live Colab VM via `colab --auth=oauth2 new -s <session>`, and runs a detached
-//! Python bootstrap script via `colab --auth=oauth2 exec -s <session> -f <boot.py>`.
+//! Writes an isolated per-account `token.json` (`"type": "authorized_user"`) under
+//! `<home>/.config/colab-cli/`, creates a live Colab VM via `colab --auth=adc new -s <session>`
+//! (falling back to `--auth=oauth2` only when `refresh_token` is absent), and runs a detached
+//! Python bootstrap script via `colab --auth=adc exec -s <session> -f <boot.py>`.
 
 use crate::domain::{ColabAccount, DomainError, GpuType};
+pub use crate::transport::colab_cli_auth::{
+    clean_colab_cli_error_detail, read_account_token_from_home, read_refreshed_account_token,
+    read_refreshed_account_token_in,
+};
+pub(crate) use crate::transport::colab_cli_auth::{
+    configure_colab_command, default_colab_cli_base_dir, ensure_default_colab_cli_base_dir,
+    prepare_account_cli_auth, write_secret_file_0600, AccountCliAuth,
+};
 use crate::transport::colab_orphan_reclaim::{
     is_allocation_refused_error, reclaim_orphan_sessions,
 };
-use crate::transport::oauth::discover_colab_cli_oauth_client;
 use crate::transport::process_runner::{
     run_command_with_timeout, DEFAULT_COLAB_EXEC_TIMEOUT, DEFAULT_COLAB_HELP_TIMEOUT,
     DEFAULT_COLAB_NEW_TIMEOUT,
 };
-use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,15 +29,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 const LIVE_SESSIONS_FILE: &str = ".live_sessions.json";
-
-const COLAB_CLI_SCOPES: &[&str] = &[
-    "openid",
-    "https://www.googleapis.com/auth/userinfo.profile",
-    "https://www.googleapis.com/auth/userinfo.email",
-    "https://www.googleapis.com/auth/cloud-platform",
-    "https://www.googleapis.com/auth/colaboratory",
-    "https://www.googleapis.com/auth/drive.file",
-];
 
 pub(crate) fn sanitize_slug(raw: &str, fallback: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(48));
@@ -101,245 +99,6 @@ fn gpu_to_colab_new_flag(gpu: &GpuType) -> Option<&'static str> {
     }
 }
 
-#[cfg(unix)]
-fn restrict_mode(path: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
-        eprintln!(
-            "colab-cron: warning: chmod {:o} on '{}' failed: {e}",
-            mode,
-            path.display()
-        );
-    }
-}
-
-#[cfg(not(unix))]
-fn restrict_mode(_path: &Path, _mode: u32) {}
-
-/// Reads the persisted `"token"` field from `<home_dir>/.config/colab-cli/token.json`, if present.
-#[must_use]
-pub fn read_account_token_from_home(home_dir: &Path) -> Option<String> {
-    let token_path = home_dir
-        .join(".config")
-        .join("colab-cli")
-        .join("token.json");
-    let raw = fs::read_to_string(&token_path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    val.get("token")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-/// Reads back a refreshed OAuth `access_token` written to `token.json` under `base_dir` for
-/// `account` when it differs from `account.access_token` and matches `account.refresh_token` (`BUG-5`).
-#[must_use]
-pub fn read_refreshed_account_token_in(base_dir: &Path, account: &ColabAccount) -> Option<String> {
-    let acct_slug = sanitize_slug(account.id.as_str(), "default");
-    let home_dir = base_dir.join(acct_slug);
-    let token_path = home_dir
-        .join(".config")
-        .join("colab-cli")
-        .join("token.json");
-    let raw = fs::read_to_string(&token_path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    if let Some(acct_refresh) = account
-        .refresh_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let disk_refresh = val
-            .get("refresh_token")
-            .and_then(serde_json::Value::as_str)
-            .map_or("", str::trim);
-        if disk_refresh != acct_refresh {
-            return None;
-        }
-    }
-    let on_disk = val
-        .get("token")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)?;
-    let in_ram = account.access_token.as_deref().map_or("", str::trim);
-    if on_disk == in_ram {
-        None
-    } else {
-        Some(on_disk)
-    }
-}
-
-/// Default-directory wrapper around [`read_refreshed_account_token_in`].
-#[must_use]
-pub fn read_refreshed_account_token(account: &ColabAccount) -> Option<String> {
-    let base_dir = default_colab_cli_base_dir();
-    read_refreshed_account_token_in(&base_dir, account)
-}
-
-fn preserve_fresher_disk_token(
-    token_path: &Path,
-    seeded_marker_path: &Path,
-    account: &ColabAccount,
-    ram_token: &str,
-) -> Option<String> {
-    let acct_refresh = account
-        .refresh_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let raw = fs::read_to_string(token_path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let disk_refresh = val
-        .get("refresh_token")
-        .and_then(serde_json::Value::as_str)
-        .map_or("", str::trim);
-    if disk_refresh != acct_refresh {
-        return None;
-    }
-    let disk_token = val
-        .get("token")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    if disk_token == ram_token {
-        return None;
-    }
-
-    // Track the credential generation that seeded `token.json` so same-second mtime ties
-    // never overwrite an account token that has advanced past the previously seeded generation.
-    if let Ok(seeded) = fs::read_to_string(seeded_marker_path) {
-        if seeded.trim() == ram_token {
-            return Some(disk_token.to_string());
-        }
-    }
-
-    let meta = fs::metadata(token_path).ok()?;
-    let mtime_secs = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    if mtime_secs > account.updated_at {
-        Some(disk_token.to_string())
-    } else {
-        None
-    }
-}
-
-pub(crate) fn write_secret_file_0600(path: &Path, bytes: &[u8]) -> Result<(), DomainError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| DomainError::Storage("secret file path has no parent".to_string()))?;
-    let tmp = parent.join(format!(".tmp-secret-{}", uuid::Uuid::new_v4().simple()));
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| DomainError::Storage(format!("create secret temp file failed: {e}")))?;
-        if let Err(e) = f.write_all(bytes) {
-            if let Err(rm_err) = fs::remove_file(&tmp) {
-                eprintln!("colab-cron: warning: cleanup secret temp file failed: {rm_err}");
-            }
-            return Err(DomainError::Storage(format!(
-                "write secret temp file failed: {e}"
-            )));
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(&tmp, bytes)
-            .map_err(|e| DomainError::Storage(format!("write secret temp file failed: {e}")))?;
-    }
-    fs::rename(&tmp, path).map_err(|e| {
-        if let Err(rm_err) = fs::remove_file(&tmp) {
-            eprintln!("colab-cron: warning: cleanup secret temp file failed: {rm_err}");
-        }
-        DomainError::Storage(format!("commit secret file failed: {e}"))
-    })
-}
-
-pub(crate) fn default_colab_cli_base_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("colab-cron-cli");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed)
-                .join(".local")
-                .join("state")
-                .join("colab-cron-cli");
-        }
-    }
-    std::env::temp_dir().join("colab-cron-cli")
-}
-
-fn write_account_token_json(
-    home_dir: &Path,
-    account: &ColabAccount,
-    oauth_client: Option<(&str, &str)>,
-) -> Result<(), DomainError> {
-    let ram_token = account
-        .access_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            DomainError::Unauthorized(format!(
-                "Colab account '{}' has no OAuth access_token — login via Google first",
-                account.id
-            ))
-        })?;
-    let (client_id, client_secret) = match oauth_client {
-        Some((cid, csec)) if !cid.trim().is_empty() => (cid.trim().to_string(), csec.to_string()),
-        _ => discover_colab_cli_oauth_client().map_or_else(
-            || (String::new(), String::new()),
-            |c| (c.client_id, c.client_secret.unwrap_or_default()),
-        ),
-    };
-    let cfg_dir = home_dir.join(".config").join("colab-cli");
-    fs::create_dir_all(&cfg_dir)
-        .map_err(|e| DomainError::Storage(format!("create colab-cli config dir failed: {e}")))?;
-    restrict_mode(&cfg_dir, 0o700);
-
-    let token_path = cfg_dir.join("token.json");
-    let seeded_marker_path = cfg_dir.join(".seeded_token");
-    // Avoid clobbering a newer CLI-refreshed access token on disk with a stale RAM token (`BUG-5`).
-    let effective_token =
-        preserve_fresher_disk_token(&token_path, &seeded_marker_path, account, ram_token)
-            .unwrap_or_else(|| ram_token.to_string());
-
-    let payload = json!({
-        "token": effective_token,
-        "refresh_token": account.refresh_token.as_deref().unwrap_or(""),
-        "token_uri": "https://oauth2.googleapis.com/token",
-        "client_id": client_id,
-        "client_secret": client_secret,
-        "scopes": COLAB_CLI_SCOPES
-    });
-    let bytes = serde_json::to_vec_pretty(&payload)
-        .map_err(|e| DomainError::Storage(format!("serialize token.json failed: {e}")))?;
-    write_secret_file_0600(&token_path, &bytes)?;
-    if let Err(e) = write_secret_file_0600(&seeded_marker_path, ram_token.as_bytes()) {
-        eprintln!("colab-cron: warning: write .seeded_token marker failed: {e}");
-    }
-    Ok(())
-}
-
-/// Provisions a Google Colab session via `colab new` and executes `python_script` via `colab exec`.
-///
-/// # Errors
 fn session_exists_in_config(sessions_file: &Path, sess_slug: &str) -> bool {
     let Ok(raw) = fs::read_to_string(sessions_file) else {
         return false;
@@ -357,17 +116,17 @@ fn session_exists_in_config(sessions_file: &Path, sess_slug: &str) -> bool {
 
 fn run_colab_new_with_orphan_reclaim(
     bin: &Path,
-    home_dir: &Path,
+    auth: &AccountCliAuth,
     sessions_arg: &str,
     sess_slug: &str,
     gpu: &GpuType,
     account: &ColabAccount,
 ) -> Result<(), DomainError> {
-    match run_colab_new(bin, home_dir, sessions_arg, sess_slug, gpu) {
+    match run_colab_new(bin, auth, sessions_arg, sess_slug, gpu) {
         Ok(()) => Ok(()),
         Err(first_err) if is_allocation_refused_error(&first_err) => {
-            if reclaim_orphan_sessions(bin, home_dir, sessions_arg, account) > 0 {
-                run_colab_new(bin, home_dir, sessions_arg, sess_slug, gpu)
+            if reclaim_orphan_sessions(bin, auth, sessions_arg, account) > 0 {
+                run_colab_new(bin, auth, sessions_arg, sess_slug, gpu)
             } else {
                 Err(first_err)
             }
@@ -378,20 +137,14 @@ fn run_colab_new_with_orphan_reclaim(
 
 fn run_colab_new(
     bin: &Path,
-    home_dir: &Path,
+    auth: &AccountCliAuth,
     sessions_arg: &str,
     sess_slug: &str,
     gpu: &GpuType,
 ) -> Result<(), DomainError> {
     let mut new_cmd = Command::new(bin);
-    new_cmd.env("HOME", home_dir).args([
-        "--auth=oauth2",
-        "--config",
-        sessions_arg,
-        "new",
-        "-s",
-        sess_slug,
-    ]);
+    configure_colab_command(&mut new_cmd, auth, sessions_arg);
+    new_cmd.args(["new", "-s", sess_slug]);
     if let Some(gpu_flag) = gpu_to_colab_new_flag(gpu) {
         if matches!(gpu, GpuType::TpuV2) {
             new_cmd.args(["--tpu", gpu_flag]);
@@ -407,11 +160,12 @@ fn run_colab_new(
     if !new_out.status.success() {
         let stderr = String::from_utf8_lossy(&new_out.stderr);
         let stdout = String::from_utf8_lossy(&new_out.stdout);
-        let detail = if stderr.trim().is_empty() {
+        let raw_detail = if stderr.trim().is_empty() {
             stdout.trim()
         } else {
             stderr.trim()
         };
+        let detail = clean_colab_cli_error_detail(raw_detail);
         if !detail.to_ascii_lowercase().contains("already exists") {
             return Err(DomainError::Dispatch(format!(
                 "colab new -s {sess_slug} failed: {detail}"
@@ -423,22 +177,14 @@ fn run_colab_new(
 
 fn run_colab_exec(
     bin: &Path,
-    home_dir: &Path,
+    auth: &AccountCliAuth,
     sessions_arg: &str,
     sess_slug: &str,
     boot_arg: &str,
 ) -> Result<String, DomainError> {
     let mut exec_cmd = Command::new(bin);
-    exec_cmd.env("HOME", home_dir).args([
-        "--auth=oauth2",
-        "--config",
-        sessions_arg,
-        "exec",
-        "-s",
-        sess_slug,
-        "-f",
-        boot_arg,
-    ]);
+    configure_colab_command(&mut exec_cmd, auth, sessions_arg);
+    exec_cmd.args(["exec", "-s", sess_slug, "-f", boot_arg]);
     let exec_out = run_command_with_timeout(
         &mut exec_cmd,
         DEFAULT_COLAB_EXEC_TIMEOUT,
@@ -447,11 +193,12 @@ fn run_colab_exec(
     if !exec_out.status.success() {
         let stderr = String::from_utf8_lossy(&exec_out.stderr);
         let stdout = String::from_utf8_lossy(&exec_out.stdout);
-        let detail = if stderr.trim().is_empty() {
+        let raw_detail = if stderr.trim().is_empty() {
             stdout.trim()
         } else {
             stderr.trim()
         };
+        let detail = clean_colab_cli_error_detail(raw_detail);
         return Err(DomainError::Dispatch(format!(
             "colab exec -s {sess_slug} failed: {detail}"
         )));
@@ -462,17 +209,6 @@ fn run_colab_exec(
     } else {
         out_text
     })
-}
-
-pub(crate) fn ensure_default_colab_cli_base_dir() -> Result<PathBuf, DomainError> {
-    let base_dir = default_colab_cli_base_dir();
-    if let Err(e) = fs::create_dir_all(&base_dir) {
-        return Err(DomainError::Storage(format!(
-            "create colab-cli base dir failed: {e}"
-        )));
-    }
-    restrict_mode(&base_dir, 0o700);
-    Ok(base_dir)
 }
 
 fn record_session_boot_marker(home_dir: &Path, sess_slug: &str) {
@@ -535,20 +271,6 @@ pub fn execute_script_via_colab_cli(
         python_script,
         oauth_client,
     )
-}
-
-pub(crate) fn prepare_account_cli_home(
-    base_dir: &Path,
-    account: &ColabAccount,
-    oauth_client: Option<(&str, &str)>,
-) -> Result<PathBuf, DomainError> {
-    let acct_slug = sanitize_slug(account.id.as_str(), "default");
-    let home_dir = base_dir.join(&acct_slug);
-    fs::create_dir_all(&home_dir)
-        .map_err(|e| DomainError::Storage(format!("create colab-cli home failed: {e}")))?;
-    restrict_mode(&home_dir, 0o700);
-    write_account_token_json(&home_dir, account, oauth_client)?;
-    Ok(home_dir)
 }
 
 pub(crate) fn lock_account_cli(account_id: &str) -> Arc<Mutex<()>> {
@@ -700,12 +422,12 @@ pub fn execute_script_via_colab_cli_with_bin(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let sess_slug = sanitize_slug(session_name, "gh-runner");
-    let home_dir = prepare_account_cli_home(base_dir, account, oauth_client)?;
+    let auth = prepare_account_cli_auth(base_dir, account, oauth_client)?;
 
-    let sessions_file = home_dir.join("sessions.json");
+    let sessions_file = auth.home_dir.join("sessions.json");
     let sessions_arg = sessions_file.to_string_lossy().to_string();
 
-    let boot_path = home_dir.join(format!(
+    let boot_path = auth.home_dir.join(format!(
         "boot_{}_{}.py",
         sess_slug,
         uuid::Uuid::new_v4().simple()
@@ -713,41 +435,34 @@ pub fn execute_script_via_colab_cli_with_bin(
     write_secret_file_0600(&boot_path, python_script.as_bytes())?;
     let boot_arg = boot_path.to_string_lossy().to_string();
 
-    let marker_path = home_dir.join(format!(".booted_{sess_slug}"));
+    let marker_path = auth.home_dir.join(format!(".booted_{sess_slug}"));
     let had_marker_prior = marker_path.is_file();
-    record_session_boot_marker(&home_dir, &sess_slug);
+    record_session_boot_marker(&auth.home_dir, &sess_slug);
 
     let result = if session_exists_in_config(&sessions_file, &sess_slug) {
-        // Reuse existing live Colab session directly (avoids HTTP 412 TooManyAssignmentsError)
-        match run_colab_exec(bin, &home_dir, &sessions_arg, &sess_slug, &boot_arg) {
+        match run_colab_exec(bin, &auth, &sessions_arg, &sess_slug, &boot_arg) {
             Ok(out) => Ok(format!("reused:{out}")),
-            Err(err) if matches!(&err, DomainError::Dispatch(msg) if msg.contains("timed out after ")) =>
-            {
-                // Do not replay the bootstrap script on an exec timeout: the remote command may
-                // still be starting on the existing session.
+            Err(err) if matches!(&err, DomainError::Dispatch(msg) if msg.contains("timed out after ")) => {
                 Err(err)
             }
-            Err(_stale_err) => {
-                // Stale/pruned session: allocate a fresh VM (auto-reclaiming [?] orphans on 412)
-                run_colab_new_with_orphan_reclaim(
-                    bin,
-                    &home_dir,
-                    &sessions_arg,
-                    &sess_slug,
-                    gpu,
-                    account,
-                )
-                .and_then(|()| run_colab_exec(bin, &home_dir, &sessions_arg, &sess_slug, &boot_arg))
-            }
+            Err(_stale_err) => run_colab_new_with_orphan_reclaim(
+                bin,
+                &auth,
+                &sessions_arg,
+                &sess_slug,
+                gpu,
+                account,
+            )
+            .and_then(|()| run_colab_exec(bin, &auth, &sessions_arg, &sess_slug, &boot_arg)),
         }
     } else {
-        run_colab_new_with_orphan_reclaim(bin, &home_dir, &sessions_arg, &sess_slug, gpu, account)
-            .and_then(|()| run_colab_exec(bin, &home_dir, &sessions_arg, &sess_slug, &boot_arg))
+        run_colab_new_with_orphan_reclaim(bin, &auth, &sessions_arg, &sess_slug, gpu, account)
+            .and_then(|()| run_colab_exec(bin, &auth, &sessions_arg, &sess_slug, &boot_arg))
     };
 
     if result.is_ok() {
-        record_session_boot_marker(&home_dir, &sess_slug);
-        record_live_session_added(&home_dir, session_name);
+        record_session_boot_marker(&auth.home_dir, &sess_slug);
+        record_live_session_added(&auth.home_dir, session_name);
     } else if !had_marker_prior && !session_exists_in_config(&sessions_file, &sess_slug) {
         if let Err(e) = fs::remove_file(&marker_path) {
             if e.kind() != std::io::ErrorKind::NotFound {
@@ -759,7 +474,6 @@ pub fn execute_script_via_colab_cli_with_bin(
         }
     }
 
-    // Always delete the temp boot script containing the registration token
     if let Err(e) = fs::remove_file(&boot_path) {
         eprintln!(
             "colab-cron: warning: failed to remove temp boot script '{}': {e}",

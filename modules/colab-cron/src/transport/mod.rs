@@ -1,6 +1,7 @@
 //! Infrastructure Transport Adapters (HTTP Server, HTTP Push Client, Crypto).
 
 pub mod colab_api_client;
+pub mod colab_cli_auth;
 pub mod colab_cli_exec;
 pub mod colab_orphan_reclaim;
 pub mod crypto;
