@@ -14,10 +14,14 @@ use crate::transport::process_runner::{
     DEFAULT_COLAB_NEW_TIMEOUT,
 };
 use serde_json::json;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
+
+const LIVE_SESSIONS_FILE: &str = ".live_sessions.json";
 
 const COLAB_CLI_SCOPES: &[&str] = &[
     "openid",
@@ -547,6 +551,136 @@ pub(crate) fn prepare_account_cli_home(
     Ok(home_dir)
 }
 
+pub(crate) fn lock_account_cli(account_id: &str) -> Arc<Mutex<()>> {
+    static ACCOUNT_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let slug = sanitize_slug(account_id, "default");
+    let map = ACCOUNT_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(
+        guard
+            .entry(slug)
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+pub(crate) fn write_live_sessions_snapshot(home_dir: &Path, live_names: &[String]) {
+    let mut deduped: Vec<String> = Vec::with_capacity(live_names.len());
+    for raw in live_names {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !deduped.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+            deduped.push(trimmed.to_string());
+        }
+    }
+    let path = home_dir.join(LIVE_SESSIONS_FILE);
+    match serde_json::to_vec_pretty(&deduped) {
+        Ok(bytes) => {
+            if let Err(e) = write_secret_file_0600(&path, &bytes) {
+                eprintln!(
+                    "colab-cron: warning: failed to write '{}': {e}",
+                    path.display()
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("colab-cron: warning: failed to serialize live sessions snapshot: {e}");
+        }
+    }
+}
+
+fn read_sessions_config_keys(sessions_file: &Path) -> Option<Vec<String>> {
+    let raw = fs::read_to_string(sessions_file).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let map = val
+        .get("sessions")
+        .and_then(serde_json::Value::as_object)
+        .or_else(|| val.as_object())?;
+    let mut keys: Vec<String> = map.keys().cloned().collect();
+    keys.sort();
+    Some(keys)
+}
+
+fn record_live_session_added(home_dir: &Path, session_name: &str) {
+    let trimmed = session_name.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let path = home_dir.join(LIVE_SESSIONS_FILE);
+    let mut names = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .or_else(|| read_sessions_config_keys(&home_dir.join("sessions.json")))
+        .unwrap_or_default();
+    if !names.iter().any(|n| n.eq_ignore_ascii_case(trimmed)) {
+        names.push(trimmed.to_string());
+    }
+    write_live_sessions_snapshot(home_dir, &names);
+}
+
+pub(crate) fn prune_session_from_config(sessions_file: &Path, session_name: &str) {
+    let Ok(raw) = fs::read_to_string(sessions_file) else {
+        return;
+    };
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let slug = sanitize_slug(session_name, "");
+    let matches_key = |k: &str| {
+        k.eq_ignore_ascii_case(session_name) || (!slug.is_empty() && k.eq_ignore_ascii_case(&slug))
+    };
+    let removed = if let Some(map) = val
+        .get_mut("sessions")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let before = map.len();
+        map.retain(|k, _| !matches_key(k));
+        map.len() != before
+    } else if let Some(map) = val.as_object_mut() {
+        let before = map.len();
+        map.retain(|k, _| !matches_key(k));
+        map.len() != before
+    } else {
+        false
+    };
+    if removed {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&val) {
+            if let Err(e) = write_secret_file_0600(sessions_file, &bytes) {
+                eprintln!(
+                    "colab-cron: warning: failed to prune '{}' from '{}': {e}",
+                    session_name,
+                    sessions_file.display()
+                );
+            }
+        }
+    }
+}
+
+/// Reads tracked live session names for `account` under `base_dir` from `.live_sessions.json`,
+/// falling back to `sessions.json` keys when no live snapshot has been written yet.
+#[must_use]
+pub fn read_tracked_account_sessions_in(
+    base_dir: &Path,
+    account: &ColabAccount,
+) -> Option<Vec<String>> {
+    let acct_slug = sanitize_slug(account.id.as_str(), "default");
+    let home_dir = base_dir.join(acct_slug);
+    let live_path = home_dir.join(LIVE_SESSIONS_FILE);
+    if let Ok(raw) = fs::read_to_string(&live_path) {
+        if let Ok(names) = serde_json::from_str::<Vec<String>>(&raw) {
+            return Some(names);
+        }
+    }
+    read_sessions_config_keys(&home_dir.join("sessions.json"))
+}
+
+/// Default-directory wrapper around [`read_tracked_account_sessions_in`].
+#[must_use]
+pub fn read_tracked_account_sessions(account: &ColabAccount) -> Option<Vec<String>> {
+    let base_dir = default_colab_cli_base_dir();
+    read_tracked_account_sessions_in(&base_dir, account)
+}
+
 /// Testable / DI-friendly entrypoint for headless Colab session execution using an explicit
 /// `colab` binary path and state base directory.
 ///
@@ -561,6 +695,10 @@ pub fn execute_script_via_colab_cli_with_bin(
     python_script: &str,
     oauth_client: Option<(&str, &str)>,
 ) -> Result<String, DomainError> {
+    let acct_lock = lock_account_cli(account.id.as_str());
+    let _acct_guard = acct_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let sess_slug = sanitize_slug(session_name, "gh-runner");
     let home_dir = prepare_account_cli_home(base_dir, account, oauth_client)?;
 
@@ -574,6 +712,10 @@ pub fn execute_script_via_colab_cli_with_bin(
     ));
     write_secret_file_0600(&boot_path, python_script.as_bytes())?;
     let boot_arg = boot_path.to_string_lossy().to_string();
+
+    let marker_path = home_dir.join(format!(".booted_{sess_slug}"));
+    let had_marker_prior = marker_path.is_file();
+    record_session_boot_marker(&home_dir, &sess_slug);
 
     let result = if session_exists_in_config(&sessions_file, &sess_slug) {
         // Reuse existing live Colab session directly (avoids HTTP 412 TooManyAssignmentsError)
@@ -605,6 +747,16 @@ pub fn execute_script_via_colab_cli_with_bin(
 
     if result.is_ok() {
         record_session_boot_marker(&home_dir, &sess_slug);
+        record_live_session_added(&home_dir, session_name);
+    } else if !had_marker_prior && !session_exists_in_config(&sessions_file, &sess_slug) {
+        if let Err(e) = fs::remove_file(&marker_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "colab-cron: warning: failed to remove boot marker '{}': {e}",
+                    marker_path.display()
+                );
+            }
+        }
     }
 
     // Always delete the temp boot script containing the registration token

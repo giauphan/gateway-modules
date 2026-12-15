@@ -213,8 +213,8 @@ impl ColabCronService {
     /// Refreshes in-memory `ClusterState` from persistent storage so multi-process
     /// `stdio-stream` worker pools observe OAuth flows and accounts written by sibling workers.
     pub(crate) fn sync_from_storage(&self) {
-        if let Ok(snap) = self.storage.load_snapshot() {
-            if let Ok(mut guard) = self.state.write() {
+        if let Ok(mut guard) = self.state.write() {
+            if let Ok(snap) = self.storage.load_snapshot() {
                 Self::restore_state(&mut guard, snap);
             }
         }

@@ -33,7 +33,7 @@ pub use run::{
 pub use runner_target::{
     LiveRunnerCounts, SavedRunnerTarget, SavedRunnerTargetSummary,
     DEFAULT_KEEP_ALIVE_INTERVAL_SECS, MAX_KEEP_ALIVE_INTERVAL_SECS, MAX_SAVED_RUNNER_TARGETS,
-    MAX_TARGET_RUNNERS, MIN_KEEP_ALIVE_INTERVAL_SECS,
+    MAX_TARGET_RUNNERS, MIN_KEEP_ALIVE_INTERVAL_SECS, REGISTRATION_TOKEN_FRESH_TTL_SECS,
 };
 pub use task::{
     sync_tasks_with_runs, validate_task_metadata_json, ColabTask, CreateTaskInput, TaskStatus,

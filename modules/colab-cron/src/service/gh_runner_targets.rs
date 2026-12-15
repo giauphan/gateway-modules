@@ -3,12 +3,14 @@
 use crate::domain::{
     DomainError, GpuType, SavedRunnerTarget, SavedRunnerTargetSummary,
     DEFAULT_KEEP_ALIVE_INTERVAL_SECS, MAX_KEEP_ALIVE_INTERVAL_SECS, MAX_SAVED_RUNNER_TARGETS,
-    MAX_TARGET_RUNNERS, MIN_KEEP_ALIVE_INTERVAL_SECS,
+    MAX_TARGET_RUNNERS, MIN_KEEP_ALIVE_INTERVAL_SECS, REGISTRATION_TOKEN_FRESH_TTL_SECS,
 };
+use crate::service::gh_runner_keepalive::is_target_slot_name;
 use crate::service::gh_runner_multi::MultiRepoRunnerEntry;
 use crate::service::gh_runner_ops::{GitHubRunnerBatchResult, GitHubRunnerSpec};
 use crate::service::ColabCronService;
 use crate::transport::github_actions::validate_owner_repo;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
 pub struct SaveRunnerTargetInput {
@@ -72,23 +74,41 @@ impl ColabCronService {
         &self,
     ) -> Result<Vec<SavedRunnerTargetSummary>, DomainError> {
         let mut targets = self.list_saved_runner_targets()?;
+        let account_runtimes: Vec<(String, Vec<String>)> = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+            guard
+                .colab_accounts
+                .iter()
+                .map(|a| (a.id.as_str().to_string(), a.active_runtime_names.clone()))
+                .collect()
+        };
         for t in &mut targets {
+            let desired = t.count.max(1);
+            for (acct_id, runtimes) in &account_runtimes {
+                for rt_name in runtimes {
+                    if is_target_slot_name(rt_name, &t.runner_name, desired) {
+                        t.slot_accounts
+                            .entry(rt_name.clone())
+                            .or_insert_with(|| acct_id.clone());
+                    }
+                }
+            }
             if let Ok(runners) =
                 self.list_github_repo_runners(&t.repo_full_name, &t.github_secret_name)
             {
-                let desired = t.count.max(1);
                 let mut active = 0usize;
                 let mut idle = 0usize;
                 let mut offline = 0usize;
+                let mut online_slot_names: Vec<String> = Vec::new();
                 for r in &runners {
-                    if !crate::service::gh_runner_keepalive::is_target_slot_name(
-                        &r.name,
-                        &t.runner_name,
-                        desired,
-                    ) {
+                    if !is_target_slot_name(&r.name, &t.runner_name, desired) {
                         continue;
                     }
                     if r.status.eq_ignore_ascii_case("online") {
+                        online_slot_names.push(r.name.clone());
                         if r.busy {
                             active += 1;
                         } else {
@@ -98,6 +118,14 @@ impl ColabCronService {
                         offline += 1;
                     }
                 }
+                t.slot_accounts.retain(|slot, owner| {
+                    online_slot_names
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(slot))
+                        || account_runtimes.iter().any(|(aid, rts)| {
+                            aid == owner && rts.iter().any(|r| r.eq_ignore_ascii_case(slot))
+                        })
+                });
                 let live_online = active + idle;
                 t.last_online_count = Some(live_online);
                 t.live_counts = Some(crate::domain::LiveRunnerCounts {
@@ -219,6 +247,7 @@ impl ColabCronService {
                 last_checked_at: None,
                 last_online_count: None,
                 last_heal_message: None,
+                slot_accounts: BTreeMap::new(),
                 updated_at: now,
             };
             let summary = target.to_summary();
@@ -282,6 +311,43 @@ impl ColabCronService {
         })
     }
 
+    fn resolve_saved_target_registration_token(
+        &self,
+        target: &SavedRunnerTarget,
+        override_token: Option<&str>,
+    ) -> Option<String> {
+        if let Some(tok) = override_token.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(tok.to_string());
+        }
+        if let Ok(fresh) =
+            self.create_github_runner_token(&target.repo_full_name, &target.github_secret_name)
+        {
+            if target.registration_token.is_some()
+                && self.now().saturating_sub(target.updated_at) >= REGISTRATION_TOKEN_FRESH_TTL_SECS
+            {
+                let target_id = target.id.clone();
+                if let Err(e) = self.mutate_and_persist(|state| {
+                    if let Some(existing) = state
+                        .saved_runner_targets
+                        .iter_mut()
+                        .find(|t| t.id == target_id)
+                    {
+                        existing.registration_token = None;
+                        return Ok(((), true));
+                    }
+                    Ok(((), false))
+                }) {
+                    eprintln!(
+                        "colab-cron: warning: failed to clear stale registration_token for '{}': {e}",
+                        target.id
+                    );
+                }
+            }
+            return Some(fresh.token);
+        }
+        target.registration_token.clone()
+    }
+
     /// Launches a single saved runner target (all `count` workers) using its persisted config.
     ///
     /// # Errors
@@ -309,11 +375,7 @@ impl ColabCronService {
             id: target_id.to_string(),
         })?;
 
-        let token = override_token
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or(target.registration_token);
+        let token = self.resolve_saved_target_registration_token(&target, override_token);
 
         let spec = GitHubRunnerSpec {
             repo_full_name: target.repo_full_name,
@@ -363,6 +425,7 @@ impl ColabCronService {
         let mut global_idx = 0usize;
         for target in &targets {
             let count = target.count.max(1);
+            let target_token = self.resolve_saved_target_registration_token(target, None);
             for local_idx in 0..count {
                 let assigned_acct = target.account_id.clone().or_else(|| {
                     account_pool
@@ -377,7 +440,7 @@ impl ColabCronService {
                     gpu: target.gpu.clone(),
                     account_id: assigned_acct,
                     github_secret_name: target.github_secret_name.clone(),
-                    registration_token: target.registration_token.clone(),
+                    registration_token: target_token.clone(),
                 };
                 launched.push(self.launch_github_runner_on_colab(&spec, auto_provision)?);
                 global_idx += 1;

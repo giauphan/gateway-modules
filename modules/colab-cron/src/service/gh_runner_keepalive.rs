@@ -61,6 +61,14 @@ impl KeepAliveLease {
         }
         None
     }
+
+    fn refresh(&self, now: u64) {
+        if let Some(ref path) = self.path {
+            if let Err(e) = fs::write(path, format!("{}:{now}\n", std::process::id())) {
+                eprintln!("colab-cron: warning: failed to refresh keepalive lock: {e}");
+            }
+        }
+    }
 }
 
 impl Drop for KeepAliveLease {
@@ -154,7 +162,7 @@ impl ColabCronService {
         force: bool,
     ) -> Result<RunnerKeepAliveReport, DomainError> {
         let now = self.now();
-        let Some(_lease) = KeepAliveLease::try_acquire(self.storage.lock_dir(), now) else {
+        let Some(lease) = KeepAliveLease::try_acquire(self.storage.lock_dir(), now) else {
             let mut skipped = RunnerKeepAliveReport::default();
             if force {
                 skipped.errors.push(
@@ -166,7 +174,7 @@ impl ColabCronService {
         };
 
         self.sync_from_storage();
-        let due_targets = {
+        let mut due_targets = {
             let guard = self
                 .state
                 .read()
@@ -177,6 +185,7 @@ impl ColabCronService {
                 .filter(|t| {
                     t.keep_alive
                         && (force
+                            || t.last_checked_at.is_none()
                             || now.saturating_sub(t.last_checked_at.unwrap_or(0))
                                 >= t.check_interval_secs.max(MIN_KEEP_ALIVE_INTERVAL_SECS))
                 })
@@ -188,6 +197,17 @@ impl ColabCronService {
         if due_targets.is_empty() {
             return Ok(report);
         }
+
+        due_targets.sort_by_key(|t| {
+            let desired = t.count.max(1);
+            let online = t.last_online_count.unwrap_or(0);
+            (
+                t.last_checked_at.is_some(),
+                online >= desired,
+                online.saturating_mul(100) / desired,
+                t.last_checked_at.unwrap_or(0),
+            )
+        });
 
         // Step 1: Automatically reclaim trash/expired Colab sessions & offline GitHub runners
         // before attempting to replenish missing runner slots. Note: `KeepAliveLease` already
@@ -218,6 +238,7 @@ impl ColabCronService {
         let mut rr_idx = 0usize;
 
         for target in due_targets {
+            lease.refresh(self.now());
             report.checked_targets += 1;
             let (online_opt, healed_here, raw_msg) = self.reconcile_single_target(
                 &target,
@@ -250,9 +271,9 @@ impl ColabCronService {
             .state
             .read()
             .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-        let mut fresh: Vec<String> = Vec::new();
+        let mut fresh: Vec<(bool, usize, usize, String)> = Vec::new();
         let mut cooled: Vec<String> = Vec::new();
-        for a in &guard.colab_accounts {
+        for (idx, a) in guard.colab_accounts.iter().enumerate() {
             if !a.enabled
                 || a.access_token
                     .as_deref()
@@ -261,13 +282,21 @@ impl ColabCronService {
                 continue;
             }
             if a.cooldown_until.is_none_or(|until| until <= now) {
-                fresh.push(a.id.as_str().to_string());
+                let is_full = !a.effective_session_policy().can_provision_more;
+                fresh.push((
+                    is_full,
+                    a.active_runtime_names.len(),
+                    idx,
+                    a.id.as_str().to_string(),
+                ));
             } else {
                 cooled.push(a.id.as_str().to_string());
             }
         }
-        fresh.extend(cooled);
-        Ok(fresh)
+        fresh.sort_by_key(|(is_full, active, idx, _)| (*is_full, *active, *idx));
+        let mut out: Vec<String> = fresh.into_iter().map(|(_, _, _, id)| id).collect();
+        out.extend(cooled);
+        Ok(out)
     }
 
     fn reconcile_single_target(

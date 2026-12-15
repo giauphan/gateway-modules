@@ -256,6 +256,10 @@ impl ColabApiPort for LiveColabApiAdapter {
     fn read_refreshed_access_token(&self, account: &ColabAccount) -> Option<String> {
         crate::transport::colab_cli_exec::read_refreshed_account_token(account)
     }
+
+    fn read_tracked_sessions(&self, account: &ColabAccount) -> Option<Vec<String>> {
+        crate::transport::colab_cli_exec::read_tracked_account_sessions(account)
+    }
 }
 
 fn gpu_to_colab_machine_type(gpu: &GpuType) -> &'static str {

@@ -241,7 +241,7 @@ async function refreshAll() {
       <tr>
         <td><b>${esc(a.id)}</b>${a.has_access_token ? ' <span class="badge b-ok">Token</span>' : ''}<br><small>${esc(a.email || a.colab_profile)}</small></td>
         <td>${esc(a.auth_mode)} · <span class="badge b-info">${esc(a.preferred_gpu)}</span></td>
-        <td>${esc(a.subscription_tier)} (${a.session_policy ? `${esc(a.session_policy.active_sessions)}/${esc(a.session_policy.max_sessions)} sess` : `${esc((a.active_runtime_names || []).length)} rt`})${a.session_policy?.high_ram ? ' · <span class="badge b-warn">High-RAM</span>' : ''}${a.session_policy?.background_execution_enabled ? ' · <span class="badge b-ok">BgExec</span>' : ''}${a.compute_units != null ? ` · <small>${esc(a.compute_units)}u</small>` : ''}</td>
+        <td>${esc(a.subscription_tier)} (${a.session_policy ? `${esc(a.session_policy.active_sessions)}/${esc(a.session_policy.max_sessions)} sess` : `${esc((a.active_runtime_names || []).length)} rt`})${a.session_policy?.high_ram ? ' · <span class="badge b-warn">High-RAM</span>' : ''}${a.session_policy?.background_execution_enabled ? ' · <span class="badge b-ok">BgExec</span>' : ''}${a.compute_units != null ? ` · <small>${esc(a.compute_units)}u</small>` : ''}${(a.active_runtime_names || []).length ? '<br><small>' + a.active_runtime_names.map(esc).join(', ') + '</small>' : ''}</td>
         <td>
           <button class="sec" onclick="editColabAccount('${escJs(a.id)}')">Edit</button>
           <button class="sec" onclick="verifyAccount('${escJs(a.id)}')">Verify</button>

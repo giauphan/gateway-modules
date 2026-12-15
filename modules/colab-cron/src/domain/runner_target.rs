@@ -2,12 +2,14 @@
 
 use crate::domain::{DomainError, GpuType};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const MAX_SAVED_RUNNER_TARGETS: usize = 64;
 pub const MAX_TARGET_RUNNERS: usize = 16;
 pub const DEFAULT_KEEP_ALIVE_INTERVAL_SECS: u64 = 120;
 pub const MIN_KEEP_ALIVE_INTERVAL_SECS: u64 = 60;
 pub const MAX_KEEP_ALIVE_INTERVAL_SECS: u64 = 3600;
+pub const REGISTRATION_TOKEN_FRESH_TTL_SECS: u64 = 2700;
 
 /// Persisted GitHub Repo/Org runner configuration stored in SQLite (`ClusterSnapshot`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +44,8 @@ pub struct SavedRunnerTarget {
     pub last_online_count: Option<usize>,
     #[serde(default)]
     pub last_heal_message: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slot_accounts: BTreeMap<String, String>,
     pub updated_at: u64,
 }
 
@@ -73,6 +77,8 @@ pub struct SavedRunnerTargetSummary {
     pub last_heal_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_counts: Option<LiveRunnerCounts>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slot_accounts: BTreeMap<String, String>,
     pub updated_at: u64,
 }
 
@@ -99,6 +105,7 @@ impl SavedRunnerTarget {
             last_online_count: self.last_online_count,
             last_heal_message: self.last_heal_message.clone(),
             live_counts: None,
+            slot_accounts: self.slot_accounts.clone(),
             updated_at: self.updated_at,
         }
     }
