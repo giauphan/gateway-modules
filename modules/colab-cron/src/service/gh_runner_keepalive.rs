@@ -8,7 +8,7 @@
 
 use crate::domain::{
     DomainError, SavedRunnerTarget, SavedRunnerTargetSummary, MAX_KEEP_ALIVE_INTERVAL_SECS,
-    MIN_KEEP_ALIVE_INTERVAL_SECS,
+    MIN_KEEP_ALIVE_INTERVAL_SECS, REGISTRATION_TOKEN_FRESH_TTL_SECS,
 };
 pub use crate::service::gh_runner_cleanup::SessionCleanupReport;
 use crate::service::gh_runner_ops::GitHubRunnerSpec;
@@ -209,10 +209,6 @@ impl ColabCronService {
             )
         });
 
-        // Step 1: Automatically reclaim trash/expired Colab sessions & offline GitHub runners
-        // before attempting to replenish missing runner slots. Note: `KeepAliveLease` already
-        // prevents sibling workers from overlapping; we stamp `last_checked_at` in
-        // `record_target_heal_status` at the end so a mid-boot SIGKILL recovers immediately.
         let mut clean_prefix = String::new();
         match self.cleanup_all_colab_sessions(true) {
             Ok(clean) => {
@@ -381,8 +377,9 @@ impl ColabCronService {
             };
 
         let msg = if let Some(err) = last_err {
+            let concise = summarize_keepalive_boot_error(&err);
             format!(
-                "Healed {healed} runner(s) ({matching_online}/{desired} online); last error: {err}"
+                "Healed {healed} runner(s) ({matching_online}/{desired} online); last error: {concise}"
             )
         } else {
             format!(
@@ -400,8 +397,6 @@ impl ColabCronService {
         exhausted_accounts: &mut HashSet<String>,
         rr_idx: &mut usize,
     ) -> (usize, Option<String>) {
-        // Boot missing slots in parallel across the account pool so healing 6-8 runners
-        // finishes in ~20s instead of ~160s (avoiding gateway worker idle recycling).
         let shared_exhausted = Mutex::new(exhausted_accounts.clone());
         let base_rr = *rr_idx;
         let outcomes: Vec<Result<(), String>> = std::thread::scope(|s| {
@@ -482,7 +477,6 @@ impl ColabCronService {
                 gpu: target.gpu.clone(),
                 account_id: assigned_acct.clone(),
                 github_secret_name: target.github_secret_name.clone(),
-                // Always mint a fresh 1-hour registration token via saved GitHub PAT
                 registration_token: None,
             };
             match self.launch_github_runner_on_colab(&spec, true) {
@@ -581,6 +575,12 @@ impl ColabCronService {
                 t.last_checked_at = Some(checked_at);
                 if let Some(c) = online_count {
                     t.last_online_count = Some(c);
+                    if t.registration_token.is_some()
+                        && checked_at.saturating_sub(t.updated_at)
+                            >= REGISTRATION_TOKEN_FRESH_TTL_SECS
+                    {
+                        t.registration_token = None;
+                    }
                 }
                 t.last_heal_message = Some(message);
                 return Ok(((), true));
@@ -588,6 +588,31 @@ impl ColabCronService {
             Ok(((), false))
         })
     }
+}
+
+fn summarize_keepalive_boot_error(raw: &str) -> String {
+    if is_account_exhausted_error(raw)
+        || raw
+            .to_ascii_lowercase()
+            .contains("all enabled colab accounts are full")
+    {
+        return "Colab VM capacity reached across accounts (HTTP 412 Allocation refused) — will auto-retry".to_string();
+    }
+    let unwrapped = raw
+        .find("Headless Colab boot skipped (")
+        .and_then(|start| {
+            let after = &raw[start + "Headless Colab boot skipped (".len()..];
+            after
+                .find("). Registration token ready")
+                .map(|end| &after[..end])
+        })
+        .unwrap_or(raw);
+    let cleaned = crate::transport::colab_cli_auth::clean_colab_cli_error_detail(unwrapped);
+    cleaned
+        .strip_prefix("Dispatch failure: ")
+        .unwrap_or(&cleaned)
+        .trim()
+        .to_string()
 }
 
 fn is_account_exhausted_error(msg: &str) -> bool {
