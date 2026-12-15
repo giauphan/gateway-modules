@@ -209,12 +209,12 @@ fn service_tools_and_jsonrpc_dispatch() {
     assert_eq!(init_val["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(init_val["result"]["serverInfo"]["name"], "agy-vps-bridge");
 
-    // tools/list returns 4 tools (including agy_cloudflare_tunnel)
+    // tools/list returns 5 tools (including agy_cloudflare_tunnel and agy_write_files)
     let list_resp = service
         .dispatch_jsonrpc(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
         .unwrap_or_default();
     let tools = list_resp["result"]["tools"].as_array().map_or(0, Vec::len);
-    assert_eq!(tools, 4);
+    assert_eq!(tools, 5);
 
     // agy_server_status
     let status_resp = service
@@ -499,6 +499,112 @@ fn cloudflare_url_extraction_and_tool_status() {
         .as_str()
         .unwrap_or("")
         .contains("\"running\": false"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn agy_write_files_creates_nested_folder_and_blocks_traversal() {
+    let root = make_temp_dir("write_files");
+    let runner = Arc::new(MockRunner::new(CommandOutput {
+        exit_code: 0,
+        stdout: "ok".to_string(),
+        stderr: String::new(),
+        timed_out: false,
+    }));
+    let service = BridgeService::new(
+        make_test_config(&root, false),
+        "wf-test-secret-0123456789".to_string(),
+        runner,
+    );
+
+    // 1. Dry-run validates without creating files
+    let dry_resp = service
+        .dispatch_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "agy_write_files",
+                "arguments": {
+                    "workdir": "new-app",
+                    "create_workdir": true,
+                    "dry_run": true,
+                    "files": [
+                        { "path": "src/main.rs", "content": "fn main() {}\n" }
+                    ]
+                }
+            }
+        }))
+        .unwrap_or_default();
+    assert_eq!(dry_resp["result"]["isError"], false);
+    assert!(!root.join("new-app").exists());
+
+    // 2. Real batch write (UTF-8 + base64 + executable)
+    let write_resp = service
+        .dispatch_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "agy_write_files",
+                "arguments": {
+                    "workdir": "new-app",
+                    "create_workdir": true,
+                    "files": [
+                        { "path": "src/main.rs", "content": "fn main() { println!(\"hi\"); }\n" },
+                        { "path": "bin/run.sh", "content": "IyEvYmluL3NoCmVjaG8gb2sK", "encoding": "base64", "executable": true }
+                    ]
+                }
+            }
+        }))
+        .unwrap_or_default();
+    assert_eq!(write_resp["result"]["isError"], false);
+    assert_eq!(
+        std::fs::read_to_string(root.join("new-app/src/main.rs")).unwrap_or_default(),
+        "fn main() { println!(\"hi\"); }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("new-app/bin/run.sh")).unwrap_or_default(),
+        "#!/bin/sh\necho ok\n"
+    );
+
+    // 3. Reject path traversal and protected .git / .ssh segments (all-or-nothing)
+    let bad_trav = service
+        .dispatch_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "agy_write_files",
+                "arguments": {
+                    "workdir": "new-app",
+                    "files": [
+                        { "path": "../escape.txt", "content": "nope" }
+                    ]
+                }
+            }
+        }))
+        .unwrap_or_default();
+    assert_eq!(bad_trav["error"]["code"], -32602);
+
+    let bad_git = service
+        .dispatch_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "agy_write_files",
+                "arguments": {
+                    "workdir": "new-app",
+                    "files": [
+                        { "path": ".git/config", "content": "nope" }
+                    ]
+                }
+            }
+        }))
+        .unwrap_or_default();
+    assert_eq!(bad_git["error"]["code"], -32602);
 
     let _ = std::fs::remove_dir_all(&root);
 }

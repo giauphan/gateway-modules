@@ -6,6 +6,7 @@ use crate::domain::{
     truncate_text, BridgeConfig, DomainError, ReasoningEffort, SafeSlug, MAX_TOP_DIRS,
     SERVER_INSTRUCTIONS, SERVICE_NAME,
 };
+use crate::files::execute_write_files;
 use crate::ports::CommandRunner;
 use crate::tunnel::{CloudflareTunnelManager, TunnelStatus};
 use serde_json::{json, Map, Value};
@@ -240,8 +241,22 @@ impl<R: CommandRunner> BridgeService<R> {
             "agy_ask_readonly" => self.execute_agy_headless(arguments, true),
             "agy_run_task" => self.execute_agy_headless(arguments, false),
             "agy_cloudflare_tunnel" => self.execute_cloudflare_tunnel_tool(arguments),
+            "agy_write_files" => self.execute_write_files_tool(arguments),
             other => Err(DomainError::UnknownTool(format!("Unknown tool: {other}"))),
         }
+    }
+
+    fn execute_write_files_tool(
+        &self,
+        arguments: &Map<String, Value>,
+    ) -> Result<Value, DomainError> {
+        let cfg = self.config_snapshot();
+        let report = execute_write_files(&cfg, arguments)?;
+        let pretty = serde_json::to_string_pretty(&report).unwrap_or_default();
+        Ok(json!({
+            "isError": false,
+            "content": [{ "type": "text", "text": pretty }]
+        }))
     }
 
     fn execute_cloudflare_tunnel_tool(

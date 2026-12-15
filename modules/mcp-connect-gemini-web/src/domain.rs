@@ -28,8 +28,9 @@ pub const MAX_TOP_DIRS: usize = 30;
 pub const SERVER_INSTRUCTIONS: &str =
     "Controls Antigravity CLI (agy) workspaces on server-vps-compute. \
 Use agy_server_status to check server health and git state, agy_ask_readonly \
-for read-only code inspection or planning, and agy_run_task when editing files \
-or executing commands in an allowed workspace.";
+for read-only code inspection or planning, agy_write_files to write one or more \
+codebase files directly into an allowed workspace in a single call, and \
+agy_run_task to build, test, or execute agentic tasks.";
 
 #[derive(Debug, Error)]
 pub enum DomainError {
@@ -346,8 +347,70 @@ pub fn tools_schema(default_timeout_sec: u64, max_timeout_sec: u64) -> Value {
         server_status_tool_schema(),
         ask_readonly_tool_schema(default_timeout_sec, max_timeout_sec),
         run_task_tool_schema(default_timeout_sec, max_timeout_sec),
-        cloudflare_tunnel_tool_schema()
+        cloudflare_tunnel_tool_schema(),
+        write_files_tool_schema()
     ])
+}
+
+fn write_files_tool_schema() -> Value {
+    json!({
+        "name": "agy_write_files",
+        "description": "Writes one or more files (up to 100 per call, UTF-8 text or base64) directly into a workspace inside ALLOWED_ROOT, creating subdirectories automatically. Ideal for pushing a generated codebase folder from Gemini Web before building/testing with agy_run_task.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workdir": {
+                    "type": "string",
+                    "description": "Optional target workspace directory inside ALLOWED_ROOT (default: default_workdir)."
+                },
+                "create_workdir": {
+                    "type": "boolean",
+                    "description": "If true, creates the target workdir inside ALLOWED_ROOT if it does not exist yet."
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "If true, validates all paths and returns a preview without writing to disk."
+                },
+                "files": {
+                    "type": "array",
+                    "description": "List of files to write relative to workdir (max 100 files).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Relative file path inside workdir (e.g. 'src/main.rs')."
+                            },
+                            "content": {
+                                "type": "string",
+                                "description": "UTF-8 file content (or base64 string when encoding='base64')."
+                            },
+                            "encoding": {
+                                "type": "string",
+                                "enum": ["utf8", "base64"],
+                                "description": "Content encoding (default: utf8)."
+                            },
+                            "executable": {
+                                "type": "boolean",
+                                "description": "If true, sets executable permission (0755) on Unix."
+                            }
+                        },
+                        "required": ["path", "content"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["files"],
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "Write Files / Apply Folder to VPS Workspace",
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }
+    })
 }
 
 fn cloudflare_tunnel_tool_schema() -> Value {
