@@ -27,6 +27,7 @@ jobs:
           - colab-cron
           - gemini-web-module
           - muse-ai
+          - mcp-connect-gemini-web
     defaults:
       run:
         working-directory: modules/${{ matrix.module }}
