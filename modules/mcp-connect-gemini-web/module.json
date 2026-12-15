@@ -2,7 +2,7 @@
   "id": "mcp-connect-gemini-web",
   "name": "MCP Connect Gemini Web",
   "short_name": "Agy MCP Bridge",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "namespace": "/custom/mcp-connect-gemini-web",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -270,6 +270,64 @@
         "destructiveHint": false,
         "idempotentHint": true,
         "openWorldHint": true
+      }
+    },
+    {
+      "name": "agy_write_files",
+      "description": "Writes one or more files (up to 100 per call, UTF-8 text or base64) directly into a workspace inside ALLOWED_ROOT, creating subdirectories automatically. Ideal for pushing a generated codebase folder from Gemini Web before building/testing with agy_run_task.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workdir": {
+            "type": "string",
+            "description": "Optional target workspace directory inside ALLOWED_ROOT (default: default_workdir)."
+          },
+          "create_workdir": {
+            "type": "boolean",
+            "description": "If true, creates the target workdir inside ALLOWED_ROOT if it does not exist yet."
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "If true, validates all paths and returns a preview without writing to disk."
+          },
+          "files": {
+            "type": "array",
+            "description": "List of files to write relative to workdir (max 100 files).",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "Relative file path inside workdir (e.g. 'src/main.rs')."
+                },
+                "content": {
+                  "type": "string",
+                  "description": "UTF-8 file content (or base64 string when encoding='base64')."
+                },
+                "encoding": {
+                  "type": "string",
+                  "enum": ["utf8", "base64"],
+                  "description": "Content encoding (default: utf8)."
+                },
+                "executable": {
+                  "type": "boolean",
+                  "description": "If true, sets owner-only executable permission (0700) on Unix."
+                }
+              },
+              "required": ["path", "content"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["files"],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Write Files / Apply Folder to VPS Workspace",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     }
   ]

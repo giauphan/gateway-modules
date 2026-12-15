@@ -2,6 +2,7 @@
 //! for Google Gemini Web Connected Apps & Toolcase Gateway.
 
 pub mod domain;
+pub mod files;
 pub mod handlers;
 pub mod http_server;
 pub mod ports;
