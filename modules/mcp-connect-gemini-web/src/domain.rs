@@ -28,9 +28,9 @@ pub const MAX_TOP_DIRS: usize = 30;
 pub const SERVER_INSTRUCTIONS: &str =
     "Controls Antigravity CLI (agy) workspaces on server-vps-compute. \
 Use agy_server_status to check server health and git state, agy_ask_readonly \
-for read-only code inspection or planning, agy_write_files to write one or more \
-codebase files directly into an allowed workspace in a single call, and \
-agy_run_task to build, test, or execute agentic tasks.";
+for read-only code inspection or planning, agy_write_files to write codebase \
+files directly into an allowed workspace, agy_run_command to execute shell/build/test \
+commands directly in a workspace, and agy_run_task for full autonomous agentic tasks.";
 
 #[derive(Debug, Error)]
 pub enum DomainError {
@@ -348,8 +348,45 @@ pub fn tools_schema(default_timeout_sec: u64, max_timeout_sec: u64) -> Value {
         ask_readonly_tool_schema(default_timeout_sec, max_timeout_sec),
         run_task_tool_schema(default_timeout_sec, max_timeout_sec),
         cloudflare_tunnel_tool_schema(),
-        write_files_tool_schema()
+        write_files_tool_schema(),
+        run_command_tool_schema(max_timeout_sec)
     ])
+}
+
+fn run_command_tool_schema(max_timeout_sec: u64) -> Value {
+    let clamped_max = max_timeout_sec.min(180);
+    json!({
+        "name": "agy_run_command",
+        "description": "Executes a single allowlist-approved dev command directly (no shell, no chaining/pipes) inside an allowed VPS workspace with enforced timeout (max 180s). Allowed binaries: cargo (except publish/login), rustc, rustup, rustfmt, git (status/diff/log/show/branch/rev-parse/ls-files/check-ignore/fetch/add/commit/switch), pytest, python3 (-m pytest/unittest/py_compile), npm, pnpm, yarn, go, gh (read-only), rg, fd, jq, ls, pwd, wc, stat, head, tail, cat, find, grep, file, sha256sum, echo, mkdir.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "Single allowlisted command without shell operators (e.g. 'cargo test --locked' or 'git status -sb')."
+                },
+                "workdir": {
+                    "type": "string",
+                    "description": "Optional workspace path inside ALLOWED_ROOT (default: default_workdir)."
+                },
+                "timeout_sec": {
+                    "type": "integer",
+                    "minimum": 5,
+                    "maximum": clamped_max,
+                    "description": "Timeout in seconds (default 60, max 180)."
+                }
+            },
+            "required": ["command"],
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "Run Restricted Dev Command on VPS",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": false
+        }
+    })
 }
 
 fn write_files_tool_schema() -> Value {

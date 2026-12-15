@@ -2,7 +2,7 @@
   "id": "mcp-connect-gemini-web",
   "name": "MCP Connect Gemini Web",
   "short_name": "Agy MCP Bridge",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "namespace": "/custom/mcp-connect-gemini-web",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -327,6 +327,38 @@
         "readOnlyHint": false,
         "destructiveHint": true,
         "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "agy_run_command",
+      "description": "Executes a single allowlist-approved dev command directly (no shell, no chaining/pipes) inside an allowed VPS workspace with enforced timeout (max 180s).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "Single allowlisted command without shell operators (e.g. 'cargo test --locked' or 'git status -sb')."
+          },
+          "workdir": {
+            "type": "string",
+            "description": "Optional workspace path inside ALLOWED_ROOT (default: default_workdir)."
+          },
+          "timeout_sec": {
+            "type": "integer",
+            "minimum": 5,
+            "maximum": 180,
+            "description": "Timeout in seconds (default 60, max 180)."
+          }
+        },
+        "required": ["command"],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Run Restricted Dev Command on VPS",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
         "openWorldHint": false
       }
     }

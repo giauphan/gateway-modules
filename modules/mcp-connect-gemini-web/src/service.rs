@@ -1,6 +1,9 @@
 //! Application Layer: `BridgeService` orchestrating MCP JSON-RPC 2.0 dispatch
 //! and Antigravity CLI (`agy`) tool invocations.
 
+use crate::cmd_guard::{
+    parse_and_approve_command, DEFAULT_CMD_TIMEOUT_SEC, MAX_CMD_TIMEOUT_SEC, MIN_CMD_TIMEOUT_SEC,
+};
 use crate::domain::{
     is_mcp_request_authorized, mask_secret_preview, negotiate_protocol_version, tools_schema,
     truncate_text, BridgeConfig, DomainError, ReasoningEffort, SafeSlug, MAX_TOP_DIRS,
@@ -242,8 +245,70 @@ impl<R: CommandRunner> BridgeService<R> {
             "agy_run_task" => self.execute_agy_headless(arguments, false),
             "agy_cloudflare_tunnel" => self.execute_cloudflare_tunnel_tool(arguments),
             "agy_write_files" => self.execute_write_files_tool(arguments),
+            "agy_run_command" => self.execute_run_command_tool(arguments),
             other => Err(DomainError::UnknownTool(format!("Unknown tool: {other}"))),
         }
+    }
+
+    fn execute_run_command_tool(
+        &self,
+        arguments: &Map<String, Value>,
+    ) -> Result<Value, DomainError> {
+        let cfg = self.config_snapshot();
+        let raw_cmd = arguments
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let approved = parse_and_approve_command(raw_cmd)?;
+        let workdir = cfg.resolve_workdir(arguments.get("workdir").and_then(Value::as_str))?;
+
+        let max_t = cfg
+            .max_timeout_sec
+            .clamp(MIN_CMD_TIMEOUT_SEC, MAX_CMD_TIMEOUT_SEC);
+        let timeout_sec = arguments
+            .get("timeout_sec")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_CMD_TIMEOUT_SEC)
+            .clamp(MIN_CMD_TIMEOUT_SEC, max_t);
+
+        let output = self.runner.run_allowed_cmd(
+            &approved.program,
+            &approved.args,
+            &workdir,
+            timeout_sec,
+        )?;
+        if output.timed_out {
+            return Ok(json!({
+                "isError": true,
+                "content": [{
+                    "type": "text",
+                    "text": format!("Command timed out after {timeout_sec}s in {}.", workdir.display())
+                }]
+            }));
+        }
+
+        let stdout = output.stdout.trim();
+        let stderr = output.stderr.trim();
+        let body = match (stdout.is_empty(), stderr.is_empty()) {
+            (true, true) => "(no output)".to_string(),
+            (false, true) => stdout.to_string(),
+            (true, false) => format!("[stderr]\n{stderr}"),
+            (false, false) => format!("{stdout}\n\n[stderr]\n{stderr}"),
+        };
+        let truncated = truncate_text(&body, cfg.max_output_chars);
+
+        Ok(json!({
+            "isError": output.exit_code != 0,
+            "content": [{
+                "type": "text",
+                "text": format!(
+                    "[workdir: {} | exit_code: {}]\n\n{}",
+                    workdir.display(),
+                    output.exit_code,
+                    truncated
+                )
+            }]
+        }))
     }
 
     fn execute_write_files_tool(

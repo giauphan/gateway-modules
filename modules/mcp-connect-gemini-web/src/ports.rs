@@ -20,6 +20,18 @@ pub trait CommandRunner: Send + Sync {
         timeout_sec: u64,
     ) -> Result<CommandOutput, DomainError>;
 
+    /// Executes an allowlist-approved command directly (no shell) in `cwd` with a hard timeout.
+    ///
+    /// # Errors
+    /// Returns [`DomainError::Execution`] if the binary cannot be spawned.
+    fn run_allowed_cmd(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        timeout_sec: u64,
+    ) -> Result<CommandOutput, DomainError>;
+
     /// Lists up to `limit` sorted non-hidden subdirectory names under `root`.
     fn list_top_dirs(&self, root: &Path, limit: usize) -> Vec<String>;
 

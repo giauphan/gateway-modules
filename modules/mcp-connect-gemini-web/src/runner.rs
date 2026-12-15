@@ -55,6 +55,21 @@ impl CommandRunner for SystemCommandRunner {
         })
     }
 
+    fn run_allowed_cmd(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        timeout_sec: u64,
+    ) -> Result<CommandOutput, DomainError> {
+        spawn_with_timeout(program, args, cwd, timeout_sec, true).map_err(|err| match err {
+            SpawnError::NotFound => {
+                DomainError::Execution(format!("Binary '{program}' not found in PATH"))
+            }
+            SpawnError::Other(msg) => DomainError::Execution(msg),
+        })
+    }
+
     fn list_top_dirs(&self, root: &Path, limit: usize) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(root) else {
             return Vec::new();
