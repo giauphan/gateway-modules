@@ -392,7 +392,7 @@ fn write_files_tool_schema() -> Value {
                             },
                             "executable": {
                                 "type": "boolean",
-                                "description": "If true, sets executable permission (0755) on Unix."
+                                "description": "If true, sets owner-only executable permission (0700) on Unix."
                             }
                         },
                         "required": ["path", "content"],

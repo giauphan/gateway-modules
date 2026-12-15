@@ -356,8 +356,8 @@ fn write_single_file(dest: &Path, bytes: &[u8], executable: bool) -> Result<(), 
 
     #[cfg(unix)]
     if executable {
-        fs::set_permissions(dest, fs::Permissions::from_mode(0o755)).map_err(|e| {
-            DomainError::Execution(format!("Failed to chmod +x '{}': {e}", dest.display()))
+        fs::set_permissions(dest, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            DomainError::Execution(format!("Failed to chmod u+x '{}': {e}", dest.display()))
         })?;
     }
     #[cfg(not(unix))]
