@@ -11,6 +11,7 @@
 //!   consistent Exit IP for a short TTL (180s) so TLS/CAPTCHA flows do not break mid-page.
 
 use super::identity::{now_epoch_secs, same_proxy_identity};
+use super::provider_rr::InflightReservationStore;
 use crate::domain::{CleanProxyTier, ProviderHealthRecord, ProxyFeedbackSignal, UpstreamProxy};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -98,6 +99,7 @@ pub(super) struct ProviderDistributionStore {
     stats: RwLock<HashMap<(String, String), ProviderProxyStats>>,
     cursors: Mutex<HashMap<(String, String), usize>>,
     active_leases: RwLock<HashMap<LeaseKey, ActiveLease>>,
+    inflight: InflightReservationStore,
     lease_seq: AtomicU64,
 }
 
@@ -107,8 +109,28 @@ impl ProviderDistributionStore {
             stats: RwLock::new(HashMap::new()),
             cursors: Mutex::new(HashMap::new()),
             active_leases: RwLock::new(HashMap::new()),
+            inflight: InflightReservationStore::new(),
             lease_seq: AtomicU64::new(1),
         }
+    }
+
+    pub(super) fn reserve_round_robin_inflight(
+        &self,
+        proxy_id: &str,
+        provider: Option<&str>,
+        holder_key: &str,
+    ) {
+        let prov = norm_opt(provider);
+        if prov.is_empty() {
+            return;
+        }
+        self.inflight
+            .reserve(proxy_id, &prov, holder_key, now_epoch_secs());
+    }
+
+    pub(super) fn next_provider_rr_cursor(&self, provider: Option<&str>) -> usize {
+        let prov = norm_opt(provider);
+        self.inflight.next_provider_cursor(&prov)
     }
 
     pub(super) fn record_outcome(
@@ -254,6 +276,7 @@ impl ProviderDistributionStore {
         if let Ok(mut leases) = self.active_leases.write() {
             leases.retain(|_, v| !proxy_ids.contains(&v.proxy_id));
         }
+        self.inflight.invalidate_for_proxies(proxy_ids);
     }
 
     pub(super) fn clear_cooldowns(&self) {
@@ -270,6 +293,7 @@ impl ProviderDistributionStore {
         if let Ok(mut leases) = self.active_leases.write() {
             leases.clear();
         }
+        self.inflight.clear();
     }
 
     pub(super) fn get_active_lease(
@@ -473,6 +497,7 @@ impl ProviderDistributionStore {
             }
         }
         let mut other_active_proxies = HashSet::new();
+        let mut other_inflight_proxies = HashSet::new();
         if !prov.is_empty() {
             if let Ok(leases) = self.active_leases.read() {
                 for ((ck, p, _, _), lease) in leases.iter() {
@@ -484,11 +509,20 @@ impl ProviderDistributionStore {
                     }
                 }
             }
+            self.inflight.collect_other_holders(
+                &prov,
+                caller_client_key,
+                now,
+                &mut other_active_proxies,
+            );
+            self.inflight
+                .collect_active_reservations(&prov, now, &mut other_inflight_proxies);
         }
         ProviderDistributionSnapshot {
             has_provider: !prov.is_empty(),
             by_proxy,
             other_active_proxies,
+            other_inflight_proxies,
         }
     }
 
@@ -574,6 +608,7 @@ pub(super) struct ProviderDistributionSnapshot {
     has_provider: bool,
     by_proxy: HashMap<String, ProviderProxySnap>,
     other_active_proxies: HashSet<String>,
+    other_inflight_proxies: HashSet<String>,
 }
 
 impl ProviderDistributionSnapshot {
@@ -656,6 +691,15 @@ impl ProviderDistributionSnapshot {
                     .any(|id| same_proxy_identity(proxy, id)))
     }
 
+    pub(super) fn in_inflight_by_other_worker(&self, proxy: &UpstreamProxy) -> bool {
+        self.has_provider
+            && (self.other_inflight_proxies.contains(&proxy.id)
+                || self
+                    .other_inflight_proxies
+                    .iter()
+                    .any(|id| same_proxy_identity(proxy, id)))
+    }
+
     pub(super) fn effective_failure_count(&self, proxy: &UpstreamProxy) -> u32 {
         if self.has_provider {
             if let Some(st) = self.find(proxy) {
@@ -677,6 +721,52 @@ impl ProviderDistributionSnapshot {
             }
         }
         proxy.success_rate_bps()
+    }
+
+    pub(super) fn provider_only_failure_count(&self, proxy: &UpstreamProxy) -> u32 {
+        self.find(proxy).map_or(0, |s| s.failure_count)
+    }
+
+    /// Returns `true` when `proxy` has active provider-scoped degradation:
+    /// cooldown, anti-bot signal penalty, or provider failures with `< 70%` EWMA success rate.
+    pub(super) fn is_provider_degraded(&self, proxy: &UpstreamProxy) -> bool {
+        self.is_in_provider_cooldown(proxy)
+            || self.signal_penalty(proxy) > 0
+            || self
+                .find(proxy)
+                .is_some_and(|s| s.failure_count > 0 && s.ewma_rate_bps < 7_000)
+    }
+
+    /// Computes `CleanScore` (`0..=100`) strictly from provider-scoped telemetry so a transient
+    /// global failure on another target does not penalize an otherwise clean IP on this provider.
+    pub(super) fn provider_clean_score(&self, proxy: &UpstreamProxy) -> u8 {
+        if self.is_in_provider_cooldown(proxy) {
+            return 15;
+        }
+        let asn_part = u32::from(proxy.asn_lineage_score()) * 35;
+        let ewma_bps = self.find(proxy).map_or(9_500, |s| s.ewma_rate_bps);
+        let health_part = (ewma_bps / 100) * 45;
+        let fails = self.provider_only_failure_count(proxy);
+        let freshness_part: u32 = if fails == 0 && !self.in_use_by_same_provider_other_client(proxy)
+        {
+            2000
+        } else if fails == 0 {
+            1200
+        } else {
+            0
+        };
+        let penalty = u32::from(self.signal_penalty(proxy))
+            .saturating_mul(100)
+            .saturating_add(fails.saturating_mul(1600));
+        let raw = asn_part
+            .saturating_add(health_part)
+            .saturating_add(freshness_part)
+            .saturating_sub(penalty);
+        u8::try_from((raw / 100).min(100)).unwrap_or(100)
+    }
+
+    pub(super) fn has_provider_stats(&self) -> bool {
+        !self.by_proxy.is_empty()
     }
 
     pub(super) fn last_leased_seq(&self, proxy: &UpstreamProxy) -> u64 {

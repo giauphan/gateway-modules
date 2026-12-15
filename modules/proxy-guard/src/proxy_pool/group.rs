@@ -4,7 +4,8 @@
 //! Resolves a single stored Group Proxy record (e.g. `jp-tok-v150-159.prod.surfshark.com:443`)
 //! into a concrete node hostname per selection turn (`round_robin` / `sticky_session` / failover).
 
-use super::identity::now_epoch_secs;
+use super::identity::{now_epoch_secs, same_proxy_identity};
+use super::provider_distribution::ProviderDistributionSnapshot;
 use super::sticky::{
     sticky_session_key, StickyAssignment, DEFAULT_STICKY_TTL_SECS, MAX_STICKY_SESSIONS,
 };
@@ -63,12 +64,14 @@ impl ProxyPool {
         }
     }
 
-    /// Returns the concrete hosts for `group`, filtering out any hosts currently quarantined
-    /// or blocked for `(client_ip, provider)` (falling back to all hosts only if every host is excluded).
+    /// Returns the concrete hosts for `group`, filtering out any hosts currently quarantined,
+    /// explicitly excluded (`exclude_ids`), in provider cooldown, or blocked for `(client_ip, provider)`
+    /// (falling back to all hosts only if every host is excluded).
     pub(super) fn healthy_hosts_for_group(
         &self,
         group: &UpstreamProxy,
         query: &ProxySelectionQuery,
+        provider_snap: Option<&ProviderDistributionSnapshot>,
     ) -> Vec<String> {
         let all_hosts = group.concrete_hosts();
         if all_hosts.len() <= 1 {
@@ -94,9 +97,22 @@ impl ProxyPool {
                 if is_quarantined {
                     return false;
                 }
-                if let Some(ip) = client_ip {
-                    let cid = group.materialize_host(h).concrete_id();
-                    if self.client_ip_blocks.is_blocked(ip, provider, &cid) {
+                let needs_concrete_check =
+                    client_ip.is_some() || !query.exclude_ids.is_empty() || provider_snap.is_some();
+                if needs_concrete_check {
+                    let concrete = group.materialize_host(h).with_concrete_lease_id();
+                    if query.exclude_ids.iter().any(|ex| {
+                        concrete.id.eq_ignore_ascii_case(ex.trim())
+                            || same_proxy_identity(&concrete, ex)
+                    }) {
+                        return false;
+                    }
+                    if let Some(ip) = client_ip {
+                        if self.client_ip_blocks.is_blocked(ip, provider, &concrete.id) {
+                            return false;
+                        }
+                    }
+                    if provider_snap.is_some_and(|snap| snap.is_in_provider_cooldown(&concrete)) {
                         return false;
                     }
                 }
@@ -206,8 +222,9 @@ impl ProxyPool {
         selected: UpstreamProxy,
         query: &ProxySelectionQuery,
         strategy: ProxyRotationStrategy,
+        provider_snap: Option<&ProviderDistributionSnapshot>,
     ) -> UpstreamProxy {
-        self.materialize_selected_proxy_with_proxies(selected, query, strategy, None)
+        self.materialize_selected_proxy_with_proxies(selected, query, strategy, None, provider_snap)
     }
 
     /// Materializes a Group/Range Proxy without re-acquiring `self.proxies.read()` when the caller
@@ -218,8 +235,9 @@ impl ProxyPool {
         query: &ProxySelectionQuery,
         strategy: ProxyRotationStrategy,
         locked_proxies: Option<&[UpstreamProxy]>,
+        provider_snap: Option<&ProviderDistributionSnapshot>,
     ) -> UpstreamProxy {
-        let hosts = self.healthy_hosts_for_group(&selected, query);
+        let hosts = self.healthy_hosts_for_group(&selected, query, provider_snap);
         if hosts.len() <= 1 {
             if let Some(only) = hosts.first() {
                 if selected.group_size() > 1 {
@@ -277,6 +295,42 @@ impl ProxyPool {
                 }
             }
             return selected.materialize_host(&chosen);
+        }
+
+        if query.provider.is_some() {
+            if let Some(snap) = provider_snap {
+                let scored: Vec<_> = hosts
+                    .iter()
+                    .map(|h| {
+                        let concrete = selected.materialize_host(h).with_concrete_lease_id();
+                        let in_use = if query.round_robin {
+                            snap.in_inflight_by_other_worker(&concrete)
+                        } else {
+                            snap.in_use_by_same_provider_other_client(&concrete)
+                        };
+                        let rank = (
+                            in_use,
+                            snap.is_provider_degraded(&concrete),
+                            snap.signal_penalty(&concrete),
+                            snap.provider_only_failure_count(&concrete),
+                            snap.last_leased_seq(&concrete),
+                        );
+                        (h, rank)
+                    })
+                    .collect();
+                if let Some(min_rank) = scored.iter().map(|(_, r)| *r).min() {
+                    let tied: Vec<&String> = scored
+                        .into_iter()
+                        .filter(|(_, r)| *r == min_rank)
+                        .map(|(h, _)| h)
+                        .collect();
+                    if tied.len() == 1 {
+                        return selected.materialize_host(tied[0]);
+                    }
+                    let idx = next_idx(&selected.id, tied.len());
+                    return selected.materialize_host(tied[idx]);
+                }
+            }
         }
 
         let idx = next_idx(&selected.id, hosts.len());

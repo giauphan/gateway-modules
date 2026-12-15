@@ -94,12 +94,18 @@ pub(super) fn should_retry_upstream_status(
         }
     } else if let Some(block_status) = detect_http_block_status(resp_chunk) {
         if let Some(proxy) = proxy_opt {
-            record_http_rate_limit(service, &proxy.id, block_status.code(), attempt_query);
+            let effective_proxy_id = proxy.concrete_id();
+            record_http_rate_limit(
+                service,
+                &effective_proxy_id,
+                block_status.code(),
+                attempt_query,
+            );
             match block_status {
                 UpstreamBlockStatus::RateLimited429 => {
                     if can_retry {
                         resi_quotas.deduct(bytes_tx.saturating_add(resp_chunk.len() as u64));
-                        attempt_query.exclude_ids.push(proxy.id.clone());
+                        attempt_query.exclude_ids.push(effective_proxy_id);
                         return true;
                     }
                 }
@@ -108,14 +114,14 @@ pub(super) fn should_retry_upstream_status(
                     let (_count, provider_fail_fast) = service.record_provider_403(
                         attempt_query.provider.as_deref(),
                         caller_scope,
-                        Some(&proxy.id),
+                        Some(&effective_proxy_id),
                     );
                     let fail_fast = *consecutive_403_in_flow
                         >= MAX_CONSECUTIVE_403_BEFORE_FAIL_FAST
                         || provider_fail_fast;
                     if can_retry && !fail_fast {
                         resi_quotas.deduct(bytes_tx.saturating_add(resp_chunk.len() as u64));
-                        attempt_query.exclude_ids.push(proxy.id.clone());
+                        attempt_query.exclude_ids.push(effective_proxy_id);
                         return true;
                     }
                 }
@@ -126,7 +132,8 @@ pub(super) fn should_retry_upstream_status(
         if let Some(proxy) = proxy_opt {
             service.record_proxy_result(&proxy.id, true);
             if let Some(ref prov) = attempt_query.provider {
-                service.record_provider_proxy_outcome(&proxy.id, prov, true);
+                let effective_proxy_id = proxy.concrete_id();
+                service.record_provider_proxy_outcome(&effective_proxy_id, prov, true);
             }
         }
     }
@@ -253,14 +260,15 @@ pub(super) fn handle_bounded_revalidation_response(
             if resp_bytes.is_empty() {
                 ctx.resi_quotas.deduct(ctx.bytes_tx);
                 if let Some(proxy) = proxy_opt {
+                    let effective_proxy_id = proxy.concrete_id();
                     record_http_upstream_failure(
                         ctx.service,
-                        &proxy.id,
+                        &effective_proxy_id,
                         attempt_query,
                         "Empty revalidation response from upstream proxy",
                     );
                     if ctx.can_retry {
-                        attempt_query.exclude_ids.push(proxy.id.clone());
+                        attempt_query.exclude_ids.push(effective_proxy_id);
                         return RevalidationOutcome::RetryNoChunk;
                     }
                 }
@@ -332,14 +340,15 @@ pub(super) fn handle_bounded_revalidation_response(
                     .record_upstream_transfer(ctx.pool_label, ctx.bytes_tx, rx);
                 ctx.resi_quotas.deduct(ctx.bytes_tx.saturating_add(rx));
                 if let Some(proxy) = proxy_opt {
+                    let effective_proxy_id = proxy.concrete_id();
                     record_http_upstream_failure(
                         ctx.service,
-                        &proxy.id,
+                        &effective_proxy_id,
                         attempt_query,
                         "Truncated revalidation response from upstream proxy",
                     );
                     if ctx.can_retry {
-                        attempt_query.exclude_ids.push(proxy.id.clone());
+                        attempt_query.exclude_ids.push(effective_proxy_id);
                         return RevalidationOutcome::RetryNoChunk;
                     }
                 }

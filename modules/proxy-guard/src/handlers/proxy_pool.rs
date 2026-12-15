@@ -8,8 +8,9 @@ use super::proxy_lease::{
     parse_bool_flag, resolve_interceptor_server,
 };
 use crate::domain::{
-    is_resi_allowed_for_provider, parse_proxy_input_with_mode, prefers_group_proxy, ProxyProtocol,
-    ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry,
+    is_resi_allowed_for_provider, parse_proxy_input_with_mode, prefers_group_proxy,
+    resolve_explicit_or_inferred_provider, ProxyProtocol, ProxyRotationStrategy,
+    ProxySelectionQuery, RequestLogEntry,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::rpc::{make_error_resp, make_json_resp};
@@ -204,6 +205,8 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
         crate::domain::CleanProxyTier::Standard
     };
 
+    let (resolved_provider, provider_inferred) = extract_or_infer_provider_from_json(query_val);
+
     let mut query = ProxySelectionQuery {
         session_id: query_val
             .get("session_id")
@@ -235,14 +238,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
-        provider: query_val
-            .get("provider")
-            .or_else(|| query_val.get("service"))
-            .or_else(|| query_val.get("target_provider"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase),
+        provider: resolved_provider,
         lease_affinity: false,
         exclude_ids,
     };
@@ -382,7 +378,8 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 upstream_proxy: Some(proxy.id.clone()),
             });
 
-            let clean_score = service.compute_proxy_clean_score(&proxy, query.provider.as_deref());
+            let clean_score =
+                service.compute_proxy_clean_score(&output_proxy, query.provider.as_deref());
             let inline_session = crate::domain::extract_inline_session_token_from_id(&proxy.id);
             let cached_exit_ip = if let Some(sid) = query.session_id.as_deref() {
                 service.get_cached_proxy_exit_ip(&proxy.id, Some(sid))
@@ -400,6 +397,8 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 json!({
                     "status": "ok",
                     "strategy_applied": applied_strategy,
+                    "provider_applied": query.provider,
+                    "provider_inferred": provider_inferred,
                     "clean_score": clean_score,
                     "clean_tier": effective_clean_tier.as_str(),
                     "exit_ip": cached_exit_ip,
@@ -533,6 +532,24 @@ pub(crate) fn is_interceptor_reachable(
     !(client_is_remote && bridge_is_loopback)
 }
 
+pub(crate) fn extract_or_infer_provider_from_json(val: &Value) -> (Option<String>, bool) {
+    let explicit_provider = val
+        .get("provider")
+        .or_else(|| val.get("service"))
+        .or_else(|| val.get("target_provider"))
+        .and_then(|v| v.as_str());
+    let target_hint = val
+        .get("target_url")
+        .or_else(|| val.get("url"))
+        .or_else(|| val.get("target"))
+        .or_else(|| val.get("domain"))
+        .or_else(|| val.get("host"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    resolve_explicit_or_inferred_provider(explicit_provider, target_hint)
+}
+
 fn parse_exclude_ids(val: &Value) -> Vec<String> {
     if let Some(arr) = val.get("exclude_ids").and_then(|v| v.as_array()) {
         return arr
@@ -578,12 +595,8 @@ pub fn handle_proxy_feedback(body: &Value, service: &ProxyGuardService) -> Value
             "Invalid 'signal' (expected: clean_ok, http_429, http_403, captcha, cloudflare_challenge, checkpoint, exit_ip_rotated)",
         );
     };
-    let provider = body
-        .get("provider")
-        .or_else(|| body.get("target_provider"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let (resolved_provider, provider_inferred) = extract_or_infer_provider_from_json(body);
+    let provider = resolved_provider.as_deref();
     let client_ip = body
         .get("client_ip")
         .and_then(|v| v.as_str())
@@ -620,6 +633,7 @@ pub fn handle_proxy_feedback(body: &Value, service: &ProxyGuardService) -> Value
             "status": "ok",
             "proxy_id": proxy_id,
             "provider": provider.unwrap_or("global"),
+            "provider_inferred": provider_inferred,
             "signal": signal,
             "clean_score": updated_score,
             "clean_strict_eligible": updated_score >= 85

@@ -4,7 +4,10 @@
 
 use super::identity::UNHEALTHY_FAILURE_THRESHOLD;
 use super::provider_distribution::ProviderDistributionSnapshot;
-use super::selection::{pick_least_recently_used_with_cursor, select_dynamic_clean_candidate};
+use super::selection::{
+    pick_least_recently_used_with_cursor, select_dynamic_clean_candidate,
+    select_provider_aware_round_robin,
+};
 use super::sticky::{sticky_session_key, DEFAULT_STICKY_TTL_SECS};
 use super::{ProxyPool, DAEMON_HEALTH_PERSIST_BATCH};
 use crate::domain::{ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy};
@@ -143,6 +146,18 @@ impl ProxyPool {
                 Some(active[idx].clone())
             }
             ProxyRotationStrategy::RoundRobin => {
+                if query.round_robin && query.provider.is_some() {
+                    let rr_cursor = self
+                        .provider_dist
+                        .next_provider_rr_cursor(query.provider.as_deref());
+                    return select_provider_aware_round_robin(
+                        &active,
+                        provider_snap,
+                        active_slots,
+                        rr_cursor,
+                        query.clean_tier(),
+                    );
+                }
                 if !query.round_robin {
                     if let Some(cursor) = client_cursor {
                         return pick_least_recently_used_with_cursor(

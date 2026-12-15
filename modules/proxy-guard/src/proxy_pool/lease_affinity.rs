@@ -108,6 +108,7 @@ impl ProxyPool {
                             query,
                             strategy,
                             Some(guard),
+                            Some(provider_snap),
                         )
                     })
             } else {

@@ -2,6 +2,7 @@
 //!
 //! Clean Architecture: Interface Adapters.
 
+use super::proxy_pool::extract_or_infer_provider_from_json;
 use crate::domain::{ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy};
 use crate::ports::ProxyPoolManagementPort;
 use crate::rpc::{make_error_resp, make_json_resp};
@@ -420,12 +421,7 @@ pub fn handle_get_module_proxy(query_val: &Value, service: &ProxyGuardService) -
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let provider = query_val
-        .get("provider")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+    let (provider, provider_inferred) = extract_or_infer_provider_from_json(query_val);
     let preferred_id = query_val
         .get("preferred_id")
         .or_else(|| query_val.get("id"))
@@ -456,6 +452,8 @@ pub fn handle_get_module_proxy(query_val: &Value, service: &ProxyGuardService) -
         "status": "ok",
         "interceptor_server": server,
         "behind_cloudflare": behind_cf,
+        "provider_applied": provider,
+        "provider_inferred": provider_inferred,
         "module_proxy": build_module_proxy_json(
             &server,
             listener_port,
