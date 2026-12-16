@@ -239,7 +239,7 @@ pub fn execute_proxy_test_report(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let parsed = UpstreamProxy::parse(raw_url, None, None, None)
+        let mut parsed = UpstreamProxy::parse(raw_url, None, None, None)
             .map_err(|e| (400, format!("Invalid proxy URL: {e}")))?;
         let host_clean = parsed
             .host
@@ -263,6 +263,23 @@ pub fn execute_proxy_test_report(
                 400,
                 "Proxy URL host blocked by SSRF protection (metadata/link-local)".to_string(),
             ));
+        }
+        // When the Dashboard UI's "Test Module Proxy" button runs while Module Proxy password
+        // protection is enabled, `#mpPassword` holds the unrevealed `<PROXY_PASSWORD>` placeholder.
+        // Substitute the configured password strictly for loopback probes targeting our own listener
+        // port so the self-test authenticates without ever exposing the password in HTML or JSON.
+        let listener_port = service.get_proxy_listener_port();
+        if listener_port > 0
+            && parsed.port == listener_port
+            && matches!(host_clean.as_str(), "127.0.0.1" | "localhost" | "::1")
+        {
+            if let (Some(ref mut auth), Some(saved_pw)) =
+                (&mut parsed.auth, service.get_proxy_auth_password())
+            {
+                if auth.password == "<PROXY_PASSWORD>" {
+                    auth.password = saved_pw;
+                }
+            }
         }
         (parsed.clone(), parsed, false)
     } else if let Some(id) = requested_id_opt {
