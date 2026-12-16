@@ -385,6 +385,20 @@ fn apply_cloudflare_config_fields(obj: &Map<String, Value>, cfg: &mut crate::dom
     if let Some(cf_auto) = obj.get("cloudflare_auto_start").and_then(Value::as_bool) {
         cfg.cloudflare_auto_start = cf_auto;
     }
+    if let Some(hosts_arr) = obj.get("ssh_allowed_hosts").and_then(Value::as_array) {
+        cfg.ssh_allowed_hosts = hosts_arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    } else if let Some(hosts_str) = obj.get("ssh_allowed_hosts").and_then(Value::as_str) {
+        cfg.ssh_allowed_hosts = hosts_str
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
 }
 
 fn handle_gateway_tool_call<R: CommandRunner>(

@@ -11,13 +11,14 @@ Built as a zero-Python, Clean Architecture Rust replacement for [`giauphan-kingk
 - **Dual Runtime Modes**:
   - **Toolcase Gateway (`stdio-stream`)**: Default mode when launched via `./run.sh`. Mounts under `/custom/mcp-connect-gemini-web` with embedded zero-CDN UI (`/ui`), `/health`, `/config`, `/settings`, Gateway MCP `/tools/list` + `/tools/call`, and Streamable HTTP `/mcp/<secret>`.
   - **Standalone HTTP Server (`--serve`)**: Drop-in replacement for `agy_mcp_server.py` listening on `127.0.0.1:8788` (configurable via `AGY_MCP_HOST` / `AGY_MCP_PORT` or `--host` / `--port`).
-- **6 MCP Tools**:
+- **7 MCP Tools**:
   - `agy_server_status` (read-only): reports `agy --version`, `agy remote-control status`, top non-hidden directories under `AGY_ALLOWED_ROOT`, and `git status -sb`.
   - `agy_ask_readonly` (read-only): executes `agy -p ... --output-format json --mode plan` without modifying files.
   - `agy_run_task`: executes `agy -p ... --output-format json` in an allowed workspace, returning `conversation_id` for follow-ups.
   - `agy_cloudflare_tunnel`: inspects, starts, or stops the built-in local `cloudflared` HTTPS tunnel (Quick `*.trycloudflare.com` or Named Tunnel).
   - `agy_write_files`: writes up to 100 files (UTF-8 or base64) directly into a workspace inside `AGY_ALLOWED_ROOT` in a single MCP call (with `create_workdir`, `dry_run`, `executable`, traversal & protected-dir blocking).
-  - `agy_run_command`: executes a single allowlist-approved dev command directly (no shell, no `;`/`|`/`&&`, max 180s timeout) in an allowed workspace (`cargo`, `git` safe subcommands incl. non-force `push`/`pull`/`checkout`/`worktree`, `pytest`, `python3 -m pytest/unittest`, `npm`/`pnpm`/`yarn`, `go`, `gh` PR workflow without `--admin`, and standard inspection tools).
+  - `agy_run_command`: executes a single allowlist-approved dev command directly (no shell, no `;`/`|`/`&&`, max 180s timeout) in an allowed workspace (`cargo`, `git` safe subcommands incl. non-force `push`/`pull`/`checkout`/`worktree`/`tag`, `pytest`, `python3 -m pytest/unittest`, `npm`/`pnpm`/`yarn`, `go`, `gh` PR workflow without `--admin`, and standard inspection tools).
+  - `agy_ssh_exec`: executes commands over non-interactive SSH (`BatchMode=yes`) on allowlisted host aliases configured via `AGY_SSH_ALLOWED_HOSTS` / `ssh_allowed_hosts` (blocks `sudo`, `rm -rf /`, force-push, and credential paths).
 - **Built-In Local Cloudflare Tunnel (`cloudflared`)**:
   - Run `./mcp-connect-gemini-web --serve --cloudflare` (or click **Start Cloudflare Tunnel** in `/custom/mcp-connect-gemini-web/ui` or call `POST /cloudflare/start`) to automatically start the local HTTP server + `cloudflared` and get a ready-to-paste `https://<...>.trycloudflare.com/mcp/<SECRET>` URL for Gemini Web!
 - **Security Hardening**:
@@ -95,3 +96,4 @@ systemctl --user enable --now agy-mcp-bridge.service
 | `AGY_CLOUDFLARE_ENABLED` | `0` | Set to `1` to auto-start `cloudflared` in `--serve` mode |
 | `AGY_CF_TUNNEL_TOKEN` | *(empty)* | Optional Cloudflare Named Tunnel token (empty = Quick Tunnel) |
 | `AGY_CF_PUBLIC_HOSTNAME` | *(empty)* | Optional custom HTTPS hostname for Named Tunnel URL display |
+| `AGY_SSH_ALLOWED_HOSTS` | *(empty)* | Comma-separated SSH host aliases from `~/.ssh/config` allowed for `agy_ssh_exec` |

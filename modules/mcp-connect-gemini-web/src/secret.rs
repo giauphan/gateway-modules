@@ -235,6 +235,16 @@ pub fn load_bridge_config(base_dir: &Path) -> BridgeConfig {
         .or_else(|| file_cfg.as_ref().map(|c| c.cloudflare_auto_start))
         .unwrap_or(false);
 
+    let ssh_allowed_hosts = env_non_empty("AGY_SSH_ALLOWED_HOSTS")
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<String>>()
+        })
+        .or_else(|| file_cfg.as_ref().map(|c| c.ssh_allowed_hosts.clone()))
+        .unwrap_or_default();
+
     let mcp_secret = file_cfg.and_then(|c| c.mcp_secret);
 
     BridgeConfig {
@@ -252,6 +262,7 @@ pub fn load_bridge_config(base_dir: &Path) -> BridgeConfig {
         cloudflare_tunnel_token,
         cloudflare_public_hostname,
         cloudflare_auto_start,
+        ssh_allowed_hosts,
     }
 }
 

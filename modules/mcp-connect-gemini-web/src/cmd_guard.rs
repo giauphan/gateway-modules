@@ -8,9 +8,12 @@
 use crate::domain::DomainError;
 
 pub const MAX_COMMAND_BYTES: usize = 4096;
+pub const MAX_SSH_COMMAND_BYTES: usize = 16_384;
 pub const DEFAULT_CMD_TIMEOUT_SEC: u64 = 60;
 pub const MIN_CMD_TIMEOUT_SEC: u64 = 5;
 pub const MAX_CMD_TIMEOUT_SEC: u64 = 180;
+pub const DEFAULT_SSH_TIMEOUT_SEC: u64 = 120;
+pub const MAX_SSH_TIMEOUT_SEC: u64 = 300;
 
 const ALLOWED_DIRECT_BINARIES: [&str; 24] = [
     "rustc",
@@ -39,7 +42,7 @@ const ALLOWED_DIRECT_BINARIES: [&str; 24] = [
     "mkdir",
 ];
 
-const ALLOWED_GIT_SUBCOMMANDS: [&str; 16] = [
+const ALLOWED_GIT_SUBCOMMANDS: [&str; 17] = [
     "status",
     "diff",
     "log",
@@ -56,6 +59,7 @@ const ALLOWED_GIT_SUBCOMMANDS: [&str; 16] = [
     "switch",
     "checkout",
     "worktree",
+    "tag",
 ];
 
 const BLOCKED_ARG_SUBSTRINGS: [&str; 9] = [
@@ -208,9 +212,127 @@ fn approve_git_subcommand(args: &[String]) -> Result<(), DomainError> {
                     .to_string(),
             ));
         }
+        "tag" if rest.iter().any(|a| a == "-d" || a == "--delete") => {
+            return Err(DomainError::InvalidParam(
+                "git tag -d/--delete is blocked by security policy".to_string(),
+            ));
+        }
         _ => {}
     }
     Ok(())
+}
+
+const BLOCKED_REMOTE_SUBSTRINGS: [&str; 16] = [
+    "rm -rf /",
+    "rm -rf ~",
+    "rm -rf /home/ubuntu",
+    "rm -fr /",
+    "rm -fr ~",
+    "rm -fr /home/ubuntu",
+    "git push --force",
+    "git push -f",
+    ":(){",
+    "/.ssh",
+    "~/.ssh",
+    "/.aws",
+    "~/.aws",
+    "agy-mcp-bridge",
+    "secret.key",
+    "cert.pem",
+];
+
+const BLOCKED_REMOTE_TOKENS: [&str; 7] =
+    ["sudo", "su", "shutdown", "reboot", "poweroff", "mkfs", "dd"];
+
+/// Validates a remote SSH execution request against the configured `ssh_allowed_hosts`
+/// allowlist and destructive command guard.
+///
+/// # Errors
+/// Returns [`DomainError::InvalidParam`] if the host is not allowlisted, invalid,
+/// or the remote command matches a blocked destructive/credential rule.
+pub fn validate_ssh_exec<'a>(
+    raw_host: &'a str,
+    raw_command: &'a str,
+    allowed_hosts: &[String],
+) -> Result<(&'a str, &'a str), DomainError> {
+    let host = raw_host.trim();
+    if host.is_empty()
+        || host.len() > 80
+        || host.starts_with('-')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(DomainError::InvalidParam(
+            "Invalid SSH host alias format".to_string(),
+        ));
+    }
+
+    if allowed_hosts.is_empty() {
+        return Err(DomainError::InvalidParam(
+            "SSH execution is disabled (no ssh_allowed_hosts configured)".to_string(),
+        ));
+    }
+    if !allowed_hosts.iter().any(|h| h == host) {
+        return Err(DomainError::InvalidParam(format!(
+            "SSH host '{host}' is not in ssh_allowed_hosts (allowed: {})",
+            allowed_hosts.join(", ")
+        )));
+    }
+
+    let command = raw_command.trim();
+    if command.is_empty() {
+        return Err(DomainError::InvalidParam(
+            "'command' must be a non-empty string".to_string(),
+        ));
+    }
+    if command.len() > MAX_SSH_COMMAND_BYTES {
+        return Err(DomainError::InvalidParam(format!(
+            "'command' exceeds maximum length of {MAX_SSH_COMMAND_BYTES} bytes"
+        )));
+    }
+    if command.contains('\0') {
+        return Err(DomainError::InvalidParam(
+            "'command' must not contain NUL bytes".to_string(),
+        ));
+    }
+
+    let normalized = collapse_ascii_whitespace(command).to_ascii_lowercase();
+    for pattern in BLOCKED_REMOTE_SUBSTRINGS {
+        if normalized.contains(pattern) {
+            return Err(DomainError::InvalidParam(format!(
+                "Remote command blocked by security policy (matches '{pattern}')"
+            )));
+        }
+    }
+    for segment in normalized.split([';', '|', '&', '\n']) {
+        let first_tok = segment.split_whitespace().next().unwrap_or("");
+        let bin_name = first_tok.rsplit('/').next().unwrap_or(first_tok);
+        if BLOCKED_REMOTE_TOKENS.contains(&bin_name) || bin_name.starts_with("mkfs.") {
+            return Err(DomainError::InvalidParam(format!(
+                "Remote command blocked by security policy (disallowed command '{bin_name}')"
+            )));
+        }
+    }
+
+    Ok((host, command))
+}
+
+fn collapse_ascii_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_ws = false;
+    for ch in input.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out
 }
 
 fn approve_gh_subcommand(args: &[String]) -> Result<(), DomainError> {

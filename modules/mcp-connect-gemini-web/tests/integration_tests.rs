@@ -115,6 +115,7 @@ fn make_test_config(root: &Path, allow_skip: bool) -> BridgeConfig {
         cloudflare_tunnel_token: None,
         cloudflare_public_hostname: None,
         cloudflare_auto_start: false,
+        ssh_allowed_hosts: vec!["sandbox-video".to_string()],
     }
 }
 
@@ -231,12 +232,12 @@ fn service_tools_and_jsonrpc_dispatch() {
     assert_eq!(init_val["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(init_val["result"]["serverInfo"]["name"], "agy-vps-bridge");
 
-    // tools/list returns 6 tools (including agy_cloudflare_tunnel, agy_write_files, agy_run_command)
+    // tools/list returns 7 tools (including agy_cloudflare_tunnel, agy_write_files, agy_run_command, agy_ssh_exec)
     let list_resp = service
         .dispatch_jsonrpc(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
         .unwrap_or_default();
     let tools = list_resp["result"]["tools"].as_array().map_or(0, Vec::len);
-    assert_eq!(tools, 6);
+    assert_eq!(tools, 7);
 
     // agy_server_status
     let status_resp = service
@@ -665,6 +666,7 @@ fn agy_run_command_executes_and_blocks_dangerous_commands() {
         "git pull --ff-only origin main",
         "git checkout main",
         "git worktree list",
+        "git tag v0.16.8",
         "gh pr create --fill",
         "gh pr merge --merge --delete-branch",
     ] {
@@ -689,6 +691,7 @@ fn agy_run_command_executes_and_blocks_dangerous_commands() {
         "git push origin +main",
         "git checkout -- README.md",
         "git reset --hard",
+        "git tag -d v0.16.8",
         "gh pr merge --admin 68",
         "cargo publish",
         "python3 -c 'import os'",
@@ -709,6 +712,83 @@ fn agy_run_command_executes_and_blocks_dangerous_commands() {
         assert_eq!(
             resp["error"]["code"], -32602,
             "expected blocked command: {blocked}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn agy_ssh_exec_enforces_host_allowlist_and_command_guard() {
+    let root = make_temp_dir("ssh_exec");
+    let runner = Arc::new(MockRunner::new(CommandOutput {
+        exit_code: 0,
+        stdout: "ok".to_string(),
+        stderr: String::new(),
+        timed_out: false,
+    }));
+    let service = BridgeService::new(
+        make_test_config(&root, false),
+        "ssh-test-secret-0123456789".to_string(),
+        Arc::clone(&runner),
+    );
+
+    // 1. Allowlisted host + safe deploy command succeeds and passes BatchMode=yes
+    let ok_resp = service
+        .dispatch_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {
+                "name": "agy_ssh_exec",
+                "arguments": {
+                    "host": "sandbox-video",
+                    "command": "cd ~/toolcase-gateway && git status -sb"
+                }
+            }
+        }))
+        .unwrap_or_default();
+    assert_eq!(ok_resp["result"]["isError"], false);
+    let args = runner.last_args();
+    assert_eq!(args.first().map(String::as_str), Some("ssh"));
+    assert!(args.contains(&"BatchMode=yes".to_string()));
+    assert!(args.contains(&"sandbox-video".to_string()));
+
+    // 2. Non-allowlisted host is rejected
+    let bad_host = service
+        .dispatch_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "agy_ssh_exec",
+                "arguments": { "host": "unknown-box", "command": "hostname" }
+            }
+        }))
+        .unwrap_or_default();
+    assert_eq!(bad_host["error"]["code"], -32602);
+
+    // 3. Dangerous remote commands are rejected
+    for blocked in [
+        "sudo systemctl restart gw",
+        "rm -rf /",
+        "cat ~/.ssh/id_rsa",
+        "git push --force origin main",
+    ] {
+        let resp = service
+            .dispatch_jsonrpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": {
+                    "name": "agy_ssh_exec",
+                    "arguments": { "host": "sandbox-video", "command": blocked }
+                }
+            }))
+            .unwrap_or_default();
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected blocked remote command: {blocked}"
         );
     }
 
