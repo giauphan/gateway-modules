@@ -1,17 +1,21 @@
-//! Pre-Warmed Upstream TCP & Native TLS (`rustls`) Proxy Connection Pool (`v1.66.0`).
+//! Pre-Warmed Upstream TCP, Native TLS (`rustls`), and Pre-Greeted `SOCKS5` Proxy Socket Pool (`v1.67.0`).
 //!
 //! Clean Architecture: Infrastructure Adapter Submodule (`proxy_server::upstream_pool`).
-//! Eliminates `150–400 ms` TCP + TLS 1.3 (`rustls`) handshake overhead on bursty browser
-//! `CONNECT` and HTTP proxy requests by maintaining short-lived (`15s` TTL), strictly
-//! peer-isolated `(protocol, host, port)` pre-handshaked upstream sockets with `MSG_PEEK`
-//! dead-socket detection and background spare replenishment.
+//! Eliminates `150–450 ms` handshake overhead across ALL upstream proxy protocols:
+//! - `Http`: pre-connected TCP socket (`1 RTT` saved).
+//! - `Https`: pre-connected TCP + `rustls` TLS 1.2/1.3 handshake (`2–3 RTTs` saved).
+//! - `Socks5`: pre-connected TCP + RFC 1928 method negotiation `[0x05, 0x01, 0x02/0x00]` (`2 RTTs`
+//!   saved while deferring RFC 1929 username/session-token auth until checkout so dynamic
+//!   residential sticky sessions like Bifrost/Oxylabs work with 100% session isolation).
 
 use super::kernel_io::is_idle_tcp_alive;
 use super::upstream_stream::UpstreamStream;
-use super::utils::{is_private_or_restricted, resolve_cached_addrs, try_connect_socket};
+use super::utils::{
+    is_private_or_restricted, prewarm_socks5_greeting, resolve_cached_addrs, try_connect_socket,
+};
 use crate::domain::{evict_oldest_by_key, ProxyProtocol, UpstreamProxy};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -36,21 +40,21 @@ struct UpstreamPeerKey {
     protocol: ProxyProtocol,
     host_lower: String,
     port: u16,
+    socks5_requires_auth: bool,
 }
 
 impl UpstreamPeerKey {
     fn from_proxy(proxy: &UpstreamProxy) -> Option<Self> {
-        if !matches!(proxy.protocol, ProxyProtocol::Http | ProxyProtocol::Https) {
-            return None;
-        }
         let trimmed = proxy.host.trim();
         if trimmed.is_empty() || proxy.port == 0 {
             return None;
         }
+        let socks5_requires_auth = proxy.protocol == ProxyProtocol::Socks5 && proxy.auth.is_some();
         Some(Self {
             protocol: proxy.protocol,
             host_lower: trimmed.to_ascii_lowercase(),
             port: proxy.port,
+            socks5_requires_auth,
         })
     }
 
@@ -124,7 +128,6 @@ fn verify_pooled_stream_alive(mut stream: UpstreamStream) -> Option<UpstreamStre
                     }
                 }
                 let _ = tls.sock.set_nonblocking(false);
-                // An unused proxy TLS socket before any HTTP/CONNECT request must not carry app data.
                 let mut unexpected = [0u8; 1];
                 if matches!(tls.conn.reader().read(&mut unexpected), Ok(n) if n > 0) {
                     return None;
@@ -143,7 +146,9 @@ fn dial_raw_peer(key: &UpstreamPeerKey, raw_host: &str) -> Result<UpstreamStream
     match key.protocol {
         ProxyProtocol::Http => Ok(UpstreamStream::Plain(tcp)),
         ProxyProtocol::Https => UpstreamStream::connect_tls(tcp, raw_host),
-        ProxyProtocol::Socks5 => Err("SOCKS5 is not pre-warmed without target".to_string()),
+        ProxyProtocol::Socks5 => {
+            prewarm_socks5_greeting(tcp, key.socks5_requires_auth).map(UpstreamStream::Plain)
+        }
     }
 }
 
@@ -186,7 +191,7 @@ fn is_public_prewarm_eligible(key: &UpstreamPeerKey) -> bool {
     !addrs.is_empty() && addrs.iter().all(|sa| !is_private_or_restricted(&sa.ip()))
 }
 
-/// Spawns an asynchronous background pre-connect (+ `rustls` TLS handshake for `https://` proxies)
+/// Spawns an asynchronous background pre-connect (`TCP` / `rustls` / `SOCKS5 greeting`)
 /// for public upstream proxies whenever the peer's warm spare queue is empty.
 /// Skips loopback/private addresses automatically so single-accept unit-test mock servers never
 /// receive unexpected background connections.
@@ -268,7 +273,7 @@ pub(super) fn try_checkout_prewarmed(proxy: &UpstreamProxy) -> Option<UpstreamSt
 /// Synchronously pre-warms 1 socket into the pool for `proxy` (including localhost test servers).
 pub fn prewarm_proxy_socket_now(proxy: &UpstreamProxy) -> Result<(), String> {
     let key = UpstreamPeerKey::from_proxy(proxy)
-        .ok_or_else(|| "Unsupported protocol for upstream pre-warming".to_string())?;
+        .ok_or_else(|| "Invalid proxy address for upstream pre-warming".to_string())?;
     let stream = dial_raw_peer(&key, &proxy.host)?;
     store_prewarmed_socket(key, stream);
     Ok(())
@@ -291,5 +296,3 @@ pub fn idle_prewarmed_socket_count(proxy: &UpstreamProxy) -> usize {
             .count()
     })
 }
-
-use std::io::Read;

@@ -182,6 +182,9 @@ pub(super) fn dial_named_pool_upstream<'a>(
                             prov,
                         );
                     }
+                } else if service.is_single_rotating_session_gateway(&proxy, &local_query) {
+                    service.invalidate_proxy_exit_ip(&proxy.id, None);
+                    local_query.exclude_ids.push(proxy.id.clone());
                 } else {
                     record_http_upstream_failure(service, &proxy.id, &local_query, &reason);
                     local_query.exclude_ids.push(proxy.id.clone());
@@ -193,9 +196,26 @@ pub(super) fn dial_named_pool_upstream<'a>(
 }
 
 fn try_dial_proxy(proxy: &UpstreamProxy, target_host_port: &str) -> Result<UpstreamStream, String> {
-    if matches!(proxy.protocol, ProxyProtocol::Http | ProxyProtocol::Https) {
-        if let Some(prewarmed) = super::upstream_pool::try_checkout_prewarmed(proxy) {
-            return Ok(prewarmed);
+    if let Some(prewarmed) = super::upstream_pool::try_checkout_prewarmed(proxy) {
+        match (proxy.protocol, prewarmed) {
+            (ProxyProtocol::Http | ProxyProtocol::Https, stream) => {
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+                stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
+                return Ok(stream);
+            }
+            (ProxyProtocol::Socks5, UpstreamStream::Plain(pre_tcp)) => {
+                let (th, port_num) = split_host_port(target_host_port, 80);
+                if let Ok(s) = super::utils::perform_socks5_connect_with_greeting(
+                    pre_tcp,
+                    th,
+                    port_num,
+                    proxy.auth.as_ref(),
+                    true,
+                ) {
+                    return Ok(UpstreamStream::Plain(s));
+                }
+            }
+            _ => {}
         }
     }
     let addr = format!("{}:{}", proxy.host, proxy.port);

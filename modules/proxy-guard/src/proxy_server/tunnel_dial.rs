@@ -6,8 +6,7 @@
 
 use super::upstream_stream::UpstreamStream;
 use super::utils::{
-    base64_encode, find_header_end, perform_socks5_connect, split_host_port, try_connect_socket,
-    try_connect_target_socket,
+    base64_encode, find_header_end, split_host_port, try_connect_socket, try_connect_target_socket,
 };
 use super::ProxySlotGuard;
 use crate::domain::{
@@ -279,7 +278,7 @@ pub(super) fn open_connect_tunnel_with_eval<'a>(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ConnectError {
+pub(super) enum ConnectError {
     Auth407,
     TlsFailed(String),
     Other,
@@ -346,24 +345,43 @@ fn perform_connect_handshake(
             && status_code.starts_with('2')
             && status_code.bytes().all(|b| b.is_ascii_digit());
         if is_2xx {
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+            stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
             return Ok((stream, resp_header_buf[resp_end..].to_vec()));
         }
         return Err(ConnectError::Other);
     }
 }
 
-fn try_dial_connect_proxy(
+pub(super) fn try_dial_connect_proxy(
     proxy: &UpstreamProxy,
     host_port: &str,
 ) -> Result<(UpstreamStream, Vec<u8>), ConnectError> {
-    if matches!(proxy.protocol, ProxyProtocol::Http | ProxyProtocol::Https) {
-        if let Some(prewarmed) = super::upstream_pool::try_checkout_prewarmed(proxy) {
-            match perform_connect_handshake(prewarmed, host_port, proxy.auth.as_ref()) {
-                Ok(established) => return Ok(established),
-                Err(ConnectError::Auth407) => return Err(ConnectError::Auth407),
-                // Stale idle close race: transparently fall through to a fresh socket dial
-                Err(_) => {}
+    if let Some(prewarmed) = super::upstream_pool::try_checkout_prewarmed(proxy) {
+        match (proxy.protocol, prewarmed) {
+            (ProxyProtocol::Socks5, UpstreamStream::Plain(pre_tcp)) => {
+                let (th, port_num) = split_host_port(host_port, 443);
+                match super::utils::perform_socks5_connect_with_greeting(
+                    pre_tcp,
+                    th,
+                    port_num,
+                    proxy.auth.as_ref(),
+                    true,
+                ) {
+                    Ok(s) => return Ok((UpstreamStream::Plain(s), Vec::new())),
+                    Err((true, _)) => return Err(ConnectError::Auth407),
+                    // Stale pre-greeted socket close race: transparently dial fresh below
+                    Err((false, _)) => {}
+                }
             }
+            (ProxyProtocol::Http | ProxyProtocol::Https, pre_stream) => {
+                match perform_connect_handshake(pre_stream, host_port, proxy.auth.as_ref()) {
+                    Ok(established) => return Ok(established),
+                    Err(ConnectError::Auth407) => return Err(ConnectError::Auth407),
+                    Err(_) => {}
+                }
+            }
+            _ => {}
         }
     }
 
@@ -372,9 +390,16 @@ fn try_dial_connect_proxy(
     let res = match proxy.protocol {
         ProxyProtocol::Socks5 => {
             let (th, port_num) = split_host_port(host_port, 443);
-            perform_socks5_connect(stream, th, port_num, proxy.auth.as_ref())
-                .map(|s| (UpstreamStream::Plain(s), Vec::new()))
-                .ok_or(ConnectError::Other)
+            match super::utils::perform_socks5_connect_detailed(
+                stream,
+                th,
+                port_num,
+                proxy.auth.as_ref(),
+            ) {
+                Ok(s) => Ok((UpstreamStream::Plain(s), Vec::new())),
+                Err((true, _)) => Err(ConnectError::Auth407),
+                Err((false, _)) => Err(ConnectError::Other),
+            }
         }
         ProxyProtocol::Https => {
             let tls_stream = UpstreamStream::connect_tls(stream, &proxy.host)
@@ -439,7 +464,15 @@ fn record_connect_failure(
                     Cow::Borrowed("Upstream CONNECT tunnel dial/handshake failed")
                 }
             };
-            if let Some(ref prov) = query.provider {
+            let single_rotatable_gw = service.is_single_rotating_session_gateway(proxy, query);
+            service.invalidate_proxy_exit_ip(&proxy.id, None);
+            if single_rotatable_gw {
+                // Single rotating residential gateway (e.g. Bifrost/Oxylabs): an individual exit
+                // peer going offline must rotate the session token without blacklisting the sole gateway!
+                if let Some(ref prov) = query.provider {
+                    service.record_provider_proxy_outcome(&proxy.concrete_id(), prov, false);
+                }
+            } else if let Some(ref prov) = query.provider {
                 if let Some(ref cip) = query.client_ip {
                     service.record_proxy_client_failure(&proxy.id, cip, Some(prov), Some(&reason));
                 }
@@ -486,7 +519,7 @@ fn dial_named_pool_connect_tunnel<'a>(
     let mut attempt_query = query.clone();
     let mut current = service.select_proxy(&attempt_query)?;
 
-    for _ in 0..MAX_CONNECT_FAILOVER_ATTEMPTS {
+    for attempt_idx in 0..MAX_CONNECT_FAILOVER_ATTEMPTS {
         if forbid_resi && current.is_residential_product() {
             attempt_query.exclude_ids.push(current.id.clone());
             current = service.select_fallback(&current.id, &attempt_query)?;
@@ -497,6 +530,72 @@ fn dial_named_pool_connect_tunnel<'a>(
             current = service.select_fallback(&current.id, &attempt_query)?;
             continue;
         };
+
+        // Attempt 0 uses Happy-Eyeballs Hedged Dialing: zero extra threads on fast primaries,
+        // automatic parallel backup race if primary stalls past `2.2 * PeakEWMA`!
+        if attempt_idx == 0 {
+            match super::hedged_dial::dial_primary_with_happy_eyeballs_hedge(
+                service,
+                current,
+                slot_guard,
+                &attempt_query,
+                host_port,
+                forbid_resi,
+            ) {
+                super::hedged_dial::FirstAttemptOutcome::Established {
+                    proxy: winner,
+                    stream,
+                    leftover,
+                    rtt_us,
+                    slot_guard: win_guard,
+                } => {
+                    service.record_proxy_latency_us(&winner.concrete_id(), rtt_us, true);
+                    service.record_proxy_result(&winner.id, true);
+                    if let Some(ref prov) = attempt_query.provider {
+                        service.record_provider_proxy_outcome(&winner.concrete_id(), prov, true);
+                    }
+                    let pool_lbl = winner.effective_pool_label(query.pool.as_deref());
+                    return Some((
+                        stream,
+                        leftover,
+                        winner.is_residential_product(),
+                        pool_lbl,
+                        winner.id.clone(),
+                        win_guard,
+                    ));
+                }
+                super::hedged_dial::FirstAttemptOutcome::BothFailed {
+                    primary,
+                    primary_err,
+                    primary_rtt_us,
+                    backup,
+                } => {
+                    service.record_proxy_latency_us(&primary.concrete_id(), primary_rtt_us, false);
+                    let is_group_host_failure =
+                        primary.is_group_proxy_member() && primary_err != ConnectError::Auth407;
+                    record_connect_failure(service, &primary, primary_err, &attempt_query);
+                    attempt_query.preferred_id = None;
+                    if !is_group_host_failure {
+                        attempt_query.exclude_ids.push(primary.id.clone());
+                    }
+                    let mut last_failed_id = primary.id;
+                    if let Some(boxed_backup) = backup {
+                        let (b_proxy, b_err, b_rtt) = *boxed_backup;
+                        service.record_proxy_latency_us(&b_proxy.concrete_id(), b_rtt, false);
+                        let b_group =
+                            b_proxy.is_group_proxy_member() && b_err != ConnectError::Auth407;
+                        record_connect_failure(service, &b_proxy, b_err, &attempt_query);
+                        if !b_group {
+                            attempt_query.exclude_ids.push(b_proxy.id.clone());
+                        }
+                        last_failed_id = b_proxy.id;
+                    }
+                    current = service.select_fallback(&last_failed_id, &attempt_query)?;
+                    continue;
+                }
+            }
+        }
+
         let dial_started = std::time::Instant::now();
         match try_dial_connect_proxy(&current, host_port) {
             Ok((stream, leftover)) => {

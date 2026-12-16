@@ -34,6 +34,47 @@ impl ProxyPool {
             .unwrap_or_default()
     }
 
+    pub(super) fn persist_bandit_ewma_if_due(&self, immediate: bool) {
+        let dirty = self.dirty_bandit_ewma.fetch_add(1, Ordering::Relaxed) + 1;
+        let in_daemon = self.batch_daemon_mode.load(Ordering::Relaxed);
+        if immediate || !in_daemon || dirty >= 16 {
+            if let Some(persisted) = self.storage.load_bandit_ewma_snapshot() {
+                self.bandit_ewma.merge_snapshot(&persisted);
+            }
+            let snap = self.bandit_ewma.export_snapshot();
+            if self.storage.save_bandit_ewma_snapshot(&snap).is_ok() {
+                self.dirty_bandit_ewma.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn flush_pending_pool_state(&self) {
+        if self.dirty_health_count.load(Ordering::Relaxed) > 0 {
+            if let Ok(list) = self.proxies.read() {
+                let snapshot = list.clone();
+                drop(list);
+                if self.storage.save_proxy_health(&snapshot).is_ok() {
+                    self.dirty_health_count.store(0, Ordering::Relaxed);
+                }
+            }
+        }
+        if self.dirty_provider_health.load(Ordering::Relaxed) > 0 {
+            let records = self.provider_dist.export_health_records();
+            if self.storage.save_provider_health(&records).is_ok() {
+                self.dirty_provider_health.store(0, Ordering::Relaxed);
+            }
+        }
+        if self.dirty_bandit_ewma.load(Ordering::Relaxed) > 0 {
+            if let Some(persisted) = self.storage.load_bandit_ewma_snapshot() {
+                self.bandit_ewma.merge_snapshot(&persisted);
+            }
+            let snap = self.bandit_ewma.export_snapshot();
+            if self.storage.save_bandit_ewma_snapshot(&snap).is_ok() {
+                self.dirty_bandit_ewma.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
     pub(super) fn persist_provider_health_if_due(&self, urgent: bool) {
         let dirty = self.dirty_provider_health.fetch_add(1, Ordering::Relaxed) + 1;
         let flush_now = urgent

@@ -479,6 +479,7 @@ impl super::UpstreamProxy {
         u8::try_from((raw / 100).min(100)).unwrap_or(100)
     }
 
+    /// Deterministic success rate in basis points (`0..=10_000`, where `10_000` = 100.00%).
     pub fn success_rate_bps(&self) -> u32 {
         let total = self
             .success_count
@@ -489,4 +490,40 @@ impl super::UpstreamProxy {
         let bps = self.success_count.saturating_mul(10_000) / total;
         u32::try_from(bps.min(10_000)).unwrap_or(10_000)
     }
+
+    /// Returns `true` when retrying this gateway with a fresh session token rotates to a new exit IP
+    /// (true for rotating residential gateways like Bifrost/Oxylabs/Rayobyte and sticky-enabled gateways).
+    pub fn can_rotate_exit_session(&self) -> bool {
+        self.is_residential_product() || self.sticky_session.as_ref().is_some_and(|s| s.enabled)
+    }
+}
+
+/// Serializable node latency & Netflix `Gradient2` concurrency record for cross-process SQLite WAL sync.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BanditNodeSnapshotRecord {
+    pub proxy_id: String,
+    pub peak_ewma_us: f64,
+    pub short_ewma_us: f64,
+    pub long_ewma_us: f64,
+    pub adaptive_limit: f64,
+    pub updated_epoch_ms: u64,
+}
+
+/// Serializable Discounted Thompson Sampling arm posterior for cross-process SQLite WAL sync.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BanditArmSnapshotRecord {
+    pub provider: String,
+    pub proxy_id: String,
+    pub alpha: f64,
+    pub beta: f64,
+    pub decayed_failures: f64,
+    pub pulls: u64,
+    pub updated_epoch_ms: u64,
+}
+
+/// Cross-process snapshot of `BanditEwmaEngine` shared between `:3128` daemon and `stdio-stream` workers.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct BanditEwmaSnapshot {
+    pub nodes: Vec<BanditNodeSnapshotRecord>,
+    pub arms: Vec<BanditArmSnapshotRecord>,
 }

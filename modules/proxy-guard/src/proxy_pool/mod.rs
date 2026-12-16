@@ -53,6 +53,7 @@ pub struct ProxyPool {
     batch_daemon_mode: AtomicBool,
     dirty_health_count: AtomicUsize,
     dirty_provider_health: AtomicUsize,
+    dirty_bandit_ewma: AtomicUsize,
     dirty_rr_count: AtomicUsize,
     proxy_listener_port: AtomicU16,
     detected_public_ip: RwLock<Option<String>>,
@@ -92,6 +93,10 @@ impl ProxyPool {
         let initial_max_concurrent = storage.load_max_concurrent_per_proxy().unwrap_or(0);
         let provider_dist = ProviderDistributionStore::new();
         provider_dist.merge_health_records(&storage.load_provider_health());
+        let bandit_ewma = BanditEwmaEngine::new();
+        if let Some(snap) = storage.load_bandit_ewma_snapshot() {
+            bandit_ewma.merge_snapshot(&snap);
+        }
         Self {
             storage,
             proxies: RwLock::new(loaded),
@@ -105,6 +110,7 @@ impl ProxyPool {
             batch_daemon_mode: AtomicBool::new(false),
             dirty_health_count: AtomicUsize::new(0),
             dirty_provider_health: AtomicUsize::new(0),
+            dirty_bandit_ewma: AtomicUsize::new(0),
             dirty_rr_count: AtomicUsize::new(0),
             proxy_listener_port: AtomicU16::new(initial_listener_port),
             detected_public_ip: RwLock::new(None),
@@ -122,7 +128,7 @@ impl ProxyPool {
             resi_providers_env_override: AtomicBool::new(false),
             client_ip_blocks: ClientIpBlockStore::new(),
             provider_dist,
-            bandit_ewma: BanditEwmaEngine::new(),
+            bandit_ewma,
             exit_ip_cache: ExitIpCache::new(),
             group_unhealthy_hosts: RwLock::new(HashMap::new()),
         }
@@ -153,6 +159,10 @@ impl Drop for ProxyPool {
             if let Err(e) = self.storage.save_provider_health(&records) {
                 eprintln!("[proxy-guard] Warning: Failed to flush provider health on drop: {e}");
             }
+        }
+        if self.dirty_bandit_ewma.load(Ordering::Relaxed) > 0 {
+            let snap = self.bandit_ewma.export_snapshot();
+            let _ = self.storage.save_bandit_ewma_snapshot(&snap);
         }
         if self.dirty_rr_count.load(Ordering::Relaxed) > 0 {
             let current = self.rr_counter.load(Ordering::Relaxed);
@@ -311,6 +321,7 @@ impl ProxyPoolManagementPort for ProxyPool {
             .record_outcome(id, Some(provider), success, None);
         self.bandit_ewma
             .record_outcome(id, Some(provider), success, 1.0);
+        self.persist_bandit_ewma_if_due(!success);
         self.persist_provider_health_if_due(!success);
     }
 
@@ -319,6 +330,7 @@ impl ProxyPoolManagementPort for ProxyPool {
             .record_rate_limit_cooldown(id, Some(provider));
         self.bandit_ewma
             .record_outcome(id, Some(provider), false, 2.5);
+        self.persist_bandit_ewma_if_due(true);
         self.persist_provider_health_if_due(true);
     }
 
@@ -488,5 +500,26 @@ impl ProxyPoolManagementPort for ProxyPool {
 
     fn record_proxy_latency_us(&self, id: &str, rtt_us: u64, ok: bool) {
         self.bandit_ewma.record_latency_us(id, rtt_us, ok);
+        self.persist_bandit_ewma_if_due(!ok);
+    }
+
+    fn recommended_hedge_delay_ms(&self, proxy: &UpstreamProxy) -> u64 {
+        self.bandit_ewma.recommended_hedge_delay_ms(proxy)
+    }
+
+    fn adaptive_concurrency_limit(&self, proxy: &UpstreamProxy) -> usize {
+        self.bandit_ewma.adaptive_concurrency_limit(proxy)
+    }
+
+    fn is_single_rotating_session_gateway(
+        &self,
+        proxy: &UpstreamProxy,
+        query: &ProxySelectionQuery,
+    ) -> bool {
+        self.is_single_rotating_session_gateway_impl(proxy, query)
+    }
+
+    fn flush_pool_state(&self) {
+        self.flush_pending_pool_state();
     }
 }

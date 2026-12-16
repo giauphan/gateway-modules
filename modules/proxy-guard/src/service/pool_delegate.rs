@@ -305,4 +305,25 @@ impl ProxyPoolManagementPort for ProxyGuardService {
     fn record_proxy_latency_us(&self, id: &str, rtt_us: u64, ok: bool) {
         self.proxy_pool.record_proxy_latency_us(id, rtt_us, ok);
     }
+
+    fn recommended_hedge_delay_ms(&self, proxy: &UpstreamProxy) -> u64 {
+        self.proxy_pool.recommended_hedge_delay_ms(proxy)
+    }
+
+    fn adaptive_concurrency_limit(&self, proxy: &UpstreamProxy) -> usize {
+        self.proxy_pool.adaptive_concurrency_limit(proxy)
+    }
+
+    fn is_single_rotating_session_gateway(
+        &self,
+        proxy: &UpstreamProxy,
+        query: &ProxySelectionQuery,
+    ) -> bool {
+        self.proxy_pool
+            .is_single_rotating_session_gateway(proxy, query)
+    }
+
+    fn flush_pool_state(&self) {
+        self.proxy_pool.flush_pool_state();
+    }
 }

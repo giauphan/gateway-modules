@@ -151,15 +151,7 @@ impl ProxyPool {
         let max_concurrent = self.max_concurrent_per_proxy.load(Ordering::Relaxed);
         let caller_key =
             effective_client_key(query.client_ip.as_deref(), query.session_id.as_deref());
-        let slots = self.active_slots_snapshot(
-            max_concurrent,
-            matches!(
-                strategy,
-                ProxyRotationStrategy::DynamicClean
-                    | ProxyRotationStrategy::CostBandit
-                    | ProxyRotationStrategy::P2cPeakEwma
-            ) || !caller_key.is_empty(),
-        );
+        let slots = self.slots_for_strategy_and_caller(max_concurrent, strategy, &caller_key);
         let blocked_for_client = self
             .client_ip_blocks
             .blocked_ids_for_client(query.client_ip.as_deref(), query.provider.as_deref());
@@ -282,15 +274,7 @@ impl ProxyPool {
         let max_concurrent = self.max_concurrent_per_proxy.load(Ordering::Relaxed);
         let caller_key =
             effective_client_key(query.client_ip.as_deref(), query.session_id.as_deref());
-        let slots = self.active_slots_snapshot(
-            max_concurrent,
-            matches!(
-                strategy,
-                ProxyRotationStrategy::DynamicClean
-                    | ProxyRotationStrategy::CostBandit
-                    | ProxyRotationStrategy::P2cPeakEwma
-            ) || !caller_key.is_empty(),
-        );
+        let slots = self.slots_for_strategy_and_caller(max_concurrent, strategy, &caller_key);
         let blocked_for_client = self
             .client_ip_blocks
             .blocked_ids_for_client(query.client_ip.as_deref(), query.provider.as_deref());
@@ -341,31 +325,30 @@ impl ProxyPool {
         let group_match = guard
             .iter()
             .find(|p| {
+                let rotatable_single_gateway = p.can_rotate_exit_session();
                 same_proxy_identity(p, failed_id)
-                    && !(req_cc.is_some() && p.is_region_only())
-                    && req_cc.as_deref().is_none_or(|cc| {
-                        p.country
-                            .as_deref()
-                            .is_some_and(|pc| countries_match(pc, cc))
-                            || p.adapt_country(cc).is_some()
-                    })
-                    && req_reg
-                        .as_deref()
-                        .is_none_or(|target_reg| p.matches_region(target_reg))
+                    && (p.group_size() > 1 || rotatable_single_gateway)
+                    && Self::proxy_matches_query_scope(
+                        p,
+                        query,
+                        req_cc.as_deref(),
+                        req_reg.as_deref(),
+                    )
                     && p.enabled
                     && !p.has_malformed_auth_username()
                     && !p.is_auth_quarantined(now_secs)
                     && !p.is_in_cooldown(now_secs)
                     && !provider_snap.is_in_provider_cooldown(p)
-                    && provider_snap.satisfies_clean_tier(p, query.clean_tier())
+                    && (rotatable_single_gateway
+                        || provider_snap.satisfies_clean_tier(p, query.clean_tier()))
                     && !is_proxy_saturated(&p.id, &slots, max_concurrent)
-                    && !is_proxy_blocked_for_client_ids(p, &blocked_for_client)
+                    && (rotatable_single_gateway
+                        || !is_proxy_blocked_for_client_ids(p, &blocked_for_client))
                     && is_proxy_allowed_for_resi_policy(
                         p,
                         query.provider.as_deref(),
                         &resi_allowed_providers,
                     )
-                    && p.group_size() > 1
             })
             .cloned()?;
         drop(guard);
@@ -393,6 +376,72 @@ impl ProxyPool {
         }
     }
 
+    fn proxy_matches_query_scope(
+        p: &UpstreamProxy,
+        query: &ProxySelectionQuery,
+        req_cc: Option<&str>,
+        req_reg: Option<&str>,
+    ) -> bool {
+        query
+            .pool
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none_or(|pool| p.matches_pool(pool))
+            && !(req_cc.is_some() && p.is_region_only())
+            && req_cc.is_none_or(|cc| {
+                p.country
+                    .as_deref()
+                    .is_some_and(|pc| countries_match(pc, cc))
+                    || p.adapt_country(cc).is_some()
+            })
+            && req_reg.is_none_or(|target_reg| p.matches_region(target_reg))
+    }
+
+    fn slots_for_strategy_and_caller(
+        &self,
+        max_concurrent: usize,
+        strategy: ProxyRotationStrategy,
+        caller_key: &str,
+    ) -> std::collections::HashMap<String, usize> {
+        let needs_slots = !caller_key.is_empty()
+            || matches!(
+                strategy,
+                ProxyRotationStrategy::DynamicClean
+                    | ProxyRotationStrategy::CostBandit
+                    | ProxyRotationStrategy::P2cPeakEwma
+            );
+        self.active_slots_snapshot(max_concurrent, needs_slots)
+    }
+
+    pub(super) fn is_single_rotating_session_gateway_impl(
+        &self,
+        proxy: &UpstreamProxy,
+        query: &ProxySelectionQuery,
+    ) -> bool {
+        if !proxy.can_rotate_exit_session() {
+            return false;
+        }
+        let Ok(guard) = self.proxies.read() else {
+            return false;
+        };
+        let req_cc = query.normalized_country();
+        let req_reg = query.normalized_region();
+        let matching_gateways = guard
+            .iter()
+            .filter(|p| {
+                p.enabled
+                    && Self::proxy_matches_query_scope(
+                        p,
+                        query,
+                        req_cc.as_deref(),
+                        req_reg.as_deref(),
+                    )
+            })
+            .count();
+        matching_gateways <= 1
+    }
+
     pub(super) fn record_proxy_feedback_signal_impl(
         &self,
         id: &str,
@@ -411,6 +460,7 @@ impl ProxyPool {
         };
         self.bandit_ewma
             .record_outcome(id, provider, delta <= 0, fb_weight);
+        self.persist_bandit_ewma_if_due(delta > 0);
         if delta > 0 {
             if let Some(cip) = client_ip.filter(|s| !s.trim().is_empty()) {
                 self.client_ip_blocks.record_block(cip, provider, id);

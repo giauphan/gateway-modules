@@ -79,7 +79,9 @@ impl ProxyPool {
                     .store(disk_reset_seq, Ordering::Relaxed);
                 self.dirty_health_count.store(0, Ordering::Relaxed);
                 self.dirty_provider_health.store(0, Ordering::Relaxed);
+                self.dirty_bandit_ewma.store(0, Ordering::Relaxed);
                 self.provider_dist.clear_cooldowns();
+                self.bandit_ewma.reset_all();
             }
         } else {
             let needs_reconcile = if let Ok(mut lock) = self.proxies.write() {
@@ -113,6 +115,16 @@ impl ProxyPool {
         let persisted_provider_health = self.storage.load_provider_health();
         self.provider_dist
             .merge_health_records(&persisted_provider_health);
+
+        if let Some(persisted_bandit) = self.storage.load_bandit_ewma_snapshot() {
+            self.bandit_ewma.merge_snapshot(&persisted_bandit);
+        }
+        if self.dirty_bandit_ewma.load(Ordering::Relaxed) > 0 {
+            let snap = self.bandit_ewma.export_snapshot();
+            if self.storage.save_bandit_ewma_snapshot(&snap).is_ok() {
+                self.dirty_bandit_ewma.store(0, Ordering::Relaxed);
+            }
+        }
 
         if let Some(persisted_strategy) = self.storage.load_strategy() {
             let mut changed = false;
@@ -586,6 +598,10 @@ impl ProxyPool {
             }
         }
         self.bandit_ewma.reset_all();
+        self.dirty_bandit_ewma.store(0, Ordering::Relaxed);
+        let _ = self
+            .storage
+            .save_bandit_ewma_snapshot(&crate::domain::BanditEwmaSnapshot::default());
         if restored > 0 {
             self.storage.save_proxy_health(&list)?;
             if let Ok(seq) = self.storage.bump_health_reset_seq() {

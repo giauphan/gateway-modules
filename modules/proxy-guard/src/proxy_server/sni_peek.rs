@@ -1,6 +1,10 @@
-//! Zero-MITM TLS `ClientHello` Reassembly and Raw-IP SNI-First Peek Helpers.
+//! Zero-MITM TLS `ClientHello` Reassembly (Multi-Segment & Multi-Record PQ-TLS 1.3
+//! `X25519MLKEM768`) and Raw-IP SNI-First Peek Helpers (`v1.67.0`).
 //!
 //! Clean Architecture: Infrastructure Adapter Submodule (`proxy_server::sni_peek`).
+//! Reassembles both TCP-fragmented TLS records AND handshake messages split across multiple
+//! consecutive TLS `0x16` Handshake records (RFC 8446 §5.1) before SNI inspection, while
+//! forwarding the client's exact unmodified wire bytes upstream (100% Zero-MITM JA3/JA4 parity).
 
 use std::borrow::Cow;
 use std::io::{ErrorKind, Read};
@@ -29,14 +33,78 @@ pub(super) fn should_defer_raw_ip_sni_dial(host_port: &str) -> bool {
     }
 }
 
+/// Defragments consecutive TLS `0x16 0x03` Handshake records into a single logical synthetic
+/// single-record buffer `[0x16, 0x03, 0x01, len_hi, len_lo, hs_bytes...]` ONLY when a
+/// `ClientHello` (`hs_type == 0x01`) was split across 2+ TLS records.
+/// On the 99.9% single-record fast path, returns `Cow::Borrowed(buf)` with zero allocation.
+pub(crate) fn coalesce_multi_record_client_hello(buf: &[u8]) -> Cow<'_, [u8]> {
+    if buf.len() < 6 || buf[0] != 0x16 || buf[1] != 0x03 {
+        return Cow::Borrowed(buf);
+    }
+    let first_rec_len = usize::from(u16::from_be_bytes([buf[3], buf[4]]));
+    if first_rec_len == 0 {
+        return Cow::Borrowed(buf);
+    }
+    // Single-record fast path: Record #1 already has >= 4 handshake header bytes and holds the entire ClientHello
+    if first_rec_len >= 4 && buf.len() >= 9 && buf[5] == 0x01 {
+        let hs_len =
+            ((usize::from(buf[6])) << 16) | ((usize::from(buf[7])) << 8) | usize::from(buf[8]);
+        let hs_total = 4usize.saturating_add(hs_len);
+        if first_rec_len >= hs_total || buf.len() <= 5usize.saturating_add(first_rec_len) {
+            return Cow::Borrowed(buf);
+        }
+    } else if buf.len() <= 5usize.saturating_add(first_rec_len) {
+        return Cow::Borrowed(buf);
+    }
+
+    // Multi-record slow path: concatenate consecutive 0x16 0x03 record payloads up to 8 KiB
+    let mut payload = Vec::with_capacity(buf.len().min(MAX_TLS_CLIENT_HELLO_PEEK_BYTES));
+    let mut pos = 0usize;
+    while pos + 5 <= buf.len() && payload.len() < MAX_TLS_CLIENT_HELLO_PEEK_BYTES {
+        if buf[pos] != 0x16 || buf[pos + 1] != 0x03 {
+            break;
+        }
+        let rec_len = usize::from(u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]));
+        let avail_end = (pos + 5).saturating_add(rec_len).min(buf.len());
+        if avail_end <= pos + 5 {
+            break;
+        }
+        let slice = &buf[pos + 5..avail_end];
+        let room = MAX_TLS_CLIENT_HELLO_PEEK_BYTES - payload.len();
+        payload.extend_from_slice(&slice[..slice.len().min(room)]);
+        if avail_end < (pos + 5).saturating_add(rec_len) {
+            break;
+        }
+        pos = avail_end;
+        if payload.len() >= 4 && payload[0] == 0x01 {
+            let hs_len = ((usize::from(payload[1])) << 16)
+                | ((usize::from(payload[2])) << 8)
+                | usize::from(payload[3]);
+            if payload.len() >= 4usize.saturating_add(hs_len) {
+                break;
+            }
+        }
+    }
+
+    if payload.len() < 4 || payload[0] != 0x01 {
+        return Cow::Borrowed(buf);
+    }
+    let clamped_len = payload.len().min(u16::MAX as usize);
+    let len_bytes = (clamped_len as u16).to_be_bytes();
+    let mut synthetic = Vec::with_capacity(5 + clamped_len);
+    synthetic.extend_from_slice(&[0x16, 0x03, 0x01, len_bytes[0], len_bytes[1]]);
+    synthetic.extend_from_slice(&payload[..clamped_len]);
+    Cow::Owned(synthetic)
+}
+
 pub(super) enum HelloFeedResult<'a> {
     Buffering,
     Blocked,
     Forward(Cow<'a, [u8]>),
 }
 
-/// Incremental reassembler for fragmented TLS `ClientHello` records (e.g. Chromium PQ-TLS 1.3
-/// X25519MLKEM768 spanning multiple TCP segments) capped at 8 KiB.
+/// Incremental reassembler for fragmented TLS `ClientHello` records (both multi-TCP-segment
+/// PQ-TLS `X25519MLKEM768` records AND multi-TLS-record split `ClientHello` frames) capped at 8 KiB.
 pub(super) struct TlsClientHelloBuffer {
     buf: Vec<u8>,
     done: bool,
@@ -50,8 +118,8 @@ impl TlsClientHelloBuffer {
         }
     }
 
-    /// Buffers bytes until either non-TLS is detected (`buf[0] != 0x16`), the full TLS record
-    /// (`5 + rec_len`) has arrived, or `MAX_TLS_CLIENT_HELLO_PEEK_BYTES` is reached.
+    /// Buffers bytes until non-TLS is detected, the complete `ClientHello` handshake (across 1 or
+    /// more `0x16` records) has arrived, or `MAX_TLS_CLIENT_HELLO_PEEK_BYTES` is reached.
     pub(super) fn push(&mut self, chunk: &[u8]) -> Option<Vec<u8>> {
         if self.done {
             return Some(chunk.to_vec());
@@ -129,18 +197,67 @@ impl TlsClientHelloBuffer {
         if self.buf.len() >= MAX_TLS_CLIENT_HELLO_PEEK_BYTES {
             return true;
         }
-        if self.buf.len() < 5 {
-            return false;
+
+        // Walk consecutive 0x16 0x03 TLS records until we have >= 4 handshake header bytes
+        // and the full `4 + hs_len` ClientHello payload (or encounter a non-Handshake record).
+        let mut pos = 0usize;
+        let mut hs_header = [0u8; 4];
+        let mut hs_hdr_filled = 0usize;
+        let mut assembled_payload = 0usize;
+
+        while pos < self.buf.len() {
+            if self.buf[pos] != 0x16 {
+                return true;
+            }
+            if pos + 2 <= self.buf.len() && self.buf[pos + 1] != 0x03 {
+                return true;
+            }
+            if pos + 5 > self.buf.len() {
+                return false;
+            }
+            let rec_len = usize::from(u16::from_be_bytes([self.buf[pos + 3], self.buf[pos + 4]]));
+            if rec_len == 0 {
+                return true;
+            }
+            let rec_end = (pos + 5).saturating_add(rec_len);
+            let avail_end = rec_end.min(self.buf.len());
+            let chunk = &self.buf[pos + 5..avail_end];
+            if hs_hdr_filled < 4 {
+                let take = (4 - hs_hdr_filled).min(chunk.len());
+                hs_header[hs_hdr_filled..hs_hdr_filled + take].copy_from_slice(&chunk[..take]);
+                hs_hdr_filled += take;
+            }
+            assembled_payload = assembled_payload.saturating_add(chunk.len());
+
+            if avail_end < rec_end {
+                // Current TLS record is still arriving across TCP segments
+                return false;
+            }
+
+            if hs_hdr_filled == 4 {
+                if hs_header[0] != 0x01 {
+                    // Handshake record is not a ClientHello
+                    return true;
+                }
+                let hs_len = ((usize::from(hs_header[1])) << 16)
+                    | ((usize::from(hs_header[2])) << 8)
+                    | usize::from(hs_header[3]);
+                let target_hs_bytes = 4usize
+                    .saturating_add(hs_len)
+                    .min(MAX_TLS_CLIENT_HELLO_PEEK_BYTES);
+                if assembled_payload >= target_hs_bytes {
+                    return true;
+                }
+            }
+            pos = rec_end;
         }
-        let rec_len = usize::from(u16::from_be_bytes([self.buf[3], self.buf[4]]));
-        let needed = 5usize
-            .saturating_add(rec_len)
-            .min(MAX_TLS_CLIENT_HELLO_PEEK_BYTES);
-        self.buf.len() >= needed
+
+        // Complete TLS record boundary reached, but ClientHello expects another 0x16 record!
+        false
     }
 }
 
-/// Peeks and reassembles an initial TLS `ClientHello` record from `client` (starting from any
+/// Peeks and reassembles an initial TLS `ClientHello` handshake from `client` (starting from any
 /// already-buffered `initial_prefix` bytes). Returns `None` if the client closed with 0 bytes.
 pub(super) fn peek_tls_client_hello(
     client: &mut TcpStream,
@@ -186,12 +303,12 @@ pub(super) fn peek_tls_client_hello(
     }
 
     if let Err(e) = client.set_read_timeout(prev_timeout) {
-        eprintln!("[proxy-guard] Warning: Failed to restore read timeout: {e}");
+        eprintln!("[proxy-guard] Warning: Failed to restore read timeout after SNI peek: {e}");
     }
-    let bytes = reassembler.finish();
-    if bytes.is_empty() && got_eof {
+    let tail = reassembler.finish();
+    if tail.is_empty() && got_eof {
         return None;
     }
-    let sni = super::utils::extract_tls_client_hello_sni(&bytes);
-    Some((bytes, sni))
+    let sni = super::utils::extract_tls_client_hello_sni(&tail);
+    Some((tail, sni))
 }

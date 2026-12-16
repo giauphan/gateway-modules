@@ -5,6 +5,7 @@
 //! Implements multi-proxy upstream pool selection, failover retry, and request optimization.
 
 pub mod auth_routing;
+pub mod hedged_dial;
 pub mod http;
 mod http_dial;
 mod http_media_guard;
@@ -80,6 +81,7 @@ pub struct ProxyServer {
     service: Arc<ProxyGuardService>,
     shutdown_flag: Arc<AtomicBool>,
     active_connections: Arc<AtomicUsize>,
+    watch_self_binary: bool,
 }
 
 impl ProxyServer {
@@ -94,7 +96,14 @@ impl ProxyServer {
             service,
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             active_connections: Arc::new(AtomicUsize::new(0)),
+            watch_self_binary: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_self_binary_watch(mut self, enabled: bool) -> Self {
+        self.watch_self_binary = enabled;
+        self
     }
 
     pub fn shutdown_handle(&self) -> Arc<AtomicBool> {
@@ -104,6 +113,11 @@ impl ProxyServer {
     /// Spawns the TCP proxy listener in a background worker thread.
     /// Returns the join handle and the actual bound port (useful when port 0 is used).
     pub fn start_background(self) -> Result<(thread::JoinHandle<()>, u16), String> {
+        if let Some((prev_fd, new_fd)) = kernel_io::raise_fd_soft_limit(65_536) {
+            if new_fd > prev_fd {
+                eprintln!("[proxy-guard] Raised RLIMIT_NOFILE soft limit: {prev_fd} -> {new_fd}");
+            }
+        }
         let addr = format!("0.0.0.0:{}", self.listener_port);
         let listener = TcpListener::bind(&addr)
             .or_else(|_| TcpListener::bind(format!("127.0.0.1:{}", self.listener_port)))
@@ -124,81 +138,109 @@ impl ProxyServer {
         let service = Arc::clone(&self.service);
         let upstream = self.upstream_proxy.clone();
         let active_conns = Arc::clone(&self.active_connections);
+        let binary_watcher = if self.watch_self_binary {
+            kernel_io::BinaryIdentityWatcher::for_current_exe()
+        } else {
+            None
+        };
 
-        let handle = thread::spawn(move || loop {
-            if shutdown.load(Ordering::Relaxed) {
-                break;
-            }
-
-            // Drain all immediately queued connections with 0ms delay before sleeping briefly when idle
+        let handle = thread::spawn(move || {
+            let mut last_bin_check = std::time::Instant::now();
             loop {
                 if shutdown.load(Ordering::Relaxed) {
-                    return;
+                    break;
                 }
-                match listener.accept() {
-                    Ok((mut client_stream, peer_addr)) => {
-                        service.sync_proxy_daemon_state_if_due();
-                        let allowlist = service.get_client_ip_allowlist();
-                        if !allowlist.is_empty()
-                            && !is_client_ip_allowed(peer_addr.ip(), &allowlist)
-                        {
+                if let Some(ref watcher) = binary_watcher {
+                    if last_bin_check.elapsed() >= Duration::from_secs(15) {
+                        last_bin_check = std::time::Instant::now();
+                        if watcher.has_binary_changed_on_disk() {
                             eprintln!(
+                                "[proxy-guard] Detected updated binary on disk; draining active tunnels for hot-reload"
+                            );
+                            drop(listener);
+                            let drain_deadline = std::time::Instant::now() + Duration::from_secs(5);
+                            while active_conns.load(Ordering::Acquire) > 0
+                                && std::time::Instant::now() < drain_deadline
+                            {
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                            service.flush_pool_state();
+                            drop(service);
+                            std::process::exit(0);
+                        }
+                    }
+                }
+
+                // Drain all immediately queued connections with 0ms delay before sleeping briefly when idle
+                loop {
+                    if shutdown.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match listener.accept() {
+                        Ok((mut client_stream, peer_addr)) => {
+                            service.sync_proxy_daemon_state_if_due();
+                            let allowlist = service.get_client_ip_allowlist();
+                            if !allowlist.is_empty()
+                                && !is_client_ip_allowed(peer_addr.ip(), &allowlist)
+                            {
+                                eprintln!(
                                 "[proxy-guard] Rejected connection from non-allowlisted client IP: {}",
                                 peer_addr.ip()
                             );
-                            drop(client_stream);
-                            continue;
-                        }
+                                drop(client_stream);
+                                continue;
+                            }
 
-                        let _ = client_stream.set_nodelay(true);
-                        let mut cur = active_conns.load(Ordering::Acquire);
-                        let admitted = loop {
-                            if cur >= MAX_ACTIVE_CONNECTIONS {
-                                break false;
-                            }
-                            match active_conns.compare_exchange_weak(
-                                cur,
-                                cur + 1,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            ) {
-                                Ok(_) => break true,
-                                Err(actual) => cur = actual,
-                            }
-                        };
-                        if !admitted {
-                            let _ = client_stream.write_all(
+                            let _ = client_stream.set_nodelay(true);
+                            let mut cur = active_conns.load(Ordering::Acquire);
+                            let admitted = loop {
+                                if cur >= MAX_ACTIVE_CONNECTIONS {
+                                    break false;
+                                }
+                                match active_conns.compare_exchange_weak(
+                                    cur,
+                                    cur + 1,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                ) {
+                                    Ok(_) => break true,
+                                    Err(actual) => cur = actual,
+                                }
+                            };
+                            if !admitted {
+                                let _ = client_stream.write_all(
                                 b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 24\r\nConnection: close\r\n\r\nProxy Guard at capacity\n",
                             );
-                            continue;
-                        }
+                                continue;
+                            }
 
-                        let svc = Arc::clone(&service);
-                        let up = upstream.clone();
-                        let conns_counter = Arc::clone(&active_conns);
-                        let spawn_res = thread::Builder::new()
-                            .stack_size(WORKER_THREAD_STACK_BYTES)
-                            .spawn(move || {
-                                struct ConnGuard(Arc<AtomicUsize>);
-                                impl Drop for ConnGuard {
-                                    fn drop(&mut self) {
-                                        self.0.fetch_sub(1, Ordering::Release);
+                            let svc = Arc::clone(&service);
+                            let up = upstream.clone();
+                            let conns_counter = Arc::clone(&active_conns);
+                            let spawn_res = thread::Builder::new()
+                                .stack_size(WORKER_THREAD_STACK_BYTES)
+                                .spawn(move || {
+                                    struct ConnGuard(Arc<AtomicUsize>);
+                                    impl Drop for ConnGuard {
+                                        fn drop(&mut self) {
+                                            self.0.fetch_sub(1, Ordering::Release);
+                                        }
                                     }
-                                }
-                                let _guard = ConnGuard(conns_counter);
-                                handle_client_connection(client_stream, svc, up);
-                            });
-                        if spawn_res.is_err() {
-                            active_conns.fetch_sub(1, Ordering::Release);
+                                    let _guard = ConnGuard(conns_counter);
+                                    handle_client_connection(client_stream, svc, up);
+                                });
+                            if spawn_res.is_err() {
+                                active_conns.fetch_sub(1, Ordering::Release);
+                            }
                         }
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        kernel_io::wait_listener_ready(&listener, IDLE_ACCEPT_POLL_INTERVAL);
-                        break;
-                    }
-                    Err(_) => {
-                        kernel_io::wait_listener_ready(&listener, IDLE_ACCEPT_POLL_INTERVAL);
-                        break;
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            kernel_io::wait_listener_ready(&listener, IDLE_ACCEPT_POLL_INTERVAL);
+                            break;
+                        }
+                        Err(_) => {
+                            kernel_io::wait_listener_ready(&listener, IDLE_ACCEPT_POLL_INTERVAL);
+                            break;
+                        }
                     }
                 }
             }

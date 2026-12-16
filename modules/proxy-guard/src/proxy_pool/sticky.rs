@@ -57,6 +57,12 @@ pub(super) fn sticky_session_key(query: &ProxySelectionQuery) -> String {
 }
 
 impl ProxyPool {
+    fn lookup_cached_sticky_token(&self, key: &str, now: Instant) -> Option<String> {
+        let sessions = self.sticky_sessions.read().ok()?;
+        let existing = sessions.get(key)?;
+        (now < existing.expires_at).then(|| existing.session_token.clone())
+    }
+
     pub(super) fn record_sticky_assignment(
         &self,
         key: String,
@@ -102,7 +108,7 @@ impl ProxyPool {
             .unwrap_or_else(|| "*".to_string());
 
         if query.round_robin {
-            if sticky_cfg.is_some() {
+            if sticky_cfg.is_some() || (excluded_same_family && selected.is_residential_product()) {
                 let epoch = self.session_epoch.fetch_add(1, Ordering::Relaxed);
                 return Some(format!("auto-rr-{epoch}"));
             }
@@ -114,23 +120,36 @@ impl ProxyPool {
             if trimmed.is_empty() {
                 return None;
             }
+            let key = format!(
+                "sid:{}:{geo_key}:{trimmed}",
+                selected.pool_name.as_deref().unwrap_or("default"),
+            );
             if let Some(cfg) = sticky_cfg {
-                let key = format!(
-                    "sid:{}:{geo_key}:{trimmed}",
-                    selected.pool_name.as_deref().unwrap_or("default"),
-                );
                 if !excluded_same_family {
-                    if let Ok(sessions) = self.sticky_sessions.read() {
-                        if let Some(existing) = sessions.get(&key) {
-                            if now < existing.expires_at {
-                                return Some(existing.session_token.clone());
-                            }
-                        }
+                    if let Some(tok) = self.lookup_cached_sticky_token(&key, now) {
+                        return Some(tok);
                     }
                 }
                 let epoch = self.session_epoch.fetch_add(1, Ordering::Relaxed);
                 let token = format!("{trimmed}-r{epoch}");
                 let ttl = Duration::from_secs(cfg.ttl_secs.max(1));
+                self.record_sticky_assignment(key, selected.id.clone(), token.clone(), ttl, now);
+                return Some(token);
+            }
+            // Residential gateways with inline `-session-` adaptation (e.g. Bifrost/Oxylabs without
+            // an explicit `sticky_session` struct): keep `trimmed` deterministic on first dial,
+            // but automatically rotate & cache a healthy replacement token (`trimmed-rN`) for 15m
+            // whenever `excluded_same_family` signals the original residential peer went offline!
+            if selected.is_residential_product() {
+                if !excluded_same_family {
+                    return Some(
+                        self.lookup_cached_sticky_token(&key, now)
+                            .unwrap_or_else(|| trimmed.to_string()),
+                    );
+                }
+                let epoch = self.session_epoch.fetch_add(1, Ordering::Relaxed);
+                let token = format!("{trimmed}-r{epoch}");
+                let ttl = Duration::from_secs(DEFAULT_STICKY_TTL_SECS);
                 self.record_sticky_assignment(key, selected.id.clone(), token.clone(), ttl, now);
                 return Some(token);
             }
@@ -158,12 +177,8 @@ impl ProxyPool {
                     .to_ascii_lowercase()
             );
             if !excluded_same_family {
-                if let Ok(sessions) = self.sticky_sessions.read() {
-                    if let Some(existing) = sessions.get(&auto_key) {
-                        if now < existing.expires_at {
-                            return Some(existing.session_token.clone());
-                        }
-                    }
+                if let Some(tok) = self.lookup_cached_sticky_token(&auto_key, now) {
+                    return Some(tok);
                 }
             }
             let epoch = self.session_epoch.fetch_add(1, Ordering::Relaxed);
@@ -171,6 +186,11 @@ impl ProxyPool {
             let ttl = Duration::from_secs(cfg.ttl_secs.max(1));
             self.record_sticky_assignment(auto_key, selected.id.clone(), token.clone(), ttl, now);
             return Some(token);
+        }
+
+        if excluded_same_family && selected.is_residential_product() {
+            let epoch = self.session_epoch.fetch_add(1, Ordering::Relaxed);
+            return Some(format!("auto-failover-{epoch}"));
         }
 
         None

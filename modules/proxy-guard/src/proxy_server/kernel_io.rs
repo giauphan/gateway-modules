@@ -31,6 +31,113 @@ pub fn zero_copy_spliced_bytes() -> u64 {
     ZERO_COPY_SPLICED_BYTES.load(Ordering::Relaxed)
 }
 
+/// Raises the process soft `RLIMIT_NOFILE` up to `min(target_soft, rlim_max)` without root/sudo
+/// so high-concurrency tunnels + `splice(2)` pipe pairs never hit a `1024` FD ceiling (`EMFILE`).
+/// Returns `Some((previous_soft, active_soft))` on Unix platforms.
+#[allow(clippy::unnecessary_cast)]
+pub fn raise_fd_soft_limit(target_soft: u64) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `rlim` is a valid stack-allocated `libc::rlimit` struct.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 {
+            return None;
+        }
+        let prev = rlim.rlim_cur as u64;
+        let hard = rlim.rlim_max as u64;
+        let desired = target_soft.min(hard);
+        if desired > prev {
+            rlim.rlim_cur = desired as libc::rlim_t;
+            // SAFETY: `rlim.rlim_cur <= rlim.rlim_max` is guaranteed by `.min(hard)`.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) } == 0 {
+                return Some((prev, desired));
+            }
+        }
+        Some((prev, prev))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = target_soft;
+        None
+    }
+}
+
+/// Watches the on-disk `(dev, ino, mtime, size)` identity of `current_exe()` so long-lived
+/// `--proxy-port` systemd daemons detect binary upgrades and gracefully drain & exit for hot-reload.
+#[derive(Debug, Clone)]
+pub struct BinaryIdentityWatcher {
+    exe_path: std::path::PathBuf,
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    size: u64,
+}
+
+impl BinaryIdentityWatcher {
+    /// Captures the current on-disk identity of `exe_path` (or `std::env::current_exe()`).
+    pub fn for_path(exe_path: std::path::PathBuf) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(&exe_path).ok()?;
+            if !meta.is_file() || meta.len() == 0 {
+                return None;
+            }
+            Some(Self {
+                exe_path,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mtime: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                size: meta.len(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = exe_path;
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn for_current_exe() -> Option<Self> {
+        let raw = std::env::current_exe().ok()?;
+        let cleaned = raw
+            .to_str()
+            .and_then(|s| s.strip_suffix(" (deleted)"))
+            .map_or_else(|| raw.clone(), std::path::PathBuf::from);
+        Self::for_path(cleaned)
+    }
+
+    /// Returns `true` when a valid, non-empty replacement binary has been written to `exe_path`.
+    #[must_use]
+    pub fn has_binary_changed_on_disk(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(meta) = std::fs::metadata(&self.exe_path) else {
+                return false;
+            };
+            if !meta.is_file() || meta.len() == 0 {
+                return false;
+            }
+            meta.dev() != self.dev
+                || meta.ino() != self.ino
+                || meta.mtime() != self.mtime
+                || meta.mtime_nsec() != self.mtime_nsec
+                || meta.len() != self.size
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
 /// Blocks up to `max_wait` until `listener` has an incoming connection ready to `accept()`.
 pub(super) fn wait_listener_ready(listener: &TcpListener, max_wait: Duration) {
     #[cfg(unix)]
