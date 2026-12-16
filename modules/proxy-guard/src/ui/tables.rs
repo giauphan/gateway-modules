@@ -15,11 +15,24 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
     let mut proxy_rows = String::with_capacity(proxies.len() * 440);
     for p in proxies {
         let masked = p.to_masked();
-        let user_display = masked
+        let base_user_display = masked
             .auth
             .as_ref()
             .map(|a| html_escape(&a.username))
             .unwrap_or_else(|| "-".to_string());
+        let user_display = if let Some(sticky) = p.sticky_session.as_ref().filter(|s| s.enabled) {
+            let tmpl_hint = sticky
+                .username_template
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map_or_else(|| "Auto sticky template".to_string(), html_escape);
+            format!(
+                "{base_user_display}<div style='margin-top:3px;'><span class='badge info' title='Sticky template ({tmpl_hint})'>Sticky &middot; {}s</span></div>",
+                sticky.ttl_secs
+            )
+        } else {
+            base_user_display
+        };
         let is_region_only = p.is_region_only();
         let effective_reg = p.effective_region().unwrap_or("");
         let row_country_key = if let Some(cc) = p.country.as_deref() {

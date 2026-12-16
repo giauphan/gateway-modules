@@ -5,12 +5,76 @@ let LAST_GH_RUNNER_BUNDLE = null;
 let LAST_GH_RUNNER_BATCH = [];
 let LAST_SAVED_GH_TARGETS = [];
 
+let ACTIVE_GH_RUNNER_TEMPLATE = '';
 const GH_RUNNER_TEMPLATES = {
-  org_cpu: { repo: 'giauphan-kingking', gpu: 'CPU', labels: 'self-hosted,linux,colab,cpu', name: 'colab-cpu-worker' },
-  rust_cpu: { repo: '', gpu: 'CPU', labels: 'self-hosted,linux,colab,rust', name: 'colab-rust-ci' },
-  android_cpu: { repo: 'giauphan-kingking', gpu: 'CPU', labels: 'self-hosted,linux,colab,android', name: 'colab-android-ci' },
-  gpu_t4: { repo: '', gpu: 'T4', labels: 'self-hosted,linux,colab,gpu,t4', name: 'colab-gpu-t4' }
+  org_cpu: { label: '⚡ Org CPU', repo: 'giauphan-kingking', gpu: 'CPU', labels: 'self-hosted,linux,colab,cpu', name: 'colab-cpu-worker' },
+  rust_cpu: { label: '🦀 Rust CI (CPU)', repo: '', gpu: 'CPU', labels: 'self-hosted,linux,colab,rust', name: 'colab-rust-ci' },
+  android_cpu: { label: '📱 Android (CPU)', repo: 'giauphan-kingking', gpu: 'CPU', labels: 'self-hosted,linux,colab,android', name: 'colab-android-ci' },
+  gpu_t4: { label: '🎮 GPU ML (T4)', repo: '', gpu: 'T4', labels: 'self-hosted,linux,colab,gpu,t4', name: 'colab-gpu-t4' }
 };
+
+function detectMatchingGhRunnerTemplate() {
+  const gpu = ((document.getElementById('ghr-gpu') || {}).value || 'CPU').trim();
+  const labels = ((document.getElementById('ghr-labels') || {}).value || '').trim();
+  const name = ((document.getElementById('ghr-name') || {}).value || '').trim();
+  const repo = ((document.getElementById('ghr-repo') || {}).value || '').trim();
+  for (const [k, t] of Object.entries(GH_RUNNER_TEMPLATES)) {
+    if (t.gpu === gpu && t.labels === labels && t.name === name) {
+      if (!t.repo || !repo || t.repo === repo) return k;
+    }
+  }
+  return '';
+}
+
+function toggleGhRunnerOptionsDrawer() {
+  const det = document.getElementById('ghr-options-details');
+  if (!det) return;
+  det.open = !det.open;
+  if (det.open) {
+    const nameEl = document.getElementById('ghr-name');
+    if (nameEl) nameEl.focus();
+  }
+}
+
+function syncGhRunnerTemplateHighlight(explicitKey) {
+  const matched = explicitKey !== undefined ? explicitKey : detectMatchingGhRunnerTemplate();
+  ACTIVE_GH_RUNNER_TEMPLATE = matched || '';
+  for (const k of Object.keys(GH_RUNNER_TEMPLATES)) {
+    const btn = document.getElementById('ghr-tmpl-' + k);
+    if (btn) {
+      const isAct = k === ACTIVE_GH_RUNNER_TEMPLATE;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+    }
+  }
+  const previewEl = document.getElementById('ghr-template-preview');
+  if (!previewEl) return;
+  const gpu = ((document.getElementById('ghr-gpu') || {}).value || 'CPU').trim();
+  const labels = ((document.getElementById('ghr-labels') || {}).value || 'self-hosted,linux,colab,cpu').trim();
+  const name = ((document.getElementById('ghr-name') || {}).value || '').trim();
+  const count = Number((document.getElementById('ghr-count') || {}).value || 2) || 2;
+  const t = GH_RUNNER_TEMPLATES[ACTIVE_GH_RUNNER_TEMPLATE];
+  if (!t && !name) {
+    previewEl.classList.remove('visible');
+    previewEl.innerHTML = '';
+    return;
+  }
+  const titleBadge = t
+    ? `<span class="badge b-info">Selected: ${esc(t.label)}</span>`
+    : `<span class="badge b-muted">Custom Runner Preset</span>`;
+  const runnerTag = name ? `Runner <code>${esc(name)}</code> · ` : '';
+  const repoHint = (t && !t.repo && !((document.getElementById('ghr-repo') || {}).value || '').trim())
+    ? ` · <span style="color:#fbbf24;">Enter owner/repo below</span>`
+    : '';
+  previewEl.innerHTML = `<span>${titleBadge} ${runnerTag}GPU <code>${esc(gpu)}</code> (x${esc(count)}) · Labels <code>${esc(labels)}</code>${repoHint}</span><button type="button" class="sec" style="padding:3px 8px;font-size:11px;" onclick="toggleGhRunnerOptionsDrawer()">⚙ Runner Options</button>`;
+  previewEl.classList.add('visible');
+}
+
+function onGhRunnerRepoManualInput() {
+  const repoEl = document.getElementById('ghr-repo');
+  if (repoEl) repoEl.dataset.fromTemplate = '0';
+  saveGhRunnerTemplateLocal(true);
+}
 
 function applyGhRunnerTemplate(key) {
   const t = GH_RUNNER_TEMPLATES[key];
@@ -19,18 +83,37 @@ function applyGhRunnerTemplate(key) {
   const gpuEl = document.getElementById('ghr-gpu');
   const labelsEl = document.getElementById('ghr-labels');
   const nameEl = document.getElementById('ghr-name');
-  if (repoEl && t.repo) repoEl.value = t.repo;
+  if (repoEl) {
+    if (t.repo) {
+      repoEl.value = t.repo;
+      repoEl.dataset.fromTemplate = '1';
+      repoEl.placeholder = 'GitHub Repo (owner/repo) or Org (e.g. giauphan-kingking)';
+    } else {
+      if (repoEl.dataset.fromTemplate === '1') {
+        repoEl.value = '';
+      }
+      repoEl.dataset.fromTemplate = '0';
+      repoEl.placeholder = 'Enter owner/repo (e.g. giauphan/gateway-modules) or Org';
+    }
+  }
   if (gpuEl) gpuEl.value = t.gpu;
   if (labelsEl) labelsEl.value = t.labels;
   if (nameEl) nameEl.value = t.name;
-  saveGhRunnerTemplateLocal();
-  toast(`Applied template: ${t.name} (${t.gpu}) — paste your GitHub Runner Token`);
+  syncGhRunnerTemplateHighlight(key);
+  saveGhRunnerTemplateLocal(false);
+  toast(`Selected template: ${t.label} (${t.name} · ${t.gpu})`);
 }
 
-function saveGhRunnerTemplateLocal() {
+function saveGhRunnerTemplateLocal(recomputeMatch) {
+  if (recomputeMatch !== false) {
+    syncGhRunnerTemplateHighlight();
+  }
   try {
+    const repoEl = document.getElementById('ghr-repo') || {};
     const data = {
-      repo: (document.getElementById('ghr-repo') || {}).value || '',
+      templateKey: ACTIVE_GH_RUNNER_TEMPLATE || '',
+      repoFromTemplate: repoEl.dataset && repoEl.dataset.fromTemplate === '1',
+      repo: repoEl.value || '',
       gpu: (document.getElementById('ghr-gpu') || {}).value || 'CPU',
       labels: (document.getElementById('ghr-labels') || {}).value || 'self-hosted,linux,colab,cpu',
       name: (document.getElementById('ghr-name') || {}).value || '',
@@ -45,13 +128,21 @@ function restoreGhRunnerTemplateLocal() {
     const raw = localStorage.getItem('colab_cron_ghr_template');
     if (!raw) return;
     const data = JSON.parse(raw);
-    if (data.repo && document.getElementById('ghr-repo')) document.getElementById('ghr-repo').value = data.repo;
+    const repoEl = document.getElementById('ghr-repo');
+    if (repoEl) {
+      if (data.repo) repoEl.value = data.repo;
+      repoEl.dataset.fromTemplate = data.repoFromTemplate ? '1' : '0';
+    }
     if (data.gpu && document.getElementById('ghr-gpu')) document.getElementById('ghr-gpu').value = data.gpu;
     if (data.labels && document.getElementById('ghr-labels')) document.getElementById('ghr-labels').value = data.labels;
     if (data.name && document.getElementById('ghr-name')) document.getElementById('ghr-name').value = data.name;
     if (data.count && document.getElementById('ghr-count')) document.getElementById('ghr-count').value = String(data.count);
     const multiRaw = localStorage.getItem('colab_cron_ghr_multi_text');
     if (multiRaw && document.getElementById('ghr-multi-text')) document.getElementById('ghr-multi-text').value = multiRaw;
+    const restoredKey = (data.templateKey && GH_RUNNER_TEMPLATES[data.templateKey])
+      ? data.templateKey
+      : detectMatchingGhRunnerTemplate();
+    syncGhRunnerTemplateHighlight(restoredKey);
   } catch (_) {}
 }
 
@@ -412,7 +503,11 @@ async function saveMultiRepoGhTargets() {
 function loadSavedGhTarget(id) {
   const t = LAST_SAVED_GH_TARGETS.find(x => x.id === id);
   if (!t) return;
-  if (document.getElementById('ghr-repo')) document.getElementById('ghr-repo').value = t.repo_full_name || '';
+  const repoEl = document.getElementById('ghr-repo');
+  if (repoEl) {
+    repoEl.value = t.repo_full_name || '';
+    repoEl.dataset.fromTemplate = '0';
+  }
   if (document.getElementById('ghr-name')) document.getElementById('ghr-name').value = t.runner_name || '';
   if (document.getElementById('ghr-gpu')) document.getElementById('ghr-gpu').value = t.gpu || 'CPU';
   if (document.getElementById('ghr-count')) document.getElementById('ghr-count').value = String(t.count || 1);

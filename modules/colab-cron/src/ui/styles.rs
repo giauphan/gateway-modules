@@ -79,6 +79,36 @@ button {
   padding: 7px 12px; font-size: 13px; font-weight: 600; cursor: pointer;
 }
 button.sec { background: var(--panel-alt); border: 1px solid var(--border); color: var(--text); }
+button.tmpl-btn {
+  transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, color 0.14s ease;
+}
+button.tmpl-btn.active {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: var(--accent);
+  color: #fff;
+  box-shadow: 0 0 0 1px var(--accent), 0 0 12px rgba(59, 130, 246, 0.25);
+}
+button.tmpl-btn.active::after {
+  content: " \2713";
+  color: #60a5fa;
+  font-weight: 700;
+}
+.tmpl-preview {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  background: rgba(59, 130, 246, 0.1);
+  border: 1px solid rgba(59, 130, 246, 0.38);
+  border-radius: 7px;
+  padding: 7px 11px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: #dbeafe;
+}
+.tmpl-preview.visible { display: flex; }
+.tmpl-preview code { color: #93c5fd; background: rgba(9, 13, 20, 0.75); }
 button.danger { background: #b91c1c; }
 button.ok { background: #059669; }
 button:hover { opacity: 0.92; }

@@ -198,8 +198,40 @@ const PRESET_PIPELINES = {
   }
 };
 
+let ACTIVE_PIPELINE_PRESET = '';
+function syncPipelinePresetHighlight(activeKey) {
+  ACTIVE_PIPELINE_PRESET = activeKey || '';
+  for (const k of Object.keys(PRESET_PIPELINES)) {
+    const btn = document.getElementById('pipe-preset-' + k);
+    if (btn) {
+      const isAct = k === ACTIVE_PIPELINE_PRESET;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+    }
+  }
+}
+
 function loadPreset(key) {
-  document.getElementById('pipeline-json').value = JSON.stringify(PRESET_PIPELINES[key], null, 2);
+  const preset = PRESET_PIPELINES[key];
+  if (!preset) return;
+  const el = document.getElementById('pipeline-json');
+  if (el) el.value = JSON.stringify(preset, null, 2);
+  syncPipelinePresetHighlight(key);
+  toast(`Loaded pipeline template: ${preset.name}`);
+}
+
+function onPipelineJsonManualInput() {
+  const el = document.getElementById('pipeline-json');
+  if (!el) return;
+  const cur = el.value.trim();
+  let matched = '';
+  for (const [k, v] of Object.entries(PRESET_PIPELINES)) {
+    if (JSON.stringify(v, null, 2).trim() === cur) {
+      matched = k;
+      break;
+    }
+  }
+  syncPipelinePresetHighlight(matched);
 }
 
 async function savePipeline() {
