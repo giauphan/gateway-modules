@@ -225,7 +225,13 @@ pub fn handle_http_request(
                     fallback_upstream.as_deref(),
                     &target_host_port,
                 ) {
-                    Some((s, p, guard)) => (s, p, label, guard),
+                    Some((s, p, guard)) => {
+                        let actual_lbl = p.as_ref().map_or_else(
+                            || label.clone(),
+                            |px| px.effective_pool_label(attempt_query.pool.as_deref()),
+                        );
+                        (s, p, actual_lbl, guard)
+                    }
                     None => {
                         send_http_502_or_retryable(
                             client,

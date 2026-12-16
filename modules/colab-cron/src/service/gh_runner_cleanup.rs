@@ -205,21 +205,18 @@ impl ColabCronService {
     ) -> (Vec<String>, Vec<(String, String, u64)>, bool) {
         let mut protected_online: Vec<String> = Vec::new();
         let mut offline_gh_runners: Vec<(String, String, u64)> = Vec::new();
-        let mut can_prune_named = prune_offline_named && !targets.is_empty();
-        if !can_prune_named {
+        if !prune_offline_named || targets.is_empty() {
             return (protected_online, offline_gh_runners, false);
         }
+        let mut any_target_readable = false;
         for t in targets {
             if let Ok(runners) =
                 self.list_github_repo_runners(&t.repo_full_name, &t.github_secret_name)
             {
+                any_target_readable = true;
                 for r in runners {
                     if r.status.eq_ignore_ascii_case("online") {
-                        let slug = sanitize_runner_session_slug(&r.name);
-                        protected_online.push(r.name);
-                        if !slug.is_empty() {
-                            protected_online.push(slug);
-                        }
+                        push_protected_runner_name(&mut protected_online, &r.name);
                     } else if r.status.eq_ignore_ascii_case("offline")
                         && !r.busy
                         && r.id > 0
@@ -233,12 +230,24 @@ impl ColabCronService {
                     }
                 }
             } else {
-                // Fail safe: never prune named sessions if GitHub online list is unavailable
-                can_prune_named = false;
-                break;
+                // Protect every slot of an unreadable/token-only target without blocking
+                // named-session & offline-runner cleanup on healthy PAT-backed targets.
+                push_protected_runner_name(&mut protected_online, &t.runner_name);
+                for slot in 1..=t.count.max(1) {
+                    let candidate = format!("{}-{slot}", t.runner_name);
+                    push_protected_runner_name(&mut protected_online, &candidate);
+                }
             }
         }
-        (protected_online, offline_gh_runners, can_prune_named)
+        (protected_online, offline_gh_runners, any_target_readable)
+    }
+}
+
+fn push_protected_runner_name(out: &mut Vec<String>, name: &str) {
+    let slug = sanitize_runner_session_slug(name);
+    out.push(name.to_string());
+    if !slug.is_empty() {
+        out.push(slug);
     }
 }
 

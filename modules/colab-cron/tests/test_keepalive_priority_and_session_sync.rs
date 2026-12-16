@@ -592,7 +592,7 @@ fn multi_account_orphan_cleanup_reclaims_untracked_second_account_when_first_tra
         Some(("cid", "csec")),
     )?;
     let unassigned = handle.join().map_err(|_| "server panicked")?;
-    assert!(errors.is_empty());
+    assert!(errors.is_empty(), "unexpected cleanup errors: {errors:?}");
     assert_eq!(orphans, 1);
     assert_eq!(offline, 0);
     assert_eq!(unassigned.len(), 1);
@@ -662,6 +662,202 @@ fn keepalive_reconcile_clears_stale_token_badge_and_summarizes_412_capacity_clea
         !msg.contains("Download the .ipynb"),
         "interactive boilerplate leak in: {msg}"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+type CleanupCallLog = Arc<Mutex<Vec<(String, Vec<String>, bool)>>>;
+
+struct SelectiveColabApi {
+    full_account: String,
+    disk_sessions: std::collections::HashMap<String, Vec<String>>,
+    cleanup_calls: CleanupCallLog,
+}
+
+impl ColabApiPort for SelectiveColabApi {
+    fn list_runtimes(&self, _account: &ColabAccount) -> Result<Vec<ColabRuntimeInfo>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    fn create_runtime(
+        &self,
+        _account: &ColabAccount,
+        _gpu: &GpuType,
+        _request_id: &str,
+    ) -> Result<ColabRuntimeInfo, DomainError> {
+        Err(DomainError::Dispatch("skip v1beta".to_string()))
+    }
+
+    fn delete_runtime(
+        &self,
+        _account: &ColabAccount,
+        _runtime_name: &str,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    fn check_auth_status(&self, _account: &ColabAccount) -> Result<String, DomainError> {
+        Ok("ok".to_string())
+    }
+
+    fn execute_script_on_session(
+        &self,
+        account: &ColabAccount,
+        session_name: &str,
+        _gpu: &GpuType,
+        _python_script: &str,
+        _oauth_client: Option<(&str, &str)>,
+    ) -> Result<String, DomainError> {
+        if account.id.as_str() == self.full_account {
+            return Err(DomainError::Dispatch(
+                "[colab] Allocation refused (precondition failed).".to_string(),
+            ));
+        }
+        Ok(format!("booted:{session_name}@{}", account.id))
+    }
+
+    fn read_tracked_sessions(&self, account: &ColabAccount) -> Option<Vec<String>> {
+        self.disk_sessions.get(account.id.as_str()).cloned()
+    }
+
+    fn cleanup_trash_sessions(
+        &self,
+        account: &ColabAccount,
+        protected_online_names: &[String],
+        prune_offline_named: bool,
+        _oauth_client: Option<(&str, &str)>,
+    ) -> Result<(usize, usize, Vec<String>), DomainError> {
+        if let Ok(mut guard) = self.cleanup_calls.lock() {
+            guard.push((
+                account.id.as_str().to_string(),
+                protected_online_names.to_vec(),
+                prune_offline_named,
+            ));
+        }
+        Ok((0, usize::from(prune_offline_named), Vec::new()))
+    }
+}
+
+struct PerRepoGitHubApi;
+
+impl GitHubActionsPort for PerRepoGitHubApi {
+    fn create_registration_token(
+        &self,
+        _repo_full_name: &str,
+        _github_pat: &str,
+    ) -> Result<GitHubRegistrationToken, DomainError> {
+        Ok(GitHubRegistrationToken {
+            token: "A_BATCH_REG_TOKEN_777".to_string(),
+            expires_at: "2026-12-31T00:00:00Z".to_string(),
+        })
+    }
+
+    fn list_repo_runners(
+        &self,
+        repo_full_name: &str,
+        _github_pat: &str,
+    ) -> Result<Vec<GitHubActionsRunnerInfo>, DomainError> {
+        if repo_full_name.eq_ignore_ascii_case("acme/broken-no-pat") {
+            return Err(DomainError::Unauthorized("401 Bad credentials".to_string()));
+        }
+        Ok(vec![GitHubActionsRunnerInfo {
+            id: 11,
+            name: "healthy-worker-1".to_string(),
+            os: "Linux".to_string(),
+            status: "online".to_string(),
+            busy: false,
+            labels: vec!["colab".to_string()],
+        }])
+    }
+}
+
+#[test]
+fn batch_launch_fails_over_from_412_account_and_overlays_disk_sessions_and_isolates_cleanup(
+) -> Result<(), Box<dyn Error>> {
+    let dir = make_temp_dir("v1177_suite")?;
+    let storage = Arc::new(FileStorageAdapter::try_new(&dir)?);
+    let dispatcher = Arc::new(NoopDispatcher);
+    let clock_val = Arc::new(AtomicU64::new(1_760_000_000));
+    let mut disk_sessions = std::collections::HashMap::new();
+    disk_sessions.insert(
+        "acct-spare".to_string(),
+        vec!["healthy-worker-1".to_string()],
+    );
+    let cleanup_calls = Arc::new(Mutex::new(Vec::new()));
+    let svc = ColabCronService::new(
+        storage,
+        dispatcher.clone(),
+        dispatcher,
+        Arc::new(MutableClock(clock_val)),
+    )?
+    .with_colab_api(Arc::new(SelectiveColabApi {
+        full_account: "acct-412".to_string(),
+        disk_sessions,
+        cleanup_calls: Arc::clone(&cleanup_calls),
+    }))
+    .with_github_actions(Arc::new(PerRepoGitHubApi));
+
+    svc.set_secret("GITHUB_TOKEN", "ghp_v1177")?;
+    svc.upsert_colab_account(make_account("acct-412")?)?;
+    svc.upsert_colab_account(make_account("acct-spare")?)?;
+
+    // 1. Disk-tracked sessions overlay immediately on list_colab_accounts & list_saved_runner_targets_live
+    let mut healthy_in = save_target_input("acme/healthy", "healthy-worker", None);
+    healthy_in.count = 2;
+    let healthy_saved = svc.upsert_saved_runner_target(&healthy_in)?;
+    let mut broken_in =
+        save_target_input("acme/broken-no-pat", "broken-worker", Some("STATIC_TOK"));
+    broken_in.keep_alive = Some(false);
+    broken_in.count = 2;
+    svc.upsert_saved_runner_target(&broken_in)?;
+
+    let acct_summaries = svc.list_colab_accounts()?;
+    let spare_summary = acct_summaries
+        .iter()
+        .find(|a| a.id.as_str() == "acct-spare")
+        .ok_or("missing acct-spare")?;
+    assert_eq!(spare_summary.session_policy.active_sessions, 1);
+
+    let live_targets = svc.list_saved_runner_targets_live()?;
+    let healthy_live = live_targets
+        .iter()
+        .find(|t| t.id == healthy_saved.id)
+        .ok_or("missing healthy target")?;
+    assert_eq!(
+        healthy_live
+            .slot_accounts
+            .get("healthy-worker-1")
+            .map(String::as_str),
+        Some("acct-spare")
+    );
+
+    // 2. Cleanup isolates broken target (protects broken-worker-1..2) while still pruning named sessions
+    let clean_rep = svc.cleanup_all_colab_sessions(true)?;
+    assert_eq!(clean_rep.offline_named_reclaimed, 2);
+    let calls = cleanup_calls.lock().map_err(|_| "poisoned")?;
+    assert!(calls.iter().all(|(_, prot, can_prune)| {
+        *can_prune
+            && prot.iter().any(|p| p == "broken-worker-1")
+            && prot.iter().any(|p| p == "broken-worker-2")
+    }));
+    drop(calls);
+
+    // 3. Batch launch fails over slot #1 from acct-412 (HTTP 412) onto acct-spare!
+    let req = json!({
+        "method": "POST",
+        "path": "/github-runners/targets/launch",
+        "body": json!({ "id": healthy_saved.id, "auto_provision": true }).to_string(),
+    });
+    let resp = handle_request(&req, &svc);
+    assert_eq!(resp.get("status").and_then(Value::as_u64), Some(200));
+    let body: Value = serde_json::from_str(
+        resp.get("body")
+            .and_then(Value::as_str)
+            .ok_or("missing body")?,
+    )?;
+    assert!(body["launched"][0]["dispatched_task_id"].is_string());
+    assert!(body["launched"][1]["dispatched_task_id"].is_string());
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

@@ -231,6 +231,9 @@ pub fn render_dashboard_html_with_context(
     }
     let cache_saved_compact = crate::domain::format_bytes_compact(metrics.cache_bytes_saved);
     let resi_compact = crate::domain::format_bytes_compact(resi_upstream_bytes);
+    let non_resi_compact = crate::domain::format_bytes_compact(
+        metered_upstream_bytes.saturating_sub(resi_upstream_bytes),
+    );
     let tx_compact = crate::domain::format_bytes_compact(metrics.bytes_tx);
     let rx_compact = crate::domain::format_bytes_compact(metrics.bytes_rx);
     let upstream_metric_headline = if metered_upstream_bytes == 0 && est_unmetered_bytes > 0 {
@@ -341,7 +344,7 @@ pub fn render_dashboard_html_with_context(
     <div class="card">
       <div class="card-sub" style="margin-top:0;">Upstream Used (GB)</div>
       <div class="metric" style="color:#79c0ff;" title="Decimal SI: {gb_upstream_decimal:.4} GB">{upstream_metric_headline}</div>
-      <div class="card-sub">RESI {resi_compact} &middot; TX {tx_compact} / RX {rx_compact} &middot; SI {gb_upstream_decimal:.3} GB{unmetered_note} &middot; {cache_hits} cache hits ({cache_saved_compact})</div>
+      <div class="card-sub">RESI {resi_compact} &middot; Non-RESI {non_resi_compact} &middot; TX {tx_compact} / RX {rx_compact} &middot; SI {gb_upstream_decimal:.3} GB{unmetered_note} &middot; {cache_hits} cache hits ({cache_saved_compact})</div>
     </div>
     <div class="card card-green">
       <div class="card-sub" style="margin-top:0;">Cost Saved (USD)</div>

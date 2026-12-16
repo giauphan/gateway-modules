@@ -615,7 +615,7 @@ fn summarize_keepalive_boot_error(raw: &str) -> String {
         .to_string()
 }
 
-fn is_account_exhausted_error(msg: &str) -> bool {
+pub(crate) fn is_account_exhausted_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("allocation refused")
         || lower.contains("precondition failed")

@@ -714,3 +714,31 @@ fn agy_run_command_executes_and_blocks_dangerous_commands() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn runner_resolves_toolchains_in_home_cargo_bin_when_missing_from_systemd_path() {
+    use mcp_connect_gemini_web::runner::{build_augmented_dev_path, resolve_program_in_path};
+    use std::ffi::OsStr;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let fake_home = std::env::temp_dir().join(format!("agy_mcp_path_test_{}", std::process::id()));
+    let cargo_bin = fake_home.join(".cargo").join("bin");
+    assert!(std::fs::create_dir_all(&cargo_bin).is_ok());
+    let fake_cargo = cargo_bin.join("cargo");
+    assert!(std::fs::write(&fake_cargo, b"#!/bin/sh\necho ok\n").is_ok());
+    #[cfg(unix)]
+    {
+        if let Ok(meta) = std::fs::metadata(&fake_cargo) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            assert!(std::fs::set_permissions(&fake_cargo, perms).is_ok());
+        }
+    }
+
+    let augmented = build_augmented_dev_path(Some(OsStr::new("/usr/bin:/bin")), Some(&fake_home));
+    let resolved = resolve_program_in_path("cargo", &augmented);
+    assert_eq!(resolved, fake_cargo);
+
+    let _ = std::fs::remove_dir_all(&fake_home);
+}

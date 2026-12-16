@@ -100,8 +100,9 @@ pub(super) fn open_connect_tunnel_with_eval<'a>(
     fallback_upstream: Option<&str>,
 ) -> Result<EstablishedTunnel<'a>, TunnelOpenError> {
     let fake_url = format!("https://{eval_host_port}/");
-    let decision = service.evaluate_url_for_live_proxy(&fake_url, "CONNECT", None, client_ip);
+    let decision = service.preview_url_decision(&fake_url, "CONNECT", None);
     if decision.is_blocked() {
+        service.commit_live_proxy_decision(&decision, client_ip, None);
         return Err(TunnelOpenError::Blocked);
     }
 
@@ -132,13 +133,16 @@ pub(super) fn open_connect_tunnel_with_eval<'a>(
 
     let log_err =
         |id: String, msg: String| log_connect_error(service, id, eval_host_port, msg, client_ip);
-    let (upstream, leftover, pool_label, is_resi, slot_guard) = match &decision.action {
+    let (upstream, leftover, pool_label, is_resi, selected_proxy_id, slot_guard) = match &decision
+        .action
+    {
         RuleAction::BypassDirect => match try_connect_target_socket(direct_host_port) {
             Some(s) => (
                 UpstreamStream::Plain(s),
                 Vec::new(),
                 "direct".to_string(),
                 false,
+                None,
                 None,
             ),
             None => {
@@ -154,6 +158,7 @@ pub(super) fn open_connect_tunnel_with_eval<'a>(
                 resolve_route_pool_target(resolved_query.pool.as_deref(), pool_name);
             let effective_forbid_resi = forbid_resi || (reject_unverified_resi && rule_forced_resi);
             if effective_forbid_resi && is_residential_pool_or_tag(&effective_pool) {
+                service.record_raw_ip_resi_block(&fake_url, client_ip);
                 return Err(TunnelOpenError::Blocked);
             }
             let mut pool_query = resolved_query.clone();
@@ -182,29 +187,35 @@ pub(super) fn open_connect_tunnel_with_eval<'a>(
                 eval_host_port,
                 effective_forbid_resi,
             ) {
-                Some((s, l, is_r, guard)) => {
+                Some((s, l, is_r, _lbl, pid, guard)) => {
                     let final_is_resi = is_r || is_residential_pool_or_tag(&effective_pool);
                     if final_is_resi && (rule_forced_resi || client_requested_non_resi) {
                         allow_heavy = false;
                     }
-                    (s, l, effective_pool, final_is_resi, Some(guard))
+                    (s, l, effective_pool, final_is_resi, Some(pid), Some(guard))
                 }
-                None if effective_forbid_resi => return Err(TunnelOpenError::Blocked),
+                None if effective_forbid_resi => {
+                    service.record_raw_ip_resi_block(&fake_url, client_ip);
+                    return Err(TunnelOpenError::Blocked);
+                }
                 None => {
                     log_err(
-                        format!("err_connect_{effective_pool}"),
-                        format!("All CONNECT upstream proxies in pool '{effective_pool}' failed or quarantined"),
-                    );
+                            format!("err_connect_{effective_pool}"),
+                            format!(
+                                "All CONNECT upstream proxies in pool '{effective_pool}' failed or quarantined"
+                            ),
+                        );
                     return Err(TunnelOpenError::UpstreamFailed);
                 }
             }
         }
         _ => {
-            let label = resolved_query
+            let req_label = resolved_query
                 .pool
                 .clone()
                 .unwrap_or_else(|| "default".to_string());
-            if forbid_resi && is_residential_pool_or_tag(&label) {
+            if forbid_resi && is_residential_pool_or_tag(&req_label) {
+                service.record_raw_ip_resi_block(&fake_url, client_ip);
                 return Err(TunnelOpenError::Blocked);
             }
             if resolved_query.clean_tier() == CleanProxyTier::CleanStrict
@@ -224,26 +235,31 @@ pub(super) fn open_connect_tunnel_with_eval<'a>(
                 eval_host_port,
                 forbid_resi,
             ) {
-                Some((s, l, is_r, guard)) => (
+                Some((s, l, is_r, actual_label, pid_opt, guard)) => (
                     s,
                     l,
-                    label.clone(),
-                    is_r || is_residential_pool_or_tag(&label),
+                    actual_label.clone(),
+                    is_r || is_residential_pool_or_tag(&actual_label),
+                    pid_opt,
                     guard,
                 ),
-                None if forbid_resi => return Err(TunnelOpenError::Blocked),
+                None if forbid_resi => {
+                    service.record_raw_ip_resi_block(&fake_url, client_ip);
+                    return Err(TunnelOpenError::Blocked);
+                }
                 None => {
                     log_err(
-                        format!("err_connect_{eval_host_port}"),
-                        format!(
-                            "Upstream CONNECT tunnel failed for {eval_host_port} (pool={label})"
-                        ),
-                    );
+                            format!("err_connect_{eval_host_port}"),
+                            format!(
+                                "Upstream CONNECT tunnel failed for {eval_host_port} (pool={req_label})"
+                            ),
+                        );
                     return Err(TunnelOpenError::UpstreamFailed);
                 }
             }
         }
     };
+    service.commit_live_proxy_decision(&decision, client_ip, selected_proxy_id);
 
     if is_resi && client_requested_non_resi {
         allow_heavy = false;
@@ -427,13 +443,31 @@ fn record_connect_failure(
     }
 }
 
+type NamedConnectDial<'a> = (
+    UpstreamStream,
+    Vec<u8>,
+    bool,
+    String,
+    String,
+    ProxySlotGuard<'a>,
+);
+
+type ConnectDial<'a> = (
+    UpstreamStream,
+    Vec<u8>,
+    bool,
+    String,
+    Option<String>,
+    Option<ProxySlotGuard<'a>>,
+);
+
 /// Dials strictly through the configured proxy pool with multi-hop failover.
 fn dial_named_pool_connect_tunnel<'a>(
     service: &'a ProxyGuardService,
     query: &ProxySelectionQuery,
     host_port: &str,
     forbid_resi: bool,
-) -> Option<(UpstreamStream, Vec<u8>, bool, ProxySlotGuard<'a>)> {
+) -> Option<NamedConnectDial<'a>> {
     let mut attempt_query = query.clone();
     let mut current = service.select_proxy(&attempt_query)?;
 
@@ -454,10 +488,13 @@ fn dial_named_pool_connect_tunnel<'a>(
                 if let Some(ref prov) = attempt_query.provider {
                     service.record_provider_proxy_outcome(&current.concrete_id(), prov, true);
                 }
+                let pool_lbl = current.effective_pool_label(query.pool.as_deref());
                 return Some((
                     stream,
                     leftover,
                     current.is_residential_product(),
+                    pool_lbl,
+                    current.id.clone(),
                     slot_guard,
                 ));
             }
@@ -483,15 +520,13 @@ fn dial_connect_tunnel<'a>(
     fallback_url: Option<&str>,
     host_port: &str,
     forbid_resi: bool,
-) -> Option<(UpstreamStream, Vec<u8>, bool, Option<ProxySlotGuard<'a>>)> {
-    // 1. Try pool proxy selection with multi-hop failover across all remaining healthy proxies
-    if let Some((stream, leftover, is_resi, guard)) =
+) -> Option<ConnectDial<'a>> {
+    if let Some((stream, leftover, is_resi, pool_lbl, pid, guard)) =
         dial_named_pool_connect_tunnel(service, query, host_port, forbid_resi)
     {
-        return Some((stream, leftover, is_resi, Some(guard)));
+        return Some((stream, leftover, is_resi, pool_lbl, Some(pid), Some(guard)));
     }
 
-    // 2. Try static fallback CLI proxy ONLY when no pool proxies are configured
     if !service.has_proxies() {
         if let Some(up) = fallback_url {
             if let Ok(parsed) = UpstreamProxy::parse(up, None, None, None) {
@@ -499,13 +534,29 @@ fn dial_connect_tunnel<'a>(
                     return None;
                 }
                 if let Ok((s, leftover)) = try_dial_connect_proxy(&parsed, host_port) {
-                    return Some((s, leftover, parsed.is_residential_product(), None));
+                    let pool_lbl = parsed.effective_pool_label(query.pool.as_deref());
+                    return Some((
+                        s,
+                        leftover,
+                        parsed.is_residential_product(),
+                        pool_lbl,
+                        Some(parsed.id),
+                        None,
+                    ));
                 }
             }
         }
-        // 3. Direct connection to target with SSRF protection (only when pool is empty)
-        return try_connect_target_socket(host_port)
-            .map(|s| (UpstreamStream::Plain(s), Vec::new(), false, None));
+        let fallback_lbl = query.pool.clone().unwrap_or_else(|| "default".to_string());
+        return try_connect_target_socket(host_port).map(|s| {
+            (
+                UpstreamStream::Plain(s),
+                Vec::new(),
+                false,
+                fallback_lbl,
+                None,
+                None,
+            )
+        });
     }
     None
 }

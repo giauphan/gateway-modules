@@ -82,7 +82,12 @@ impl ColabCronService {
             guard
                 .colab_accounts
                 .iter()
-                .map(|a| (a.id.as_str().to_string(), a.active_runtime_names.clone()))
+                .map(|a| {
+                    (
+                        a.id.as_str().to_string(),
+                        self.effective_account_runtime_names(a),
+                    )
+                })
                 .collect()
         };
         for t in &mut targets {

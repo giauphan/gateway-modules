@@ -39,6 +39,18 @@ impl ColabCronService {
         })
     }
 
+    pub(crate) fn effective_account_runtime_names(&self, account: &ColabAccount) -> Vec<String> {
+        if !account.active_runtime_names.is_empty() {
+            return account.active_runtime_names.clone();
+        }
+        self.colab_api
+            .read_tracked_sessions(account)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| !n.starts_with("orphan:"))
+            .collect()
+    }
+
     /// Lists all configured Google Colab accounts with tokens masked.
     ///
     /// # Errors
@@ -52,7 +64,19 @@ impl ColabCronService {
         Ok(guard
             .colab_accounts
             .iter()
-            .map(ColabAccountSummary::from)
+            .map(|a| {
+                if a.active_runtime_names.is_empty() {
+                    let tracked = self.effective_account_runtime_names(a);
+                    if !tracked.is_empty() {
+                        let mut overlaid = a.clone();
+                        let pairs: Vec<(String, Option<bool>)> =
+                            tracked.into_iter().map(|n| (n, None)).collect();
+                        overlaid.resync_active_runtimes(&pairs);
+                        return ColabAccountSummary::from(&overlaid);
+                    }
+                }
+                ColabAccountSummary::from(a)
+            })
             .collect())
     }
 
