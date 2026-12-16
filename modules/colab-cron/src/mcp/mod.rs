@@ -14,106 +14,277 @@ use crate::service::ColabCronService;
 use account_tools::dispatch_account_and_github_tools;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use task_tools::{dispatch_task_tools, get_task_mcp_tools_schema};
+
+const SUPPORTED_MCP_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+static MANIFEST_TOOLS: OnceLock<Value> = OnceLock::new();
 
 #[must_use]
 pub fn get_mcp_tools_list() -> Value {
-    let mut tools = get_task_mcp_tools_schema();
-    for name in [
-        "register_worker",
-        "list_workers",
-        "remove_worker",
-        "generate_colab_notebook",
-        "upsert_pipeline",
-        "list_pipelines",
-        "delete_pipeline",
-        "trigger_pipeline",
-        "upsert_cron_job",
-        "list_cron_jobs",
-        "toggle_cron_job",
-        "evaluate_cron_schedule",
-        "list_runs",
-        "get_run_logs",
-        "cancel_run",
-        "dispatch_tick",
-        "set_secret",
-        "list_secrets",
-        "get_cluster_metrics",
-        "upsert_colab_account",
-        "list_colab_accounts",
-        "delete_colab_account",
-        "provision_colab_runtime",
-        "list_colab_runtimes",
-        "delete_colab_runtime",
-        "upsert_github_link",
-        "list_github_links",
-        "delete_github_link",
-        "start_google_oauth_login",
-        "import_colab_cli_profiles",
-        "refresh_colab_account_token",
-    ] {
-        tools.push(json!({
-            "name": name,
-            "inputSchema": { "type": "object", "properties": {} }
-        }));
+    MANIFEST_TOOLS
+        .get_or_init(|| {
+            let parsed = serde_json::from_str::<Value>(include_str!("../../module.json")).ok();
+            if let Some(arr) = parsed
+                .as_ref()
+                .and_then(|v| v.get("tools"))
+                .and_then(Value::as_array)
+            {
+                if !arr.is_empty() {
+                    return Value::Array(arr.clone());
+                }
+            }
+            Value::Array(get_task_mcp_tools_schema())
+        })
+        .clone()
+}
+
+fn contains_nul_byte(val: &Value) -> bool {
+    match val {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(arr) => arr.iter().any(contains_nul_byte),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains('\0') || contains_nul_byte(v)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
-    Value::Array(tools)
+}
+
+fn jsonrpc_err_obj(id: &Value, code: i32, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message }
+    })
+}
+
+fn dispatch_single_jsonrpc(item: &Value, service: &ColabCronService) -> Option<(u16, Value)> {
+    let Some(obj) = item.as_object() else {
+        return Some((
+            400,
+            jsonrpc_err_obj(
+                &Value::Null,
+                -32600,
+                "Invalid Request: expected JSON object",
+            ),
+        ));
+    };
+
+    let valid_id = match obj.get("id") {
+        None => None,
+        Some(v) if v.is_string() || v.is_number() || v.is_null() => Some(v.clone()),
+        Some(_) => {
+            return Some((
+                400,
+                jsonrpc_err_obj(
+                    &Value::Null,
+                    -32600,
+                    "Invalid Request: 'id' must be string, number, or null",
+                ),
+            ));
+        }
+    };
+    let err_id = valid_id.clone().unwrap_or(Value::Null);
+
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some((
+            400,
+            jsonrpc_err_obj(&err_id, -32600, "Invalid Request: 'jsonrpc' must be '2.0'"),
+        ));
+    }
+
+    let Some(method) = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    else {
+        return Some((
+            400,
+            jsonrpc_err_obj(
+                &err_id,
+                -32600,
+                "Invalid Request: 'method' must be a non-empty string",
+            ),
+        ));
+    };
+
+    if let Some(params) = obj.get("params") {
+        if !params.is_object() && !params.is_array() && !params.is_null() {
+            return Some((
+                400,
+                jsonrpc_err_obj(
+                    &err_id,
+                    -32600,
+                    "Invalid Request: 'params' must be an object or array",
+                ),
+            ));
+        }
+    }
+
+    let id = valid_id?;
+    Some(dispatch_jsonrpc_method(method, &id, obj, service))
+}
+
+fn dispatch_jsonrpc_method(
+    method: &str,
+    id: &Value,
+    obj: &serde_json::Map<String, Value>,
+    service: &ColabCronService,
+) -> (u16, Value) {
+    match method {
+        "initialize" => {
+            let requested = obj
+                .get("params")
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(Value::as_str)
+                .unwrap_or("2024-11-05");
+            let negotiated = if SUPPORTED_MCP_VERSIONS.contains(&requested) {
+                requested
+            } else {
+                "2024-11-05"
+            };
+            (
+                200,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": negotiated,
+                        "serverInfo": { "name": MODULE_ID, "version": env!("CARGO_PKG_VERSION") },
+                        "capabilities": {
+                            "tools": { "listChanged": false },
+                            "resources": { "subscribe": false, "listChanged": false },
+                            "prompts": { "listChanged": false }
+                        }
+                    }
+                }),
+            )
+        }
+        "notifications/initialized" | "initialized" | "ping" => {
+            (200, json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+        }
+        m if m.starts_with("notifications/") => {
+            (200, json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+        }
+        "resources/list" => (
+            200,
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [] } }),
+        ),
+        "resources/templates/list" => (
+            200,
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "resourceTemplates": [] } }),
+        ),
+        "prompts/list" => (
+            200,
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [] } }),
+        ),
+        "tools/list" => (
+            200,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": get_mcp_tools_list() }
+            }),
+        ),
+        "tools/call" => dispatch_jsonrpc_tools_call(id, obj, service),
+        _ => (
+            400,
+            jsonrpc_err_obj(id, -32601, &format!("Unsupported MCP method: {method}")),
+        ),
+    }
+}
+
+fn dispatch_jsonrpc_tools_call(
+    id: &Value,
+    obj: &serde_json::Map<String, Value>,
+    service: &ColabCronService,
+) -> (u16, Value) {
+    let Some(params) = obj.get("params").and_then(Value::as_object) else {
+        return (
+            400,
+            jsonrpc_err_obj(id, -32602, "Invalid params: 'params' must be a JSON object"),
+        );
+    };
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .map_or("", str::trim);
+    if name.is_empty() || name.contains('\0') {
+        return (
+            400,
+            jsonrpc_err_obj(id, -32602, "Invalid params: missing or invalid tool 'name'"),
+        );
+    }
+    let empty_args = json!({});
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => &empty_args,
+        Some(v) if v.is_object() => v,
+        Some(_) => {
+            return (
+                400,
+                jsonrpc_err_obj(
+                    id,
+                    -32602,
+                    "Invalid params: 'arguments' must be a JSON object",
+                ),
+            );
+        }
+    };
+    if contains_nul_byte(args) {
+        return (
+            400,
+            jsonrpc_err_obj(id, -32602, "Invalid params: NUL bytes are prohibited"),
+        );
+    }
+    let res = handle_mcp_tool_request(name, args, service);
+    (200, json!({ "jsonrpc": "2.0", "id": id, "result": res }))
 }
 
 #[must_use]
 pub fn handle_mcp_jsonrpc_or_tool(body: &Value, service: &ColabCronService) -> Value {
-    if let Some(method) = body.get("method").and_then(Value::as_str) {
-        let Some(id) = body.get("id").cloned() else {
-            return make_empty_resp(202);
-        };
-        return match method {
-            "initialize" => make_json_resp(
-                200,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "protocolVersion": "2024-11-05",
-                        "serverInfo": { "name": MODULE_ID, "version": env!("CARGO_PKG_VERSION") },
-                        "capabilities": { "tools": {} }
-                    }
-                }),
-            ),
-            "notifications/initialized" | "initialized" | "ping" => {
-                make_json_resp(200, &json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
-            }
-            m if m.starts_with("notifications/") => {
-                make_json_resp(200, &json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
-            }
-            "tools/list" => make_json_resp(
-                200,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": { "tools": get_mcp_tools_list() }
-                }),
-            ),
-            "tools/call" => {
-                let params = body.get("params").unwrap_or(&Value::Null);
-                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params.get("arguments").unwrap_or(params);
-                let res = handle_mcp_tool_request(name, args, service);
-                make_json_resp(200, &json!({ "jsonrpc": "2.0", "id": id, "result": res }))
-            }
-            _ => make_json_resp(
+    if let Some(batch) = body.as_array() {
+        if batch.is_empty() {
+            return make_json_resp(
                 400,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32601, "message": format!("Unsupported MCP method: {method}") }
-                }),
-            ),
+                &jsonrpc_err_obj(&Value::Null, -32600, "Invalid Request: empty batch"),
+            );
+        }
+        let mut responses = Vec::with_capacity(batch.len());
+        for item in batch {
+            if let Some((_, resp_val)) = dispatch_single_jsonrpc(item, service) {
+                responses.push(resp_val);
+            }
+        }
+        if responses.is_empty() {
+            return make_empty_resp(202);
+        }
+        return make_json_resp(200, &Value::Array(responses));
+    }
+
+    if body.get("jsonrpc").is_some() || body.get("method").is_some() {
+        return match dispatch_single_jsonrpc(body, service) {
+            Some((status, payload)) => make_json_resp(status, &payload),
+            None => make_empty_resp(202),
         };
     }
 
     let tool_name = body.get("name").and_then(Value::as_str).unwrap_or("");
     let default_args = json!({});
     let args = body.get("arguments").unwrap_or(&default_args);
+    if tool_name.contains('\0') || contains_nul_byte(args) {
+        return make_json_resp(
+            400,
+            &make_mcp_err("NUL bytes are prohibited in MCP tool arguments"),
+        );
+    }
     make_json_resp(200, &handle_mcp_tool_request(tool_name, args, service))
 }
 
