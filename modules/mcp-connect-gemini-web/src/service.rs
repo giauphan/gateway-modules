@@ -288,37 +288,12 @@ impl<R: CommandRunner> BridgeService<R> {
         let output =
             self.runner
                 .run_allowed_cmd("ssh", &ssh_args, &cfg.default_workdir, timeout_sec)?;
-        if output.timed_out {
-            return Ok(json!({
-                "isError": true,
-                "content": [{
-                    "type": "text",
-                    "text": format!("SSH command on '{host}' timed out after {timeout_sec}s.")
-                }]
-            }));
-        }
-
-        let stdout = output.stdout.trim();
-        let stderr = output.stderr.trim();
-        let body = match (stdout.is_empty(), stderr.is_empty()) {
-            (true, true) => "(no output)".to_string(),
-            (false, true) => stdout.to_string(),
-            (true, false) => format!("[stderr]\n{stderr}"),
-            (false, false) => format!("{stdout}\n\n[stderr]\n{stderr}"),
-        };
-        let truncated = truncate_text(&body, cfg.max_output_chars);
-
-        Ok(json!({
-            "isError": output.exit_code != 0,
-            "content": [{
-                "type": "text",
-                "text": format!(
-                    "[ssh_host: {host} | exit_code: {}]\n\n{}",
-                    output.exit_code,
-                    truncated
-                )
-            }]
-        }))
+        Ok(format_command_tool_result(
+            &format!("ssh_host: {host}"),
+            &format!("SSH command on '{host}' timed out after {timeout_sec}s."),
+            &output,
+            cfg.max_output_chars,
+        ))
     }
 
     fn execute_run_command_tool(
@@ -348,38 +323,15 @@ impl<R: CommandRunner> BridgeService<R> {
             &workdir,
             timeout_sec,
         )?;
-        if output.timed_out {
-            return Ok(json!({
-                "isError": true,
-                "content": [{
-                    "type": "text",
-                    "text": format!("Command timed out after {timeout_sec}s in {}.", workdir.display())
-                }]
-            }));
-        }
-
-        let stdout = output.stdout.trim();
-        let stderr = output.stderr.trim();
-        let body = match (stdout.is_empty(), stderr.is_empty()) {
-            (true, true) => "(no output)".to_string(),
-            (false, true) => stdout.to_string(),
-            (true, false) => format!("[stderr]\n{stderr}"),
-            (false, false) => format!("{stdout}\n\n[stderr]\n{stderr}"),
-        };
-        let truncated = truncate_text(&body, cfg.max_output_chars);
-
-        Ok(json!({
-            "isError": output.exit_code != 0,
-            "content": [{
-                "type": "text",
-                "text": format!(
-                    "[workdir: {} | exit_code: {}]\n\n{}",
-                    workdir.display(),
-                    output.exit_code,
-                    truncated
-                )
-            }]
-        }))
+        Ok(format_command_tool_result(
+            &format!("workdir: {}", workdir.display()),
+            &format!(
+                "Command timed out after {timeout_sec}s in {}.",
+                workdir.display()
+            ),
+            &output,
+            cfg.max_output_chars,
+        ))
     }
 
     fn execute_write_files_tool(
@@ -657,6 +609,38 @@ fn format_agy_output(
                 output.exit_code,
                 truncated
             )
+        }]
+    })
+}
+
+fn format_command_tool_result(
+    scope_label: &str,
+    timeout_message: &str,
+    output: &crate::domain::CommandOutput,
+    max_output_chars: usize,
+) -> Value {
+    if output.timed_out {
+        return json!({
+            "isError": true,
+            "content": [{ "type": "text", "text": timeout_message }]
+        });
+    }
+
+    let stdout = output.stdout.trim();
+    let stderr = output.stderr.trim();
+    let body = match (stdout.is_empty(), stderr.is_empty()) {
+        (true, true) => "(no output)".to_string(),
+        (false, true) => stdout.to_string(),
+        (true, false) => format!("[stderr]\n{stderr}"),
+        (false, false) => format!("{stdout}\n\n[stderr]\n{stderr}"),
+    };
+    let truncated = truncate_text(&body, max_output_chars);
+
+    json!({
+        "isError": output.exit_code != 0,
+        "content": [{
+            "type": "text",
+            "text": format!("[{scope_label} | exit_code: {}]\n\n{truncated}", output.exit_code)
         }]
     })
 }
