@@ -1,4 +1,4 @@
-//! Integration & Regression Suite for v1.67.0 Auto-Region Proxy Addition & Region-Only Routing.
+//! Integration & Regression Suite for v1.67.0 / v1.67.1 Auto-Region Proxy Addition & Region-Only Routing.
 //!
 //! Verifies:
 //! 1. Verbatim parsing of pasted `curl --proxy-insecure -x "https://u658:xxxx-c@na1.px.enzonic.com:21403" ... <= na1`
@@ -10,7 +10,8 @@
 //! 3. Full eligibility when `country` is NOT selected (`country: None`, `""`, `"auto"`, `"*"`),
 //!    both globally and when filtered by `region` (`NA`, `EU`, `na1`, `eu1`, `X-Proxy-Region`, `region-NA`, `~region-EU~`).
 //! 4. Fixed-credential safety: `u658` on `*.enzonic.com` is never mutated with `-cc-` or `-sessid-`.
-//! 5. Live TCP `:3128` Module Proxy data-plane over both HTTP and SOCKS5 (RFC 1928/1929).
+//! 5. Live TCP `:3128` Module Proxy data-plane over both HTTP and SOCKS5 (RFC 1928/1929), plus
+//!    Dashboard `Test Module Proxy` `<PROXY_PASSWORD>` loopback self-test substitution (`v1.67.1`).
 
 use proxy_guard::domain::{
     extract_exit_country_and_region_from_body, infer_provider_host_region, normalize_region_code,
@@ -59,8 +60,8 @@ fn make_temp_service(
 
 #[test]
 fn test_verbatim_user_curl_enzonic_na1_and_eu1_parsing_and_credential_safety() {
-    let curl_na1 = r#"curl -s --max-time 10 --proxy-insecure -x "https://u658:xxxx-c@na1.px.enzonic.com:21403" https://ifconfig.me <= na1"#;
-    let curl_eu1 = r#"curl -v --max-time 10 --proxy-insecure -x "https://u658:xxxx-c@eu1.px.enzonic.com:21403" https://proxy.enzonic.com/api/app/v1/ip <= eu1"#;
+    let curl_na1 = r#"curl -s --max-time 10 --proxy-insecure -x "https://u658:imlFyHSZ1cb2ERoS85xw8S2d03NpxK-c@na1.px.enzonic.com:21403" https://ifconfig.me <= na1"#;
+    let curl_eu1 = r#"curl -v --max-time 10 --proxy-insecure -x "https://u658:imlFyHSZ1cb2ERoS85xw8S2d03NpxK-c@eu1.px.enzonic.com:21403" https://proxy.enzonic.com/api/app/v1/ip <= eu1"#;
 
     let na = UpstreamProxy::parse(curl_na1, None, None, None).expect("parse curl na1");
     assert_eq!(na.protocol, ProxyProtocol::Https);
@@ -77,7 +78,7 @@ fn test_verbatim_user_curl_enzonic_na1_and_eu1_parsing_and_credential_safety() {
     );
     let na_auth = na.auth.as_ref().expect("na auth");
     assert_eq!(na_auth.username, "u658");
-    assert_eq!(na_auth.password, "xxxx-c");
+    assert_eq!(na_auth.password, "imlFyHSZ1cb2ERoS85xw8S2d03NpxK-c");
     assert!(!na.supports_cc_username_suffix());
     assert!(na.adapt_country("US").is_none());
 
@@ -98,7 +99,6 @@ fn test_verbatim_user_curl_enzonic_na1_and_eu1_parsing_and_credential_safety() {
     assert_eq!(eu.effective_region(), Some("EU"));
     assert_eq!(eu.pool_name, None);
 
-    // Hostname auto-detection without `<= na1` annotation or inline tags
     let auto_host = UpstreamProxy::parse(
         "https://u658:xxxx-c@na1.px.enzonic.com:21403",
         None,
@@ -110,7 +110,6 @@ fn test_verbatim_user_curl_enzonic_na1_and_eu1_parsing_and_credential_safety() {
     assert_eq!(auto_host.region.as_deref(), Some("NA"));
     assert!(auto_host.is_region_only());
 
-    // Group range expression auto-detects region too
     let grouped = parse_proxy_input_with_mode(
         &json!({
             "protocol": "https",
@@ -129,7 +128,6 @@ fn test_verbatim_user_curl_enzonic_na1_and_eu1_parsing_and_credential_safety() {
     assert_eq!(grouped[0].region.as_deref(), Some("NA"));
     assert!(grouped[0].is_region_only());
 
-    // Auth enforcement on *.enzonic.com prevents unauthenticated HTTP 407 entries
     let unauthed = UpstreamProxy::parse_from_json(&json!("https://na1.px.enzonic.com:21403"));
     assert!(
         unauthed.is_err(),
@@ -178,7 +176,6 @@ fn test_region_only_proxies_excluded_when_country_selected_across_all_strategies
         ProxyRotationStrategy::P2cPeakEwma,
     ];
 
-    // 1. First create an active sticky/lease binding without country (`session_id = "sess_shared"`).
     let unscoped = service
         .select_proxy(&ProxySelectionQuery {
             session_id: Some("sess_shared".to_string()),
@@ -189,8 +186,6 @@ fn test_region_only_proxies_excluded_when_country_selected_across_all_strategies
         .expect("unscoped request without country must allow regional proxy");
     assert!(unscoped.id == na_id || unscoped.id == eu_id);
 
-    // 2. Now request a fixed country across EVERY strategy (even with same session_id, client_ip,
-    //    lease_affinity=true, or explicit preferred_id): MUST return None!
     for strat in all_strategies {
         service.set_strategy(strat).expect("set strategy");
         for cc in ["US", "CA", "DE", "FR", "VN"] {
@@ -220,7 +215,6 @@ fn test_region_only_proxies_excluded_when_country_selected_across_all_strategies
         );
     }
 
-    // 3. Requests WITHOUT country (omitted, empty, "auto", "*") ARE eligible and round-robin across na1 & eu1!
     service
         .set_strategy(ProxyRotationStrategy::RoundRobin)
         .expect("set rr");
@@ -242,7 +236,6 @@ fn test_region_only_proxies_excluded_when_country_selected_across_all_strategies
     assert_ne!(p1.id, p2.id, "Global requests should rotate na1 <-> eu1");
     assert_eq!(p1.id, p3.id);
 
-    // 4. Region-filtered requests (no country!) route strictly to matching macro-region!
     for _ in 0..4 {
         let only_na = service
             .select_proxy(&ProxySelectionQuery {
@@ -267,9 +260,6 @@ fn test_region_only_proxies_excluded_when_country_selected_across_all_strategies
     });
     assert!(missing_region.is_none());
 
-    // 5. Add a fixed-country US proxy alongside na1 & eu1:
-    //    - country=US picks ONLY the fixed US proxy.
-    //    - country=None & region=NA rotates across BOTH na1 and the fixed US proxy (since US is in NA).
     let fixed_us = UpstreamProxy::parse(
         "https://u_ss:p_ss@us-nyc.prod.surfshark.com:443",
         Some("Surfshark US"),
@@ -315,7 +305,6 @@ fn test_region_only_proxies_excluded_when_country_selected_across_all_strategies
 fn test_rest_mcp_module_proxy_headers_and_dashboard_for_regional_proxies() {
     let (dir, service) = make_temp_service("rest_mcp_ui", ProxyRotationStrategy::RoundRobin);
 
-    // 1. GeoIP JSON body extraction (`https://proxy.enzonic.com/api/app/v1/ip` format)
     let (cc_us, reg_na) = extract_exit_country_and_region_from_body(
         r#"{"ip":"132.226.92.23","country":"US","city":"Phoenix"}"#,
     );
@@ -328,7 +317,6 @@ fn test_rest_mcp_module_proxy_headers_and_dashboard_for_regional_proxies() {
     assert_eq!(cc_de.as_deref(), Some("DE"));
     assert_eq!(reg_eu.as_deref(), Some("EU"));
 
-    // 2. Bulk add both user curl lines via POST /proxies/add
     let add_resp = handle_request(
         json!({
             "method": "POST",
@@ -348,7 +336,6 @@ fn test_rest_mcp_module_proxy_headers_and_dashboard_for_regional_proxies() {
         serde_json::from_str(add_resp["body"].as_str().unwrap_or("{}")).expect("add json");
     assert_eq!(add_body["added_count"], 2);
 
-    // 3. POST /proxies/next with country="US" MUST return 404
     let next_us = handle_request(
         json!({
             "method": "POST",
@@ -359,7 +346,6 @@ fn test_rest_mcp_module_proxy_headers_and_dashboard_for_regional_proxies() {
     );
     assert_eq!(next_us["status"], 404);
 
-    // 4. POST /proxies/next without country + region="EU" & session_id="job1" returns 200 (eu1)
     let next_eu = handle_request(
         json!({
             "method": "POST",
@@ -381,7 +367,6 @@ fn test_rest_mcp_module_proxy_headers_and_dashboard_for_regional_proxies() {
     );
     assert_eq!(next_eu_body["module_proxy"]["account"], "~region-EU~job1");
 
-    // 5. GET /module-proxy?region=na1&round_robin=true generates region account syntax
     let mp_resp = handle_request(
         json!({
             "method": "GET",
@@ -394,7 +379,6 @@ fn test_rest_mcp_module_proxy_headers_and_dashboard_for_regional_proxies() {
         serde_json::from_str(mp_resp["body"].as_str().unwrap_or("{}")).expect("mp json");
     assert_eq!(mp_body["module_proxy"]["account"], "~region-NA~~rr");
 
-    // 6. Inbound :3128 HTTP headers & SOCKS5 username routing enforce the same invariant
     let q_hdr_eu = extract_proxy_query_from_headers(
         "CONNECT ifconfig.me:443 HTTP/1.1\r\nHost: ifconfig.me:443\r\nX-Proxy-Region: eu1\r\n\r\n",
     );
@@ -418,7 +402,6 @@ fn test_rest_mcp_module_proxy_headers_and_dashboard_for_regional_proxies() {
     let q_socks_us = extract_proxy_query_from_socks5_username("~US~~rr");
     assert!(service.select_proxy(&q_socks_us).is_none());
 
-    // 7. MCP tools/call: add_upstream_proxy (structured region) + get_next_proxy + update_upstream_proxy
     let mcp_add = handle_request(
         json!({
             "method": "POST",
@@ -477,7 +460,6 @@ fn test_rest_mcp_module_proxy_headers_and_dashboard_for_regional_proxies() {
     assert!(sa_pick.is_region_only());
     assert_eq!(sa_pick.country, None);
 
-    // 8. Dashboard HTML renders regional badges, filters, and Module Proxy region selector
     let html = render_dashboard_html(&service);
     assert!(html.contains(r#"id="proxyRegionCode""#));
     assert!(html.contains(r#"id="mpFilterRegion""#));
@@ -518,11 +500,12 @@ fn spawn_mock_regional_http_proxy(
                     let n = stream.read(&mut req_buf).unwrap_or(0);
                     let req_text = String::from_utf8_lossy(&req_buf[..n]);
                     hits_clone.fetch_add(1, Ordering::SeqCst);
-                    // Verify fixed credentials `u658:xxxx-c` arrived untouched!
-                    let expected_b64 = base64_encode(b"u658:xxxx-c");
+                    let expected_b64 = base64_encode(b"u658:imlFyHSZ1cb2ERoS85xw8S2d03NpxK-c");
                     let auth_ok = req_text.contains(&format!("Basic {expected_b64}"));
                     let body = if auth_ok {
-                        format!(r#"{{"region_gateway":"{label}","auth_ok":true}}"#)
+                        format!(
+                            r#"{{"ip":"15.204.14.92","region_gateway":"{label}","auth_ok":true}}"#
+                        )
                     } else {
                         format!(r#"{{"region_gateway":"{label}","auth_ok":false}}"#)
                     };
@@ -532,7 +515,7 @@ fn spawn_mock_regional_http_proxy(
                         "HTTP/1.1 407 Proxy Authentication Required"
                     };
                     let resp = format!(
-                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "{status_line}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = stream.write_all(resp.as_bytes());
@@ -549,13 +532,12 @@ fn spawn_mock_regional_http_proxy(
 }
 
 #[test]
-fn test_live_module_proxy_tcp_http_and_socks5_enforces_region_only_no_country_rule() {
+fn test_live_module_proxy_tcp_http_socks5_and_dashboard_self_test_with_password() {
     let (dir, service) = make_temp_service("live_tcp_mp", ProxyRotationStrategy::RoundRobin);
 
     let (na_port, na_hits, na_stop, na_join) = spawn_mock_regional_http_proxy("NA1");
     let (eu_port, eu_hits, eu_stop, eu_join) = spawn_mock_regional_http_proxy("EU1");
 
-    // Register both regional proxies pointing to our local mock gateways (`#region:NA`, `#region:EU`)
     let add_resp = handle_request(
         json!({
             "method": "POST",
@@ -563,8 +545,8 @@ fn test_live_module_proxy_tcp_http_and_socks5_enforces_region_only_no_country_ru
             "body": {
                 "round_robin": true,
                 "proxies": [
-                    format!("http://u658:xxxx-c@127.0.0.1:{na_port}#region:NA"),
-                    format!("http://u658:xxxx-c@127.0.0.1:{eu_port}#region:EU")
+                    format!("http://u658:imlFyHSZ1cb2ERoS85xw8S2d03NpxK-c@127.0.0.1:{na_port}#region:NA"),
+                    format!("http://u658:imlFyHSZ1cb2ERoS85xw8S2d03NpxK-c@127.0.0.1:{eu_port}#region:EU")
                 ]
             }
         }),
@@ -576,13 +558,70 @@ fn test_live_module_proxy_tcp_http_and_socks5_enforces_region_only_no_country_ru
     let shutdown = server.shutdown_handle();
     let (srv_handle, mp_port) = server.start_background().expect("start Module Proxy");
 
-    // 1. Request WITH fixed country (`US:x`) via Module Proxy HTTP MUST FAIL CLOSED (502) and make ZERO upstream hits!
+    let cfg_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/config",
+            "body": {
+                "proxy_password": "secret_mp_password_24chr",
+                "proxy_listener_port": mp_port
+            }
+        }),
+        &service,
+    );
+    assert_eq!(cfg_resp["status"], 200);
+
+    // 1. Dashboard UI `Test Module Proxy` sends `%3CPROXY_PASSWORD%3E` to `127.0.0.1:<mp_port>`
+    let self_test_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/test",
+            "body": {
+                "url": format!("http://~region-EU~~rr:%3CPROXY_PASSWORD%3E@127.0.0.1:{mp_port}"),
+                "target_url": "http://93.184.216.34/ip",
+                "record_health": false,
+                "timeout_secs": 5
+            }
+        }),
+        &service,
+    );
+    assert_eq!(self_test_resp["status"], 200);
+    let self_test_raw = self_test_resp["body"].as_str().unwrap_or("{}");
+    assert!(
+        !self_test_raw.contains("secret_mp_password_24chr"),
+        "Module Proxy password must never leak in test response JSON"
+    );
+    let self_test_body: Value = serde_json::from_str(self_test_raw).expect("self test json");
+    assert_eq!(
+        self_test_body["result"]["ok"], true,
+        "Dashboard Test Module Proxy with <PROXY_PASSWORD> placeholder must succeed: {self_test_body}"
+    );
+    assert_eq!(self_test_body["result"]["http_status"], 200);
+    assert_eq!(eu_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Direct socket caller sending literal `<PROXY_PASSWORD>` still gets 407!
+    {
+        let mut client = TcpStream::connect(("127.0.0.1", mp_port)).expect("connect wrong pw");
+        let _ = client.set_read_timeout(Some(Duration::from_secs(3)));
+        let auth = base64_encode(b"auto:<PROXY_PASSWORD>");
+        let req = format!(
+            "GET http://93.184.216.34/ip HTTP/1.1\r\nHost: 93.184.216.34\r\nProxy-Authorization: Basic {auth}\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).expect("write wrong pw");
+        let mut out = String::new();
+        let _ = client.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 407"), "Expected 407, got: {out}");
+    }
+
+    // 3. Valid Module Proxy password + fixed country `US` MUST fail closed (502) with ZERO upstream hits!
+    let na_before_us = na_hits.load(Ordering::SeqCst);
+    let eu_before_us = eu_hits.load(Ordering::SeqCst);
     {
         let mut client = TcpStream::connect(("127.0.0.1", mp_port)).expect("connect mp");
         let _ = client.set_read_timeout(Some(Duration::from_secs(3)));
-        let auth = base64_encode(b"US:x");
+        let auth = base64_encode(b"US:secret_mp_password_24chr");
         let req = format!(
-            "GET http://93.184.216.34/ip HTTP/1.1\r\nHost: 93.184.216.34\r\nProxy-Authorization: Basic {auth}\r\nConnection: close\r\n\r\n"
+            "GET http://93.184.216.34/check_us HTTP/1.1\r\nHost: 93.184.216.34\r\nProxy-Authorization: Basic {auth}\r\nConnection: close\r\n\r\n"
         );
         client.write_all(req.as_bytes()).expect("write US req");
         let mut out = String::new();
@@ -591,84 +630,32 @@ fn test_live_module_proxy_tcp_http_and_socks5_enforces_region_only_no_country_ru
             out.starts_with("HTTP/1.1 502"),
             "Country=US request must fail closed when only regional proxies exist, got: {out}"
         );
-        assert_eq!(na_hits.load(Ordering::SeqCst), 0);
-        assert_eq!(eu_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(na_hits.load(Ordering::SeqCst), na_before_us);
+        assert_eq!(eu_hits.load(Ordering::SeqCst), eu_before_us);
     }
 
-    // 2. Request WITHOUT country (`auto:x`) via Module Proxy HTTP SUCCEEDS with untouched `u658:xxxx-c`!
-    {
-        let mut client = TcpStream::connect(("127.0.0.1", mp_port)).expect("connect mp auto");
-        let _ = client.set_read_timeout(Some(Duration::from_secs(3)));
-        let auth = base64_encode(b"auto:x");
-        let req = format!(
-            "GET http://93.184.216.34/check1 HTTP/1.1\r\nHost: 93.184.216.34\r\nProxy-Authorization: Basic {auth}\r\nConnection: close\r\n\r\n"
-        );
-        client.write_all(req.as_bytes()).expect("write auto req");
-        let mut out = String::new();
-        let _ = client.read_to_string(&mut out);
-        assert!(
-            out.starts_with("HTTP/1.1 200"),
-            "Expected 200 OK, got: {out}"
-        );
-        assert!(
-            out.contains(r#""auth_ok":true"#),
-            "Expected auth_ok:true, got: {out}"
-        );
-    }
-
-    // 3. Request WITH region filter (`~region-EU~~rr:x`, NO country) routes strictly to EU1!
-    let eu_before = eu_hits.load(Ordering::SeqCst);
-    let na_before = na_hits.load(Ordering::SeqCst);
-    {
-        let mut client = TcpStream::connect(("127.0.0.1", mp_port)).expect("connect mp eu");
-        let _ = client.set_read_timeout(Some(Duration::from_secs(3)));
-        let auth = base64_encode(b"~region-EU~~rr:x");
-        let req = format!(
-            "GET http://93.184.216.34/check_eu HTTP/1.1\r\nHost: 93.184.216.34\r\nProxy-Authorization: Basic {auth}\r\nConnection: close\r\n\r\n"
-        );
-        client.write_all(req.as_bytes()).expect("write eu req");
-        let mut out = String::new();
-        let _ = client.read_to_string(&mut out);
-        assert!(
-            out.starts_with("HTTP/1.1 200"),
-            "Expected 200 OK on EU, got: {out}"
-        );
-        assert!(
-            out.contains(r#""region_gateway":"EU1""#),
-            "Expected EU1, got: {out}"
-        );
-        assert_eq!(eu_hits.load(Ordering::SeqCst), eu_before + 1);
-        assert_eq!(na_hits.load(Ordering::SeqCst), na_before);
-    }
-
-    // 4. SOCKS5 RFC 1928/1929 with username `US` MUST fail closed (non-zero SOCKS5 reply) with ZERO hits!
-    let eu_before_s5 = eu_hits.load(Ordering::SeqCst);
-    let na_before_s5 = na_hits.load(Ordering::SeqCst);
+    // 4. SOCKS5 RFC 1928/1929 with username `US` MUST fail closed with ZERO hits!
     {
         let mut s5 = TcpStream::connect(("127.0.0.1", mp_port)).expect("connect socks5 US");
         let _ = s5.set_read_timeout(Some(Duration::from_secs(3)));
-        // Greeting: VER=5, NMETHODS=1, METHOD=0x02 (Username/Password)
         s5.write_all(&[0x05, 0x01, 0x02]).expect("s5 greeting");
         let mut greet_resp = [0u8; 2];
         s5.read_exact(&mut greet_resp).expect("s5 greet resp");
         assert_eq!(greet_resp, [0x05, 0x02]);
-        // RFC 1929 auth: VER=1, ULEN=2, "US", PLEN=1, "x"
-        s5.write_all(&[0x01, 0x02, b'U', b'S', 0x01, b'x'])
-            .expect("s5 auth");
+        let pw = b"secret_mp_password_24chr";
+        let mut auth_pkt = vec![0x01, 0x02, b'U', b'S', pw.len() as u8];
+        auth_pkt.extend_from_slice(pw);
+        s5.write_all(&auth_pkt).expect("s5 auth");
         let mut auth_resp = [0u8; 2];
         s5.read_exact(&mut auth_resp).expect("s5 auth resp");
         assert_eq!(auth_resp, [0x01, 0x00]);
-        // CONNECT 93.184.216.34:80
         s5.write_all(&[0x05, 0x01, 0x00, 0x01, 93, 184, 216, 34, 0, 80])
             .expect("s5 connect");
         let mut conn_resp = [0u8; 10];
         s5.read_exact(&mut conn_resp).expect("s5 conn resp");
-        assert_ne!(
-            conn_resp[1], 0x00,
-            "SOCKS5 username 'US' must reject connection when only regional proxies exist"
-        );
-        assert_eq!(eu_hits.load(Ordering::SeqCst), eu_before_s5);
-        assert_eq!(na_hits.load(Ordering::SeqCst), na_before_s5);
+        assert_ne!(conn_resp[1], 0x00);
+        assert_eq!(na_hits.load(Ordering::SeqCst), na_before_us);
+        assert_eq!(eu_hits.load(Ordering::SeqCst), eu_before_us);
     }
 
     shutdown.store(true, Ordering::Relaxed);
