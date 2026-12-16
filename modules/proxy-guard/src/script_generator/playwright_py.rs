@@ -444,6 +444,7 @@ def launch_with_proxy_guard(
             "--disable-sync",
             "--autoplay-policy=document-user-activation-required",
             "--disable-features=SpeculationRulesPrefetchProxy,Prerender2",
+            "--disable-quic",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--enforce-webrtc-ip-permission-check",
         ],

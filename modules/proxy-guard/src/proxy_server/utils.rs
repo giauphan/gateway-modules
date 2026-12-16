@@ -316,14 +316,15 @@ pub fn is_chunked_transfer_encoding(header_bytes: &[u8]) -> bool {
     false
 }
 
-/// Connects to a user-configured upstream proxy socket (may be in local subnet or Docker).
+/// Connects to a user-configured upstream proxy socket with a fast `4s` handshake timeout
+/// so dead upstream proxies fail over quickly without stalling clients for 15–75 seconds.
 pub fn try_connect_socket(host_port: &str) -> Option<TcpStream> {
     let addrs = resolve_cached_addrs(host_port)?;
     for addr in &addrs {
-        if let Ok(stream) = TcpStream::connect_timeout(addr, Duration::from_secs(15)) {
+        if let Ok(stream) = TcpStream::connect_timeout(addr, Duration::from_secs(4)) {
             let _ = stream.set_nodelay(true);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(6)));
             return Some(stream);
         }
     }
@@ -421,34 +422,70 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Pre-warms RFC 1928 SOCKS5 method negotiation (`[0x05, 0x01, 0x02/0x00]`) on a fresh TCP socket
+/// so `UpstreamPrewarmPool` saves 2 full RTTs while deferring per-session RFC 1929 credentials.
+pub fn prewarm_socks5_greeting(
+    mut stream: TcpStream,
+    requires_auth: bool,
+) -> Result<TcpStream, String> {
+    let expected = if requires_auth { 0x02u8 } else { 0x00u8 };
+    let greet = [0x05, 0x01, expected];
+    stream
+        .write_all(&greet)
+        .map_err(|e| format!("SOCKS5 prewarm greeting write failed: {e}"))?;
+    let mut method_resp = [0u8; 2];
+    stream
+        .read_exact(&mut method_resp)
+        .map_err(|e| format!("SOCKS5 prewarm greeting read failed: {e}"))?;
+    if method_resp[0] != 0x05 || method_resp[1] != expected {
+        return Err(format!(
+            "SOCKS5 prewarm unexpected method reply: [{:#04x}, {:#04x}]",
+            method_resp[0], method_resp[1]
+        ));
+    }
+    Ok(stream)
+}
+
 /// Performs RFC 1928 / RFC 1929 SOCKS5 client handshake and establishes CONNECT tunnel.
 /// Returns `Ok(stream)` on success, or `Err((is_auth_error, reason))` on failure.
 pub fn perform_socks5_connect_detailed(
-    mut stream: TcpStream,
+    stream: TcpStream,
     target_host: &str,
     target_port: u16,
     auth: Option<&ProxyAuth>,
 ) -> Result<TcpStream, (bool, String)> {
-    // 1. Send method negotiation
-    let greet = if auth.is_some() {
-        &[0x05, 0x02, 0x00, 0x02][..]
-    } else {
-        &[0x05, 0x01, 0x00][..]
-    };
-    stream
-        .write_all(greet)
-        .map_err(|e| (false, format!("SOCKS5 greeting write failed: {e}")))?;
+    perform_socks5_connect_with_greeting(stream, target_host, target_port, auth, false)
+}
 
-    let mut method_resp = [0u8; 2];
-    stream
-        .read_exact(&mut method_resp)
-        .map_err(|e| (false, format!("SOCKS5 method negotiation read failed: {e}")))?;
-    if method_resp[0] != 0x05 {
-        return Err((
-            false,
-            format!("Invalid SOCKS5 version byte: {}", method_resp[0]),
-        ));
-    }
+/// Variant of `perform_socks5_connect_detailed` supporting pre-greeted `UpstreamPrewarmPool` sockets.
+pub fn perform_socks5_connect_with_greeting(
+    mut stream: TcpStream,
+    target_host: &str,
+    target_port: u16,
+    auth: Option<&ProxyAuth>,
+    already_greeted: bool,
+) -> Result<TcpStream, (bool, String)> {
+    let method_resp = if already_greeted {
+        [0x05, if auth.is_some() { 0x02 } else { 0x00 }]
+    } else {
+        let greet = if auth.is_some() {
+            &[0x05, 0x02, 0x00, 0x02][..]
+        } else {
+            &[0x05, 0x01, 0x00][..]
+        };
+        stream
+            .write_all(greet)
+            .map_err(|e| (false, format!("SOCKS5 greeting write failed: {e}")))?;
+
+        let mut resp = [0u8; 2];
+        stream
+            .read_exact(&mut resp)
+            .map_err(|e| (false, format!("SOCKS5 method negotiation read failed: {e}")))?;
+        if resp[0] != 0x05 {
+            return Err((false, format!("Invalid SOCKS5 version byte: {}", resp[0])));
+        }
+        resp
+    };
 
     // 2. Authentication if required
     if method_resp[1] == 0x02 {
@@ -556,6 +593,8 @@ pub fn perform_socks5_connect_detailed(
         other => return Err((false, format!("Invalid SOCKS5 reply ATYP: {other}"))),
     }
 
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     Ok(stream)
 }
 
@@ -572,7 +611,9 @@ pub fn perform_socks5_connect(
 /// Zero-MITM TLS `ClientHello` SNI extractor: parses the unencrypted `server_name` extension
 /// from initial client bytes (e.g. when a client tunnels to a raw IP literal on SOCKS5/CONNECT)
 /// without terminating TLS or altering JA3/JA4 fingerprints.
-pub fn extract_tls_client_hello_sni(buf: &[u8]) -> Option<String> {
+pub fn extract_tls_client_hello_sni(raw_buf: &[u8]) -> Option<String> {
+    let coalesced = super::sni_peek::coalesce_multi_record_client_hello(raw_buf);
+    let buf: &[u8] = coalesced.as_ref();
     // TLS Record header: ContentType=22 (Handshake), Version=0x0301..0x0304, Length (2 bytes)
     if buf.len() < 44 || buf[0] != 0x16 || buf[1] != 0x03 {
         return None;

@@ -4,9 +4,9 @@
 //! Ensures high-level business logic is decoupled from transport, frameworks, and storage.
 
 use crate::domain::{
-    DefaultRoute, FilterDecision, FlowMetrics, FlowOptimizationResult, FlowRequestDto,
-    ProviderHealthRecord, ProxyReportMetrics, ProxyRotationStrategy, ProxySelectionQuery,
-    RequestLogEntry, Rule, RuleCategory, UpstreamProxy, UpstreamProxyUpdate,
+    BanditEwmaSnapshot, DefaultRoute, FilterDecision, FlowMetrics, FlowOptimizationResult,
+    FlowRequestDto, ProviderHealthRecord, ProxyReportMetrics, ProxyRotationStrategy,
+    ProxySelectionQuery, RequestLogEntry, Rule, RuleCategory, UpstreamProxy, UpstreamProxyUpdate,
 };
 use crate::http_cache::{CacheLookup, CachedHttpResponse, HttpCacheConfig};
 
@@ -509,8 +509,31 @@ pub trait ProxyPoolManagementPort: Send + Sync {
     /// Invalidates a cached Exit IP for `(proxy_id, session_token)` (or all sessions if `None`).
     fn invalidate_proxy_exit_ip(&self, _proxy_id: &str, _session_token: Option<&str>) {}
 
-    /// Records measured upstream dial/handshake RTT (`rtt_us`) into the Peak-EWMA latency tracker.
+    /// Records a live upstream dial/handshake RTT (`rtt_us`) into the Peak-EWMA & Gradient2 engine.
     fn record_proxy_latency_us(&self, _id: &str, _rtt_us: u64, _ok: bool) {}
+
+    /// Recommended Happy-Eyeballs hedge delay (`ms`) derived from `Peak-EWMA` for `proxy`.
+    fn recommended_hedge_delay_ms(&self, _proxy: &UpstreamProxy) -> u64 {
+        600
+    }
+
+    /// Active Netflix `Gradient2` soft concurrency ceiling for `proxy`.
+    fn adaptive_concurrency_limit(&self, _proxy: &UpstreamProxy) -> usize {
+        16
+    }
+
+    /// Returns `true` when `proxy` is the sole rotating-session gateway matching `query`
+    /// (so transient exit-peer drops should rotate session tokens rather than poisoning the gateway ID).
+    fn is_single_rotating_session_gateway(
+        &self,
+        _proxy: &UpstreamProxy,
+        _query: &ProxySelectionQuery,
+    ) -> bool {
+        false
+    }
+
+    /// Flushes any buffered daemon health, provider health, and Bandit/EWMA snapshots to storage.
+    fn flush_pool_state(&self) {}
 }
 
 /// Outward Port: Storage abstraction for upstream proxy pool persistence.
@@ -632,6 +655,16 @@ pub trait ProxyPoolStoragePort: Send + Sync {
 
     /// Clears all persisted per-provider cooldowns and failure counts (used by restore-all).
     fn clear_provider_cooldowns(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Loads persisted cross-process `BanditEwmaEngine` snapshot from SQLite WAL settings.
+    fn load_bandit_ewma_snapshot(&self) -> Option<BanditEwmaSnapshot> {
+        None
+    }
+
+    /// Persists cross-process `BanditEwmaEngine` snapshot into SQLite WAL settings.
+    fn save_bandit_ewma_snapshot(&self, _snapshot: &BanditEwmaSnapshot) -> Result<(), String> {
         Ok(())
     }
 }

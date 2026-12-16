@@ -537,8 +537,12 @@ fn start_optional_proxy_server(proxy_port: Option<u16>, service: Arc<ProxyGuardS
         if port > 0 {
             service.enable_daemon_batching();
             let svc_ip = Arc::clone(&service);
+            let self_rotate = std::env::var("PROXY_GUARD_SELF_ROTATE")
+                .map(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
             let default_upstream = service.list_proxies().first().map(|p| p.url.clone());
-            let server = ProxyServer::new(port, default_upstream, service);
+            let server = ProxyServer::new(port, default_upstream, service)
+                .with_self_binary_watch(self_rotate);
             match server.start_background() {
                 Ok((_handle, bound_port)) => {
                     eprintln!(

@@ -18,6 +18,7 @@ impl ProxyPool {
     ) {
         self.bandit_ewma
             .record_outcome(id, None, success, f64::from(failure_weight.max(1)));
+        self.persist_bandit_ewma_if_due(!success);
 
         let mut flush_now = !success
             || quarantine_ttl_secs.is_some()

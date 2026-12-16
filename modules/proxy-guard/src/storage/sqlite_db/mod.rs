@@ -10,8 +10,8 @@ mod queries;
 
 use super::config_sync::{apply_config_json, resolve_config_file};
 use crate::domain::{
-    DefaultRoute, FlowMetrics, ProviderHealthRecord, ProxyRotationStrategy, RequestLogEntry, Rule,
-    UpstreamProxy,
+    BanditEwmaSnapshot, DefaultRoute, FlowMetrics, ProviderHealthRecord, ProxyRotationStrategy,
+    RequestLogEntry, Rule, UpstreamProxy,
 };
 use crate::http_cache::HttpCacheConfig;
 use crate::ports::{MetricsStoragePort, ProxyPoolStoragePort, RuleRepositoryPort};
@@ -559,5 +559,15 @@ impl ProxyPoolStoragePort for GatewaySqliteStorage {
     fn clear_provider_cooldowns(&self) -> Result<(), String> {
         let conn = self.lock_conn()?;
         clear_provider_cooldowns_conn(&conn)
+    }
+
+    fn load_bandit_ewma_snapshot(&self) -> Option<BanditEwmaSnapshot> {
+        let conn = self.lock_conn().ok()?;
+        load_setting_conn(&conn, "bandit_ewma_snapshot_v1")
+    }
+
+    fn save_bandit_ewma_snapshot(&self, snapshot: &BanditEwmaSnapshot) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        save_setting_conn(&conn, "bandit_ewma_snapshot_v1", snapshot)
     }
 }
