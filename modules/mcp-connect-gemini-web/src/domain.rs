@@ -26,11 +26,12 @@ pub const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TOP_DIRS: usize = 30;
 
 pub const SERVER_INSTRUCTIONS: &str =
-    "Controls Antigravity CLI (agy) workspaces on server-vps-compute. \
+    "Controls Antigravity CLI (agy) workspaces on server-vps-compute and allowlisted SSH peers. \
 Use agy_server_status to check server health and git state, agy_ask_readonly \
 for read-only code inspection or planning, agy_write_files to write codebase \
-files directly into an allowed workspace, agy_run_command to execute shell/build/test \
-commands directly in a workspace, and agy_run_task for full autonomous agentic tasks.";
+files directly into an allowed workspace, agy_run_command to execute allowlisted \
+local dev/git/gh commands, agy_ssh_exec to run commands on configured SSH hosts \
+(such as sandbox-video), and agy_run_task for full autonomous agentic tasks.";
 
 #[derive(Debug, Error)]
 pub enum DomainError {
@@ -138,6 +139,8 @@ pub struct BridgeConfig {
     pub cloudflare_public_hostname: Option<String>,
     #[serde(default)]
     pub cloudflare_auto_start: bool,
+    #[serde(default)]
+    pub ssh_allowed_hosts: Vec<String>,
 }
 
 fn default_cloudflared_bin() -> String {
@@ -223,6 +226,7 @@ impl BridgeConfig {
             "cloudflare_tunnel_token_configured": cf_token_configured,
             "cloudflare_public_hostname": self.cloudflare_public_hostname,
             "cloudflare_auto_start": self.cloudflare_auto_start,
+            "ssh_allowed_hosts": self.ssh_allowed_hosts,
         })
     }
 
@@ -342,15 +346,60 @@ pub fn truncate_text(text: &str, limit: usize) -> Cow<'_, str> {
 
 /// Returns the canonical MCP `tools/list` schema.
 #[must_use]
-pub fn tools_schema(default_timeout_sec: u64, max_timeout_sec: u64) -> Value {
+pub fn tools_schema(
+    default_timeout_sec: u64,
+    max_timeout_sec: u64,
+    ssh_allowed_hosts: &[String],
+) -> Value {
     json!([
         server_status_tool_schema(),
         ask_readonly_tool_schema(default_timeout_sec, max_timeout_sec),
         run_task_tool_schema(default_timeout_sec, max_timeout_sec),
         cloudflare_tunnel_tool_schema(),
         write_files_tool_schema(),
-        run_command_tool_schema(max_timeout_sec)
+        run_command_tool_schema(max_timeout_sec),
+        ssh_exec_tool_schema(ssh_allowed_hosts)
     ])
+}
+
+fn ssh_exec_tool_schema(ssh_allowed_hosts: &[String]) -> Value {
+    let hosts_hint = if ssh_allowed_hosts.is_empty() {
+        "none configured".to_string()
+    } else {
+        ssh_allowed_hosts.join(", ")
+    };
+    json!({
+        "name": "agy_ssh_exec",
+        "description": format!("Executes a command over non-interactive SSH (BatchMode=yes) on an allowlisted remote host alias configured in ~/.ssh/config (allowed hosts: {hosts_hint}). Blocks destructive commands (sudo, rm -rf /, force-push) and credential paths."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host": {
+                    "type": "string",
+                    "description": format!("Allowlisted SSH host alias (configured: {hosts_hint}).")
+                },
+                "command": {
+                    "type": "string",
+                    "description": "Remote shell command or deploy script to execute on the target host."
+                },
+                "timeout_sec": {
+                    "type": "integer",
+                    "minimum": 5,
+                    "maximum": 300,
+                    "description": "Timeout in seconds (default 120, max 300)."
+                }
+            },
+            "required": ["host", "command"],
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "Run Command on Allowlisted SSH Host",
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+        }
+    })
 }
 
 fn run_command_tool_schema(max_timeout_sec: u64) -> Value {

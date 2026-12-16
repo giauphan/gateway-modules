@@ -2,7 +2,8 @@
 //! and Antigravity CLI (`agy`) tool invocations.
 
 use crate::cmd_guard::{
-    parse_and_approve_command, DEFAULT_CMD_TIMEOUT_SEC, MAX_CMD_TIMEOUT_SEC, MIN_CMD_TIMEOUT_SEC,
+    parse_and_approve_command, validate_ssh_exec, DEFAULT_CMD_TIMEOUT_SEC, DEFAULT_SSH_TIMEOUT_SEC,
+    MAX_CMD_TIMEOUT_SEC, MAX_SSH_TIMEOUT_SEC, MIN_CMD_TIMEOUT_SEC,
 };
 use crate::domain::{
     is_mcp_request_authorized, mask_secret_preview, negotiate_protocol_version, tools_schema,
@@ -130,7 +131,11 @@ impl<R: CommandRunner> BridgeService<R> {
     #[must_use]
     pub fn tools_list_value(&self) -> Value {
         let cfg = self.config_snapshot();
-        tools_schema(cfg.default_timeout_sec, cfg.max_timeout_sec)
+        tools_schema(
+            cfg.default_timeout_sec,
+            cfg.max_timeout_sec,
+            &cfg.ssh_allowed_hosts,
+        )
     }
 
     /// Dispatches a single JSON-RPC 2.0 message. Returns `None` for notifications (no `"id"`).
@@ -246,8 +251,49 @@ impl<R: CommandRunner> BridgeService<R> {
             "agy_cloudflare_tunnel" => self.execute_cloudflare_tunnel_tool(arguments),
             "agy_write_files" => self.execute_write_files_tool(arguments),
             "agy_run_command" => self.execute_run_command_tool(arguments),
+            "agy_ssh_exec" => self.execute_ssh_exec_tool(arguments),
             other => Err(DomainError::UnknownTool(format!("Unknown tool: {other}"))),
         }
+    }
+
+    fn execute_ssh_exec_tool(&self, arguments: &Map<String, Value>) -> Result<Value, DomainError> {
+        let cfg = self.config_snapshot();
+        let raw_host = arguments.get("host").and_then(Value::as_str).unwrap_or("");
+        let raw_cmd = arguments
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let (host, command) = validate_ssh_exec(raw_host, raw_cmd, &cfg.ssh_allowed_hosts)?;
+
+        let max_t = cfg
+            .max_timeout_sec
+            .clamp(MIN_CMD_TIMEOUT_SEC, MAX_SSH_TIMEOUT_SEC);
+        let timeout_sec = arguments
+            .get("timeout_sec")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_SSH_TIMEOUT_SEC)
+            .clamp(MIN_CMD_TIMEOUT_SEC, max_t);
+
+        let ssh_args = vec![
+            "-o".to_string(),
+            "BatchMode=yes".to_string(),
+            "-o".to_string(),
+            "ConnectTimeout=15".to_string(),
+            "-T".to_string(),
+            "--".to_string(),
+            host.to_string(),
+            command.to_string(),
+        ];
+
+        let output =
+            self.runner
+                .run_allowed_cmd("ssh", &ssh_args, &cfg.default_workdir, timeout_sec)?;
+        Ok(format_command_tool_result(
+            &format!("ssh_host: {host}"),
+            &format!("SSH command on '{host}' timed out after {timeout_sec}s."),
+            &output,
+            cfg.max_output_chars,
+        ))
     }
 
     fn execute_run_command_tool(
@@ -277,38 +323,15 @@ impl<R: CommandRunner> BridgeService<R> {
             &workdir,
             timeout_sec,
         )?;
-        if output.timed_out {
-            return Ok(json!({
-                "isError": true,
-                "content": [{
-                    "type": "text",
-                    "text": format!("Command timed out after {timeout_sec}s in {}.", workdir.display())
-                }]
-            }));
-        }
-
-        let stdout = output.stdout.trim();
-        let stderr = output.stderr.trim();
-        let body = match (stdout.is_empty(), stderr.is_empty()) {
-            (true, true) => "(no output)".to_string(),
-            (false, true) => stdout.to_string(),
-            (true, false) => format!("[stderr]\n{stderr}"),
-            (false, false) => format!("{stdout}\n\n[stderr]\n{stderr}"),
-        };
-        let truncated = truncate_text(&body, cfg.max_output_chars);
-
-        Ok(json!({
-            "isError": output.exit_code != 0,
-            "content": [{
-                "type": "text",
-                "text": format!(
-                    "[workdir: {} | exit_code: {}]\n\n{}",
-                    workdir.display(),
-                    output.exit_code,
-                    truncated
-                )
-            }]
-        }))
+        Ok(format_command_tool_result(
+            &format!("workdir: {}", workdir.display()),
+            &format!(
+                "Command timed out after {timeout_sec}s in {}.",
+                workdir.display()
+            ),
+            &output,
+            cfg.max_output_chars,
+        ))
     }
 
     fn execute_write_files_tool(
@@ -586,6 +609,38 @@ fn format_agy_output(
                 output.exit_code,
                 truncated
             )
+        }]
+    })
+}
+
+fn format_command_tool_result(
+    scope_label: &str,
+    timeout_message: &str,
+    output: &crate::domain::CommandOutput,
+    max_output_chars: usize,
+) -> Value {
+    if output.timed_out {
+        return json!({
+            "isError": true,
+            "content": [{ "type": "text", "text": timeout_message }]
+        });
+    }
+
+    let stdout = output.stdout.trim();
+    let stderr = output.stderr.trim();
+    let body = match (stdout.is_empty(), stderr.is_empty()) {
+        (true, true) => "(no output)".to_string(),
+        (false, true) => stdout.to_string(),
+        (true, false) => format!("[stderr]\n{stderr}"),
+        (false, false) => format!("{stdout}\n\n[stderr]\n{stderr}"),
+    };
+    let truncated = truncate_text(&body, max_output_chars);
+
+    json!({
+        "isError": output.exit_code != 0,
+        "content": [{
+            "type": "text",
+            "text": format!("[{scope_label} | exit_code: {}]\n\n{truncated}", output.exit_code)
         }]
     })
 }

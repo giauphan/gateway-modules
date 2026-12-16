@@ -2,7 +2,7 @@
   "id": "mcp-connect-gemini-web",
   "name": "MCP Connect Gemini Web",
   "short_name": "Agy MCP Bridge",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "namespace": "/custom/mcp-connect-gemini-web",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -123,6 +123,13 @@
         "type": "boolean",
         "default": false,
         "description": "Automatically launch local cloudflared when starting in --serve mode"
+      },
+      {
+        "key": "ssh_allowed_hosts",
+        "label": "Allowed SSH Host Aliases",
+        "type": "text",
+        "placeholder": "sandbox-video,sandbox-ssh",
+        "description": "Comma-separated SSH host aliases from ~/.ssh/config permitted for agy_ssh_exec"
       }
     ]
   },
@@ -360,6 +367,38 @@
         "destructiveHint": false,
         "idempotentHint": false,
         "openWorldHint": false
+      }
+    },
+    {
+      "name": "agy_ssh_exec",
+      "description": "Executes a command over non-interactive SSH (BatchMode=yes) on an allowlisted remote host alias configured in ~/.ssh/config. Blocks destructive commands and credential paths.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "Allowlisted SSH host alias configured in ssh_allowed_hosts (e.g. 'sandbox-video')."
+          },
+          "command": {
+            "type": "string",
+            "description": "Remote shell command or deploy script to execute on the target host."
+          },
+          "timeout_sec": {
+            "type": "integer",
+            "minimum": 5,
+            "maximum": 300,
+            "description": "Timeout in seconds (default 120, max 300)."
+          }
+        },
+        "required": ["host", "command"],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Run Command on Allowlisted SSH Host",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
       }
     }
   ]
