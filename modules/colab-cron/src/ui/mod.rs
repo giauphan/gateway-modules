@@ -215,11 +215,11 @@ fn render_body_sections(orch_placeholder: &str) -> String {
       <div class="card">
         <h2>3. CI/CD Pipelines (DAG + Matrix)
           <span>
-            <button class="sec" onclick="loadPreset('rust_ci')">Rust CI</button>
-            <button class="sec" onclick="loadPreset('gpu_ml')">PyTorch GPU</button>
+            <button type="button" class="sec tmpl-btn" id="pipe-preset-rust_ci" data-pipe-preset="rust_ci" aria-pressed="false" onclick="loadPreset('rust_ci')">Rust CI</button>
+            <button type="button" class="sec tmpl-btn" id="pipe-preset-gpu_ml" data-pipe-preset="gpu_ml" aria-pressed="false" onclick="loadPreset('gpu_ml')">PyTorch GPU</button>
           </span>
         </h2>
-        <textarea id="pipeline-json" style="min-height:150px"></textarea>
+        <textarea id="pipeline-json" style="min-height:150px" oninput="onPipelineJsonManualInput()"></textarea>
         <div class="row" style="margin-top:8px;">
           <button onclick="savePipeline()">Save Pipeline</button>
         </div>
@@ -359,15 +359,16 @@ const ACCOUNTS_AND_GITHUB_HTML: &str = r##"  <div class="tab-section" data-tab="
 
       <div class="card">
         <h2>🚀 7. GitHub Actions Self-Hosted Runner (<code>runs-on: self-hosted</code>)</h2>
-        <div class="row" style="margin-bottom:8px;">
+        <div class="row" style="margin-bottom:8px;" id="ghr-templates-bar">
           <span style="font-size:12px;color:var(--muted);font-weight:600;">Templates:</span>
-          <button type="button" class="sec" onclick="applyGhRunnerTemplate('org_cpu')">⚡ Org CPU</button>
-          <button type="button" class="sec" onclick="applyGhRunnerTemplate('rust_cpu')">🦀 Rust CI (CPU)</button>
-          <button type="button" class="sec" onclick="applyGhRunnerTemplate('android_cpu')">📱 Android (CPU)</button>
-          <button type="button" class="sec" onclick="applyGhRunnerTemplate('gpu_t4')">🎮 GPU ML (T4)</button>
+          <button type="button" class="sec tmpl-btn" id="ghr-tmpl-org_cpu" data-ghr-tmpl="org_cpu" aria-pressed="false" onclick="applyGhRunnerTemplate('org_cpu')">⚡ Org CPU</button>
+          <button type="button" class="sec tmpl-btn" id="ghr-tmpl-rust_cpu" data-ghr-tmpl="rust_cpu" aria-pressed="false" onclick="applyGhRunnerTemplate('rust_cpu')">🦀 Rust CI (CPU)</button>
+          <button type="button" class="sec tmpl-btn" id="ghr-tmpl-android_cpu" data-ghr-tmpl="android_cpu" aria-pressed="false" onclick="applyGhRunnerTemplate('android_cpu')">📱 Android (CPU)</button>
+          <button type="button" class="sec tmpl-btn" id="ghr-tmpl-gpu_t4" data-ghr-tmpl="gpu_t4" aria-pressed="false" onclick="applyGhRunnerTemplate('gpu_t4')">🎮 GPU ML (T4)</button>
         </div>
+        <div id="ghr-template-preview" class="tmpl-preview" role="status" aria-live="polite"></div>
         <div class="row">
-          <input id="ghr-repo" style="flex:2;min-width:190px" placeholder="GitHub Repo (owner/repo) or Org (e.g. giauphan-kingking)" oninput="saveGhRunnerTemplateLocal()">
+          <input id="ghr-repo" style="flex:2;min-width:190px" placeholder="GitHub Repo (owner/repo) or Org (e.g. giauphan-kingking)" oninput="onGhRunnerRepoManualInput()">
           <select id="ghr-account" style="flex:1;min-width:160px"><option value="">(All Logged-In Accounts — Round-Robin)</option></select>
           <select id="ghr-gpu" onchange="saveGhRunnerTemplateLocal()"><option>CPU</option><option>T4</option><option>L4</option><option>A100</option><option>V100</option></select>
           <input id="ghr-count" type="number" min="1" max="16" value="2" style="width:72px" title="Number of parallel runners (1-16)" oninput="saveGhRunnerTemplateLocal()">
@@ -415,7 +416,7 @@ giauphan/gateway-modules = AYYYY_TOKEN_2
             <button type="button" class="sec" onclick="document.getElementById('ghr-multi-text').value='';saveMultiRepoTextLocal();">Clear</button>
           </div>
         </details>
-        <details class="adv-details">
+        <details class="adv-details" id="ghr-options-details">
           <summary>⚙ Runner Options &amp; Optional GitHub PAT (auto-fetch token)</summary>
           <div class="row">
             <input id="ghr-name" placeholder="Runner Name (optional)" oninput="saveGhRunnerTemplateLocal()">

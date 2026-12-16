@@ -268,6 +268,7 @@ function openEditProxyModal(btn) {
   if (stickyChk) stickyChk.checked = ds.stickyEnabled === 'true';
   syncQuickSelect('editProxyStickyTemplateSelect', 'editProxyStickyTemplate', ds.stickyTemplate || '');
   if (stickyTtl) stickyTtl.value = ds.stickyTtl || '900';
+  syncStickyTemplatePreview('editProxyStickyTemplateSelect', 'editProxyStickyTemplate');
   modal.style.display = 'block';
   modal.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
@@ -328,6 +329,32 @@ async function submitEditProxy() {
   }
 }
 
+function syncStickyTemplatePreview(selectId, inputId) {
+  const sel = document.getElementById(selectId);
+  const inp = document.getElementById(inputId);
+  const prev = document.getElementById(inputId + 'Preview');
+  const isEdit = selectId.startsWith('edit');
+  const chk = document.getElementById(isEdit ? 'editProxyStickyEnabled' : 'proxyStickyEnabled');
+  const ttlEl = document.getElementById(isEdit ? 'editProxyStickyTtl' : 'proxyStickyTtl');
+  const tmpl = (inp && inp.value ? inp.value : '').trim();
+  const enabled = !!(chk && chk.checked) || tmpl.length > 0;
+  if (sel) {
+    sel.classList.toggle('tmpl-select-active', enabled && Boolean(sel.value));
+  }
+  if (!prev) return;
+  if (!enabled) {
+    prev.classList.remove('visible');
+    prev.textContent = '';
+    return;
+  }
+  const ttlRaw = parseInt((ttlEl && ttlEl.value ? ttlEl.value : '900').trim(), 10);
+  const ttl = (Number.isInteger(ttlRaw) && ttlRaw >= 60) ? ttlRaw : 900;
+  const label = tmpl ? ('✓ Active Template: ' + tmpl + ' · TTL ' + ttl + 's') : ('✓ Sticky Auto-Template · TTL ' + ttl + 's');
+  prev.textContent = label;
+  prev.title = label;
+  prev.classList.add('visible');
+}
+
 function onStickyTemplateSelectChange(selectId, inputId) {
   onQuickSelectChange(selectId, inputId);
   const sel = document.getElementById(selectId);
@@ -336,7 +363,22 @@ function onStickyTemplateSelectChange(selectId, inputId) {
   if (sel && chk && sel.value) {
     chk.checked = true;
   }
+  syncStickyTemplatePreview(selectId, inputId);
 }
+
+(function bindStickyTemplatePreviewListeners() {
+  const pairs = [
+    ['proxyStickyEnabled', 'proxyStickyTtl', 'proxyStickyTemplateSelect', 'proxyStickyTemplate'],
+    ['editProxyStickyEnabled', 'editProxyStickyTtl', 'editProxyStickyTemplateSelect', 'editProxyStickyTemplate']
+  ];
+  pairs.forEach(([chkId, ttlId, selId, inpId]) => {
+    const chk = document.getElementById(chkId);
+    const ttl = document.getElementById(ttlId);
+    if (chk) chk.addEventListener('change', () => syncStickyTemplatePreview(selId, inpId));
+    if (ttl) ttl.addEventListener('input', () => syncStickyTemplatePreview(selId, inpId));
+    syncStickyTemplatePreview(selId, inpId);
+  });
+})();
 
 function onAddProxyRegionChange() {
   const regVal = (document.getElementById('proxyRegionCode')?.value || '').trim();

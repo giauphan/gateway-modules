@@ -248,6 +248,29 @@ textarea { min-height: 92px; resize: vertical; margin-bottom: 12px; }
   color: #0d1117;
   border-color: var(--accent);
 }
+select.tmpl-select-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(88, 166, 255, 0.45);
+}
+.sticky-tmpl-preview {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-family: monospace;
+  color: #79c0ff;
+  background: rgba(88, 166, 255, 0.12);
+  border: 1px solid rgba(88, 166, 255, 0.35);
+  border-radius: 6px;
+  padding: 4px 8px;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sticky-tmpl-preview.visible {
+  display: inline-flex;
+}
 .sub-card {
   margin-top: 14px;
   padding-top: 14px;

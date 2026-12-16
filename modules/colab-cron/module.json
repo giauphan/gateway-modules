@@ -2,7 +2,7 @@
   "id": "colab-cron",
   "name": "Colab CI/CD & Cron Orchestrator",
   "short_name": "Colab Cron",
-  "version": "1.17.8",
+  "version": "1.17.9",
   "namespace": "/custom/colab-cron",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",

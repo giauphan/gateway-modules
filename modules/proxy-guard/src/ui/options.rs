@@ -185,7 +185,7 @@ pub(super) fn render_sticky_template_select(
         options_html.push_str("</option>");
     }
     format!(
-        r#"<select id="{select_id}" aria-label="{}" onchange="onStickyTemplateSelectChange('{select_id}', '{input_id}')" style="flex:2;min-width:220px;"><option value="">Template: Auto / None</option>{options_html}<option value="__custom__">Custom template...</option></select><input type="text" id="{input_id}" placeholder="Optional template (e.g. {{base_user}}-country-{{country}}-session-{{session_id}}-ttl-{{ttl_secs}})" style="display:none;flex:3;min-width:260px;">"#,
+        r#"<select id="{select_id}" aria-label="{}" onchange="onStickyTemplateSelectChange('{select_id}', '{input_id}')" style="flex:2;min-width:220px;"><option value="">Template: Auto / None</option>{options_html}<option value="__custom__">Custom template...</option></select><input type="text" id="{input_id}" oninput="syncStickyTemplatePreview('{select_id}', '{input_id}')" placeholder="Optional template (e.g. {{base_user}}-country-{{country}}-session-{{session_id}}-ttl-{{ttl_secs}})" style="display:none;flex:3;min-width:260px;"><span id="{input_id}Preview" class="sticky-tmpl-preview" role="status" aria-live="polite"></span>"#,
         html_escape(aria_label),
     )
 }

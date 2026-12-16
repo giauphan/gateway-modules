@@ -185,3 +185,41 @@ fn test_v1_68_1_resolve_listener_bind_port_isolates_stdio_workers_from_daemon() 
         (None, false)
     );
 }
+
+#[test]
+fn test_v1_68_2_sticky_template_preview_and_table_badge_rendered() {
+    use proxy_guard::domain::{StickySessionConfig, UpstreamProxy};
+    use proxy_guard::ports::ProxyPoolManagementPort;
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("pg_ui_sticky_tmpl_v1682_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("mkdir");
+    let svc = make_test_service(&temp_dir, ProxyRotationStrategy::CostBandit);
+    let sticky = StickySessionConfig {
+        enabled: true,
+        ttl_secs: 600,
+        username_template: Some("{base_user}-country-{country}-session-{session_id}".to_string()),
+    };
+    let proxy = UpstreamProxy::parse(
+        "socks5://user1:secret@gw-us.bifrostnetwork.cc:9521",
+        Some("Bifrost US"),
+        Some("US"),
+        None,
+    )
+    .expect("parse upstream proxy")
+    .with_pool_and_sticky(Some("residential".to_string()), Some(sticky));
+    svc.add_proxy(proxy).expect("add sticky proxy");
+
+    let html = proxy_guard::ui::render_dashboard_html(&svc);
+    for marker in [
+        "id=\"proxyStickyTemplatePreview\"",
+        "id=\"editProxyStickyTemplatePreview\"",
+        "syncStickyTemplatePreview(",
+        "select.tmpl-select-active",
+        "Sticky &middot; 600s",
+    ] {
+        assert!(html.contains(marker), "missing v1.68.2 UI marker: {marker}");
+    }
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
