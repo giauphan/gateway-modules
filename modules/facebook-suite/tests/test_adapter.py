@@ -515,6 +515,68 @@ class TestFacebookAdapter(unittest.TestCase):
         })
         self.assertEqual(disabled_op["status"], 403)
 
+        # Standard MCP 2025-11-25 / 2025-03-26 negotiation, JSON-RPC batch, NUL security, DELETE & SSE
+        client.save_module_config({"enabled": True})
+        init_2025 = handle_request({
+            "method": "POST",
+            "path": "/custom/facebook/mcp",
+            "headers": {"content-type": "application/json"},
+            "body": json.dumps({
+                "jsonrpc": "2.0",
+                "id": "v1",
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25"},
+            }),
+        })
+        self.assertEqual(init_2025["status"], 200)
+        self.assertEqual(json.loads(init_2025["body"])["result"]["protocolVersion"], "2025-11-25")
+
+        batch_resp = handle_request({
+            "method": "POST",
+            "path": "/custom/facebook/mcp",
+            "headers": {"content-type": "application/json"},
+            "body": json.dumps([
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 10, "method": "resources/list"},
+                {"jsonrpc": "2.0", "id": 11, "method": "prompts/list"},
+            ]),
+        })
+        self.assertEqual(batch_resp["status"], 200)
+        batch_items = json.loads(batch_resp["body"])
+        self.assertEqual(len(batch_items), 2)
+        self.assertEqual(batch_items[0]["result"]["resources"], [])
+        self.assertEqual(batch_items[1]["result"]["prompts"], [])
+
+        bad_json_resp = handle_request({
+            "method": "POST",
+            "path": "/custom/facebook/mcp",
+            "headers": {"content-type": "application/json"},
+            "body": "{invalid-json",
+        })
+        self.assertEqual(bad_json_resp["status"], 400)
+        self.assertEqual(json.loads(bad_json_resp["body"])["error"]["code"], -32700)
+
+        nul_resp = handle_request({
+            "method": "POST",
+            "path": "/custom/facebook/mcp",
+            "headers": {"content-type": "application/json"},
+            "body": json.dumps({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {"name": "delete_object", "arguments": {"object_id": "123\x00456"}},
+            }),
+        })
+        self.assertEqual(nul_resp["status"], 400)
+        self.assertEqual(json.loads(nul_resp["body"])["error"]["code"], -32602)
+
+        del_mcp = handle_request({"method": "DELETE", "path": "/custom/facebook/mcp", "headers": {}, "body": ""})
+        self.assertEqual(del_mcp["status"], 204)
+
+        sse_mcp = handle_request({"method": "GET", "path": "/custom/facebook/mcp/sse", "headers": {}, "body": ""})
+        self.assertEqual(sse_mcp["status"], 200)
+        self.assertIn("data: /custom/facebook/mcp", sse_mcp["body"])
+
     def test_stdio_stream_main_loop_resilience_and_unicode_decode_error(self):
         raw_stream = (
             json.dumps({"method": "GET", "path": "/status", "headers": {}, "body": ""}).encode("utf-8") + b"\n"

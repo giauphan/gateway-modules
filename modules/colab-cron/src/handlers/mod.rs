@@ -188,6 +188,30 @@ fn handle_mcp_route(
         ));
     }
 
+    if matches!(
+        clean_path,
+        "/mcp/sse" | "/sse" | "/v1/mcp/sse" | "/api/v1/mcp/sse"
+    ) {
+        if let Some(err) = require_methods(method, &["GET"], clean_path) {
+            return Some(err);
+        }
+        let raw_path = req
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("/custom/colab-cron/mcp/sse");
+        let mount = raw_path
+            .split_once('?')
+            .map_or(raw_path, |(p, _)| p)
+            .strip_suffix("/mcp/sse")
+            .or_else(|| raw_path.strip_suffix("/sse"))
+            .unwrap_or("/custom/colab-cron");
+        return Some(crate::rpc::make_text_resp(
+            200,
+            "text/event-stream; charset=utf-8",
+            &format!("event: endpoint\ndata: {mount}/mcp\n\n"),
+        ));
+    }
+
     if matches!(clean_path, "/mcp" | "/v1/mcp" | "/api/v1/mcp") {
         if method == "GET" {
             return Some(make_json_resp(
@@ -195,11 +219,26 @@ fn handle_mcp_route(
                 &json!({ "tools": get_mcp_tools_list() }),
             ));
         }
+        if method == "DELETE" {
+            return Some(crate::rpc::make_empty_resp(204));
+        }
         if method == "POST" {
-            let body = extract_request_body(req).unwrap_or_else(|_| json!({}));
+            let body = match extract_request_body(req) {
+                Ok(b) => b,
+                Err(e) => {
+                    return Some(make_json_resp(
+                        400,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                        }),
+                    ));
+                }
+            };
             return Some(handle_mcp_jsonrpc_or_tool(&body, service));
         }
-        return require_methods(method, &["GET", "POST"], clean_path);
+        return require_methods(method, &["GET", "POST", "DELETE"], clean_path);
     }
 
     None

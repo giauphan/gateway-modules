@@ -228,22 +228,44 @@ def _extract_auto_translate(body: Dict[str, Any], cfg: Dict[str, Any]) -> bool:
     return bool(parse_bool(raw, default=True))
 
 
+def _parse_mcp_payload(raw_body: Any) -> Any:
+    if raw_body is None:
+        return {}
+    if isinstance(raw_body, (dict, list)):
+        return raw_body
+    if isinstance(raw_body, (bytes, bytearray)):
+        raw_body = bytes(raw_body).decode("utf-8", errors="replace")
+    if not isinstance(raw_body, str):
+        raise ValueError("Request body must be JSON")
+    stripped = raw_body.strip()
+    if not stripped:
+        return {}
+    return json.loads(stripped)
+
+
 def _dispatch_mcp_route(
     cfg: Dict[str, Any],
     raw_body: Any,
     header_tool: str,
     module_enabled: bool,
+    is_jsonrpc_endpoint: bool = False,
 ) -> dict:
     try:
-        b = _parse_json_object(raw_body)
+        parsed = _parse_mcp_payload(raw_body)
     except Exception as exc:
+        if is_jsonrpc_endpoint:
+            return json_resp(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
         return json_resp(400, {"error": {"code": 400, "message": f"Invalid JSON: {exc}"}})
 
-    if isinstance(b.get("method"), str):
-        status_code, rpc_payload = handle_mcp_jsonrpc_envelope(cfg, b, header_tool or None)
+    if (is_jsonrpc_endpoint and isinstance(parsed, list)) or (isinstance(parsed, dict) and ("jsonrpc" in parsed or isinstance(parsed.get("method"), str))):
+        status_code, rpc_payload = handle_mcp_jsonrpc_envelope(cfg, parsed, header_tool or None)
         if rpc_payload is None:
             return empty_resp(status_code)
         return json_resp(status_code, rpc_payload)
+
+    if not isinstance(parsed, dict):
+        return json_resp(400, {"error": {"code": 400, "message": "Request body must be a JSON object"}})
+    b = parsed
 
     t_name = header_tool or str(b.get("name") or "")
     normalized_tool = normalize_mcp_tool_name(t_name)
@@ -330,15 +352,35 @@ def _dispatch_request(req: Dict[str, Any]) -> dict:
             )
         return _dispatch_mcp_route(cfg, raw_body, "", module_enabled)
 
+    if sub in ("mcp/sse", "sse", "v1/mcp/sse"):
+        if method != "GET":
+            return json_resp(
+                405,
+                {"error": {"code": 405, "message": "Method Not Allowed"}},
+                extra_headers={"allow": "GET"},
+            )
+        sse_base = (namespace or "/custom/facebook").rstrip("/")
+        return {
+            "status": 200,
+            "headers": {
+                "content-type": "text/event-stream; charset=utf-8",
+                "cache-control": "no-cache",
+                "x-content-type-options": "nosniff",
+            },
+            "body": f"event: endpoint\ndata: {sse_base}/mcp\n\n",
+        }
+
     if sub in ("mcp", "v1/mcp"):
         if method == "GET":
             return json_resp(200, {"tools": get_mcp_tools_list()})
+        if method == "DELETE":
+            return empty_resp(204)
         if method == "POST":
-            return _dispatch_mcp_route(cfg, raw_body, "", module_enabled)
+            return _dispatch_mcp_route(cfg, raw_body, "", module_enabled, is_jsonrpc_endpoint=True)
         return json_resp(
             405,
             {"error": {"code": 405, "message": "Method Not Allowed"}},
-            extra_headers={"allow": "GET, POST"},
+            extra_headers={"allow": "GET, POST, DELETE"},
         )
 
     # Enforce enabled flag on active upstream operational endpoints

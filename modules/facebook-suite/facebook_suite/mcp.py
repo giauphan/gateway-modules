@@ -4,7 +4,7 @@ Clean Architecture Layer: Interface Adapters.
 """
 
 import json
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from .client import (
     build_masked_config_view,
@@ -17,6 +17,14 @@ from .domain import (
     parse_bool,
     parse_schedule_time,
     validate_fb_identifier,
+)
+
+SUPPORTED_MCP_VERSIONS = (
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
 )
 
 
@@ -81,34 +89,92 @@ def _mcp_err(msg: str) -> Dict[str, Any]:
     return {"content": [{"type": "text", "text": str(msg)}], "isError": True}
 
 
-def handle_mcp_jsonrpc_envelope(
+def _contains_nul(val: Any) -> bool:
+    if isinstance(val, str):
+        return "\x00" in val
+    if isinstance(val, list):
+        return any(_contains_nul(x) for x in val)
+    if isinstance(val, dict):
+        return any(_contains_nul(k) or _contains_nul(v) for k, v in val.items())
+    return False
+
+
+def _is_valid_jsonrpc_id(val: Any) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, bool):
+        return False
+    return isinstance(val, (str, int, float))
+
+
+def _jsonrpc_err(rpc_id: Any, code: int, message: str) -> Dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "error": {"code": code, "message": message},
+    }
+
+
+def _handle_single_jsonrpc(
     cfg: Dict[str, Any],
-    envelope: Dict[str, Any],
+    envelope: Any,
     header_tool: Optional[str] = None,
 ) -> Tuple[int, Optional[Dict[str, Any]]]:
-    """
-    Handles JSON-RPC 2.0 MCP messages (`initialize`, `notifications/initialized`,
-    `tools/list`, `tools/call`). Returns `(http_status, optional_json_body)`.
-    When `id` is absent (JSON-RPC 2.0 notification), returns `(202, None)`.
-    """
-    rpc_method = str(envelope.get("method") or "").strip()
-    if "id" not in envelope:
+    if not isinstance(envelope, dict):
+        return 400, _jsonrpc_err(None, -32600, "Invalid Request: expected JSON object")
+
+    has_id = "id" in envelope
+    raw_id = envelope.get("id")
+    if has_id and not _is_valid_jsonrpc_id(raw_id):
+        return 400, _jsonrpc_err(None, -32600, "Invalid Request: 'id' must be string, number, or null")
+
+    err_id = raw_id if has_id else None
+    if envelope.get("jsonrpc") != "2.0":
+        return 400, _jsonrpc_err(err_id, -32600, "Invalid Request: 'jsonrpc' must be '2.0'")
+
+    raw_method = envelope.get("method")
+    if not isinstance(raw_method, str) or not raw_method.strip():
+        return 400, _jsonrpc_err(err_id, -32600, "Invalid Request: 'method' must be a non-empty string")
+    rpc_method = raw_method.strip()
+
+    raw_params = envelope.get("params")
+    if raw_params is not None and not isinstance(raw_params, (dict, list)):
+        return 400, _jsonrpc_err(err_id, -32600, "Invalid Request: 'params' must be an object or array")
+
+    if not has_id:
         return 202, None
 
-    rpc_id = envelope.get("id")
+    rpc_id = raw_id
     if rpc_method == "initialize":
+        req_ver = "2024-11-05"
+        if isinstance(raw_params, dict) and isinstance(raw_params.get("protocolVersion"), str):
+            req_ver = raw_params["protocolVersion"]
+        negotiated = req_ver if req_ver in SUPPORTED_MCP_VERSIONS else "2024-11-05"
         return 200, {
             "jsonrpc": "2.0",
             "id": rpc_id,
             "result": {
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": negotiated,
                 "serverInfo": {"name": "facebook-suite", "version": MODULE_VERSION},
-                "capabilities": {"tools": {}},
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
+                    "prompts": {"listChanged": False},
+                },
             },
         }
 
     if rpc_method in ("notifications/initialized", "initialized", "ping") or rpc_method.startswith("notifications/"):
         return 200, {"jsonrpc": "2.0", "id": rpc_id, "result": {}}
+
+    if rpc_method == "resources/list":
+        return 200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"resources": []}}
+
+    if rpc_method == "resources/templates/list":
+        return 200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"resourceTemplates": []}}
+
+    if rpc_method == "prompts/list":
+        return 200, {"jsonrpc": "2.0", "id": rpc_id, "result": {"prompts": []}}
 
     if rpc_method == "tools/list":
         return 200, {
@@ -118,33 +184,49 @@ def handle_mcp_jsonrpc_envelope(
         }
 
     if rpc_method == "tools/call":
-        raw_params = envelope.get("params")
         if raw_params is not None and not isinstance(raw_params, dict):
-            return 400, {
-                "jsonrpc": "2.0",
-                "id": rpc_id,
-                "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
-            }
+            return 400, _jsonrpc_err(rpc_id, -32602, "Invalid params: expected JSON object")
         params = raw_params or {}
-        tool_name = str(params.get("name") or header_tool or "")
+        raw_name = params.get("name") if "name" in params else header_tool
+        if not isinstance(raw_name, str) or not raw_name.strip() or "\x00" in raw_name:
+            return 400, _jsonrpc_err(rpc_id, -32602, "Invalid params: missing or invalid tool 'name'")
+        tool_name = raw_name.strip()
         if "arguments" in params and params["arguments"] is not None:
             if not isinstance(params["arguments"], dict):
-                return 400, {
-                    "jsonrpc": "2.0",
-                    "id": rpc_id,
-                    "error": {"code": -32602, "message": "Invalid params: 'arguments' must be a JSON object"},
-                }
+                return 400, _jsonrpc_err(rpc_id, -32602, "Invalid params: 'arguments' must be a JSON object")
             tool_args = params["arguments"]
         else:
-            tool_args = {k: v for k, v in params.items() if k != "name"}
+            tool_args = {}
+        if _contains_nul(tool_args):
+            return 400, _jsonrpc_err(rpc_id, -32602, "Invalid params: NUL bytes are prohibited")
         outcome = handle_mcp_tool_call(cfg, tool_name, tool_args)
         return 200, {"jsonrpc": "2.0", "id": rpc_id, "result": outcome}
 
-    return 400, {
-        "jsonrpc": "2.0",
-        "id": rpc_id,
-        "error": {"code": -32601, "message": f"Unsupported MCP method: {rpc_method}"},
-    }
+    return 400, _jsonrpc_err(rpc_id, -32601, f"Unsupported MCP method: {rpc_method}")
+
+
+def handle_mcp_jsonrpc_envelope(
+    cfg: Dict[str, Any],
+    envelope: Union[Dict[str, Any], List[Any]],
+    header_tool: Optional[str] = None,
+) -> Tuple[int, Optional[Union[Dict[str, Any], List[Dict[str, Any]]]]]:
+    """
+    Handles single or batch JSON-RPC 2.0 MCP messages (`initialize`, `notifications/*`,
+    `ping`, `resources/list`, `prompts/list`, `tools/list`, `tools/call`).
+    """
+    if isinstance(envelope, list):
+        if len(envelope) == 0:
+            return 400, _jsonrpc_err(None, -32600, "Invalid Request: empty batch")
+        responses: List[Dict[str, Any]] = []
+        for item in envelope:
+            _, item_payload = _handle_single_jsonrpc(cfg, item, header_tool)
+            if isinstance(item_payload, dict):
+                responses.append(item_payload)
+        if not responses:
+            return 202, None
+        return 200, responses
+
+    return _handle_single_jsonrpc(cfg, envelope, header_tool)
 
 
 def handle_mcp_tool_call(cfg: Dict[str, Any], tool_name: str, arguments: Any) -> Dict[str, Any]:
@@ -155,6 +237,8 @@ def handle_mcp_tool_call(cfg: Dict[str, Any], tool_name: str, arguments: Any) ->
         arguments = {}
     if not isinstance(arguments, dict):
         return _mcp_err("Invalid MCP tool arguments: expected a JSON object.")
+    if "\x00" in str(tool_name or "") or _contains_nul(arguments):
+        return _mcp_err("Invalid MCP tool arguments: NUL bytes are prohibited.")
 
     action = normalize_mcp_tool_name(tool_name)
 

@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Union
 import urllib.parse
 
 
-MODULE_VERSION = "1.3.2"
+MODULE_VERSION = "1.3.3"
 
 HEAVY_UPLOAD_FACEBOOK_HOSTS = ("rupload.facebook.com", "graph-video.facebook.com")
 
