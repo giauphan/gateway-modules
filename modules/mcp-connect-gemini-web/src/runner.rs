@@ -2,8 +2,9 @@
 
 use crate::domain::{CommandOutput, DomainError};
 use crate::ports::CommandRunner;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +18,73 @@ impl SystemCommandRunner {
     pub const fn new() -> Self {
         Self
     }
+}
+
+/// Builds an augmented `PATH` value that includes standard user developer tool directories
+/// (`$HOME/.cargo/bin`, `$HOME/.local/bin`, `$HOME/go/bin`, `/usr/local/cargo/bin`,
+/// `/usr/local/go/bin`) when running under minimal `systemd` environments where `PATH`
+/// only contains `/usr/bin:/bin`.
+#[must_use]
+pub fn build_augmented_dev_path(
+    existing_path: Option<&OsStr>,
+    home_dir: Option<&Path>,
+) -> OsString {
+    let mut dirs: Vec<PathBuf> = existing_path
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+
+    let mut extra_candidates = Vec::new();
+    if let Some(home) = home_dir {
+        extra_candidates.push(home.join(".cargo").join("bin"));
+        extra_candidates.push(home.join(".local").join("bin"));
+        extra_candidates.push(home.join("go").join("bin"));
+    }
+    extra_candidates.push(PathBuf::from("/usr/local/cargo/bin"));
+    extra_candidates.push(PathBuf::from("/usr/local/go/bin"));
+    extra_candidates.push(PathBuf::from("/usr/local/bin"));
+    extra_candidates.push(PathBuf::from("/usr/bin"));
+    extra_candidates.push(PathBuf::from("/bin"));
+
+    for candidate in extra_candidates {
+        if !dirs.iter().any(|existing| existing == &candidate) && candidate.is_dir() {
+            dirs.push(candidate);
+        }
+    }
+
+    std::env::join_paths(dirs).unwrap_or_else(|_| existing_path.unwrap_or_default().to_os_string())
+}
+
+/// Resolves a bare binary name (such as `"cargo"` or `"rustc"`) against `search_path` so
+/// `std::process::Command` finds user-installed toolchains even when the parent daemon's
+/// own `PATH` omitted `~/.cargo/bin` or `~/.local/bin`.
+#[must_use]
+pub fn resolve_program_in_path(program: &str, search_path: &OsStr) -> PathBuf {
+    let prog_path = Path::new(program);
+    if prog_path.components().count() > 1 {
+        return prog_path.to_path_buf();
+    }
+    for dir in std::env::split_paths(search_path) {
+        let candidate = dir.join(program);
+        if is_executable_file(&candidate) {
+            return candidate;
+        }
+    }
+    prog_path.to_path_buf()
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
 }
 
 impl CommandRunner for SystemCommandRunner {
@@ -107,9 +175,15 @@ fn spawn_with_timeout(
     timeout_sec: u64,
     set_dumb_term: bool,
 ) -> Result<CommandOutput, SpawnError> {
-    let mut cmd = Command::new(program);
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let existing_path = std::env::var_os("PATH");
+    let augmented_path = build_augmented_dev_path(existing_path.as_deref(), home_dir.as_deref());
+    let resolved_program = resolve_program_in_path(program, &augmented_path);
+
+    let mut cmd = Command::new(&resolved_program);
     cmd.args(args)
         .current_dir(cwd)
+        .env("PATH", &augmented_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

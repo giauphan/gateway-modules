@@ -440,6 +440,33 @@ impl super::UpstreamProxy {
         pool_match || tag_match || host_or_name_match
     }
 
+    /// Resolves the metered telemetry pool label for an actual selected proxy:
+    /// 1. Explicit `requested_pool` when provided by the caller or `RoutePool` rule,
+    /// 2. The proxy's own configured `pool_name` (`residential`, `static_ip`, etc.),
+    /// 3. Product-tier fallback (`"residential"` or `"static_ip"`),
+    /// 4. `"default"` for unclassified generic proxies.
+    #[must_use]
+    pub fn effective_pool_label(&self, requested_pool: Option<&str>) -> String {
+        if let Some(req) = requested_pool.map(str::trim).filter(|s| !s.is_empty()) {
+            return req.to_string();
+        }
+        if let Some(pool) = self
+            .pool_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return pool.to_string();
+        }
+        if self.is_residential_product() {
+            "residential".to_string()
+        } else if self.is_static_ip_product() {
+            "static_ip".to_string()
+        } else {
+            "default".to_string()
+        }
+    }
+
     /// Classifies this proxy into its `DynamicClean` load-balancing tier.
     pub fn product_tier(&self) -> ProxyProductTier {
         if self.is_static_ip_product() {

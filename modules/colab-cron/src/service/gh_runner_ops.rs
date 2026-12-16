@@ -446,6 +446,41 @@ impl ColabCronService {
         }
     }
 
+    fn launch_batch_slot_with_failover(
+        &self,
+        base_spec: &GitHubRunnerSpec,
+        account_pool: &[String],
+        exhausted: &mut std::collections::HashSet<String>,
+        start_idx: usize,
+    ) -> Result<GitHubRunnerLaunchResult, DomainError> {
+        let len = account_pool.len();
+        let mut last_res: Option<GitHubRunnerLaunchResult> = None;
+        for offset in 0..len {
+            let acct_id = &account_pool[(start_idx + offset) % len];
+            if exhausted.contains(acct_id) && offset + 1 < len {
+                continue;
+            }
+            let mut attempt = base_spec.clone();
+            attempt.account_id = Some(acct_id.clone());
+            let res = self.launch_github_runner_on_colab(&attempt, true)?;
+            if res.dispatched_task_id.is_some() {
+                return Ok(res);
+            }
+            if crate::service::gh_runner_keepalive::is_account_exhausted_error(&res.status_message)
+            {
+                exhausted.insert(acct_id.clone());
+                last_res = Some(res);
+                continue;
+            }
+            return Ok(res);
+        }
+        if let Some(res) = last_res {
+            Ok(res)
+        } else {
+            self.launch_github_runner_on_colab(base_spec, true)
+        }
+    }
+
     /// Launches `count` (`1..=16`) uniquely named GitHub Actions self-hosted runners in one click,
     /// round-robining across all enabled logged-in Colab accounts when `spec.account_id` is omitted.
     ///
@@ -507,6 +542,8 @@ impl ColabCronService {
             &format!("colab-{}", gpu_label(&spec.gpu).to_ascii_lowercase()),
         )?;
         let mut launched = Vec::with_capacity(count);
+        let mut exhausted = std::collections::HashSet::new();
+        let can_failover = spec.account_id.is_none() && auto_provision && account_pool.len() > 1;
         for idx in 0..count {
             let mut item_spec = spec.clone();
             item_spec.repo_full_name.clone_from(&repo);
@@ -518,8 +555,18 @@ impl ColabCronService {
                 .trim_end_matches('-');
             item_spec.runner_name = format!("{prefix}{suffix}");
             item_spec.registration_token = Some(reg.token.clone());
-            item_spec.account_id = account_pool.get(idx % account_pool.len().max(1)).cloned();
-            launched.push(self.launch_github_runner_on_colab(&item_spec, auto_provision)?);
+            let res = if can_failover {
+                self.launch_batch_slot_with_failover(
+                    &item_spec,
+                    &account_pool,
+                    &mut exhausted,
+                    idx,
+                )?
+            } else {
+                item_spec.account_id = account_pool.get(idx % account_pool.len().max(1)).cloned();
+                self.launch_github_runner_on_colab(&item_spec, auto_provision)?
+            };
+            launched.push(res);
         }
         let dispatched = launched
             .iter()

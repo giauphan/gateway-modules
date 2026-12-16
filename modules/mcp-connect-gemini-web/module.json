@@ -2,7 +2,7 @@
   "id": "mcp-connect-gemini-web",
   "name": "MCP Connect Gemini Web",
   "short_name": "Agy MCP Bridge",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "namespace": "/custom/mcp-connect-gemini-web",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",

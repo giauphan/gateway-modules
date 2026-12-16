@@ -432,6 +432,97 @@ impl ProxyGuardService {
     /// Evaluates a live socket request (`:3128` HTTP / CONNECT / SOCKS5) where actual wire bytes
     /// will be metered via `record_upstream_transfer`, avoiding synthetic 10 KB placeholder estimates
     /// or double-counted `BypassDirect` savings.
+    /// Evaluates rules for a live socket request without mutating metrics or logs yet,
+    /// allowing pre-dial policy checks (`forbid_resi`, `CleanStrict` 503, `502` dial failure)
+    /// to complete without inflating `forwarded_requests`.
+    #[must_use]
+    pub fn preview_url_decision(
+        &self,
+        url: &str,
+        method: &str,
+        resource_type: Option<&str>,
+    ) -> FilterDecision {
+        if let Ok(engine) = self.cached_engine.read() {
+            engine.evaluate(url, method, resource_type)
+        } else {
+            RulesEngine::with_builtin_rules().evaluate(url, method, resource_type)
+        }
+    }
+
+    /// Commits metrics and audit log for a previously previewed live socket decision.
+    pub fn commit_live_proxy_decision(
+        &self,
+        decision: &FilterDecision,
+        client_ip: Option<&str>,
+        upstream_proxy: Option<String>,
+    ) {
+        let size_override = if decision.is_blocked() { None } else { Some(0) };
+        self.record_decision(decision, size_override);
+        self.append_decision_log(decision, client_ip, upstream_proxy);
+    }
+
+    /// Records a zero-byte blocked raw-IP `CONNECT` attempt lacking TLS SNI on a RESI route.
+    pub fn record_raw_ip_resi_block(&self, url: &str, client_ip: Option<&str>) {
+        let blocked = FilterDecision {
+            url: url.to_string(),
+            method: "CONNECT".to_string(),
+            resource_type: crate::domain::ResourceType::Other,
+            action: RuleAction::Block403,
+            matched_rule_id: Some("resi-raw-ip-no-sni".to_string()),
+            category: Some(crate::domain::RuleCategory::HeavyMedia),
+            estimated_bytes_saved: 10_000,
+            mock: None,
+            reason: "Blocked unverified raw-IP CONNECT without TLS SNI on RESI pool".to_string(),
+        };
+        self.record_decision(&blocked, None);
+        self.append_decision_log(&blocked, client_ip, None);
+    }
+
+    fn append_decision_log(
+        &self,
+        decision: &FilterDecision,
+        client_ip: Option<&str>,
+        upstream_proxy: Option<String>,
+    ) {
+        let host = crate::rules_engine::extract_host(&decision.url);
+        let action_str = if decision.is_blocked() {
+            match decision.action {
+                RuleAction::Block204 => "Blocked (204)".to_string(),
+                RuleAction::MockScript => "Mocked (JS Stub)".to_string(),
+                RuleAction::MockPixel => "Mocked (1x1 Pixel)".to_string(),
+                RuleAction::BlockEmptyJson => "Blocked (Empty JSON)".to_string(),
+                RuleAction::Block403 => "Blocked (403)".to_string(),
+                _ => "Blocked".to_string(),
+            }
+        } else {
+            match decision.action {
+                RuleAction::BypassDirect => "Bypassed (Direct)".to_string(),
+                RuleAction::RoutePool(ref pool) => format!("Proxied (Pool: {pool})"),
+                _ => "Forwarded (Upstream)".to_string(),
+            }
+        };
+        let req_id = format!(
+            "req_{}",
+            self.next_req_seq.fetch_add(1, Ordering::Relaxed) + 1
+        );
+        self.log_request(RequestLogEntry {
+            id: req_id,
+            timestamp: current_utc_time_str(),
+            method: decision.method.clone(),
+            url: decision.url.clone(),
+            host,
+            action: action_str,
+            category: format!("{:?}", decision.category),
+            reason: decision.reason.clone(),
+            bytes_saved: decision.estimated_bytes_saved,
+            client_ip: client_ip
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            upstream_proxy,
+        });
+    }
+
     pub fn evaluate_url_for_live_proxy(
         &self,
         url: &str,
