@@ -65,15 +65,28 @@ pub fn handle_request(req: &Value, service: &MuseStandaloneService) -> Value {
                 }),
             )
         }
-        "/tools" | "/v1/tools" => {
+        "/tools" | "/v1/tools" | "/tools/list" | "/v1/tools/list" | "/api/v1/tools/list" => {
             if !is_get {
                 return make_method_not_allowed_resp("GET");
             }
             make_json_resp(200, json!({ "tools": get_mcp_tools_list() }))
         }
-        "/tools/call" | "/v1/tools/call" | "/mcp" => {
+        "/tools/call" | "/v1/tools/call" | "/api/v1/tools/call" => {
             if !is_post {
                 return make_method_not_allowed_resp("POST");
+            }
+            let body = match parse_json_body_with_query(req, query) {
+                Ok(b) => b,
+                Err(e) => return make_json_resp(400, json!({ "error": e })),
+            };
+            handle_mcp_tool_request(service, &body, None, &mount)
+        }
+        "/mcp" | "/v1/mcp" | "/api/v1/mcp" => {
+            if is_get {
+                return make_json_resp(200, json!({ "tools": get_mcp_tools_list() }));
+            }
+            if !is_post {
+                return make_method_not_allowed_resp("GET, POST");
             }
             let body = match parse_json_body_with_query(req, query) {
                 Ok(b) => b,

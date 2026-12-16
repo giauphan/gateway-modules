@@ -320,3 +320,116 @@ pub(super) fn make_mcp_error(message: &str) -> Value {
         "isError": true
     })
 }
+
+const SUPPORTED_MCP_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+pub fn handle_mcp_jsonrpc_envelope(
+    body: &Value,
+    tools_list: Value,
+    service: &ProxyGuardService,
+) -> Value {
+    if let Some(batch) = body.as_array() {
+        if batch.is_empty() {
+            return crate::rpc::make_json_resp(
+                400,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": "Invalid Request: empty batch" }
+                }),
+            );
+        }
+        let mut responses = Vec::with_capacity(batch.len());
+        for item in batch {
+            if item.get("method").is_some() && item.get("id").is_none() {
+                continue;
+            }
+            let single = handle_mcp_jsonrpc_envelope(item, tools_list.clone(), service);
+            if let Some(raw_body) = single.get("body").and_then(Value::as_str) {
+                if let Ok(val) = serde_json::from_str::<Value>(raw_body) {
+                    responses.push(val);
+                }
+            }
+        }
+        if responses.is_empty() {
+            return crate::rpc::make_text_resp(202, "application/json", "");
+        }
+        return crate::rpc::make_json_resp(200, Value::Array(responses));
+    }
+
+    if let Some(method) = body.get("method").and_then(Value::as_str) {
+        let Some(id) = body.get("id").cloned() else {
+            return crate::rpc::make_text_resp(202, "application/json", "");
+        };
+        return match method {
+            "initialize" => {
+                let requested = body
+                    .get("params")
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("2024-11-05");
+                let negotiated = if SUPPORTED_MCP_VERSIONS.contains(&requested) {
+                    requested
+                } else {
+                    "2024-11-05"
+                };
+                crate::rpc::make_json_resp(
+                    200,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": negotiated,
+                            "serverInfo": { "name": "proxy-guard", "version": env!("CARGO_PKG_VERSION") },
+                            "capabilities": { "tools": {} }
+                        }
+                    }),
+                )
+            }
+            "notifications/initialized" | "initialized" | "ping" => {
+                crate::rpc::make_json_resp(200, json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+            }
+            m if m.starts_with("notifications/") => {
+                crate::rpc::make_json_resp(200, json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+            }
+            "tools/list" => crate::rpc::make_json_resp(
+                200,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "tools": tools_list }
+                }),
+            ),
+            "tools/call" => {
+                let params = body.get("params").unwrap_or(&Value::Null);
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let default_args = json!({});
+                let args = params.get("arguments").unwrap_or(&default_args);
+                let res = handle_mcp_tool_request(name, args, service);
+                crate::rpc::make_json_resp(
+                    200,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+                )
+            }
+            _ => crate::rpc::make_json_resp(
+                400,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": format!("Unsupported MCP method: {method}") }
+                }),
+            ),
+        };
+    }
+
+    let tool_name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let default_args = json!({});
+    let args = body.get("arguments").unwrap_or(&default_args);
+    crate::rpc::make_json_resp(200, handle_mcp_tool_request(tool_name, args, service))
+}

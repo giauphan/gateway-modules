@@ -115,3 +115,62 @@ fn raw_ip_resi_block_increments_blocked_without_inflating_forwarded_and_ui_shows
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v1_65_1_mcp_streamable_http_route_supports_initialize_and_tools_call() {
+    use proxy_guard::handlers::handle_request;
+    use serde_json::{json, Value};
+
+    let tmp = std::env::temp_dir().join(format!("pg_mcp_v1651_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let storage = Arc::new(FileStorageAdapter::new(&tmp));
+    let pool = Arc::new(ProxyPool::new(
+        Arc::clone(&storage) as Arc<_>,
+        ProxyRotationStrategy::RoundRobin,
+    ));
+    let svc = ProxyGuardService::new(
+        Arc::clone(&storage) as Arc<_>,
+        Arc::clone(&storage) as Arc<_>,
+        pool,
+        3.5,
+    );
+    let init_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/mcp",
+            "body": {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(init_resp["status"], 200);
+    let init_body: Value =
+        serde_json::from_str(init_resp["body"].as_str().unwrap_or("{}")).unwrap_or_default();
+    assert_eq!(init_body["result"]["protocolVersion"], "2025-03-26");
+
+    let call_resp = handle_request(
+        json!({
+            "method": "POST",
+            "path": "/custom/proxy-guard/mcp",
+            "body": {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "proxy-guard__get_metrics",
+                    "arguments": {}
+                }
+            }
+        }),
+        &svc,
+    );
+    assert_eq!(call_resp["status"], 200);
+    let call_body: Value =
+        serde_json::from_str(call_resp["body"].as_str().unwrap_or("{}")).unwrap_or_default();
+    assert!(call_body["result"]["content"].is_array());
+    let _ = std::fs::remove_dir_all(&tmp);
+}

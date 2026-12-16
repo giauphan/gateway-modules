@@ -28,7 +28,7 @@ pub use rules::*;
 pub use stats::*;
 use tools_schema::get_mcp_tools_list;
 
-use crate::mcp::handle_mcp_tool_request;
+use crate::mcp::{handle_mcp_jsonrpc_envelope, handle_mcp_tool_request};
 use crate::rpc::{
     extract_client_ip, extract_provider_header, extract_request_body, make_error_resp,
     make_json_resp,
@@ -117,7 +117,7 @@ pub fn handle_request(req: Value, service: &ProxyGuardService) -> Value {
     };
     let clean_path = path_only.trim_end_matches('/');
 
-    if let Some(resp) = handle_mcp_route(&req, path_only, service) {
+    if let Some(resp) = handle_mcp_route(&req, clean_path, &method, service) {
         return resp;
     }
     if let Some(resp) = handle_core_route(&req, clean_path, &method, service) {
@@ -130,7 +130,12 @@ pub fn handle_request(req: Value, service: &ProxyGuardService) -> Value {
     make_error_resp(404, &format!("Not Found: {method} {raw_path}"))
 }
 
-fn handle_mcp_route(req: &Value, path: &str, service: &ProxyGuardService) -> Option<Value> {
+fn handle_mcp_route(
+    req: &Value,
+    path: &str,
+    method: &str,
+    service: &ProxyGuardService,
+) -> Option<Value> {
     if let Some(tool_name) = extract_header_tool(req) {
         let body = extract_request_body(req).unwrap_or_else(|_| json!({}));
         let args = body.get("arguments").unwrap_or(&body);
@@ -138,8 +143,39 @@ fn handle_mcp_route(req: &Value, path: &str, service: &ProxyGuardService) -> Opt
         return Some(make_json_resp(200, mcp_res));
     }
 
+    if path == "/mcp" || path.ends_with("/mcp") {
+        if method == "GET" {
+            return Some(make_json_resp(
+                200,
+                json!({ "tools": get_mcp_tools_list() }),
+            ));
+        }
+        if method != "POST" {
+            return Some(make_error_resp(
+                405,
+                "Method Not Allowed: expected GET or POST",
+            ));
+        }
+        let body = match extract_request_body(req) {
+            Ok(b) => b,
+            Err(e) => return Some(make_error_resp(400, &e)),
+        };
+        return Some(handle_mcp_jsonrpc_envelope(
+            &body,
+            get_mcp_tools_list(),
+            service,
+        ));
+    }
+
     if path == "/tools/call" || path.ends_with("/tools/call") {
         let body = extract_request_body(req).unwrap_or_else(|_| json!({}));
+        if body.is_array() || body.get("jsonrpc").is_some() {
+            return Some(handle_mcp_jsonrpc_envelope(
+                &body,
+                get_mcp_tools_list(),
+                service,
+            ));
+        }
         let tool_name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let default_args = json!({});
         let args = body.get("arguments").unwrap_or(&default_args);
