@@ -149,29 +149,78 @@ pub fn get_mcp_tools_list() -> Value {
     ])
 }
 
+const SUPPORTED_MCP_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
 pub fn handle_mcp_tool_request(
     service: &GeminiWebService,
     body: &Value,
     header_tool: Option<&str>,
 ) -> Value {
+    if let Some(batch) = body.as_array() {
+        if batch.is_empty() {
+            return make_json_resp(
+                400,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": "Invalid Request: empty batch" }
+                }),
+            );
+        }
+        let mut responses = Vec::with_capacity(batch.len());
+        for item in batch {
+            if item.get("method").is_some() && item.get("id").is_none() {
+                continue;
+            }
+            let single = handle_mcp_tool_request(service, item, header_tool);
+            if let Some(raw_body) = single.get("body").and_then(Value::as_str) {
+                if let Ok(val) = serde_json::from_str::<Value>(raw_body) {
+                    responses.push(val);
+                }
+            }
+        }
+        if responses.is_empty() {
+            return make_empty_resp(202);
+        }
+        return make_json_resp(200, Value::Array(responses));
+    }
+
     if let Some(method) = body.get("method").and_then(Value::as_str) {
         let Some(id) = body.get("id").cloned() else {
             // JSON-RPC 2.0 notification (id omitted): return HTTP 202 Accepted with empty body.
             return make_empty_resp(202);
         };
         return match method {
-            "initialize" => make_json_resp(
-                200,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "protocolVersion": "2024-11-05",
-                        "serverInfo": { "name": MODULE_ID, "version": env!("CARGO_PKG_VERSION") },
-                        "capabilities": { "tools": {} }
-                    }
-                }),
-            ),
+            "initialize" => {
+                let requested = body
+                    .get("params")
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("2024-11-05");
+                let negotiated = if SUPPORTED_MCP_VERSIONS.contains(&requested) {
+                    requested
+                } else {
+                    "2024-11-05"
+                };
+                make_json_resp(
+                    200,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": negotiated,
+                            "serverInfo": { "name": MODULE_ID, "version": env!("CARGO_PKG_VERSION") },
+                            "capabilities": { "tools": {} }
+                        }
+                    }),
+                )
+            }
             "notifications/initialized" | "initialized" | "ping" => {
                 make_json_resp(200, json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
             }

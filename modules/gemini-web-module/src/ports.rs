@@ -70,4 +70,11 @@ pub trait GeminiClientPort: Send + Sync {
             "fetch_app_page is not supported by this client".to_string(),
         ))
     }
+
+    /// Drains the most recent auto-refreshed `GeminiConfig` (`SNlM0e` `at_token`, `build_label`,
+    /// or fallback `authuser`) captured during an upstream retry so the application service can
+    /// persist it back to SQLite and avoid redundant `/app` HTML fetches on future requests.
+    fn take_refreshed_session(&self) -> Option<GeminiConfig> {
+        None
+    }
 }

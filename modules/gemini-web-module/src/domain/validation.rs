@@ -461,3 +461,56 @@ fn is_non_public_ipv6(v6: Ipv6Addr) -> bool {
         || is_link_local
         || is_doc
 }
+
+/// Validates an optional outbound HTTP/HTTPS proxy URL (`http://[user:pass@]host:port`).
+pub fn validate_optional_proxy_url(raw: &str) -> Result<String, DomainError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    validate_header_safe("proxy_url", trimmed)?;
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(DomainError::Validation(
+            "proxy_url cannot contain whitespace".to_string(),
+        ));
+    }
+    let (scheme, rest) = trimmed.split_once("://").ok_or_else(|| {
+        DomainError::Validation("proxy_url must start with http:// or https://".to_string())
+    })?;
+    let lower_scheme = scheme.to_ascii_lowercase();
+    if lower_scheme != "http" && lower_scheme != "https" {
+        return Err(DomainError::Validation(format!(
+            "Unsupported proxy_url scheme '{scheme}': expected http or https"
+        )));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = match authority.rsplit_once('@') {
+        Some((_userinfo, hp)) => hp,
+        None => authority,
+    };
+    let (_host, _port) = parse_host_and_port(host_port)?;
+    Ok(trimmed.to_string())
+}
+
+/// Masks any `user:password@` credentials in a proxy URL before exposing it in `/config`.
+pub fn mask_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "[REDACTED]".to_string();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let suffix = &rest[end..];
+    if let Some((userinfo, host_port)) = authority.rsplit_once('@') {
+        if let Some((user, _pass)) = userinfo.split_once(':') {
+            format!("{scheme}://{user}:***@{host_port}{suffix}")
+        } else {
+            format!("{scheme}://***@{host_port}{suffix}")
+        }
+    } else {
+        trimmed.to_string()
+    }
+}

@@ -1,7 +1,13 @@
 #!/bin/sh
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PRE="$SCRIPT_DIR/daily-news"
-REL="$SCRIPT_DIR/target/release/daily-news"
+if [ -f "$SCRIPT_DIR/target/release/daily-news" ]; then
+    REL="$SCRIPT_DIR/target/release/daily-news"
+elif [ -n "${CARGO_TARGET_DIR:-}" ] && [ -f "$CARGO_TARGET_DIR/release/daily-news" ]; then
+    REL="$CARGO_TARGET_DIR/release/daily-news"
+else
+    REL="$SCRIPT_DIR/target/release/daily-news"
+fi
 HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
 HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
 

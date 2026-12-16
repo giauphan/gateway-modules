@@ -1,9 +1,9 @@
-import io
 import json
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from facebook_suite.client import StandardFacebookTransport, save_module_config
+from facebook_suite.client import StandardFacebookTransport, redact_tokens, save_module_config
 from facebook_suite.ui import _normalize_ui_namespace
 
 
@@ -64,6 +64,25 @@ class TestFacebookSecurityRegressions(unittest.TestCase):
         with patch("facebook_suite.client.tempfile.mkstemp", side_effect=OSError("disk full")):
             with self.assertRaises(RuntimeError):
                 save_module_config({"enabled": True})
+
+    def test_redact_tokens_masks_proxy_credentials_and_files_under_800_lines(self) -> None:
+        leaked = (
+            "Proxy connect failed: http://us:secretpass123@proxy.example:3128 "
+            "and socks5://acct:pw99@198.51.100.2:1080"
+        )
+        cleaned = redact_tokens(leaked)
+        self.assertNotIn("secretpass123", cleaned)
+        self.assertNotIn("pw99", cleaned)
+        self.assertIn("http://us:[REDACTED]@proxy.example:3128", cleaned)
+        self.assertIn("socks5://acct:[REDACTED]@198.51.100.2:1080", cleaned)
+
+        pkg_dir = Path(__file__).resolve().parent.parent / "facebook_suite"
+        for py_file in sorted(pkg_dir.glob("*.py")):
+            with py_file.open("r", encoding="utf-8") as fh:
+                line_count = sum(1 for _ in fh)
+            self.assertLessEqual(
+                line_count, 800, f"{py_file.name} exceeds 800 lines ({line_count})"
+            )
 
 
 if __name__ == "__main__":

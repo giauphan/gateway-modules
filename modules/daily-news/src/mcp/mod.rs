@@ -137,7 +137,14 @@ fn handle_single_jsonrpc_request(
     // Per JSON-RPC 2.0, requests without an 'id' member are notifications: no response body.
     let id = valid_id?;
 
-    const SUPPORTED_MCP_VERSIONS: &[&str] = &["2026-07-28", "2024-11-05", "2024-10-07"];
+    const SUPPORTED_MCP_VERSIONS: &[&str] = &[
+        "2026-07-28",
+        "2025-11-25",
+        "2025-06-18",
+        "2025-03-26",
+        "2024-11-05",
+        "2024-10-07",
+    ];
 
     // Validate protocolVersion in _meta if provided (stateless MCP 2026-07-28 request metadata)
     // Checks canonical "io.modelcontextprotocol/protocolVersion" key followed by legacy fallback.
@@ -164,7 +171,7 @@ fn handle_single_jsonrpc_request(
                 "id": id,
                 "error": {
                     "code": -32602,
-                    "message": format!("Unsupported MCP protocolVersion: '{meta_ver}'. Supported versions: 2026-07-28, 2024-11-05, 2024-10-07")
+                    "message": format!("Unsupported MCP protocolVersion: '{meta_ver}'. Supported versions: 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05, 2024-10-07")
                 }
             }));
         }
@@ -176,7 +183,7 @@ fn handle_single_jsonrpc_request(
                 .as_str()
                 .unwrap_or("2024-11-05");
             let negotiated = match requested_ver {
-                "2026-07-28" | "2024-11-05" | "2024-10-07" => requested_ver,
+                v if SUPPORTED_MCP_VERSIONS.contains(&v) => v,
                 _ => "2024-11-05",
             };
             Some(json!({
@@ -202,7 +209,7 @@ fn handle_single_jsonrpc_request(
             "id": id,
             "result": {
                 "resultType": "complete",
-                "supportedVersions": ["2026-07-28", "2024-11-05", "2024-10-07"],
+                "supportedVersions": SUPPORTED_MCP_VERSIONS,
                 "capabilities": {
                     "tools": { "listChanged": false },
                     "resources": { "subscribe": false, "listChanged": false },

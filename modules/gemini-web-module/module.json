@@ -2,7 +2,7 @@
   "id": "gemini-web-module",
   "name": "Gemini Web Module",
   "short_name": "Gemini Web",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "namespace": "/custom/gemini-web",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -19,19 +19,84 @@
       {
         "name": "task",
         "columns": [
-          { "name": "id", "type": "TEXT", "primary_key": true, "not_null": true },
-          { "name": "title", "type": "TEXT", "primary_key": false, "not_null": true },
-          { "name": "prompt", "type": "TEXT", "primary_key": false, "not_null": true },
-          { "name": "model", "type": "TEXT", "primary_key": false, "not_null": true },
-          { "name": "status", "type": "TEXT", "primary_key": false, "not_null": true },
-          { "name": "conversation_id", "type": "TEXT", "primary_key": false, "not_null": false },
-          { "name": "response_id", "type": "TEXT", "primary_key": false, "not_null": false },
-          { "name": "result_text", "type": "TEXT", "primary_key": false, "not_null": false },
-          { "name": "error_message", "type": "TEXT", "primary_key": false, "not_null": false },
-          { "name": "authuser", "type": "INTEGER", "primary_key": false, "not_null": true },
-          { "name": "metadata_json", "type": "TEXT", "primary_key": false, "not_null": true },
-          { "name": "created_at", "type": "TEXT", "primary_key": false, "not_null": true },
-          { "name": "updated_at", "type": "TEXT", "primary_key": false, "not_null": true }
+          {
+            "name": "id",
+            "type": "TEXT",
+            "primary_key": true,
+            "not_null": true
+          },
+          {
+            "name": "title",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "prompt",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "model",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "status",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "conversation_id",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": false
+          },
+          {
+            "name": "response_id",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": false
+          },
+          {
+            "name": "result_text",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": false
+          },
+          {
+            "name": "error_message",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": false
+          },
+          {
+            "name": "authuser",
+            "type": "INTEGER",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "metadata_json",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "created_at",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          },
+          {
+            "name": "updated_at",
+            "type": "TEXT",
+            "primary_key": false,
+            "not_null": true
+          }
         ]
       }
     ]
@@ -95,6 +160,14 @@
         "type": "number",
         "default": 30,
         "description": "HTTP request timeout in seconds"
+      },
+      {
+        "key": "proxy_url",
+        "label": "Outbound Proxy URL (Optional)",
+        "type": "password",
+        "secret": true,
+        "placeholder": "http://static_ip~US:password@127.0.0.1:3128",
+        "description": "Optional HTTP/HTTPS proxy URL (e.g. local proxy-guard) for Gemini Web requests"
       }
     ]
   },
@@ -105,16 +178,47 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "title": { "type": "string", "description": "Short task title" },
-          "prompt": { "type": "string", "description": "Prompt to send to Gemini Web" },
-          "model": { "type": "string", "description": "Model ID (default: gemini-4-carbon)" },
-          "conversation_id": { "type": "string", "description": "Optional existing conversation ID (e.g. c_5cfcad310dd46012)" },
-          "thread_mode": { "type": "string", "enum": ["auto", "new", "continue"], "description": "Thread routing: auto (continue old or create new if deleted), new (always new thread), continue (strict old thread)" },
-          "new_thread": { "type": "boolean", "description": "Shortcut boolean: true forces thread_mode='new'" },
-          "authuser": { "type": "integer", "description": "Google authuser index (default: 2)" },
-          "run_immediately": { "type": "boolean", "description": "Execute the task immediately after creation" }
+          "title": {
+            "type": "string",
+            "description": "Short task title"
+          },
+          "prompt": {
+            "type": "string",
+            "description": "Prompt to send to Gemini Web"
+          },
+          "model": {
+            "type": "string",
+            "description": "Model ID (default: gemini-4-carbon)"
+          },
+          "conversation_id": {
+            "type": "string",
+            "description": "Optional existing conversation ID (e.g. c_5cfcad310dd46012)"
+          },
+          "thread_mode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "new",
+              "continue"
+            ],
+            "description": "Thread routing: auto (continue old or create new if deleted), new (always new thread), continue (strict old thread)"
+          },
+          "new_thread": {
+            "type": "boolean",
+            "description": "Shortcut boolean: true forces thread_mode='new'"
+          },
+          "authuser": {
+            "type": "integer",
+            "description": "Google authuser index (default: 2)"
+          },
+          "run_immediately": {
+            "type": "boolean",
+            "description": "Execute the task immediately after creation"
+          }
         },
-        "required": ["prompt"]
+        "required": [
+          "prompt"
+        ]
       }
     },
     {
@@ -123,8 +227,14 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "status": { "type": "string", "description": "Filter by status: pending, running, completed, failed, cancelled" },
-          "limit": { "type": "integer", "description": "Maximum number of tasks to return (default: 50)" }
+          "status": {
+            "type": "string",
+            "description": "Filter by status: pending, running, completed, failed, cancelled"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum number of tasks to return (default: 50)"
+          }
         }
       }
     },
@@ -134,9 +244,14 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "id": { "type": "string", "description": "Task ID" }
+          "id": {
+            "type": "string",
+            "description": "Task ID"
+          }
         },
-        "required": ["id"]
+        "required": [
+          "id"
+        ]
       }
     },
     {
@@ -145,17 +260,46 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "id": { "type": "string", "description": "Task ID" },
-          "status": { "type": "string", "description": "New status: pending, running, completed, failed, cancelled" },
-          "title": { "type": "string", "description": "Optional updated title" },
-          "prompt": { "type": "string", "description": "Optional updated prompt" },
-          "model": { "type": "string", "description": "Optional updated model" },
-          "result_text": { "type": "string", "description": "Optional output text" },
-          "conversation_id": { "type": "string", "description": "Optional Gemini conversation ID" },
-          "response_id": { "type": "string", "description": "Optional Gemini response ID" },
-          "error_message": { "type": "string", "description": "Optional error details" }
+          "id": {
+            "type": "string",
+            "description": "Task ID"
+          },
+          "status": {
+            "type": "string",
+            "description": "New status: pending, running, completed, failed, cancelled"
+          },
+          "title": {
+            "type": "string",
+            "description": "Optional updated title"
+          },
+          "prompt": {
+            "type": "string",
+            "description": "Optional updated prompt"
+          },
+          "model": {
+            "type": "string",
+            "description": "Optional updated model"
+          },
+          "result_text": {
+            "type": "string",
+            "description": "Optional output text"
+          },
+          "conversation_id": {
+            "type": "string",
+            "description": "Optional Gemini conversation ID"
+          },
+          "response_id": {
+            "type": "string",
+            "description": "Optional Gemini response ID"
+          },
+          "error_message": {
+            "type": "string",
+            "description": "Optional error details"
+          }
         },
-        "required": ["id"]
+        "required": [
+          "id"
+        ]
       }
     },
     {
@@ -164,9 +308,14 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "id": { "type": "string", "description": "Task ID" }
+          "id": {
+            "type": "string",
+            "description": "Task ID"
+          }
         },
-        "required": ["id"]
+        "required": [
+          "id"
+        ]
       }
     },
     {
@@ -175,9 +324,14 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "id": { "type": "string", "description": "Task ID" }
+          "id": {
+            "type": "string",
+            "description": "Task ID"
+          }
         },
-        "required": ["id"]
+        "required": [
+          "id"
+        ]
       }
     },
     {
@@ -186,13 +340,35 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "prompt": { "type": "string", "description": "User prompt text" },
-          "model": { "type": "string", "description": "Model ID (default: gemini-4-carbon)" },
-          "conversation_id": { "type": "string", "description": "Optional conversation ID to continue" },
-          "thread_mode": { "type": "string", "enum": ["auto", "new", "continue"], "description": "Thread routing: auto (continue old or create new if deleted), new (always new thread), continue (strict old thread)" },
-          "new_thread": { "type": "boolean", "description": "Shortcut boolean: true forces thread_mode='new'" }
+          "prompt": {
+            "type": "string",
+            "description": "User prompt text"
+          },
+          "model": {
+            "type": "string",
+            "description": "Model ID (default: gemini-4-carbon)"
+          },
+          "conversation_id": {
+            "type": "string",
+            "description": "Optional conversation ID to continue"
+          },
+          "thread_mode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "new",
+              "continue"
+            ],
+            "description": "Thread routing: auto (continue old or create new if deleted), new (always new thread), continue (strict old thread)"
+          },
+          "new_thread": {
+            "type": "boolean",
+            "description": "Shortcut boolean: true forces thread_mode='new'"
+          }
         },
-        "required": ["prompt"]
+        "required": [
+          "prompt"
+        ]
       }
     },
     {
@@ -201,9 +377,18 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "har_path": { "type": "string", "description": "Server-side path to the .har file" },
-          "har_content": { "type": "string", "description": "Optional inline .har JSON string" },
-          "seed_tasks": { "type": "boolean", "description": "Create completed task records for captured conversation turns (default: true)" }
+          "har_path": {
+            "type": "string",
+            "description": "Server-side path to the .har file"
+          },
+          "har_content": {
+            "type": "string",
+            "description": "Optional inline .har JSON string"
+          },
+          "seed_tasks": {
+            "type": "boolean",
+            "description": "Create completed task records for captured conversation turns (default: true)"
+          }
         }
       }
     },
@@ -213,9 +398,18 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "input": { "type": "string", "description": "Raw Cookie header, Copy-as-cURL command, or Netscape cookies.txt" },
-          "authuser": { "type": "integer", "description": "Optional Google authuser index override" },
-          "verify_live": { "type": "boolean", "description": "Fetch gemini.google.com/app live to auto-extract SNlM0e & verify auth (default: true)" }
+          "input": {
+            "type": "string",
+            "description": "Raw Cookie header, Copy-as-cURL command, or Netscape cookies.txt"
+          },
+          "authuser": {
+            "type": "integer",
+            "description": "Optional Google authuser index override"
+          },
+          "verify_live": {
+            "type": "boolean",
+            "description": "Fetch gemini.google.com/app live to auto-extract SNlM0e & verify auth (default: true)"
+          }
         }
       }
     },
@@ -225,7 +419,10 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "limit": { "type": "integer", "description": "Maximum conversations to request (default: 26)" }
+          "limit": {
+            "type": "integer",
+            "description": "Maximum conversations to request (default: 26)"
+          }
         }
       }
     },
@@ -235,10 +432,18 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "conversation_id": { "type": "string", "description": "Conversation ID (e.g. c_5cfcad310dd46012)" },
-          "limit": { "type": "integer", "description": "Maximum turns to fetch (default: 10)" }
+          "conversation_id": {
+            "type": "string",
+            "description": "Conversation ID (e.g. c_5cfcad310dd46012)"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum turns to fetch (default: 10)"
+          }
         },
-        "required": ["conversation_id"]
+        "required": [
+          "conversation_id"
+        ]
       }
     }
   ]

@@ -15,7 +15,7 @@ use crate::ports::GeminiClientPort;
 use crate::wire::{decode_stream_generate_response, extract_wrb_json, url_encode};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use transport::UreqTransport;
 
@@ -24,6 +24,7 @@ pub struct LiveGeminiClient {
     pub(super) transport: Arc<dyn HttpTransport>,
     req_id_counter: AtomicU64,
     rid_counter: AtomicU64,
+    pub(super) last_refreshed_cfg: Mutex<Option<GeminiConfig>>,
 }
 
 impl Default for LiveGeminiClient {
@@ -42,6 +43,7 @@ impl LiveGeminiClient {
             transport,
             req_id_counter: AtomicU64::new(100_001),
             rid_counter: AtomicU64::new(81_835),
+            last_refreshed_cfg: Mutex::new(None),
         }
     }
 
@@ -80,6 +82,7 @@ impl LiveGeminiClient {
         validate_header_safe("at_token", &cfg.at_token)?;
         validate_header_safe("build_label", &cfg.build_label)?;
         validate_header_safe("sapisid", &cfg.sapisid)?;
+        crate::domain::validate_optional_proxy_url(&cfg.proxy_url)?;
         let origin = extract_https_origin(&cfg.base_url)?;
         let ps_url = validate_upstream_url(&cfg.process_session_url)?;
         Ok((origin, ps_url))
@@ -140,7 +143,13 @@ impl LiveGeminiClient {
             false,
         );
         self.transport
-            .post(&url, &headers, form.as_bytes(), cfg.timeout_secs)
+            .post_with_proxy(
+                &url,
+                &headers,
+                form.as_bytes(),
+                cfg.timeout_secs,
+                &cfg.proxy_url,
+            )
             .map_err(|e| {
                 let safe = redact_upstream_error(&e.to_string());
                 DomainError::Upstream(format!("{op_label} failed: {safe}"))
@@ -163,6 +172,9 @@ impl LiveGeminiClient {
                 candidate.at_token = fresh_at;
                 if let Some(bl) = info.build_label {
                     candidate.build_label = bl;
+                }
+                if let Ok(mut slot) = self.last_refreshed_cfg.lock() {
+                    *slot = Some(candidate.clone());
                 }
                 return Some(candidate);
             }
