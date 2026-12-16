@@ -165,3 +165,23 @@ fn test_init_proxies_does_not_resurrect_removed_proxies_when_config_unchanged() 
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_v1_68_1_resolve_listener_bind_port_isolates_stdio_workers_from_daemon() {
+    assert_eq!(
+        resolve_listener_bind_port(None, Some(3128), false),
+        (None, false)
+    );
+    assert_eq!(
+        resolve_listener_bind_port(None, Some(3128), true),
+        (Some(3128), false)
+    );
+    assert_eq!(
+        resolve_listener_bind_port(Some(3128), Some(3128), false),
+        (Some(3128), true)
+    );
+    assert_eq!(
+        resolve_listener_bind_port(Some(0), Some(3128), true),
+        (None, false)
+    );
+}
