@@ -1,7 +1,6 @@
 //! Group & Concurrent Batch Proxy Probe Handlers.
 //!
 //! Clean Architecture: Interface Adapters Layer (`handlers`).
-//! Runs bounded concurrent probes across group proxy hosts and `POST /proxies/test-all`.
 
 use super::proxy_test::record_test_health_and_log;
 use crate::domain::UpstreamProxy;
@@ -50,6 +49,8 @@ fn build_passive_resi_probe_result(
         http_status: Some(200),
         auth_error: false,
         exit_ip: cached_ip,
+        exit_country: proxy.country.clone(),
+        exit_region: proxy.effective_region().map(str::to_string),
         latency_ms: 0,
         body_preview: Some("passive-cache (0 RESI bytes)".to_string()),
         error: None,
@@ -187,6 +188,8 @@ pub(super) fn summarize_group_probe(
         http_status: first_ok.or(first_any).and_then(|r| r.probe.http_status),
         auth_error: all_auth_error,
         exit_ip: first_ok.and_then(|r| r.probe.exit_ip.clone()),
+        exit_country: first_ok.and_then(|r| r.probe.exit_country.clone()),
+        exit_region: first_ok.and_then(|r| r.probe.exit_region.clone()),
         latency_ms: avg_latency_ms,
         body_preview: first_ok.and_then(|r| r.probe.body_preview.clone()),
         error: summary_error,
@@ -214,6 +217,8 @@ fn failed_host_probe(
             http_status: None,
             auth_error: false,
             exit_ip: None,
+            exit_country: None,
+            exit_region: None,
             latency_ms: 0,
             body_preview: None,
             error: Some(error),
@@ -221,8 +226,6 @@ fn failed_host_probe(
     }
 }
 
-/// POST /proxies/test-all
-/// Concurrently probes all enabled registered proxies (or concrete group hosts).
 pub fn handle_test_all_proxies(body: &Value, service: &ProxyGuardService) -> Value {
     service.reload_live_state();
     let target_url = body
@@ -277,8 +280,6 @@ pub fn handle_test_all_proxies(body: &Value, service: &ProxyGuardService) -> Val
     let mut passive_cached_count: usize = 0;
     let mut skipped_residential_count: usize = 0;
 
-    // Flatten all concrete probe targets across enabled proxies onto a single bounded pool
-    // so group proxies do not nest a second parallel thread pool.
     let mut flat_targets: Vec<(usize, UpstreamProxy)> = Vec::new();
     for (idx, proxy) in enabled_proxies.iter().enumerate() {
         if proxy.is_residential_product() {

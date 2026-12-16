@@ -194,19 +194,38 @@ pub fn render_dashboard_html_with_context(
         let ep = html_escape(pool);
         pool_options.push_str(&format!("<option value=\"{ep}\">{ep}</option>"));
     }
-    let mut country_options = String::from("<option value=\"all\">All Countries</option>");
-    let unique_countries: BTreeSet<&str> = proxies
-        .iter()
-        .map(|p| p.country.as_deref().unwrap_or("-"))
-        .collect();
-    for cc in unique_countries {
-        let ec = html_escape(cc);
-        let label = if cc == "-" {
-            "Unspecified"
+    let mut country_options =
+        String::from("<option value=\"all\">All Countries / Regions</option>");
+    let mut unique_countries: BTreeSet<String> = BTreeSet::new();
+    let mut unique_regions: BTreeSet<String> = BTreeSet::new();
+    for p in &proxies {
+        if let Some(cc) = p.country.as_deref() {
+            unique_countries.insert(cc.to_string());
+        } else if p.is_region_only() {
+            if let Some(reg) = p.effective_region() {
+                unique_regions.insert(reg.to_string());
+            } else {
+                unique_countries.insert("-".to_string());
+            }
         } else {
-            ec.as_str()
-        };
-        country_options.push_str(&format!("<option value=\"{ec}\">{label}</option>"));
+            unique_countries.insert("-".to_string());
+        }
+    }
+    for cc in &unique_countries {
+        if cc == "-" {
+            continue;
+        }
+        let ec = html_escape(cc);
+        country_options.push_str(&format!("<option value=\"{ec}\">{ec}</option>"));
+    }
+    for reg in &unique_regions {
+        let er = html_escape(reg);
+        country_options.push_str(&format!(
+            "<option value=\"REGION:{er}\">🌐 Region {er} (No Country)</option>"
+        ));
+    }
+    if unique_countries.contains("-") {
+        country_options.push_str("<option value=\"-\">Unspecified</option>");
     }
     let mut tag_options = String::from("<option value=\"all\">All Tags</option>");
     let mut unique_tags: BTreeSet<&str> = BTreeSet::new();
@@ -394,11 +413,11 @@ pub fn render_dashboard_html_with_context(
       </div>
     </div>
     <div class="filter-bar">
-      <input type="text" id="proxySearch" oninput="filterProxies()" placeholder="Filter name, host, country, tag..." style="flex:2;min-width:190px;padding:4px 8px;font-size:12px;">
+      <input type="text" id="proxySearch" oninput="filterProxies()" placeholder="Filter name, host, country, region, tag..." style="flex:2;min-width:190px;padding:4px 8px;font-size:12px;">
       <select id="proxyPoolFilter" aria-label="Filter by pool" onchange="filterProxies()" style="width:auto;min-width:130px;padding:4px 8px;font-size:12px;">{pool_options}</select>
-      <select id="proxyCountryFilter" aria-label="Filter by country" onchange="filterProxies()" style="width:auto;min-width:125px;padding:4px 8px;font-size:12px;">{country_options}</select>
+      <select id="proxyCountryFilter" aria-label="Filter by country or region" onchange="filterProxies()" style="width:auto;min-width:140px;padding:4px 8px;font-size:12px;">{country_options}</select>
       <select id="proxyTagFilter" aria-label="Filter by tag" onchange="filterProxies()" style="width:auto;min-width:125px;padding:4px 8px;font-size:12px;">{tag_options}</select>
-      <button type="button" id="groupByCountryBtn" class="btn btn-secondary btn-sm filter-chip active" onclick="toggleGroupByCountry(this)" title="Group proxy rows by country">🌍 Group by Country</button>
+      <button type="button" id="groupByCountryBtn" class="btn btn-secondary btn-sm filter-chip active" onclick="toggleGroupByCountry(this)" title="Group proxy rows by country / region">🌍 Group by Country</button>
       <button type="button" id="groupByTagBtn" class="btn btn-secondary btn-sm filter-chip" onclick="toggleGroupByTag(this)" title="Group proxy rows by tag">🏷️ Group by Tags</button>
       <button type="button" class="btn btn-secondary btn-sm filter-chip proxy-status-chip active" onclick="setProxyStatusFilter('all', this)">All</button>
       <button type="button" class="btn btn-secondary btn-sm filter-chip proxy-status-chip" onclick="setProxyStatusFilter('healthy', this)">Healthy</button>
@@ -415,7 +434,7 @@ pub fn render_dashboard_html_with_context(
           <th>Protocol</th>
           <th>Host:Port</th>
           <th>User</th>
-          <th>Country</th>
+          <th>Country / Region</th>
           <th>Tags</th>
           <th>Success / Fail</th>
           <th>Status</th>
@@ -467,14 +486,14 @@ pub fn render_dashboard_html_with_context(
   <section id="add-proxies" class="form-box">
     <h3>➕ Add Multiple Upstream Proxies</h3>
     <div style="border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:14px;background:var(--surface-2);">
-      <div style="font-size:13px;font-weight:600;color:var(--title);margin-bottom:8px;">Quick Add Single Proxy or Host Range (<code>Server address / Port / Account / Password</code> &middot; e.g. <code>jp-tok-v150-159.prod.surfshark.com:443</code>)</div>
+      <div style="font-size:13px;font-weight:600;color:var(--title);margin-bottom:8px;">Quick Add Single Proxy or Host Range (<code>Server address / Port / Account / Password</code> &middot; e.g. <code>na1.px.enzonic.com:21403</code> or <code>jp-tok-v150-159.prod.surfshark.com:443</code>)</div>
       <div class="row-flex" style="margin-bottom:8px;">
         <select id="singleProtocol" aria-label="Proxy protocol" style="max-width:110px;">
           <option value="http">http</option>
           <option value="https">https</option>
           <option value="socks5">socks5</option>
         </select>
-        <input type="text" id="singleServer" placeholder="Server address or range (e.g. jp-tok-v150-159.prod.surfshark.com:443)" style="flex:2;min-width:240px;">
+        <input type="text" id="singleServer" placeholder="Server address or range (e.g. na1.px.enzonic.com:21403)" style="flex:2;min-width:240px;">
         <input type="number" id="singlePort" min="1" max="65535" placeholder="Port (or :port above)" style="max-width:155px;">
         <input type="text" id="singleAccount" placeholder="Account (username)" style="flex:1;min-width:150px;">
         <input type="password" id="singlePassword" placeholder="Password" style="flex:1;min-width:150px;">
@@ -496,10 +515,21 @@ pub fn render_dashboard_html_with_context(
       </div>
       <div id="rangeCheckResults" style="display:none;margin-top:12px;border-top:1px solid var(--border);padding-top:10px;font-size:12px;"></div>
     </div>
-    <p class="muted" style="font-size:13px;margin-top:0;">Or bulk import multiple proxies / ranges (1 per line): <code>1.2.3.4</code>, <code>192.0.2.150-159</code>, <code>https://user:pass@jp-tok-v150-159.prod.surfshark.com:443</code>, or <code>socks5://user:pass@host:port</code> (also accepts pasted <code>curl -x ...</code>).</p>
-    <textarea id="proxyLines" placeholder="1.2.3.4 (defaults to port 8080)&#10;https://user:pass@host:443&#10;http://username:password@host:port&#10;socks5://username:password@host:port"></textarea>
+    <p class="muted" style="font-size:13px;margin-top:0;">Or bulk import multiple proxies / ranges (1 per line): <code>https://user:pass@na1.px.enzonic.com:21403 &lt;= na1</code>, <code>https://user:pass@eu1.px.enzonic.com:21403 &lt;= eu1</code>, or pasted <code>curl -x ...</code> commands. Regional proxies (<code>na1</code>, <code>eu1</code>, or Region selected below) automatically serve <strong>only requests without a fixed country filter</strong>.</p>
+    <textarea id="proxyLines" placeholder="curl -s --max-time 10 --proxy-insecure -x &quot;https://u658:pass@na1.px.enzonic.com:21403&quot; https://ifconfig.me &lt;= na1&#10;https://user:pass@eu1.px.enzonic.com:21403 &lt;= eu1&#10;http://username:password@host:port&#10;socks5://username:password@host:port"></textarea>
     <div class="row-flex" style="margin-bottom:10px;">
-      <input type="text" id="countryCode" value="" placeholder="Country (optional, e.g. US, VN)" style="max-width:210px;">
+      <input type="text" id="countryCode" value="" placeholder="Country (optional, e.g. US, VN)" style="max-width:195px;">
+      <select id="proxyRegionCode" aria-label="Auto region (only for requests without country)" onchange="onAddProxyRegionChange()" title="Region-only mode: proxy serves only requests that do NOT specify a fixed country" style="max-width:235px;">
+        <option value="">Region: Auto from Host / None</option>
+        <option value="auto">🌐 Auto Region (GeoIP · No Country)</option>
+        <option value="NA">🌐 NA — North America (No Country)</option>
+        <option value="EU">🌐 EU — Europe (No Country)</option>
+        <option value="AS">🌐 AS — Asia-Pacific (No Country)</option>
+        <option value="SA">🌐 SA — South America (No Country)</option>
+        <option value="OC">🌐 OC — Oceania (No Country)</option>
+        <option value="AF">🌐 AF — Africa (No Country)</option>
+        <option value="ME">🌐 ME — Middle East (No Country)</option>
+      </select>
       {add_pool_select}
       {add_tag_select}
       <label class="muted" style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">

@@ -72,6 +72,8 @@ function getModuleProxyState() {
   const port = (Number.isInteger(portNum) && portNum > 0 && portNum <= 65535) ? portNum : 3128;
   const pool = (document.getElementById('mpFilterPool')?.value || '').trim();
   const cc = (document.getElementById('mpFilterCountry')?.value || '').trim().toUpperCase();
+  const reg = cc ? '' : (document.getElementById('mpFilterRegion')?.value || '').trim().toUpperCase();
+  const loc = cc || (reg ? ('region-' + reg) : '');
   const sess = (document.getElementById('mpFilterSession')?.value || '').trim();
   const prov = (document.getElementById('mpFilterProvider')?.value || '').trim().toLowerCase();
   const dynamicClean = !!document.getElementById('mpDynamicClean')?.checked;
@@ -82,24 +84,24 @@ function getModuleProxyState() {
     account = 'id-' + window.__mpPinnedId;
   } else if (roundRobin) {
     if (prov) {
-      account = pool + '~' + cc + '~' + sess + '~' + prov + '~rr';
-    } else if (pool || cc || sess) {
-      account = pool + '~' + cc + '~' + sess + '~rr';
+      account = pool + '~' + loc + '~' + sess + '~' + prov + '~rr';
+    } else if (pool || loc || sess) {
+      account = pool + '~' + loc + '~' + sess + '~rr';
     } else {
       account = 'rr';
     }
   } else if (dynamicClean) {
     if (prov) {
-      account = pool + '~' + cc + '~' + sess + '~' + prov + '~clean';
-    } else if (pool || cc || sess) {
-      account = pool + '~' + cc + '~' + sess + '~clean';
+      account = pool + '~' + loc + '~' + sess + '~' + prov + '~clean';
+    } else if (pool || loc || sess) {
+      account = pool + '~' + loc + '~' + sess + '~clean';
     } else {
       account = 'clean';
     }
   } else if (prov) {
-    account = pool + '~' + cc + '~' + sess + '~' + prov;
-  } else if (pool || cc || sess) {
-    account = pool + '~' + cc + '~' + sess;
+    account = pool + '~' + loc + '~' + sess + '~' + prov;
+  } else if (pool || loc || sess) {
+    account = pool + '~' + loc + '~' + sess;
   }
   const url = protocol + '://' + encodeProxyUserinfo(account) + ':' + encodeProxyUserinfo(pass) + '@' + host + ':' + port;
   const server = protocol + '://' + host + ':' + port;
@@ -161,7 +163,15 @@ function selectToolSetup(tool, copyNow) {
 
 function onModuleFilterInput(source) {
   window.__mpPinnedId = null;
-  if (source === 'round_robin') {
+  if (source === 'region') {
+    const regEl = document.getElementById('mpFilterRegion');
+    const ccEl = document.getElementById('mpFilterCountry');
+    if (regEl?.value && ccEl) ccEl.value = '';
+  } else if (source === 'country') {
+    const regEl = document.getElementById('mpFilterRegion');
+    const ccEl = document.getElementById('mpFilterCountry');
+    if ((ccEl?.value || '').trim() && regEl) regEl.value = '';
+  } else if (source === 'round_robin') {
     const rrEl = document.getElementById('mpRoundRobin');
     const dcEl = document.getElementById('mpDynamicClean');
     if (rrEl?.checked && dcEl) dcEl.checked = false;
@@ -176,7 +186,7 @@ function onModuleFilterInput(source) {
 function resetModuleProxyAccount() {
   window.__mpPinnedId = null;
   syncQuickSelect('mpFilterPoolSelect', 'mpFilterPool', '');
-  ['mpFilterCountry', 'mpFilterSession', 'mpFilterProvider'].forEach((id) => {
+  ['mpFilterCountry', 'mpFilterRegion', 'mpFilterSession', 'mpFilterProvider'].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.value = '';
   });
@@ -188,13 +198,16 @@ function resetModuleProxyAccount() {
   showToast('Module Proxy reset to auto-rotation', false);
 }
 
-function connectProxyToModule(id, pool, country) {
+function connectProxyToModule(id, pool, country, region) {
   if (!id) return;
   window.__mpPinnedId = id;
   syncQuickSelect('mpFilterPoolSelect', 'mpFilterPool', (pool && pool !== 'default') ? pool : '');
   const ccEl = document.getElementById('mpFilterCountry');
+  const regEl = document.getElementById('mpFilterRegion');
   const sessEl = document.getElementById('mpFilterSession');
-  if (ccEl) ccEl.value = (country && country !== '-') ? country : '';
+  const hasFixedCountry = country && country !== '-' && !String(country).startsWith('REGION:');
+  if (ccEl) ccEl.value = hasFixedCountry ? country : '';
+  if (regEl) regEl.value = (!hasFixedCountry && region) ? region : '';
   if (sessEl) sessEl.value = '';
   updateModuleProxyPreview();
   document.getElementById('module-proxy')?.scrollIntoView({ behavior: 'smooth', block: 'start' });

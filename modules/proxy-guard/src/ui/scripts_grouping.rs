@@ -24,6 +24,14 @@ function getProxyRowGroupKey(tr, mode) {
   return (tr?.dataset?.country || '-').trim() || '-';
 }
 
+function formatGroupDisplayLabel(gKey, emptyTitle) {
+  if (gKey === '-') return emptyTitle;
+  if (String(gKey).startsWith('REGION:')) {
+    return 'Region ' + String(gKey).slice(7) + ' (Region-Only · No Fixed Country)';
+  }
+  return gKey;
+}
+
 function syncGroupingButtons() {
   const cBtn = document.getElementById('groupByCountryBtn');
   if (cBtn) cBtn.classList.toggle('active', !!window.__groupByCountry);
@@ -108,7 +116,18 @@ function applyCountryFilterToModule(cc) {
   if (!cc || cc === '-') return;
   window.__mpPinnedId = null;
   const ccEl = document.getElementById('mpFilterCountry');
+  const regEl = document.getElementById('mpFilterRegion');
+  if (String(cc).startsWith('REGION:')) {
+    const reg = String(cc).slice(7);
+    if (ccEl) ccEl.value = '';
+    if (regEl) regEl.value = reg;
+    if (typeof updateModuleProxyPreview === 'function') updateModuleProxyPreview();
+    document.getElementById('module-proxy')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    showToast('Module Proxy filtered to region ' + reg + ' (no fixed country)', false);
+    return;
+  }
   if (ccEl) ccEl.value = cc;
+  if (regEl) regEl.value = '';
   if (typeof updateModuleProxyPreview === 'function') updateModuleProxyPreview();
   document.getElementById('module-proxy')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   showToast('Module Proxy filtered to country ' + cc, false);
@@ -134,7 +153,7 @@ async function testProxyGroup(kindLabel, emptyLabel, groupKey, ids, btn) {
   }
   const target_url = (document.getElementById('testTargetUrl')?.value || '').trim();
   const banner = document.getElementById('proxyTestResult');
-  const labelText = groupKey === '-' ? emptyLabel : groupKey;
+  const labelText = formatGroupDisplayLabel(groupKey, emptyLabel);
   const orig = btn ? btn.textContent : '';
   if (btn) { btn.disabled = true; btn.textContent = 'Testing ' + labelText + '...'; }
   let healthy = 0;
@@ -205,6 +224,9 @@ function renderGroupedProxyRows(tbody, rows, spec) {
   const sortedKeys = Array.from(groups.keys()).sort((a, b) => {
     if (a === '-') return 1;
     if (b === '-') return -1;
+    const aReg = String(a).startsWith('REGION:');
+    const bReg = String(b).startsWith('REGION:');
+    if (aReg !== bReg) return aReg ? 1 : -1;
     return a.localeCompare(b);
   });
 
@@ -233,7 +255,7 @@ function renderGroupedProxyRows(tbody, rows, spec) {
     grpChk.type = 'checkbox';
     grpChk.className = spec.chkClass;
     grpChk.dataset[spec.datasetProp] = gKey;
-    grpChk.title = 'Select all proxies in ' + (gKey === '-' ? spec.emptyShort : gKey);
+    grpChk.title = 'Select all proxies in ' + formatGroupDisplayLabel(gKey, spec.emptyShort);
     grpChk.onclick = (ev) => ev.stopPropagation();
     grpChk.onchange = () => spec.onSelect(gKey, grpChk.checked);
     leftGroup.appendChild(grpChk);
@@ -242,8 +264,9 @@ function renderGroupedProxyRows(tbody, rows, spec) {
     left.type = 'button';
     left.style.cssText = 'background:transparent;border:0;color:var(--title);font-weight:600;font-size:13px;cursor:pointer;padding:0;display:flex;align-items:center;gap:8px;';
     left.onclick = () => spec.onCollapse(gKey);
-    const labelText = gKey === '-' ? spec.emptyTitle : gKey;
-    left.textContent = (collapsed ? '▸ ' : '▾ ') + spec.icon + ' ' + labelText + ' (' + items.length + ' ' + (items.length === 1 ? 'proxy' : 'proxies') + ' · ' + healthyCount + ' healthy)';
+    const labelText = formatGroupDisplayLabel(gKey, spec.emptyTitle);
+    const icon = String(gKey).startsWith('REGION:') ? '🌐' : spec.icon;
+    left.textContent = (collapsed ? '▸ ' : '▾ ') + icon + ' ' + labelText + ' (' + items.length + ' ' + (items.length === 1 ? 'proxy' : 'proxies') + ' · ' + healthyCount + ' healthy)';
     leftGroup.appendChild(left);
     wrap.appendChild(leftGroup);
 
@@ -300,7 +323,10 @@ function renderCountryGrouping(tbody, rows) {
       const useBtn = document.createElement('button');
       useBtn.type = 'button';
       useBtn.className = 'btn btn-secondary btn-sm';
-      useBtn.textContent = 'Use ' + ccKey + ' in Module Proxy';
+      const isReg = String(ccKey).startsWith('REGION:');
+      useBtn.textContent = isReg
+        ? ('Use Region ' + String(ccKey).slice(7) + ' in Module Proxy')
+        : ('Use ' + ccKey + ' in Module Proxy');
       useBtn.onclick = (ev) => {
         ev.stopPropagation();
         applyCountryFilterToModule(ccKey);

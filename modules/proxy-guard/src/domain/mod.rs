@@ -9,6 +9,7 @@ pub mod provider;
 pub mod proxy;
 mod proxy_parser;
 mod proxy_range;
+pub mod proxy_region;
 mod proxy_sticky;
 mod proxy_structured;
 mod proxy_types;
@@ -37,6 +38,12 @@ pub use proxy_range::{
     expand_host_range, expand_proxy_input_for_check, expand_proxy_input_items, expand_proxy_line,
     parse_proxy_input_with_mode, parse_proxy_line_with_mode, prefers_group_proxy,
     MAX_PROXY_RANGE_EXPANSION,
+};
+pub use proxy_region::{
+    country_to_region, extract_exit_country_and_region_from_body, infer_provider_host_region,
+    is_auto_region_token, is_unambiguous_region_token, json_requests_auto_region,
+    normalize_optional_country_filter, normalize_optional_region_filter, normalize_region_code,
+    regions_match, strip_trailing_region_annotation, CANONICAL_REGIONS,
 };
 pub use proxy_sticky::extract_inline_session_token_from_id;
 pub use proxy_types::{

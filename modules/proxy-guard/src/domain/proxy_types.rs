@@ -2,6 +2,7 @@
 //!
 //! Clean Architecture: Core Domain Layer (Submodule of `domain::proxy`).
 
+use super::proxy_region::{normalize_optional_country_filter, normalize_optional_region_filter};
 use serde::{Deserialize, Serialize};
 
 fn default_sticky_ttl_secs() -> u64 {
@@ -9,7 +10,6 @@ fn default_sticky_ttl_secs() -> u64 {
 }
 
 /// Sticky session configuration for rotating residential proxies.
-/// Supports dynamic username templates for DataImpulse, Oxylabs, Evomi, IPRoyal, etc.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StickySessionConfig {
     #[serde(default)]
@@ -32,8 +32,6 @@ impl Default for StickySessionConfig {
 }
 
 impl StickySessionConfig {
-    /// Parses an optional `"sticky_session"` field from a JSON object.
-    /// Returns `Ok(None)` when absent or null, and an explicit `Err` on malformed payloads.
     pub fn parse_optional_from_json(val: &serde_json::Value) -> Result<Option<Self>, String> {
         match val.get("sticky_session") {
             None | Some(serde_json::Value::Null) => Ok(None),
@@ -58,23 +56,14 @@ pub struct PlaywrightProxyConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyRotationStrategy {
-    /// Simple round-robin across enabled healthy proxies.
     #[default]
     RoundRobin,
-    /// Random selection from pool.
     Random,
-    /// Sticky session: same session key routes to the same proxy until failure.
     StickySession,
-    /// Selects proxy with the lowest failure count.
     LowestFailures,
-    /// Dynamic cleanliness-first load balancer (`clean_prefer`):
-    /// ranks by `CleanScore` (`0..=100`), prefers clean `static_ip` / `residential` (`>= 80`), overflows cleanly.
     DynamicClean,
-    /// Strict verified-clean SLA (`clean_strict`):
-    /// fails closed (`None` / HTTP 503) unless `CleanScore >= 85`, non-datacenter lineage, and 0 anti-bot penalties.
     CleanStrict,
-    /// Cost-Aware Discounted Thompson Sampling (`gamma = 0.999`):
-    /// minimizes expected cost per clean response across `StaticIp` vs `Residential` tiers.
+    /// Cost-Aware Discounted Thompson Sampling (`gamma = 0.999`).
     CostBandit,
     /// Finagle/Linkerd Power-of-Two-Choices (`P2C`) with `Peak-EWMA` (`tau = 10s`) RTT scoring.
     P2cPeakEwma,
@@ -116,16 +105,13 @@ impl ProxyRotationStrategy {
     }
 }
 
-/// Cleanliness SLA tier requested by a client (`X-Proxy-Tier`, `~clean`, `clean_strict`, `/proxies/next`).
+/// Cleanliness SLA tier requested by a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CleanProxyTier {
-    /// Normal pool rotation across healthy proxies.
     #[default]
     Standard,
-    /// Soft clean preference: ranks candidates by `CleanScore` (`0..=100`), prefers `>= 80`, overflows cleanly to `>= 55`.
     CleanPrefer,
-    /// Hard clean SLA: fails closed (`503` / `None`) unless `CleanScore >= 85`, non-datacenter lineage, and 0 active anti-bot penalties.
     CleanStrict,
 }
 
@@ -183,8 +169,6 @@ impl ProxyFeedbackSignal {
         }
     }
 
-    /// Penalty points (`0..=75`) subtracted from `CleanScore` for the target provider,
-    /// plus provider-scoped cooldown duration in seconds (`None` for positive recovery).
     pub fn penalty_and_cooldown(&self) -> (i16, Option<u64>) {
         match self {
             Self::CleanOk => (-10, None),
@@ -206,38 +190,37 @@ fn is_false(b: &bool) -> bool {
 pub struct ProxySelectionQuery {
     pub session_id: Option<String>,
     pub country: Option<String>,
+    /// Optional macro-region filter (`NA`, `EU`, `AS`, `SA`, `OC`, `AF`, `ME`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     pub tag: Option<String>,
     #[serde(default)]
     pub pool: Option<String>,
     pub preferred_id: Option<String>,
     pub strategy: Option<ProxyRotationStrategy>,
-    /// When true, activates `dynamic_clean` tiered balancing (clean `static_ip` first -> `residential` round-robin).
     #[serde(default)]
     pub dynamic_clean: bool,
-    /// When true, forces strict `round_robin` rotation across healthy proxies instead of keeping
-    /// a sticky, leased, or `dynamic_clean`-pinned proxy.
     #[serde(default, skip_serializing_if = "is_false")]
     pub round_robin: bool,
-    /// Optional client IP address for session-aware load balancing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_ip: Option<String>,
-    /// Optional target provider/service scope (e.g. `"muse"`, `"domain"`, `"meta"`) for per-`(client_ip, provider)` failure isolation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    /// Enables short-TTL lease affinity for data-plane connections (`:3128`) so parallel
-    /// connections for the same `(client, provider)` share the same clean Exit IP.
     #[serde(default, skip_serializing_if = "is_false")]
     pub lease_affinity: bool,
-    /// Proxy IDs to exclude (e.g. proxies that just returned HTTP 407 or connection errors).
     #[serde(default)]
     pub exclude_ids: Vec<String>,
 }
 
 impl ProxySelectionQuery {
-    /// Resolves the effective cleanliness SLA tier requested by this query.
-    ///
-    /// `round_robin` is an explicit rotation override: it must rotate across every
-    /// healthy proxy instead of letting `dynamic_clean` narrow the candidate set.
+    pub fn normalized_country(&self) -> Option<String> {
+        normalize_optional_country_filter(self.country.as_deref())
+    }
+
+    pub fn normalized_region(&self) -> Option<String> {
+        normalize_optional_region_filter(self.region.as_deref())
+    }
+
     pub fn clean_tier(&self) -> CleanProxyTier {
         if self.strategy == Some(ProxyRotationStrategy::CleanStrict) {
             CleanProxyTier::CleanStrict
@@ -250,7 +233,6 @@ impl ProxySelectionQuery {
         }
     }
 
-    /// Applies an explicit `CleanProxyTier` onto this query.
     pub fn set_clean_tier(&mut self, tier: CleanProxyTier) {
         match tier {
             CleanProxyTier::CleanStrict => {
@@ -267,8 +249,6 @@ impl ProxySelectionQuery {
         }
     }
 
-    /// Returns explicit `session_id` if provided, else any inline session token embedded in
-    /// `preferred_id` (`id-<host>:<port>:<username>`).
     pub fn effective_session_id(&self) -> Option<&str> {
         self.session_id
             .as_deref()
@@ -282,8 +262,7 @@ impl ProxySelectionQuery {
     }
 }
 
-/// Product tier used by the `DynamicClean` load balancer:
-/// `StaticIp` (Surfshark, Static ISP, VPN) -> `Residential` (round-robin overflow) -> `Other`.
+/// Product tier used by the `DynamicClean` load balancer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyProductTier {
     StaticIp,
@@ -291,8 +270,6 @@ pub enum ProxyProductTier {
     Other,
 }
 
-/// Canonical single source of truth for classifying whether a pool name or tag denotes
-/// a pay-per-GB Residential / Mobile proxy tier.
 pub fn is_residential_pool_or_tag(label: &str) -> bool {
     let low = label.trim().to_ascii_lowercase();
     if low.is_empty() {
@@ -326,23 +303,12 @@ pub fn is_residential_pool_or_tag(label: &str) -> bool {
         )
 }
 
-/// Returns `true` when the client explicitly requested a non-residential pool
-/// (e.g. `static_ip`, `static_isp`, `isp`, `datacenter`, `surfshark`) rather than
-/// leaving the pool unspecified/`default` or requesting a residential pool.
 pub fn is_explicit_non_resi_pool(pool: Option<&str>) -> bool {
     pool.map(str::trim)
         .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("default"))
         .is_some_and(|p| !is_residential_pool_or_tag(p))
 }
 
-/// Resolves the effective pool name when a domain rule specifies `RuleAction::RoutePool(rule_pool)`.
-///
-/// LEAK-2 protection:
-/// - If the client explicitly requested a non-RESI pool (`static_ip`, `isp`, `datacenter`, etc.)
-///   and the rule targets a residential pool, preserve the client's explicit non-RESI pool so
-///   unmetered/media workers are never silently redirected onto pay-per-GB residential bandwidth.
-/// - Returns `(effective_pool, rule_forced_residential)` where `rule_forced_residential` is `true`
-///   if the rule redirected an unspecified/non-RESI client query onto a residential pool.
 pub fn resolve_route_pool_target(client_pool: Option<&str>, rule_pool: &str) -> (String, bool) {
     let trimmed_client = client_pool
         .map(str::trim)
@@ -357,7 +323,6 @@ pub fn resolve_route_pool_target(client_pool: Option<&str>, rule_pool: &str) -> 
     (rule_pool.to_string(), forced_resi)
 }
 
-/// Canonical single source of truth for identifying known Residential / Mobile upstream gateways.
 pub fn is_residential_provider_host(host: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
     if h.is_empty() || h.starts_with("dc.") {
@@ -382,7 +347,6 @@ pub fn is_residential_provider_host(host: &str) -> bool {
 }
 
 impl super::UpstreamProxy {
-    /// Returns `true` when this proxy is explicitly classified as a Datacenter / Cloud Hosting proxy.
     pub fn is_datacenter_product(&self) -> bool {
         let host_low = self.host.to_ascii_lowercase();
         let pool_dc = self.pool_name.as_deref().is_some_and(|p| {
@@ -403,8 +367,6 @@ impl super::UpstreamProxy {
         host_low.starts_with("dc.") || pool_dc || tag_dc || user_dc
     }
 
-    /// Returns `true` when this proxy belongs to a Residential product/pool
-    /// (e.g. tagged/pooled as `residential`/`resi`, sticky-session residential gateway, or known Resi host).
     pub fn is_residential_product(&self) -> bool {
         if self.is_datacenter_product() {
             return false;
@@ -419,8 +381,6 @@ impl super::UpstreamProxy {
         pool_match || tag_match || host_match || sticky_match
     }
 
-    /// Returns `true` when this proxy belongs to a clean Static IP / ISP / VPN product
-    /// (e.g. Surfshark, `static_ip`, `static_isp`, `vpn`, `isp`) and is not a residential proxy.
     pub fn is_static_ip_product(&self) -> bool {
         if self.is_datacenter_product() || self.is_residential_product() {
             return false;
@@ -453,11 +413,6 @@ impl super::UpstreamProxy {
         pool_match || tag_match || host_or_name_match
     }
 
-    /// Resolves the metered telemetry pool label for an actual selected proxy:
-    /// 1. Explicit `requested_pool` when provided by the caller or `RoutePool` rule,
-    /// 2. The proxy's own configured `pool_name` (`residential`, `static_ip`, etc.),
-    /// 3. Product-tier fallback (`"residential"` or `"static_ip"`),
-    /// 4. `"default"` for unclassified generic proxies.
     #[must_use]
     pub fn effective_pool_label(&self, requested_pool: Option<&str>) -> String {
         if let Some(req) = requested_pool.map(str::trim).filter(|s| !s.is_empty()) {
@@ -480,7 +435,6 @@ impl super::UpstreamProxy {
         }
     }
 
-    /// Classifies this proxy into its `DynamicClean` load-balancing tier.
     pub fn product_tier(&self) -> ProxyProductTier {
         if self.is_static_ip_product() {
             ProxyProductTier::StaticIp
@@ -491,9 +445,6 @@ impl super::UpstreamProxy {
         }
     }
 
-    /// ASN / IP lineage cleanliness baseline (`0..=100`).
-    /// Residential/Mobile ISP = `100`, Verified Clean tag = `96`, Static ISP = `90`,
-    /// Unclassified = `86`, Datacenter/Hosting = `30`.
     pub fn asn_lineage_score(&self) -> u8 {
         if self.is_datacenter_product() {
             return 30;
@@ -515,12 +466,10 @@ impl super::UpstreamProxy {
         86
     }
 
-    /// Computes baseline `CleanScore` (`0..=100`) from ASN lineage (`35%`), global health rate (`50%`),
-    /// and failure streak penalty (`15%`) when no provider-specific snapshot is supplied.
     pub fn base_clean_score(&self) -> u8 {
-        let asn_part = u32::from(self.asn_lineage_score()) * 35; // max 3500
-        let rate_pct = self.success_rate_bps() / 100; // 0..=100
-        let health_part = rate_pct * 55; // max 5500
+        let asn_part = u32::from(self.asn_lineage_score()) * 35;
+        let rate_pct = self.success_rate_bps() / 100;
+        let health_part = rate_pct * 55;
         let freshness_part: u32 = if self.failure_count == 0 { 1000 } else { 0 };
         let streak_penalty = self.failure_count.saturating_mul(1800);
         let raw = asn_part
@@ -530,7 +479,6 @@ impl super::UpstreamProxy {
         u8::try_from((raw / 100).min(100)).unwrap_or(100)
     }
 
-    /// Deterministic success rate in basis points (`0..=10_000`, where `10_000` = 100.00%).
     pub fn success_rate_bps(&self) -> u32 {
         let total = self
             .success_count

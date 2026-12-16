@@ -1,16 +1,13 @@
 //! Host & IP Range Expansion Helpers for Upstream Proxies.
 //!
 //! Clean Architecture: Core Domain Layer (Submodule of `domain`).
-//! Expands compact range expressions such as `jp-tok-v150-159.prod.surfshark.com`
-//! or `192.0.2.150-159` into discrete [`UpstreamProxy`] entities capped at
-//! [`MAX_PROXY_RANGE_EXPANSION`] entries per definition.
 
 use super::proxy::UpstreamProxy;
 use super::proxy_parser::{build_url_from_structured_fields, url_encode_userinfo};
+use super::proxy_region::infer_provider_host_region;
 use super::proxy_types::StickySessionConfig;
 use serde_json::Value;
 
-/// Upper bound per range expression to fail closed against accidental huge allocations.
 pub const MAX_PROXY_RANGE_EXPANSION: usize = 256;
 
 fn format_range_value(val: u32, width: usize, preserve_padding: bool) -> String {
@@ -168,12 +165,6 @@ fn parse_label_suffix_range(host: &str) -> Option<(usize, usize, &str, &str)> {
     None
 }
 
-/// Expands a host expression containing a numeric range into discrete hostnames/IPs.
-///
-/// Examples:
-/// - `jp-tok-v150-159.prod.surfshark.com` -> `jp-tok-v150.prod.surfshark.com` .. `v159`
-/// - `us-nyc-v{050-059}.prod.surfshark.com` -> `us-nyc-v050` .. `us-nyc-v059`
-/// - `192.0.2.150-159` -> `192.0.2.150` .. `192.0.2.159`
 pub fn expand_host_range(host: &str) -> Result<Vec<String>, String> {
     let trimmed = host.trim();
     if trimmed.is_empty() {
@@ -205,6 +196,12 @@ fn clone_with_host(
 ) -> Result<UpstreamProxy, String> {
     let mut item = base.clone();
     item.host = host.to_string();
+    if item.country.is_none() && item.region.is_none() {
+        if let Some(reg) = infer_provider_host_region(host) {
+            item.region = Some(reg.to_string());
+            item.region_only = true;
+        }
+    }
     item.id = match &item.auth {
         Some(a) => format!("{host}:{}:{}", item.port, a.username),
         None => format!("{host}:{}", item.port),
@@ -245,7 +242,6 @@ fn expand_raw_bracket_candidates(raw: &str) -> Result<Vec<String>, String> {
     Ok(vec![raw.to_string()])
 }
 
-/// Parses and expands a single line (URL or curl snippet) into 1 or more validated proxies.
 pub fn expand_proxy_line(
     raw_line: &str,
     name: Option<&str>,
@@ -349,6 +345,7 @@ fn expand_proxy_input_internal(
             for cand in url_candidates {
                 let base = UpstreamProxy::parse(&cand, name, country, tags.clone())?
                     .with_auth(explicit_auth.clone())
+                    .apply_json_region_fields(obj)?
                     .with_pool_and_sticky(pool_name.clone(), sticky.clone());
                 let hosts = expand_host_range(&base.host)?;
                 if hosts.len() == 1 {
@@ -368,9 +365,6 @@ fn expand_proxy_input_internal(
     }
 }
 
-/// Returns whether the payload prefers storing a compact single Group Proxy record (`true`, default)
-/// versus expanding into multiple separate list records (`false`, via `expand_mode: "list"`,
-/// `expand_list: true`, or `group_proxy: false`).
 pub fn prefers_group_proxy(val: &Value) -> bool {
     if let Some(obj) = val.as_object() {
         if let Some(mode) = obj.get("expand_mode").and_then(|v| v.as_str()) {
@@ -392,8 +386,6 @@ pub fn prefers_group_proxy(val: &Value) -> bool {
     true
 }
 
-/// Parses a single proxy line either as 1 Group Proxy record (`group_proxy = true`) or
-/// expanded into discrete list items (`group_proxy = false`).
 pub fn parse_proxy_line_with_mode(
     raw_line: &str,
     name: Option<&str>,
@@ -410,9 +402,6 @@ pub fn parse_proxy_line_with_mode(
     Ok(vec![parsed])
 }
 
-/// Parses a JSON proxy item (`string` or `object`) either as 1 compact Group Proxy record
-/// (`group_proxy = true`, keeping range templates like `jp-tok-v150-159.prod.surfshark.com`)
-/// or expanded into multiple individual proxy records (`group_proxy = false`).
 pub fn parse_proxy_input_with_mode(
     val: &Value,
     group_proxy: bool,
@@ -432,15 +421,10 @@ pub fn parse_proxy_input_with_mode(
     }
 }
 
-/// Expands a JSON proxy payload (`string` or `object` supporting `url` or structured 4-field input)
-/// into 1 or more validated [`UpstreamProxy`] items. Range expansion defaults to enabled and can
-/// be disabled via `"expand_range": false`.
 pub fn expand_proxy_input_items(val: &Value) -> Result<Vec<UpstreamProxy>, String> {
     expand_proxy_input_internal(val, true)
 }
 
-/// Expands a JSON proxy payload for live range checking without requiring commercial credentials
-/// when doing DNS/TCP reachability checks.
 pub fn expand_proxy_input_for_check(val: &Value) -> Result<Vec<UpstreamProxy>, String> {
     expand_proxy_input_internal(val, false)
 }

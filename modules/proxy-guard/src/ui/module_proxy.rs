@@ -124,16 +124,26 @@ pub(super) fn render_module_proxy_section(view: &ModuleProxyView<'_>) -> String 
     </div>
     <div class="row-flex" style="align-items:center;margin-bottom:10px;">
       {filter_pool_html}
-      <input type="text" id="mpFilterCountry" placeholder="Country (e.g. US)" oninput="onModuleFilterInput()" style="max-width:120px;">
-      <input type="text" id="mpFilterSession" placeholder="Session ID (e.g. worker1)" oninput="onModuleFilterInput()" style="flex:1;min-width:140px;">
-      <input type="text" id="mpFilterProvider" placeholder="Provider (e.g. muse, domain)" oninput="onModuleFilterInput()" style="flex:1;min-width:150px;">
+      <input type="text" id="mpFilterCountry" placeholder="Country (e.g. US)" oninput="onModuleFilterInput('country')" title="Fixed ISO country (excludes region-only proxies)" style="max-width:125px;">
+      <select id="mpFilterRegion" aria-label="Module proxy region filter" onchange="onModuleFilterInput('region')" title="Macro-region filter (no fixed country; allows region-only gateways)" style="width:auto;min-width:140px;">
+        <option value="">Region: All</option>
+        <option value="NA">🌐 NA (North America)</option>
+        <option value="EU">🌐 EU (Europe)</option>
+        <option value="AS">🌐 AS (Asia-Pacific)</option>
+        <option value="SA">🌐 SA (South America)</option>
+        <option value="OC">🌐 OC (Oceania)</option>
+        <option value="AF">🌐 AF (Africa)</option>
+        <option value="ME">🌐 ME (Middle East)</option>
+      </select>
+      <input type="text" id="mpFilterSession" placeholder="Session ID (e.g. worker1)" oninput="onModuleFilterInput()" style="flex:1;min-width:130px;">
+      <input type="text" id="mpFilterProvider" placeholder="Provider (e.g. muse, domain)" oninput="onModuleFilterInput()" style="flex:1;min-width:140px;">
       <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:5px;white-space:nowrap;cursor:pointer;" title="Prefer clean static_ip (Surfshark/ISP) first, then overflow to Residential Round-Robin">
         <input type="checkbox" id="mpDynamicClean" onchange="onModuleFilterInput('dynamic_clean')"> ✨ Dynamic Clean
       </label>
       <label class="muted" style="font-size:12px;display:flex;align-items:center;gap:5px;white-space:nowrap;cursor:pointer;" title="Force strict Round-Robin rotation per request instead of keeping a sticky/leased proxy">
         <input type="checkbox" id="mpRoundRobin" onchange="onModuleFilterInput('round_robin')"> 🔄 Round-Robin
       </label>
-      <input type="password" id="mpNewPassword" placeholder="Set public proxy password" style="flex:1;min-width:170px;">
+      <input type="password" id="mpNewPassword" placeholder="Set public proxy password" style="flex:1;min-width:165px;">
       <button class="btn btn-sm" type="button" onclick="saveModuleProxyPassword(false)">🔒 Set Password</button>
       <button class="btn btn-secondary btn-sm" type="button" onclick="saveModuleProxyPassword(true)">Clear</button>
     </div>

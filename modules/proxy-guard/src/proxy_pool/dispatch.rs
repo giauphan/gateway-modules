@@ -1,8 +1,6 @@
 //! Proxy Pool Selection, Failover, and Feedback Dispatching.
 //!
 //! Clean Architecture: Application Layer Submodule (`proxy_pool`).
-//! Isolates proxy candidate resolution, fallback routing, and clean-score feedback handling
-//! from the `ProxyPoolManagementPort` facade in `proxy_pool/mod.rs`.
 
 use super::client_blocks::is_proxy_blocked_for_client_ids;
 use super::identity::{now_epoch_secs, same_proxy_identity};
@@ -54,8 +52,30 @@ impl ProxyPool {
             .preferred_id
             .as_deref()
             .filter(|_| !query.round_robin)?;
+        let req_cc = query.normalized_country();
+        let req_reg = query.normalized_region();
+        if query
+            .region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && !matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "*" | "any" | "all" | "auto" | "none" | "-"
+                    )
+            })
+            .is_some()
+            && req_reg.is_none()
+        {
+            return None;
+        }
         guard.iter().find_map(|p| {
             let eligible = (p.id == pref_id || same_proxy_identity(p, pref_id))
+                && !(req_cc.is_some() && p.is_region_only())
+                && req_reg
+                    .as_deref()
+                    .is_none_or(|target_reg| p.matches_region(target_reg))
                 && query
                     .pool
                     .as_deref()
@@ -93,7 +113,7 @@ impl ProxyPool {
             if !eligible {
                 return None;
             }
-            let pref_cc = if query.country.is_none() {
+            let pref_cc = if req_cc.is_none() && !p.is_region_only() {
                 pref_id
                     .splitn(3, ':')
                     .nth(2)
@@ -101,19 +121,21 @@ impl ProxyPool {
             } else {
                 None
             };
-            let eff_cc = query.country.as_deref().or(pref_cc.as_deref());
+            let eff_cc = req_cc.as_deref().or(pref_cc.as_deref());
             match eff_cc {
                 None => Some(p.clone()),
                 Some(c)
-                    if p.country
-                        .as_deref()
-                        .is_some_and(|pc| countries_match(pc, c)) =>
+                    if !p.is_region_only()
+                        && p.country
+                            .as_deref()
+                            .is_some_and(|pc| countries_match(pc, c)) =>
                 {
                     Some(p.clone())
                 }
-                Some(c) => p
+                Some(c) if !p.is_region_only() => p
                     .adapt_country(c)
-                    .or_else(|| query.country.is_none().then(|| p.clone())),
+                    .or_else(|| req_cc.is_none().then(|| p.clone())),
+                Some(_) => None,
             }
         })
     }
@@ -145,6 +167,7 @@ impl ProxyPool {
             .provider_dist
             .snapshot_for_provider(query.provider.as_deref(), &caller_key);
         let resi_allowed_providers = self.get_resi_allowed_providers();
+        let req_cc = query.normalized_country();
 
         if let Some(leased_proxy) = self.try_resolve_active_lease(
             &guard,
@@ -161,7 +184,7 @@ impl ProxyPool {
             let effective_session =
                 self.resolve_effective_session_token(&leased_proxy, query, strategy);
             return if let Some(token) = effective_session {
-                Some(leased_proxy.with_sticky_session_for(&token, query.country.as_deref()))
+                Some(leased_proxy.with_sticky_session_for(&token, req_cc.as_deref()))
             } else {
                 Some(leased_proxy)
             };
@@ -237,13 +260,13 @@ impl ProxyPool {
         })
         .flatten();
         if let Some(pin_tok) = pref_pinned_tok {
-            let pref_cc = query.country.as_deref().or(materialized.country.as_deref());
+            let pref_cc = req_cc.as_deref().or(materialized.country.as_deref());
             return Some(materialized.with_pinned_session_token(pin_tok, pref_cc));
         }
         let effective_session =
             self.resolve_effective_session_token(&materialized, query, strategy);
         if let Some(token) = effective_session {
-            Some(materialized.with_sticky_session_for(&token, query.country.as_deref()))
+            Some(materialized.with_sticky_session_for(&token, req_cc.as_deref()))
         } else {
             Some(materialized)
         }
@@ -290,6 +313,8 @@ impl ProxyPool {
             client_cursor,
             resi_allowed_providers: &resi_allowed_providers,
         };
+        let req_cc = query.normalized_country();
+        let req_reg = query.normalized_region();
         if let Some(fallback) = select_fallback_candidate(&guard, failed_id, query, &fallback_ctx) {
             drop(guard);
             let mat =
@@ -307,17 +332,26 @@ impl ProxyPool {
             self.record_active_lease_for_proxy(&caller_key, query, &mat);
             let effective_session = self.resolve_effective_session_token(&mat, query, strategy);
             return if let Some(token) = effective_session {
-                Some(mat.with_sticky_session_for(&token, query.country.as_deref()))
+                Some(mat.with_sticky_session_for(&token, req_cc.as_deref()))
             } else {
                 Some(mat)
             };
         }
-        // If no distinct proxy is available, rotate to another concrete host inside the same Group Proxy.
         let now_secs = now_epoch_secs();
         let group_match = guard
             .iter()
             .find(|p| {
                 same_proxy_identity(p, failed_id)
+                    && !(req_cc.is_some() && p.is_region_only())
+                    && req_cc.as_deref().is_none_or(|cc| {
+                        p.country
+                            .as_deref()
+                            .is_some_and(|pc| countries_match(pc, cc))
+                            || p.adapt_country(cc).is_some()
+                    })
+                    && req_reg
+                        .as_deref()
+                        .is_none_or(|target_reg| p.matches_region(target_reg))
                     && p.enabled
                     && !p.has_malformed_auth_username()
                     && !p.is_auth_quarantined(now_secs)
@@ -353,7 +387,7 @@ impl ProxyPool {
         }
         let effective_session = self.resolve_effective_session_token(&mat, query, strategy);
         if let Some(token) = effective_session {
-            Some(mat.with_sticky_session_for(&token, query.country.as_deref()))
+            Some(mat.with_sticky_session_for(&token, req_cc.as_deref()))
         } else {
             Some(mat)
         }

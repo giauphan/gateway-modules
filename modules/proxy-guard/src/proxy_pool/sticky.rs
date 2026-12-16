@@ -21,31 +21,39 @@ pub(super) struct StickyAssignment {
 }
 
 pub(super) fn sticky_session_key(query: &ProxySelectionQuery) -> String {
-    query
+    let norm_cc = query.normalized_country();
+    let norm_reg = query.normalized_region();
+    if let Some(sid) = query
         .session_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            format!(
-                "__timed10m__:pool={}:cc={}:tag={}:prov={}:tier={}:cip={}",
-                query.pool.as_deref().unwrap_or("*").to_ascii_lowercase(),
-                query.country.as_deref().unwrap_or("*").to_ascii_uppercase(),
-                query.tag.as_deref().unwrap_or("*").to_ascii_lowercase(),
-                query
-                    .provider
-                    .as_deref()
-                    .unwrap_or("*")
-                    .to_ascii_lowercase(),
-                query.clean_tier().as_str(),
-                query
-                    .client_ip
-                    .as_deref()
-                    .unwrap_or("local")
-                    .to_ascii_lowercase()
-            )
-        })
+    {
+        return match (norm_cc.as_deref(), norm_reg.as_deref()) {
+            (None, None) => sid.to_string(),
+            (Some(cc), None) => format!("{sid}:cc={cc}"),
+            (None, Some(reg)) => format!("{sid}:reg={reg}"),
+            (Some(cc), Some(reg)) => format!("{sid}:cc={cc}:reg={reg}"),
+        };
+    }
+    format!(
+        "__timed10m__:pool={}:cc={}:reg={}:tag={}:prov={}:tier={}:cip={}",
+        query.pool.as_deref().unwrap_or("*").to_ascii_lowercase(),
+        norm_cc.as_deref().unwrap_or("*"),
+        norm_reg.as_deref().unwrap_or("*"),
+        query.tag.as_deref().unwrap_or("*").to_ascii_lowercase(),
+        query
+            .provider
+            .as_deref()
+            .unwrap_or("*")
+            .to_ascii_lowercase(),
+        query.clean_tier().as_str(),
+        query
+            .client_ip
+            .as_deref()
+            .unwrap_or("local")
+            .to_ascii_lowercase()
+    )
 }
 
 impl ProxyPool {
@@ -88,6 +96,10 @@ impl ProxyPool {
             .exclude_ids
             .iter()
             .any(|ex| super::identity::same_proxy_identity(selected, ex));
+        let geo_key = query
+            .normalized_country()
+            .or_else(|| query.normalized_region().map(|r| format!("reg-{r}")))
+            .unwrap_or_else(|| "*".to_string());
 
         if query.round_robin {
             if sticky_cfg.is_some() {
@@ -104,10 +116,8 @@ impl ProxyPool {
             }
             if let Some(cfg) = sticky_cfg {
                 let key = format!(
-                    "sid:{}:{}:{}",
+                    "sid:{}:{geo_key}:{trimmed}",
                     selected.pool_name.as_deref().unwrap_or("default"),
-                    query.country.as_deref().unwrap_or("*").to_ascii_uppercase(),
-                    trimmed
                 );
                 if !excluded_same_family {
                     if let Ok(sessions) = self.sticky_sessions.read() {
@@ -133,9 +143,8 @@ impl ProxyPool {
                 return Some(format!("auto-rr-{epoch}"));
             }
             let auto_key = format!(
-                "auto:{}:cc={}:prov={}:tier={}:cip={}",
+                "auto:{}:geo={geo_key}:prov={}:tier={}:cip={}",
                 selected.pool_name.as_deref().unwrap_or(&selected.id),
-                query.country.as_deref().unwrap_or("*").to_ascii_uppercase(),
                 query
                     .provider
                     .as_deref()

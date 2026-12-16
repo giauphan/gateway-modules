@@ -8,11 +8,12 @@ use super::proxy_lease::{
     parse_bool_flag, resolve_interceptor_server,
 };
 use crate::domain::{
-    is_resi_allowed_for_provider, parse_proxy_input_with_mode, prefers_group_proxy,
-    resolve_explicit_or_inferred_provider, ProxyProtocol, ProxyRotationStrategy,
-    ProxySelectionQuery, RequestLogEntry,
+    is_resi_allowed_for_provider, json_requests_auto_region, parse_proxy_input_with_mode,
+    prefers_group_proxy, resolve_explicit_or_inferred_provider, ProxyProtocol,
+    ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
+use crate::proxy_server::probe::maybe_auto_probe_proxy_region;
 use crate::rpc::{make_error_resp, make_json_resp};
 use crate::service::{current_utc_time_str, ProxyGuardService};
 use serde_json::{json, Value};
@@ -48,6 +49,7 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let default_group_mode = prefers_group_proxy(body);
+    let top_auto_region = json_requests_auto_region(body);
 
     if let Some(arr) = body.get("proxies").and_then(|v| v.as_array()) {
         let mut parsed_proxies = Vec::with_capacity(arr.len());
@@ -63,9 +65,11 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             } else {
                 default_group_mode
             };
+            let item_auto_region = top_auto_region || json_requests_auto_region(item);
             match parse_proxy_input_with_mode(item, item_group_mode) {
                 Ok(items) => {
-                    for proxy in items {
+                    for mut proxy in items {
+                        maybe_auto_probe_proxy_region(&mut proxy, item_auto_region);
                         parsed_proxies.push((idx, proxy));
                     }
                 }
@@ -103,33 +107,43 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
     }
 
     match parse_proxy_input_with_mode(body, default_group_mode) {
-        Ok(items) if items.len() > 1 => match service.add_proxies_batch(items) {
-            Ok(added_ids) => {
-                if switch_to_round_robin && !added_ids.is_empty() {
-                    if let Err(err) = service.set_strategy(ProxyRotationStrategy::RoundRobin) {
-                        eprintln!("[proxy-guard] failed to switch strategy to round_robin: {err}");
-                    }
-                }
-                let first_id = added_ids.first().cloned().unwrap_or_default();
-                make_json_resp(
-                    200,
-                    json!({
-                        "status": "ok",
-                        "message": format!("Expanded range and registered {} proxies", added_ids.len()),
-                        "id": first_id,
-                        "added_count": added_ids.len(),
-                        "added_ids": added_ids,
-                        "expanded_range": true,
-                        "group_proxy": false,
-                        "strategy": service.get_strategy()
-                    }),
-                )
+        Ok(mut items) if items.len() > 1 => {
+            for p in &mut items {
+                maybe_auto_probe_proxy_region(p, top_auto_region);
             }
-            Err(e) => make_error_resp(500, &e),
-        },
+            match service.add_proxies_batch(items) {
+                Ok(added_ids) => {
+                    if switch_to_round_robin && !added_ids.is_empty() {
+                        if let Err(err) = service.set_strategy(ProxyRotationStrategy::RoundRobin) {
+                            eprintln!(
+                                "[proxy-guard] failed to switch strategy to round_robin: {err}"
+                            );
+                        }
+                    }
+                    let first_id = added_ids.first().cloned().unwrap_or_default();
+                    make_json_resp(
+                        200,
+                        json!({
+                            "status": "ok",
+                            "message": format!("Expanded range and registered {} proxies", added_ids.len()),
+                            "id": first_id,
+                            "added_count": added_ids.len(),
+                            "added_ids": added_ids,
+                            "expanded_range": true,
+                            "group_proxy": false,
+                            "strategy": service.get_strategy()
+                        }),
+                    )
+                }
+                Err(e) => make_error_resp(500, &e),
+            }
+        }
         Ok(mut items) => match items.pop() {
-            Some(proxy) => {
+            Some(mut proxy) => {
+                maybe_auto_probe_proxy_region(&mut proxy, top_auto_region);
                 let group_size = proxy.group_size();
+                let resolved_region = proxy.region.clone();
+                let is_region_only = proxy.is_region_only();
                 match service.add_proxy(proxy) {
                     Ok(id) => {
                         if switch_to_round_robin {
@@ -151,6 +165,8 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
                                     "Proxy registered successfully".to_string()
                                 },
                                 "id": id,
+                                "region": resolved_region,
+                                "region_only": is_region_only,
                                 "group_proxy": group_size > 1,
                                 "group_size": group_size,
                                 "strategy": service.get_strategy()
@@ -214,6 +230,10 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             .map(|s| s.to_string()),
         country: query_val
             .get("country")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        region: query_val
+            .get("region")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
         tag: query_val
@@ -298,16 +318,9 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 query.client_ip.as_deref(),
                 &interceptor_server,
             );
-            // Default residential leases through Proxy Guard's bandwidth-saving interceptor
-            // when the listener is enabled and reachable, unless the caller explicitly opted out
-            // (`mode=direct` / `mode=direct-proxy` / `mode=raw` or `interceptor=false`).
             let use_interceptor = explicit_interceptor
                 .unwrap_or_else(|| proxy.is_residential_product() && interceptor_reachable);
 
-            // Playwright / Camoufox / Firefox / Chromium do not support authenticated `socks5://` proxies.
-            // Automatically bridge `playwright_config` through Proxy Guard's local HTTP→SOCKS5 interceptor
-            // when the selected upstream proxy is authenticated SOCKS5, the local listener is enabled,
-            // AND the resolved bridge endpoint is actually reachable by the caller (not 127.0.0.1 for a remote worker).
             let auto_socks5_http_bridge = !use_interceptor
                 && explicit_interceptor != Some(false)
                 && proxy.protocol == ProxyProtocol::Socks5
@@ -341,11 +354,18 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 .as_deref()
                 .or(query.pool.as_deref())
                 .unwrap_or("default");
+            let req_cc = query.normalized_country();
             let cc_label = proxy
                 .country
                 .as_deref()
-                .or(query.country.as_deref())
+                .or(req_cc.as_deref())
                 .unwrap_or("-");
+            let reg_suffix = proxy
+                .effective_region()
+                .map(str::to_string)
+                .or_else(|| query.normalized_region())
+                .map(|r| format!(" region={r}"))
+                .unwrap_or_default();
             let mode_label = if use_interceptor {
                 "intercept"
             } else if auto_socks5_http_bridge {
@@ -372,7 +392,9 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 host: format!("{}:{}", proxy.host, proxy.port),
                 action: format!("Leased ({applied_strategy})"),
                 category: "ProxyPool".to_string(),
-                reason: format!("pool={pool_label} country={cc_label} mode={mode_label}"),
+                reason: format!(
+                    "pool={pool_label} country={cc_label}{reg_suffix} mode={mode_label}"
+                ),
                 bytes_saved: 0,
                 client_ip,
                 upstream_proxy: Some(proxy.id.clone()),
@@ -429,15 +451,25 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             )
         }
         None => {
-            let mut msg = match (&query.pool, &query.country) {
-                (Some(p), Some(c)) => {
+            let norm_cc = query.normalized_country();
+            let norm_reg = query.normalized_region();
+            let mut msg = match (&query.pool, norm_cc.as_deref(), norm_reg.as_deref()) {
+                (Some(p), Some(c), _) => {
                     format!("No healthy upstream proxy available for pool '{p}' country '{c}'")
                 }
-                (None, Some(c)) => {
+                (None, Some(c), _) => {
                     format!("No healthy upstream proxy available for country '{c}' in pool")
                 }
-                (Some(p), None) => format!("No healthy upstream proxy available in pool '{p}'"),
-                (None, None) => "No healthy upstream proxy available in pool".to_string(),
+                (Some(p), None, Some(r)) => {
+                    format!("No healthy upstream proxy available for pool '{p}' region '{r}'")
+                }
+                (None, None, Some(r)) => {
+                    format!("No healthy upstream proxy available for region '{r}' in pool")
+                }
+                (Some(p), None, None) => {
+                    format!("No healthy upstream proxy available in pool '{p}'")
+                }
+                (None, None, None) => "No healthy upstream proxy available in pool".to_string(),
             };
             let resi_allowed = service.get_resi_allowed_providers();
             if !resi_allowed.is_empty()
@@ -455,13 +487,15 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let pool_label = query.pool.as_deref().unwrap_or("default");
-            let cc_label = query.country.as_deref().unwrap_or("*");
+            let geo_label = norm_cc
+                .or_else(|| norm_reg.map(|r| format!("region-{r}")))
+                .unwrap_or_else(|| "*".to_string());
             service.log_request(RequestLogEntry {
-                id: format!("lease_err_{pool_label}_{cc_label}"),
+                id: format!("lease_err_{pool_label}_{geo_label}"),
                 timestamp: current_utc_time_str(),
                 method: "LEASE".to_string(),
-                url: format!("pool://{pool_label}?country={cc_label}"),
-                host: format!("pool:{pool_label} ({cc_label})"),
+                url: format!("pool://{pool_label}?geo={geo_label}"),
+                host: format!("pool:{pool_label} ({geo_label})"),
                 action: "Lease Failed (404)".to_string(),
                 category: "ProxyPool".to_string(),
                 reason: msg.clone(),

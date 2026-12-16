@@ -32,6 +32,8 @@ pub struct RangeCheckItemResult {
     pub protocol: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub country: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     pub proxy_url_masked: String,
     pub ok: bool,
     pub check_mode: &'static str,
@@ -60,6 +62,7 @@ fn make_failed_range_item(
         port: proxy.port,
         protocol: proxy.protocol.scheme().to_string(),
         country: proxy.country.clone(),
+        region: proxy.effective_region().map(str::to_string),
         proxy_url_masked: masked,
         ok: false,
         check_mode,
@@ -170,6 +173,7 @@ fn check_dns_and_tcp(proxy: &UpstreamProxy, timeout_secs: u64) -> RangeCheckItem
             port: proxy.port,
             protocol: proxy.protocol.scheme().to_string(),
             country: proxy.country.clone(),
+            region: proxy.effective_region().map(str::to_string),
             proxy_url_masked: masked,
             ok: true,
             check_mode: "dns_tcp",
@@ -215,6 +219,10 @@ fn check_single_expanded_proxy(
             port: proxy.port,
             protocol: probe.protocol,
             country: proxy.country.clone(),
+            region: proxy
+                .effective_region()
+                .map(str::to_string)
+                .or(probe.exit_region),
             proxy_url_masked: probe.proxy_url_masked,
             ok: probe.ok,
             check_mode: "probe",
@@ -313,8 +321,6 @@ pub fn execute_range_check(
         if healthy_count == 0 && !add_all {
             return Err((400, "No healthy hosts found in range to add".to_string()));
         }
-        // Keep compact Group mode when registering the entire range (`add_all` or all hosts healthy).
-        // When `add_healthy: true` produces a mixed healthy/failed result, register only the healthy concrete hosts.
         if group_mode && (add_all || all_healthy) {
             let group_items = parse_proxy_input_with_mode(body, true).map_err(|e| (400, e))?;
             if let Some(first) = group_items.first() {
@@ -338,7 +344,9 @@ pub fn execute_range_check(
             added_ids = service.add_proxies_batch(to_add).map_err(|e| (500, e))?;
         }
         if switch_rr && !added_ids.is_empty() {
-            let _ = service.set_strategy(ProxyRotationStrategy::RoundRobin);
+            if let Err(err) = service.set_strategy(ProxyRotationStrategy::RoundRobin) {
+                eprintln!("[proxy-guard] failed to switch strategy to round_robin: {err}");
+            }
         }
     }
 

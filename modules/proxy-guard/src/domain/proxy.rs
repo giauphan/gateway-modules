@@ -9,13 +9,18 @@ use super::proxy_parser::{
     extract_country_from_auth, extract_country_from_username, has_malformed_auth_username,
     infer_provider_host_country, infer_proxy_tier_tag, is_rayobyte_password_routed_host,
     parse_proxy_components, replace_country_in_username, replace_existing_country_marker,
-    split_inline_country_and_tag, strip_cli_proxy_prefix, url_encode_userinfo,
+    split_inline_geo_and_tag, strip_cli_proxy_prefix, url_encode_userinfo,
+};
+use super::proxy_region::{
+    extract_region_from_auth_text, infer_provider_host_region, is_auto_region_token,
+    is_unambiguous_region_token, normalize_region_code, strip_trailing_region_annotation,
 };
 pub use super::proxy_types::{
     CleanProxyTier, PlaywrightProxyConfig, ProxyFeedbackSignal, ProxyRotationStrategy,
     ProxySelectionQuery, StickySessionConfig,
 };
 use serde::{Deserialize, Serialize};
+use std::ops::Not;
 
 /// Upstream proxy protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -62,6 +67,13 @@ pub struct UpstreamProxy {
     pub port: u16,
     pub auth: Option<ProxyAuth>,
     pub country: Option<String>,
+    /// Optional macro-region code (`NA`, `EU`, `AS`, `SA`, `OC`, `AF`, `ME`) for regional proxies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// True when this proxy only routes by geographic region (cannot fix a specific country)
+    /// and therefore MUST ONLY serve requests that do not select a fixed `country`.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub region_only: bool,
     pub weight: u32,
     pub enabled: bool,
     pub failure_count: u32,
@@ -71,62 +83,84 @@ pub struct UpstreamProxy {
     pub pool_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticky_session: Option<StickySessionConfig>,
-    /// Unix epoch timestamp (seconds) until which this proxy is quarantined after HTTP 407.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quarantined_until_epoch_secs: Option<u64>,
-    /// Unix epoch timestamp (seconds) until which this proxy is in rate-limit/anti-bot cooldown (429/403).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooldown_until_epoch_secs: Option<u64>,
-    /// Most recent failure reason recorded for this proxy (cleared on recovery).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    /// UTC timestamp string (HH:MM:SS UTC) of the most recent failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_at: Option<String>,
 }
 
 impl UpstreamProxy {
-    /// Parses an upstream proxy definition string into a structured UpstreamProxy entity.
-    ///
-    /// Supported formats:
-    /// - `http://user:pass@host:port` (optional `#US` or `|US` country acronym suffix, or `US|` prefix)
-    /// - `socks5://host:port`
-    /// - `host:port:user:pass` or `host:port:user:pass:US` (standard proxy vendor format)
-    /// - `host:port`
+    /// Parses an upstream proxy definition string into a structured [`UpstreamProxy`] entity.
     pub fn parse(
         raw_url: &str,
         name: Option<&str>,
         country: Option<&str>,
         tags: Option<Vec<String>>,
     ) -> Result<Self, String> {
-        let trimmed = strip_cli_proxy_prefix(raw_url);
+        let (without_trailing_reg, trailing_region) = strip_trailing_region_annotation(raw_url);
+        let trimmed = strip_cli_proxy_prefix(without_trailing_reg);
         if trimmed.is_empty() {
             return Err("Proxy URL cannot be empty".to_string());
         }
 
-        let (stripped_url, inline_tag_country, inline_tag) = split_inline_country_and_tag(trimmed);
+        let (stripped_url, inline_tag_country, inline_region, inline_tag) =
+            split_inline_geo_and_tag(trimmed);
         let (protocol, host, port, parsed_auth, vendor_country) =
             parse_proxy_components(stripped_url)?;
-        let auth = parsed_auth.or_else(|| super::proxy_parser::extract_cli_proxy_auth(raw_url));
+        let auth = parsed_auth.or_else(|| extract_cli_proxy_auth(without_trailing_reg));
 
-        let parsed_country_arg = country.and_then(parse_country_input);
+        let (arg_country, arg_region, arg_auto_region) = match country.map(str::trim) {
+            Some(c) if is_auto_region_token(c) => (None, None, true),
+            Some(c) if is_unambiguous_region_token(c) => {
+                (None, normalize_region_code(c).map(str::to_string), true)
+            }
+            other => (other, None, false),
+        };
+
+        let parsed_country_arg = arg_country.and_then(parse_country_input);
         let (explicit_country, force_cc_username) = match parsed_country_arg {
             Some((cc, append_cc)) => (Some(cc), append_cc),
             None => (None, false),
         };
 
-        let detected_country = explicit_country
-            .or(inline_tag_country)
-            .or(vendor_country)
-            .or_else(|| auth.as_ref().and_then(extract_country_from_auth))
-            .or_else(|| infer_provider_host_country(&host));
+        let region_hint = trailing_region
+            .map(str::to_string)
+            .or(arg_region)
+            .or(inline_region);
 
-        let id = super::proxy_parser::compute_proxy_id(
-            &host,
-            port,
-            auth.as_ref(),
-            detected_country.as_deref(),
-        );
+        let detected_country = if region_hint.is_some() || arg_auto_region {
+            None
+        } else {
+            explicit_country
+                .or(inline_tag_country)
+                .or(vendor_country)
+                .or_else(|| auth.as_ref().and_then(extract_country_from_auth))
+                .or_else(|| infer_provider_host_country(&host))
+        };
+
+        let detected_region = region_hint
+            .or_else(|| {
+                auth.as_ref()
+                    .and_then(|a| {
+                        extract_region_from_auth_text(&a.username)
+                            .or_else(|| extract_region_from_auth_text(&a.password))
+                    })
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                detected_country
+                    .is_none()
+                    .then(|| infer_provider_host_region(&host).map(str::to_string))
+                    .flatten()
+            });
+        let region_only =
+            arg_auto_region || (detected_region.is_some() && detected_country.is_none());
+
+        let id = compute_proxy_id(&host, port, auth.as_ref(), detected_country.as_deref());
         let proxy_name = name.unwrap_or(&id).to_string();
 
         let canonical_url = match &auth {
@@ -189,6 +223,8 @@ impl UpstreamProxy {
             port,
             auth,
             country: detected_country.clone(),
+            region: detected_region,
+            region_only,
             weight: 1,
             enabled: true,
             failure_count: 0,
@@ -211,10 +247,6 @@ impl UpstreamProxy {
         Ok(proxy)
     }
 
-    /// Returns true if the host belongs to a known commercial/VPN proxy provider that
-    /// strictly requires username + password authentication (so saving `auth: None` would
-    /// always produce HTTP 407), unless the proxy is explicitly tagged for IP-whitelist auth
-    /// (`ip_auth` / `ip-auth` / `no_auth`).
     pub fn host_requires_auth(&self) -> bool {
         if self.tags.iter().any(|t| {
             t.eq_ignore_ascii_case("ip_auth")
@@ -225,6 +257,7 @@ impl UpstreamProxy {
         }
         const AUTH_REQUIRED_SUFFIXES: &[&str] = &[
             "surfshark.com",
+            "enzonic.com",
             "oxylabs.io",
             "brightdata.com",
             "luminati.io",
@@ -243,8 +276,6 @@ impl UpstreamProxy {
             .any(|suffix| h == *suffix || h.ends_with(&format!(".{suffix}")))
     }
 
-    /// Returns all concrete hostnames represented by this proxy record
-    /// (`vec![self.host]` for single proxies, or expanded hosts for range Group Proxies).
     pub fn concrete_hosts(&self) -> Vec<String> {
         super::proxy_range::expand_host_range(&self.host)
             .ok()
@@ -252,13 +283,10 @@ impl UpstreamProxy {
             .unwrap_or_else(|| vec![self.host.clone()])
     }
 
-    /// Number of concrete nodes in this proxy (`> 1` indicates a Group/Range Proxy).
     pub fn group_size(&self) -> usize {
         self.concrete_hosts().len()
     }
 
-    /// Returns `true` when this proxy is either an unmaterialized Group/Range Proxy or a concrete
-    /// host materialized from one (`self.id` still carries the range template host).
     pub fn is_group_proxy_member(&self) -> bool {
         if self.group_size() > 1 {
             return true;
@@ -268,8 +296,6 @@ impl UpstreamProxy {
         })
     }
 
-    /// Materializes a concrete node [`UpstreamProxy`] from a Group/Range template while
-    /// preserving `self.id` so health reporting and counters aggregate on the Group record.
     pub fn materialize_host(&self, concrete_host: &str) -> Self {
         if self.host == concrete_host {
             return self.clone();
@@ -297,7 +323,6 @@ impl UpstreamProxy {
         out
     }
 
-    /// Returns the concrete `host:port[:username]` identifier for the materialized host.
     pub fn concrete_id(&self) -> String {
         match &self.auth {
             Some(a) => format!("{}:{}:{}", self.host, self.port, a.username),
@@ -305,8 +330,6 @@ impl UpstreamProxy {
         }
     }
 
-    /// Returns a copy whose `id` is set to the concrete materialized `host:port[:username]`
-    /// so client failure reports isolate only the failing node rather than the whole group.
     pub fn with_concrete_lease_id(&self) -> Self {
         let cid = self.concrete_id();
         if self.id == cid {
@@ -317,9 +340,6 @@ impl UpstreamProxy {
         out
     }
 
-    /// Validates all domain invariants before persisting this proxy into storage/database.
-    /// Fails closed on missing required fields, control characters, incomplete credentials,
-    /// invalid country codes, or missing auth on known auth-required commercial/VPN hosts.
     pub fn validate_for_persistence(&self) -> Result<(), String> {
         let has_ctrl = |s: &str| s.bytes().any(|b| b.is_ascii_control());
         if self.id.trim().is_empty() || has_ctrl(&self.id) {
@@ -338,6 +358,21 @@ impl UpstreamProxy {
             return Err("Proxy 'url' cannot be empty or contain control characters".to_string());
         }
         super::proxy_range::expand_host_range(&self.host)?;
+        if let Some(ref reg) = self.region {
+            if normalize_region_code(reg).is_none() {
+                return Err(format!(
+                    "Proxy '{}' has invalid region code '{}' (expected NA, EU, AS, SA, OC, AF, or ME)",
+                    self.host,
+                    reg.trim()
+                ));
+            }
+        }
+        if self.region_only && self.country.is_some() {
+            return Err(format!(
+                "Proxy '{}' is region-only and cannot specify a fixed country code",
+                self.host
+            ));
+        }
         if let Some(ref cc) = self.country {
             let trimmed = cc.trim();
             if trimmed.len() != 2 || !trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
@@ -373,20 +408,20 @@ impl UpstreamProxy {
         Ok(())
     }
 
-    /// Returns true if this proxy has auth credentials with an empty or prefix-only malformed username
-    /// (e.g. `"-country-vn"` missing its base account name).
     pub fn has_malformed_auth_username(&self) -> bool {
         self.auth
             .as_ref()
             .is_some_and(|a| has_malformed_auth_username(&a.username))
     }
 
-    /// Returns true if this proxy belongs to a geo-targeted provider whose username
-    /// accepts `-cc-<country>` / `-country-<COUNTRY>` suffixes (e.g. Oxylabs residential/DC).
-    /// Returns false for fixed-credential VPN or static proxies (e.g. Surfshark) so their
-    /// authentication credentials are never corrupted with `-cc-<country>`.
     pub fn supports_cc_username_suffix(&self) -> bool {
+        if self.is_region_only() {
+            return false;
+        }
         let host_lower = self.host.to_ascii_lowercase();
+        if host_lower.ends_with(".enzonic.com") || host_lower == "enzonic.com" {
+            return false;
+        }
         let user_lower = self
             .auth
             .as_ref()
@@ -414,22 +449,22 @@ impl UpstreamProxy {
             || pass_lower.contains("_country-")
     }
 
-    /// Returns true if the username ends with `-cc-<xx>` / `_cc_<xx>` on a proxy host/username
-    /// that does not look like a residential/datacenter geo-targeting provider (e.g. Surfshark).
     pub fn has_likely_unintended_cc_suffix(&self) -> bool {
         let Some(ref auth) = self.auth else {
             return false;
         };
         let host_lower = self.host.to_ascii_lowercase();
         let user_lower = auth.username.to_ascii_lowercase();
-        let is_known_cc_provider = host_lower.starts_with("pr.")
-            || host_lower.starts_with("dc.")
-            || is_rayobyte_password_routed_host(&host_lower)
-            || user_lower.starts_with("customer-")
-            || user_lower.starts_with("user-dc")
-            || user_lower.contains("resi")
-            || user_lower.contains("-dc_")
-            || user_lower.contains("_dc_");
+        let is_known_cc_provider = !self.is_region_only()
+            && !host_lower.ends_with(".enzonic.com")
+            && (host_lower.starts_with("pr.")
+                || host_lower.starts_with("dc.")
+                || is_rayobyte_password_routed_host(&host_lower)
+                || user_lower.starts_with("customer-")
+                || user_lower.starts_with("user-dc")
+                || user_lower.contains("resi")
+                || user_lower.contains("-dc_")
+                || user_lower.contains("_dc_"));
         if is_known_cc_provider {
             return false;
         }
@@ -441,7 +476,6 @@ impl UpstreamProxy {
             && bytes[bytes.len() - 1].is_ascii_alphabetic()
     }
 
-    /// Returns the canonical proxy URL with passwords masked (safe for logging & MCP outputs).
     pub fn masked_url(&self) -> String {
         match &self.auth {
             Some(a) => format!(
@@ -455,7 +489,6 @@ impl UpstreamProxy {
         }
     }
 
-    /// Returns a copy of the proxy entity with credentials masked for safe serialization.
     pub fn to_masked(&self) -> Self {
         let mut cloned = self.clone();
         cloned.url = self.masked_url();
@@ -465,8 +498,6 @@ impl UpstreamProxy {
         cloned
     }
 
-    /// Returns a 1-line pool representation, preserving an explicit `#CC` country suffix
-    /// when the country acronym is not already encoded in the username.
     pub fn pool_line(&self) -> String {
         if let Some(ref cc) = self.country {
             let in_auth = self
@@ -478,11 +509,16 @@ impl UpstreamProxy {
             if !in_auth {
                 return format!("{}#{}", self.url, cc);
             }
+        } else if let Some(ref reg) = self.region {
+            let in_host = infer_provider_host_region(&self.host)
+                .is_some_and(|inferred| inferred.eq_ignore_ascii_case(reg));
+            if !in_host {
+                return format!("{}#region:{}", self.url, reg);
+            }
         }
         self.url.clone()
     }
 
-    /// Formats this proxy into a standard format for client tools (Playwright, Puppeteer).
     pub fn to_playwright_config(&self) -> PlaywrightProxyConfig {
         PlaywrightProxyConfig {
             server: format!("{}://{}:{}", self.protocol.scheme(), self.host, self.port),
@@ -491,9 +527,10 @@ impl UpstreamProxy {
         }
     }
 
-    /// Returns a copy of this proxy with `-cc-<country>` appended/replaced in its username
-    /// (and updates `id`, `url`, and `country` accordingly).
     pub fn with_cc_username(&self, target_country: &str) -> Self {
+        if self.is_region_only() {
+            return self.clone();
+        }
         let target_upper = target_country.trim().to_ascii_uppercase();
         let target_lower = target_upper.to_ascii_lowercase();
         let mut updated = self.clone();
@@ -548,19 +585,16 @@ impl UpstreamProxy {
         updated
     }
 
-    /// Returns true if this proxy is currently quarantined due to HTTP 407 authentication failure.
     pub fn is_auth_quarantined(&self, now_epoch_secs: u64) -> bool {
         self.quarantined_until_epoch_secs
             .is_some_and(|until| now_epoch_secs < until)
     }
 
-    /// Returns true if this proxy is currently in temporary rate-limit/anti-bot cooldown (HTTP 429/403).
     pub fn is_in_cooldown(&self, now_epoch_secs: u64) -> bool {
         self.cooldown_until_epoch_secs
             .is_some_and(|until| now_epoch_secs < until)
     }
 
-    /// Returns true if this proxy belongs to the named pool (matches `pool_name` or any tag).
     pub fn matches_pool(&self, pool: &str) -> bool {
         let target = pool.trim();
         if target.is_empty() {
@@ -574,8 +608,6 @@ impl UpstreamProxy {
         self.tags.iter().any(|t| t.eq_ignore_ascii_case(target))
     }
 
-    /// Extracts optional explicit proxy credentials from a JSON object supporting
-    /// `account`/`username`/`user` + `password`/`pass` or nested `auth: { account, username, password }`.
     pub fn extract_auth_from_json(obj: &serde_json::Value) -> Option<ProxyAuth> {
         if let Some(auth_obj) = obj.get("auth").and_then(|v| v.as_object()) {
             let user = auth_obj
@@ -618,9 +650,6 @@ impl UpstreamProxy {
         None
     }
 
-    /// Parses a proxy from either a JSON string URL or a JSON object (`url` or separate
-    /// `server_address`/`host`/`server`, `port`, `protocol`, `account`/`username`, `password`,
-    /// `country`, `pool_name`, `tags`, `sticky_session`), validating credentials and bounds.
     pub fn parse_from_json(val: &serde_json::Value) -> Result<Self, String> {
         match val {
             serde_json::Value::String(s) => {
@@ -643,7 +672,6 @@ impl UpstreamProxy {
                     .map(|s| s.to_string());
                 let sticky = StickySessionConfig::parse_optional_from_json(val)?;
 
-                // Fail closed if caller entered a password without specifying an account/username
                 let has_nonempty_password = obj
                     .get("password")
                     .or_else(|| obj.get("pass"))
@@ -685,6 +713,7 @@ impl UpstreamProxy {
                 let country_explicit = country.and_then(parse_country_input).is_some();
                 let proxy = Self::parse(&url_candidate, name, country, tags)?
                     .with_auth_internal(explicit_auth, !country_explicit)
+                    .apply_json_region_fields(obj)?
                     .with_pool_and_sticky(pool_name, sticky);
                 proxy.validate_for_persistence()?;
                 Ok(proxy)
@@ -693,8 +722,6 @@ impl UpstreamProxy {
         }
     }
 
-    /// Attaches or overrides upstream proxy authentication credentials (e.g. from separate
-    /// `username`/`password` or `auth` JSON fields) and rebuilds `id`, `name`, and `url`.
     pub fn with_auth(self, auth: Option<ProxyAuth>) -> Self {
         self.with_auth_internal(auth, true)
     }
@@ -711,11 +738,20 @@ impl UpstreamProxy {
             return self;
         }
         let old_id = self.id.clone();
-        if allow_recompute_country || self.country.is_none() {
+        if !self.is_region_only() && (allow_recompute_country || self.country.is_none()) {
             if let Some(inferred) = extract_country_from_auth(&a) {
                 self.country = Some(inferred);
             } else if allow_recompute_country {
                 self.country = infer_provider_host_country(&self.host);
+            }
+        }
+        if self.country.is_none() && self.region.is_none() {
+            if let Some(reg) = extract_region_from_auth_text(&a.username)
+                .or_else(|| extract_region_from_auth_text(&a.password))
+                .or_else(|| infer_provider_host_region(&self.host))
+            {
+                self.region = Some(reg.to_string());
+                self.region_only = true;
             }
         }
         let new_id = compute_proxy_id(&self.host, self.port, Some(&a), self.country.as_deref());
@@ -735,7 +771,6 @@ impl UpstreamProxy {
         self
     }
 
-    /// Returns a copy of this proxy with an explicit pool name and optional sticky session config.
     pub fn with_pool_and_sticky(
         mut self,
         pool_name: Option<String>,

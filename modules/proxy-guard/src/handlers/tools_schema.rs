@@ -106,13 +106,16 @@ pub(super) fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "proxy-guard__add_upstream_proxy",
-            "description": "Registers one or multiple upstream proxies into the multi-proxy pool.",
+            "description": "Registers one or multiple upstream proxies (including auto-detected regional gateways such as na1/eu1 that serve only requests without a country filter) into the multi-proxy pool.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "Proxy URL (e.g. http://user:pass@host:port or socks5://host:port)" },
+                    "url": { "type": "string", "description": "Proxy URL or pasted curl -x snippet (e.g. https://user:pass@na1.px.enzonic.com:21403 <= na1)" },
                     "name": { "type": "string", "description": "Optional friendly name" },
-                    "country": { "type": "string", "description": "Optional ISO country code (e.g. US, VN, SG)" },
+                    "country": { "type": "string", "description": "Optional ISO country code (e.g. US, VN, SG). Leave unset for region-only proxies." },
+                    "region": { "type": "string", "description": "Optional macro-region code (NA, EU, AS, SA, OC, AF, ME, na1, eu1, or 'auto' for live GeoIP auto-region). Marks proxy region-only so it serves only requests without a country filter." },
+                    "region_only": { "type": "boolean", "description": "When true, restricts this proxy exclusively to requests that do not select a fixed country" },
+                    "auto_region": { "type": "boolean", "description": "When true, auto-detects the proxy's macro-region from its hostname or live GeoIP probe without pinning a country" },
                     "tags": { "type": "array", "items": { "type": "string" } },
                     "proxies": {
                         "type": "array",
@@ -131,17 +134,18 @@ pub(super) fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "proxy-guard__get_next_proxy",
-            "description": "Selects the next upstream proxy from the pool according to rotation strategy (round_robin, sticky_session, lowest_failures, random, or dynamic_clean [Static IP -> Resi RR + high success rate]). Returns Playwright/Puppeteer ready configs.",
+            "description": "Selects the next upstream proxy from the pool according to rotation strategy. Region-only proxies are automatically excluded whenever 'country' is specified, and included when 'country' is omitted (optionally filtered by 'region').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "strategy": { "type": "string", "description": "Optional rotation strategy override: round_robin, sticky_session (10m auto-rotate), sticky_10m, lowest_failures, random, or dynamic_clean" },
+                    "strategy": { "type": "string", "description": "Optional rotation strategy override: round_robin, sticky_session (10m auto-rotate), sticky_10m, lowest_failures, random, dynamic_clean, cost_bandit, or p2c_peak_ewma" },
                     "round_robin": { "type": "boolean", "description": "When true, forces strict round-robin proxy rotation on every request instead of keeping a sticky/leased/dynamic_clean proxy" },
                     "dynamic_clean": { "type": "boolean", "description": "When true, activates dynamic_clean tiered load balancing: prefers high-success-rate clean static_ip/Surfshark proxies first, then overflows to high-success-rate residential proxies with strict round-robin" },
                     "client_ip": { "type": "string", "description": "Optional client IP address for session-aware load balancing and audit logging" },
                     "provider": { "type": "string", "description": "Optional target provider/service scope (e.g. 'muse', 'domain', 'meta') for per-(client_ip, provider) failure isolation" },
                     "session_id": { "type": "string", "description": "Optional session key for sticky routing" },
-                    "country": { "type": "string", "description": "Optional country filter (e.g. US)" },
+                    "country": { "type": "string", "description": "Optional fixed ISO country filter (e.g. US). When set, region-only proxies are strictly excluded." },
+                    "region": { "type": "string", "description": "Optional macro-region filter (NA, EU, AS, SA, OC, AF, ME, na1, eu1) for requests that do not require a fixed country" },
                     "pool": { "type": "string", "description": "Optional named pool filter (e.g. static_ip, residential, static_isp)" },
                     "tag": { "type": "string", "description": "Optional tag filter" },
                     "preferred_id": { "type": "string", "description": "Optional preferred proxy ID" },
@@ -169,7 +173,7 @@ pub(super) fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "proxy-guard__update_upstream_proxy",
-            "description": "Edits an existing registered upstream proxy record (name, pool, protocol, host/server_address, port, account, password, country, tags, enabled, reset_health) while preserving health counters.",
+            "description": "Edits an existing registered upstream proxy record (name, pool, protocol, host/server_address, port, account, password, country, region, region_only, tags, enabled, reset_health) while preserving health counters.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -182,6 +186,8 @@ pub(super) fn get_mcp_tools_list() -> Value {
                     "account": { "type": "string", "description": "Updated proxy account/username" },
                     "password": { "type": "string", "description": "Updated password (omit to keep current password)" },
                     "country": { "type": "string", "description": "Updated 2-letter ISO country code (empty clears)" },
+                    "region": { "type": "string", "description": "Updated macro-region code (NA, EU, AS, SA, OC, AF, ME; empty clears)" },
+                    "region_only": { "type": "boolean", "description": "When true, restricts proxy to requests without a country filter (clears fixed country)" },
                     "pool_name": { "type": "string", "description": "Updated pool name (empty or 'default' clears)" },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "Updated tags list" },
                     "enabled": { "type": "boolean", "description": "Enable or disable proxy without removing it" },
@@ -192,7 +198,7 @@ pub(super) fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "proxy-guard__set_rotation_strategy",
-            "description": "Configures proxy rotation strategy (round_robin, random, sticky_session [10m auto-rotate], lowest_failures).",
+            "description": "Configures proxy rotation strategy (round_robin, random, sticky_session [10m auto-rotate], lowest_failures, dynamic_clean, clean_strict, cost_bandit, p2c_peak_ewma).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -207,12 +213,14 @@ pub(super) fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "proxy-guard__test_proxy",
-            "description": "Sends a live SSRF-protected test request through a specific proxy ID, ad-hoc proxy URL, or the next pool proxy (Round-Robin) to verify connectivity, HTTP status, latency, and exit IP.",
+            "description": "Sends a live SSRF-protected test request through a specific proxy ID, ad-hoc proxy URL, or the next pool proxy (Round-Robin) to verify connectivity, HTTP status, latency, exit IP, and exit region.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string", "description": "Optional registered proxy ID to test" },
                     "url": { "type": "string", "description": "Optional ad-hoc proxy URL (or curl -x snippet) to test before adding" },
+                    "country": { "type": "string", "description": "Optional country filter when testing next pool proxy" },
+                    "region": { "type": "string", "description": "Optional region filter (NA, EU, AS, SA, OC, AF, ME) when testing next pool proxy" },
                     "target_url": { "type": "string", "description": "Optional public HTTP/HTTPS target URL (default: http://api.ipify.org?format=json)" },
                     "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (1..=20, default: 8)" },
                     "record_health": { "type": "boolean", "description": "Record test success/failure/407 to pool health and live logs (default: true)" }
@@ -221,17 +229,19 @@ pub(super) fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "proxy-guard__range_check_proxies",
-            "description": "Expands a host/IP range expression (e.g. jp-tok-v150-159.prod.surfshark.com:443 or 192.0.2.150-159), concurrently checks reachability/exit IP, and optionally registers healthy hosts with automatic round_robin.",
+            "description": "Expands a host/IP range expression (e.g. na[1-2].px.enzonic.com:21403, jp-tok-v150-159.prod.surfshark.com:443, or 192.0.2.150-159), concurrently checks reachability/exit IP, and optionally registers healthy hosts with automatic round_robin.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "Range proxy URL (e.g. https://user:pass@jp-tok-v150-159.prod.surfshark.com:443)" },
+                    "url": { "type": "string", "description": "Range proxy URL (e.g. https://user:pass@na[1-2].px.enzonic.com:21403)" },
                     "protocol": { "type": "string", "description": "Optional scheme: http, https, or socks5" },
-                    "server_address": { "type": "string", "description": "Host/IP range pattern (e.g. jp-tok-v150-159.prod.surfshark.com:443)" },
+                    "server_address": { "type": "string", "description": "Host/IP range pattern (e.g. na[1-2].px.enzonic.com:21403)" },
                     "port": { "type": "integer", "description": "Proxy port (1-65535)" },
                     "account": { "type": "string", "description": "Optional proxy username" },
                     "password": { "type": "string", "description": "Optional proxy password" },
                     "country": { "type": "string", "description": "Optional ISO country code (e.g. JP, US)" },
+                    "region": { "type": "string", "description": "Optional macro-region code (NA, EU, AS, SA, OC, AF, ME) for region-only proxies" },
+                    "region_only": { "type": "boolean", "description": "When true, marks registered range proxies as region-only (excluded when country is requested)" },
                     "pool_name": { "type": "string", "description": "Optional named pool" },
                     "tags": { "type": "array", "items": { "type": "string" } },
                     "add_healthy": { "type": "boolean", "description": "Register all healthy expanded hosts into the pool" },

@@ -3,6 +3,7 @@
 //! Clean Architecture: Core Domain Layer (Submodule of `domain::proxy`).
 
 use super::proxy::{ProxyAuth, ProxyProtocol};
+use super::proxy_region::{is_unambiguous_region_token, normalize_region_code};
 
 pub(crate) type ParsedProxyComponents = (
     ProxyProtocol,
@@ -73,7 +74,6 @@ pub(crate) fn is_country_acronym(s: &str) -> bool {
     t.len() == 2 && t.chars().all(|c| c.is_ascii_alphabetic())
 }
 
-/// Normalizes common 2-letter country aliases (`UK` -> `GB`) to ISO 3166-1 alpha-2 uppercase.
 pub fn normalize_iso_country(code: &str) -> String {
     let upper = code.trim().to_ascii_uppercase();
     if upper == "UK" {
@@ -83,7 +83,6 @@ pub fn normalize_iso_country(code: &str) -> String {
     }
 }
 
-/// Returns true if two country codes refer to the same country (case-insensitive, `UK` == `GB`).
 pub fn countries_match(a: &str, b: &str) -> bool {
     normalize_iso_country(a) == normalize_iso_country(b)
 }
@@ -104,7 +103,6 @@ pub(crate) fn infer_provider_host_country(host: &str) -> Option<String> {
     None
 }
 
-/// Parses a country input such as `"VN"` or `"-cc-vn"`, returning `(normalized_cc, force_cc_username)`.
 pub fn parse_country_input(raw: &str) -> Option<(String, bool)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -122,10 +120,6 @@ pub fn parse_country_input(raw: &str) -> Option<(String, bool)> {
     Some((trimmed.to_ascii_uppercase(), false))
 }
 
-/// Extracts an optional inline 2-letter country acronym (`#CC`, `|CC`, `CC|`)
-/// or non-country `#tag` fragment (e.g. `#oxylabs`) from the host/URL tail.
-/// Strips optional `curl -x` / `-x` / `--proxy` CLI wrappers and matching surrounding quotes
-/// so users can paste copy-pasted curl proxy snippets directly.
 pub(crate) fn strip_cli_proxy_prefix(raw: &str) -> &str {
     let mut s = raw.trim();
     if let Some(rest) = s
@@ -133,8 +127,6 @@ pub(crate) fn strip_cli_proxy_prefix(raw: &str) -> &str {
         .filter(|r| r.starts_with(char::is_whitespace))
     {
         s = rest.trim_start();
-        // If `-x` / `--proxy` appears later in the curl command (e.g. `curl https://target -x user:pass@host:8000`),
-        // jump directly to the proxy flag argument regardless of preceding whitespace.
         for (idx, _) in s.match_indices(char::is_whitespace) {
             let tail = s[idx..].trim_start();
             if tail.starts_with("--proxy=")
@@ -177,7 +169,6 @@ pub(crate) fn strip_cli_proxy_prefix(raw: &str) -> &str {
     s
 }
 
-/// Extracts optional `-U user:pass` / `--proxy-user user:pass` credentials from a pasted `curl` snippet.
 pub(crate) fn extract_cli_proxy_auth(raw: &str) -> Option<ProxyAuth> {
     let tokens: Vec<&str> = raw.split_whitespace().collect();
     let mut i = 0;
@@ -212,33 +203,61 @@ pub(crate) fn extract_cli_proxy_auth(raw: &str) -> Option<ProxyAuth> {
     None
 }
 
-pub(crate) fn split_inline_country_and_tag(s: &str) -> (&str, Option<String>, Option<String>) {
+pub(crate) type SplitInlineGeo = (&'static str, Option<String>);
+
+fn classify_inline_geo_marker(marker: &str) -> Option<SplitInlineGeo> {
+    let trimmed = marker.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_unambiguous_region_token(trimmed) {
+        if let Some(reg) = normalize_region_code(trimmed) {
+            return Some(("region", Some(reg.to_string())));
+        }
+        return Some(("region_auto", None));
+    }
+    if is_country_acronym(trimmed) {
+        return Some(("country", Some(trimmed.to_ascii_uppercase())));
+    }
+    None
+}
+
+pub(crate) fn split_inline_geo_and_tag(
+    s: &str,
+) -> (&str, Option<String>, Option<String>, Option<String>) {
     if let Some((base, frag)) = s.rsplit_once('#') {
         let after_userinfo = base.rfind('@').map(|idx| &base[idx + 1..]).unwrap_or(base);
         let frag_trimmed = frag.trim();
         if !base.trim().is_empty() && !after_userinfo.is_empty() {
-            if is_country_acronym(frag_trimmed) {
-                return (base.trim(), Some(frag_trimmed.to_ascii_uppercase()), None);
+            match classify_inline_geo_marker(frag_trimmed) {
+                Some(("country", cc)) => return (base.trim(), cc, None, None),
+                Some(("region", reg)) => return (base.trim(), None, reg, None),
+                Some(("region_auto", _)) => return (base.trim(), None, None, None),
+                _ => {}
             }
-            let tag = if frag_trimmed.is_empty() {
-                None
-            } else {
-                Some(frag_trimmed.to_string())
-            };
-            return (base.trim(), None, tag);
+            let tag = (!frag_trimmed.is_empty()).then(|| frag_trimmed.to_string());
+            return (base.trim(), None, None, tag);
         }
     }
     if let Some((base, suffix)) = s.rsplit_once('|') {
-        if is_country_acronym(suffix) && !base.trim().is_empty() {
-            return (base.trim(), Some(suffix.trim().to_ascii_uppercase()), None);
+        if !base.trim().is_empty() {
+            match classify_inline_geo_marker(suffix) {
+                Some(("country", cc)) => return (base.trim(), cc, None, None),
+                Some(("region", reg)) => return (base.trim(), None, reg, None),
+                _ => {}
+            }
         }
     }
     if let Some((prefix, rest)) = s.split_once('|') {
-        if is_country_acronym(prefix) && !rest.trim().is_empty() {
-            return (rest.trim(), Some(prefix.trim().to_ascii_uppercase()), None);
+        if !rest.trim().is_empty() {
+            match classify_inline_geo_marker(prefix) {
+                Some(("country", cc)) => return (rest.trim(), cc, None, None),
+                Some(("region", reg)) => return (rest.trim(), None, reg, None),
+                _ => {}
+            }
         }
     }
-    (s, None, None)
+    (s, None, None, None)
 }
 
 fn format_ip_host(ip: std::net::IpAddr) -> String {
@@ -248,7 +267,6 @@ fn format_ip_host(ip: std::net::IpAddr) -> String {
     }
 }
 
-/// Helper to parse URL or vendor string `host:port:user:pass[:CC]`
 pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, String> {
     if s.contains("://") {
         let parts: Vec<&str> = s.splitn(2, "://").collect();
@@ -569,9 +587,6 @@ pub(crate) fn has_malformed_auth_username(username: &str) -> bool {
         .any(|prefix| lower.starts_with(prefix))
 }
 
-/// Strips existing vendor dynamic suffixes (e.g. `-country-VN-quality-high-time-10-session-...`
-/// or `-country-vn-session-...-ttl-300`) before substituting `{base_user}` in a sticky template
-/// that already appends dynamic routing/session parameters.
 pub(crate) fn strip_dynamic_username_suffix<'a>(username: &'a str, template: &str) -> &'a str {
     if !template.contains("{base_user}") || template.trim() == "{base_user}" {
         return username;
