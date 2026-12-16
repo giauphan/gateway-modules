@@ -8,8 +8,7 @@ use super::provider_distribution::ProviderDistributionSnapshot;
 use super::provider_rr::{best_provider_clean_score, is_candidate_provider_degraded};
 use crate::domain::{
     countries_match, extract_country_from_username, is_proxy_allowed_for_resi_policy,
-    normalize_iso_country, CleanProxyTier, ProxyProductTier, ProxyRotationStrategy,
-    ProxySelectionQuery, UpstreamProxy,
+    CleanProxyTier, ProxyProductTier, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -91,10 +90,6 @@ pub(super) fn filter_candidates<'a>(
         return strict_matches;
     }
 
-    // Single-proxy / single-gateway allowance: when `exclude_ids` eliminated the ONLY proxy
-    // matching `(pool, country, tag)` (and it is not 407-quarantined, cooled-down, blocked,
-    // saturated, or barred by RESI provider policy), reuse it so retries in RoundRobin,
-    // DynamicClean, LowestFailures, Random, or sticky/dynamic-session gateways do not false-404.
     let single_pool_base: Vec<Cow<'a, UpstreamProxy>> = all_proxies
         .iter()
         .filter(|p| {
@@ -140,7 +135,6 @@ fn apply_pool_country_tag_filters<'a>(
     mut candidates: Vec<Cow<'a, UpstreamProxy>>,
     query: &ProxySelectionQuery,
 ) -> Vec<Cow<'a, UpstreamProxy>> {
-    // Explicit named pool filter (strict / fail-closed so sensitive traffic never leaks to wrong pool)
     if let Some(ref pool) = query.pool {
         let trimmed = pool.trim();
         if !trimmed.is_empty() {
@@ -151,8 +145,13 @@ fn apply_pool_country_tag_filters<'a>(
         }
     }
 
-    if let Some(ref c) = query.country {
-        let target_country = normalize_iso_country(c);
+    // Region-only proxies cannot pin a specific country and MUST ONLY run for requests
+    // that do NOT specify a `country` filter.
+    if let Some(target_country) = query.normalized_country() {
+        candidates.retain(|p| !p.is_region_only());
+        if candidates.is_empty() {
+            return Vec::new();
+        }
         let mut matched: Vec<Cow<'a, UpstreamProxy>> = Vec::with_capacity(candidates.len());
         for p in &candidates {
             if p.country
@@ -192,6 +191,24 @@ fn apply_pool_country_tag_filters<'a>(
         }
     }
 
+    if let Some(ref raw_reg) = query.region {
+        let reg_trimmed = raw_reg.trim();
+        if !reg_trimmed.is_empty()
+            && !matches!(
+                reg_trimmed.to_ascii_lowercase().as_str(),
+                "*" | "any" | "all" | "auto" | "none" | "-"
+            )
+        {
+            let Some(target_region) = query.normalized_region() else {
+                return Vec::new();
+            };
+            candidates.retain(|p| p.matches_region(&target_region));
+            if candidates.is_empty() {
+                return Vec::new();
+            }
+        }
+    }
+
     if let Some(ref tag) = query.tag {
         let tag_matches: Vec<Cow<'a, UpstreamProxy>> = candidates
             .iter()
@@ -214,9 +231,6 @@ fn apply_pool_country_tag_filters<'a>(
     candidates
 }
 
-/// Top success-rate tolerance band (500 bps = 5.00%) so high-success-rate proxies
-/// (e.g. 98%–100% and brand-new 95%) stay eligible for round-robin load balancing while
-/// degraded low-success-rate proxies are automatically deprioritized.
 const HIGH_SUCCESS_RATE_BAND_BPS: u32 = 500;
 
 fn filter_high_success_rate_band<'a>(
@@ -258,15 +272,8 @@ pub(super) fn pick_least_recently_used_with_cursor(
     Some(tied[cursor % tied.len()].clone())
 }
 
-/// Top CleanScore tolerance band for provider-aware smart round-robin when `CleanPrefer` is active.
 const PROVIDER_RR_CLEAN_BAND_DELTA: u8 = 12;
 
-/// Provider-aware smart Round-Robin selector:
-/// 1. Clean Gate: skips candidates degraded on this provider (falling back to all `active` only if every candidate is degraded),
-///    and applies the Top CleanScore Band (`best - 12`) when `CleanPrefer` is requested.
-/// 2. In-flight anti-collision: prefers proxies not held by another worker on the same provider and with `0` active TCP slots.
-/// 3. Strict per-provider LRU: rotates evenly by `(in_use, signal_penalty, provider_only_failures, active_slots, last_leased_seq)`,
-///    breaking ties with the per-provider `rr_cursor`.
 pub(super) fn select_provider_aware_round_robin(
     active: &[&UpstreamProxy],
     provider_snap: &ProviderDistributionSnapshot,
@@ -343,15 +350,6 @@ pub(super) struct FallbackContext<'a> {
     pub resi_allowed_providers: &'a [String],
 }
 
-/// Cleanliness-first tiered load balancer:
-/// 1. Prefer clean `StaticIp` proxies (Surfshark, static_ip, static_isp, vpn):
-///    prioritize highest provider/global `success_rate_bps()`, lowest `failure_count`,
-///    lowest `active_connections`, and least-recently-leased sequence for this provider,
-///    breaking ties via `(client_ip, provider)` cursor.
-/// 2. If no clean StaticIp proxy is available (none configured, all saturated, cooled-down, or failing),
-///    overflow to high-success-rate `Residential` proxies using anti-collision LRU spread +
-///    dedicated `resi_rr_counter` / `(client_ip, provider)` cursor.
-/// 3. Fallback to high-success-rate remaining proxies (`Other`).
 pub(super) fn select_dynamic_clean_candidate(
     active: &[&UpstreamProxy],
     active_slots: &HashMap<String, usize>,
@@ -453,6 +451,19 @@ pub(super) fn select_fallback_candidate(
         }
     }
 
+    if let Some(ref raw_reg) = query.region {
+        let reg_trimmed = raw_reg.trim();
+        if !reg_trimmed.is_empty()
+            && !matches!(
+                reg_trimmed.to_ascii_lowercase().as_str(),
+                "*" | "any" | "all" | "auto" | "none" | "-"
+            )
+        {
+            let target_region = query.normalized_region()?;
+            fallback_candidates.retain(|p| p.matches_region(&target_region));
+        }
+    }
+
     if fallback_candidates.is_empty() {
         return None;
     }
@@ -469,8 +480,11 @@ pub(super) fn select_fallback_candidate(
     let use_dynamic_clean = !query.round_robin
         && (ctx.strategy == ProxyRotationStrategy::DynamicClean || query.dynamic_clean);
 
-    if let Some(ref c) = query.country {
-        let target_country = normalize_iso_country(c);
+    if let Some(target_country) = query.normalized_country() {
+        fallback_candidates.retain(|p| !p.is_region_only());
+        if fallback_candidates.is_empty() {
+            return None;
+        }
         let exact: Vec<&UpstreamProxy> = fallback_candidates
             .iter()
             .copied()
@@ -513,7 +527,6 @@ pub(super) fn select_fallback_candidate(
             }
             return adapted.into_iter().min_by_key(|p| p.failure_count);
         }
-        // Fail closed when an explicit country was requested and no matching/adaptable fallback exists
         return None;
     }
 

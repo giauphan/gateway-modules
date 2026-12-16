@@ -9,9 +9,15 @@ use super::selection::is_proxy_saturated;
 use super::ProxyPool;
 use crate::domain::{
     countries_match, extract_country_from_username, is_proxy_allowed_for_resi_policy,
-    normalize_iso_country, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
+    ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
 };
 use std::collections::HashMap;
+
+fn lease_geo_scope(query: &ProxySelectionQuery) -> Option<String> {
+    query
+        .normalized_country()
+        .or_else(|| query.normalized_region().map(|r| format!("region:{r}")))
+}
 
 impl ProxyPool {
     #[allow(clippy::too_many_arguments)]
@@ -41,16 +47,22 @@ impl ProxyPool {
         if !should_reuse {
             return None;
         }
+        let geo_scope = lease_geo_scope(query);
         let leased_id = self.provider_dist.get_active_lease(
             caller_key,
             query.provider.as_deref(),
-            query.country.as_deref(),
+            geo_scope.as_deref(),
             query.pool.as_deref(),
         )?;
         let now_secs = now_epoch_secs();
-        let target_cc = query.country.as_deref().map(normalize_iso_country);
+        let target_cc = query.normalized_country();
+        let target_reg = query.normalized_region();
         if let Some(base_proxy) = guard.iter().find_map(|p| {
             let base_ok = (p.id == leased_id || same_proxy_identity(p, &leased_id))
+                && !(target_cc.is_some() && p.is_region_only())
+                && target_reg
+                    .as_deref()
+                    .is_none_or(|reg| p.matches_region(reg))
                 && p.enabled
                 && !p.has_malformed_auth_username()
                 && !p.is_auth_quarantined(now_secs)
@@ -123,7 +135,7 @@ impl ProxyPool {
         self.provider_dist.invalidate_active_lease(
             caller_key,
             query.provider.as_deref(),
-            query.country.as_deref(),
+            geo_scope.as_deref(),
             query.pool.as_deref(),
         );
         None
@@ -144,6 +156,7 @@ impl ProxyPool {
         {
             return;
         }
+        let geo_scope = lease_geo_scope(query);
         let ttl_secs = proxy
             .sticky_session
             .as_ref()
@@ -152,7 +165,7 @@ impl ProxyPool {
         self.provider_dist.record_active_lease(
             caller_key,
             query.provider.as_deref(),
-            query.country.as_deref(),
+            geo_scope.as_deref(),
             query.pool.as_deref(),
             &proxy.id,
             ttl_secs,

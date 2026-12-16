@@ -3,6 +3,7 @@
 //! Clean Architecture: Core Domain Layer (Submodule of `domain`).
 
 use super::proxy_parser::{is_bracketed_ipv6_prefix, strip_cli_proxy_prefix};
+use super::proxy_region::strip_trailing_region_annotation;
 
 pub(crate) fn parse_structured_port(val: &serde_json::Value) -> Result<Option<u16>, String> {
     if val.is_null() {
@@ -28,7 +29,7 @@ pub(crate) fn parse_structured_port(val: &serde_json::Value) -> Result<Option<u1
 pub(crate) fn build_url_from_structured_fields(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<String, String> {
-    let raw_addr = obj
+    let raw_addr_input = obj
         .get("server_address")
         .or_else(|| obj.get("serverAddress"))
         .or_else(|| obj.get("host"))
@@ -36,7 +37,7 @@ pub(crate) fn build_url_from_structured_fields(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .unwrap_or("");
-    if raw_addr.is_empty() {
+    if raw_addr_input.is_empty() {
         return Err("Please enter the Server address".to_string());
     }
 
@@ -56,7 +57,8 @@ pub(crate) fn build_url_from_structured_fields(
         None => None,
     };
 
-    let raw_addr = strip_cli_proxy_prefix(raw_addr);
+    let (without_annotation, trailing_region) = strip_trailing_region_annotation(raw_addr_input);
+    let raw_addr = strip_cli_proxy_prefix(without_annotation);
     let (addr_scheme, rest) = if let Some((sch, r)) = raw_addr.split_once("://") {
         (Some(sch.trim()), r.trim())
     } else {
@@ -140,6 +142,9 @@ pub(crate) fn build_url_from_structured_fields(
     };
     if let Some(frag) = frag_suffix {
         return Ok(format!("{built}#{frag}"));
+    }
+    if let Some(reg) = trailing_region {
+        return Ok(format!("{built}#region:{reg}"));
     }
     Ok(built)
 }

@@ -4,10 +4,12 @@
 
 use super::proxy::{parse_country_input, ProxyAuth, ProxyProtocol, UpstreamProxy};
 use super::proxy_parser::{parse_structured_port, url_encode_userinfo};
+use super::proxy_region::{
+    infer_provider_host_region, is_auto_region_token, normalize_region_code,
+};
 use super::proxy_types::StickySessionConfig;
 use serde_json::Value;
 
-/// Partial update patch for an existing registered [`UpstreamProxy`] record.
 #[derive(Debug, Clone, Default)]
 pub struct UpstreamProxyUpdate {
     pub id: String,
@@ -20,6 +22,8 @@ pub struct UpstreamProxyUpdate {
     pub password: Option<String>,
     pub clear_auth: bool,
     pub country: Option<Option<String>>,
+    pub region: Option<Option<String>>,
+    pub region_only: Option<bool>,
     pub pool_name: Option<Option<String>>,
     pub tags: Option<Vec<String>>,
     pub sticky_session: Option<Option<StickySessionConfig>>,
@@ -59,6 +63,34 @@ fn parse_country_patch(
         ));
     }
     Ok(Some(Some(cc)))
+}
+
+fn parse_region_patch(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(Option<Option<String>>, Option<bool>), String> {
+    let explicit_ro = obj.get("region_only").and_then(|v| v.as_bool());
+    let Some(val) = obj.get("region") else {
+        return Ok((None, explicit_ro));
+    };
+    if val.is_null() {
+        return Ok((Some(None), explicit_ro.or(Some(false))));
+    }
+    let raw = val
+        .as_str()
+        .ok_or_else(|| "Invalid 'region': expected string or null".to_string())?
+        .trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+        return Ok((Some(None), explicit_ro.or(Some(false))));
+    }
+    if is_auto_region_token(raw) {
+        return Ok((Some(Some("AUTO".to_string())), explicit_ro.or(Some(true))));
+    }
+    let norm = normalize_region_code(raw).ok_or_else(|| {
+        format!(
+            "Invalid region code '{raw}' (expected NA, EU, AS, SA, OC, AF, ME, na1, eu1, or 'auto')"
+        )
+    })?;
+    Ok((Some(Some(norm.to_string())), explicit_ro.or(Some(true))))
 }
 
 fn parse_pool_patch(
@@ -124,7 +156,6 @@ fn parse_protocol_str(raw: &str) -> Result<ProxyProtocol, String> {
 }
 
 impl UpstreamProxyUpdate {
-    /// Parses a JSON request payload into a validated [`UpstreamProxyUpdate`].
     pub fn from_json(body: &Value) -> Result<Self, String> {
         let obj = body
             .as_object()
@@ -139,8 +170,6 @@ impl UpstreamProxyUpdate {
         Self::from_json_with_id(body, obj, id)
     }
 
-    /// Parses a batch-update JSON payload (`{"ids": [...], "password": "...", ...}`) into
-    /// `(ids, template_patch)`.
     pub fn from_batch_json(body: &Value) -> Result<(Vec<String>, Self), String> {
         let obj = body
             .as_object()
@@ -165,12 +194,11 @@ impl UpstreamProxyUpdate {
         }
         let patch = Self::from_json_with_id(body, obj, String::new())?;
         if !patch.has_any_change() {
-            return Err("At least one field to update (e.g. 'password', 'account', 'country', 'pool_name', 'enabled', 'reset_health') is required".to_string());
+            return Err("At least one field to update (e.g. 'password', 'account', 'country', 'region', 'pool_name', 'enabled', 'reset_health') is required".to_string());
         }
         Ok((ids, patch))
     }
 
-    /// Returns `true` if any updatable field is set on this patch.
     pub fn has_any_change(&self) -> bool {
         self.url.is_some()
             || self.name.is_some()
@@ -181,6 +209,8 @@ impl UpstreamProxyUpdate {
             || self.password.is_some()
             || self.clear_auth
             || self.country.is_some()
+            || self.region.is_some()
+            || self.region_only.is_some()
             || self.pool_name.is_some()
             || self.tags.is_some()
             || self.sticky_session.is_some()
@@ -252,6 +282,7 @@ impl UpstreamProxyUpdate {
         } else {
             None
         };
+        let (region, region_only) = parse_region_patch(obj)?;
 
         Ok(Self {
             id,
@@ -267,6 +298,8 @@ impl UpstreamProxyUpdate {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
             country: parse_country_patch(obj)?,
+            region,
+            region_only,
             pool_name: parse_pool_patch(obj)?,
             tags: parse_tags_patch(obj)?,
             sticky_session,
@@ -279,7 +312,6 @@ impl UpstreamProxyUpdate {
         })
     }
 
-    /// Applies this patch onto `existing`, returning a validated updated [`UpstreamProxy`].
     pub fn apply_to(&self, existing: &UpstreamProxy) -> Result<UpstreamProxy, String> {
         let mut updated = if let Some(ref raw_url) = self.url {
             let mut parsed = UpstreamProxy::parse(raw_url, None, None, None)?;
@@ -298,8 +330,12 @@ impl UpstreamProxyUpdate {
             if self.tags.is_none() {
                 parsed.tags.clone_from(&existing.tags);
             }
-            if self.country.is_none() && parsed.country.is_none() {
+            if self.country.is_none() && parsed.country.is_none() && !parsed.is_region_only() {
                 parsed.country.clone_from(&existing.country);
+            }
+            if self.region.is_none() && parsed.region.is_none() && parsed.country.is_none() {
+                parsed.region.clone_from(&existing.region);
+                parsed.region_only = existing.region_only;
             }
             if existing.name != existing.id {
                 parsed.name.clone_from(&existing.name);
@@ -309,6 +345,7 @@ impl UpstreamProxyUpdate {
             existing.clone()
         };
 
+        let host_changed = self.host.is_some();
         if let Some(proto) = self.protocol {
             updated.protocol = proto;
         }
@@ -360,6 +397,40 @@ impl UpstreamProxyUpdate {
 
         if let Some(ref cc) = self.country {
             updated.country.clone_from(cc);
+            if cc.is_some() && self.region.is_none() && self.region_only != Some(true) {
+                updated.region = None;
+                updated.region_only = false;
+            }
+        }
+
+        match &self.region {
+            Some(Some(reg)) if reg == "AUTO" => {
+                updated.region = infer_provider_host_region(&updated.host).map(str::to_string);
+                updated.region_only = self.region_only.unwrap_or(true);
+            }
+            Some(Some(reg)) => {
+                updated.region = Some(reg.clone());
+                updated.region_only = self.region_only.unwrap_or(true);
+            }
+            Some(None) => {
+                updated.region = None;
+                if let Some(ro) = self.region_only {
+                    updated.region_only = ro;
+                }
+            }
+            None => {
+                if let Some(ro) = self.region_only {
+                    updated.region_only = ro;
+                } else if host_changed && updated.country.is_none() {
+                    if let Some(inferred) = infer_provider_host_region(&updated.host) {
+                        updated.region = Some(inferred.to_string());
+                        updated.region_only = true;
+                    }
+                }
+            }
+        }
+        if updated.region_only {
+            updated.country = None;
         }
 
         updated.id = super::proxy_parser::compute_proxy_id(

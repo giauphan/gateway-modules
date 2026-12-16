@@ -3,7 +3,10 @@
 //! Clean Architecture: Interface Adapters.
 
 use super::proxy_pool::extract_or_infer_provider_from_json;
-use crate::domain::{ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy};
+use crate::domain::{
+    normalize_optional_country_filter, normalize_optional_region_filter, ProxyRotationStrategy,
+    ProxySelectionQuery, UpstreamProxy,
+};
 use crate::ports::ProxyPoolManagementPort;
 use crate::rpc::{make_error_resp, make_json_resp};
 use crate::service::ProxyGuardService;
@@ -227,9 +230,11 @@ pub(crate) fn parse_bool_flag(val: &Value, keys: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn format_module_proxy_account(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_module_proxy_account_with_region(
     pool: Option<&str>,
     country: Option<&str>,
+    region: Option<&str>,
     session: Option<&str>,
     provider: Option<&str>,
     round_robin: bool,
@@ -237,36 +242,42 @@ pub(crate) fn format_module_proxy_account(
     preferred_id: Option<&str>,
 ) -> String {
     let pool_str = pool.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
-    let cc_str = country
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("");
+    let norm_cc = normalize_optional_country_filter(country);
+    let norm_reg = if norm_cc.is_none() {
+        normalize_optional_region_filter(region)
+    } else {
+        None
+    };
+    let loc_owned = norm_cc
+        .or_else(|| norm_reg.map(|r| format!("region-{r}")))
+        .unwrap_or_default();
+    let loc_str = loc_owned.as_str();
     let sess_str = session
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("");
     let prov_opt = provider.map(str::trim).filter(|s| !s.is_empty());
-    let has_scope = !pool_str.is_empty() || !cc_str.is_empty() || !sess_str.is_empty();
+    let has_scope = !pool_str.is_empty() || !loc_str.is_empty() || !sess_str.is_empty();
 
     if round_robin {
         return match (prov_opt, has_scope) {
-            (Some(prov), _) => format!("{pool_str}~{cc_str}~{sess_str}~{prov}~rr"),
-            (None, true) => format!("{pool_str}~{cc_str}~{sess_str}~rr"),
+            (Some(prov), _) => format!("{pool_str}~{loc_str}~{sess_str}~{prov}~rr"),
+            (None, true) => format!("{pool_str}~{loc_str}~{sess_str}~rr"),
             (None, false) => "rr".to_string(),
         };
     }
     if dynamic_clean {
         return match (prov_opt, has_scope) {
-            (Some(prov), _) => format!("{pool_str}~{cc_str}~{sess_str}~{prov}~clean"),
-            (None, true) => format!("{pool_str}~{cc_str}~{sess_str}~clean"),
+            (Some(prov), _) => format!("{pool_str}~{loc_str}~{sess_str}~{prov}~clean"),
+            (None, true) => format!("{pool_str}~{loc_str}~{sess_str}~clean"),
             (None, false) => "clean".to_string(),
         };
     }
     if let Some(prov) = prov_opt {
-        return format!("{pool_str}~{cc_str}~{sess_str}~{prov}");
+        return format!("{pool_str}~{loc_str}~{sess_str}~{prov}");
     }
     if has_scope {
-        return format!("{pool_str}~{cc_str}~{sess_str}");
+        return format!("{pool_str}~{loc_str}~{sess_str}");
     }
     if let Some(pid) = preferred_id.map(str::trim).filter(|s| !s.is_empty()) {
         return format!("id-{pid}");
@@ -278,6 +289,24 @@ pub(crate) fn build_module_proxy_credentials(
     proxy: &UpstreamProxy,
     query: &ProxySelectionQuery,
 ) -> (String, &'static str) {
+    let req_cc = query.normalized_country();
+    let req_reg = query.normalized_region();
+    let cc_for_session = if proxy.is_region_only() {
+        None
+    } else {
+        proxy.country.as_deref().or(req_cc.as_deref())
+    };
+    let reg_for_session = if cc_for_session.is_none() {
+        req_reg.as_deref().or_else(|| {
+            proxy
+                .is_region_only()
+                .then(|| proxy.effective_region())
+                .flatten()
+        })
+    } else {
+        None
+    };
+
     if query.round_robin {
         let pool_opt = if query.session_id.is_some() {
             proxy.pool_name.as_deref().or(query.pool.as_deref())
@@ -285,13 +314,19 @@ pub(crate) fn build_module_proxy_credentials(
             query.pool.as_deref()
         };
         let cc_opt = if query.session_id.is_some() {
-            proxy.country.as_deref().or(query.country.as_deref())
+            cc_for_session
         } else {
-            query.country.as_deref()
+            req_cc.as_deref()
         };
-        let account = format_module_proxy_account(
+        let reg_opt = if query.session_id.is_some() {
+            reg_for_session
+        } else {
+            req_reg.as_deref()
+        };
+        let account = format_module_proxy_account_with_region(
             pool_opt,
             cc_opt,
+            reg_opt,
             query.session_id.as_deref(),
             query.provider.as_deref(),
             true,
@@ -301,9 +336,10 @@ pub(crate) fn build_module_proxy_credentials(
         return (account, "x");
     }
     if let Some(ref session) = query.session_id {
-        let account = format_module_proxy_account(
+        let account = format_module_proxy_account_with_region(
             proxy.pool_name.as_deref().or(query.pool.as_deref()),
-            proxy.country.as_deref().or(query.country.as_deref()),
+            cc_for_session,
+            reg_for_session,
             Some(session.as_str()),
             query.provider.as_deref(),
             false,
@@ -409,12 +445,9 @@ pub fn handle_get_module_proxy(query_val: &Value, service: &ProxyGuardService) -
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let country = query_val
-        .get("country")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_uppercase);
+    let country =
+        normalize_optional_country_filter(query_val.get("country").and_then(|v| v.as_str()));
+    let region = normalize_optional_region_filter(query_val.get("region").and_then(|v| v.as_str()));
     let session = query_val
         .get("session_id")
         .or_else(|| query_val.get("session"))
@@ -432,9 +465,10 @@ pub fn handle_get_module_proxy(query_val: &Value, service: &ProxyGuardService) -
     let round_robin = parse_bool_flag(query_val, &["round_robin", "round_robin_proxy"]);
     let dynamic_clean = parse_bool_flag(query_val, &["dynamic_clean", "clean_balance"]);
 
-    let account = format_module_proxy_account(
+    let account = format_module_proxy_account_with_region(
         pool,
         country.as_deref(),
+        region.as_deref(),
         session,
         provider.as_deref(),
         round_robin,
@@ -509,5 +543,32 @@ mod tests {
         assert_eq!(host, "127.0.0.1");
         assert_eq!(port, 3128);
         assert_eq!(server, "http://127.0.0.1:3128");
+    }
+
+    #[test]
+    fn test_format_module_proxy_account_with_region() {
+        let acc = format_module_proxy_account_with_region(
+            Some("residential"),
+            None,
+            Some("na1"),
+            Some("worker1"),
+            Some("muse"),
+            true,
+            false,
+            None,
+        );
+        assert_eq!(acc, "residential~region-NA~worker1~muse~rr");
+
+        let acc_bare = format_module_proxy_account_with_region(
+            None,
+            None,
+            Some("EU"),
+            None,
+            None,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(acc_bare, "~region-EU~");
     }
 }

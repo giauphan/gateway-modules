@@ -212,7 +212,17 @@ pub(super) fn render_edit_proxy_modal(edit_pool_select: &str, edit_tag_select: &
           <option value="https">https</option>
           <option value="socks5">socks5</option>
         </select>
-        <input type="text" id="editProxyCountry" placeholder="Country (e.g. US)" style="max-width:130px;">
+        <input type="text" id="editProxyCountry" placeholder="Country (e.g. US)" oninput="onEditProxyCountryInput()" style="max-width:125px;">
+        <select id="editProxyRegion" aria-label="Edit proxy region (no fixed country)" onchange="onEditProxyRegionChange()" style="max-width:175px;">
+          <option value="">Region: None</option>
+          <option value="NA">🌐 NA (Region-Only)</option>
+          <option value="EU">🌐 EU (Region-Only)</option>
+          <option value="AS">🌐 AS (Region-Only)</option>
+          <option value="SA">🌐 SA (Region-Only)</option>
+          <option value="OC">🌐 OC (Region-Only)</option>
+          <option value="AF">🌐 AF (Region-Only)</option>
+          <option value="ME">🌐 ME (Region-Only)</option>
+        </select>
       </div>
       <div class="row-flex" style="margin-bottom:8px;">
         <input type="text" id="editProxyHost" placeholder="Server address" style="flex:2;min-width:190px;">
@@ -260,10 +270,21 @@ pub(super) fn render_edit_proxy_modal(edit_pool_select: &str, edit_tag_select: &
         <input type="text" id="batchEditProxyAccount" placeholder="New Account (blank = keep)" style="flex:1;min-width:170px;">
       </div>
       <div class="row-flex" style="margin-bottom:8px;">
-        <input type="text" id="batchEditProxyCountry" placeholder="Country ISO (e.g. GB, US; blank = keep)" style="max-width:200px;">
-        <input type="text" id="batchEditProxyPool" placeholder="Pool Name (blank = keep)" style="max-width:180px;">
-        <input type="text" id="batchEditProxyTags" placeholder="Tags (comma-separated; blank = keep)" style="flex:1;min-width:180px;">
-        <input type="number" id="batchEditProxyWeight" min="1" max="1000" placeholder="Weight (blank = keep)" style="max-width:150px;">
+        <input type="text" id="batchEditProxyCountry" placeholder="Country ISO (e.g. GB, US; blank = keep)" style="max-width:190px;">
+        <select id="batchEditProxyRegion" aria-label="Batch region" style="max-width:190px;">
+          <option value="">Region: Keep</option>
+          <option value="NA">🌐 NA (Region-Only)</option>
+          <option value="EU">🌐 EU (Region-Only)</option>
+          <option value="AS">🌐 AS (Region-Only)</option>
+          <option value="SA">🌐 SA (Region-Only)</option>
+          <option value="OC">🌐 OC (Region-Only)</option>
+          <option value="AF">🌐 AF (Region-Only)</option>
+          <option value="ME">🌐 ME (Region-Only)</option>
+          <option value="CLEAR">Clear Region</option>
+        </select>
+        <input type="text" id="batchEditProxyPool" placeholder="Pool Name (blank = keep)" style="max-width:170px;">
+        <input type="text" id="batchEditProxyTags" placeholder="Tags (comma-separated; blank = keep)" style="flex:1;min-width:170px;">
+        <input type="number" id="batchEditProxyWeight" min="1" max="1000" placeholder="Weight (blank = keep)" style="max-width:140px;">
       </div>
       <div style="margin-bottom:8px;">
         <textarea id="batchEditPerRecordLines" rows="3" placeholder="Optional per-record updates (1 per line): id|password OR id|account|password (overrides shared password/account per ID)" style="width:100%;font-size:12px;font-family:monospace;"></textarea>

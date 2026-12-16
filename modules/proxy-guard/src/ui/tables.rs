@@ -12,7 +12,7 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
         return "<tr><td colspan='11' style='text-align:center;color:#888;padding:24px;'>No upstream proxies registered in pool. Add proxies using the form below.</td></tr>".to_string();
     }
 
-    let mut proxy_rows = String::with_capacity(proxies.len() * 420);
+    let mut proxy_rows = String::with_capacity(proxies.len() * 440);
     for p in proxies {
         let masked = p.to_masked();
         let user_display = masked
@@ -20,7 +20,28 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
             .as_ref()
             .map(|a| html_escape(&a.username))
             .unwrap_or_else(|| "-".to_string());
-        let country_display = p.country.as_deref().unwrap_or("-");
+        let is_region_only = p.is_region_only();
+        let effective_reg = p.effective_region().unwrap_or("");
+        let row_country_key = if let Some(cc) = p.country.as_deref() {
+            cc.to_string()
+        } else if is_region_only && !effective_reg.is_empty() {
+            format!("REGION:{effective_reg}")
+        } else {
+            "-".to_string()
+        };
+        let country_cell_html = if let Some(cc) = p.country.as_deref() {
+            html_escape(cc)
+        } else if is_region_only && !effective_reg.is_empty() {
+            format!(
+                "<span class='badge info' title='Region-only proxy ({}): only serves requests without a fixed country filter'>🌐 {} (Region)</span>",
+                html_escape(effective_reg),
+                html_escape(effective_reg)
+            )
+        } else if is_region_only {
+            "<span class='badge info' title='Region-only proxy: only serves requests without a fixed country filter'>🌐 Region-Only</span>".to_string()
+        } else {
+            "-".to_string()
+        };
         let pool_display = p.pool_name.as_deref().unwrap_or("default");
         let tags_display = if p.tags.is_empty() {
             "-".to_string()
@@ -87,8 +108,10 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
         let escaped_name = html_escape(&p.name);
         let escaped_pool = html_escape(pool_display);
         let escaped_pool_raw = html_escape(p.pool_name.as_deref().unwrap_or(""));
-        let escaped_cc = html_escape(country_display);
+        let escaped_cc = html_escape(&row_country_key);
         let escaped_cc_raw = html_escape(p.country.as_deref().unwrap_or(""));
+        let escaped_reg_raw = html_escape(effective_reg);
+        let region_only_str = if is_region_only { "true" } else { "false" };
         let escaped_host = html_escape(&p.host);
         let escaped_account =
             html_escape(p.auth.as_ref().map(|a| a.username.as_str()).unwrap_or(""));
@@ -115,10 +138,10 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
                 .unwrap_or(""),
         );
         let use_module_btn = format!(
-            "<button class='btn-sm btn-secondary' data-proxy-id='{escaped_id}' data-pool='{escaped_pool}' data-country='{escaped_cc}' onclick='connectProxyToModule(this.dataset.proxyId, this.dataset.pool, this.dataset.country)' title='Pin Module Proxy to this upstream proxy &amp; copy tool setup'>Use Module</button> "
+            "<button class='btn-sm btn-secondary' data-proxy-id='{escaped_id}' data-pool='{escaped_pool}' data-country='{escaped_cc}' data-region='{escaped_reg_raw}' data-region-only='{region_only_str}' onclick='connectProxyToModule(this.dataset.proxyId, this.dataset.pool, this.dataset.country, this.dataset.region)' title='Pin Module Proxy to this upstream proxy &amp; copy tool setup'>Use Module</button> "
         );
         let edit_btn = format!(
-            "<button class='btn-sm btn-secondary' data-proxy-id='{escaped_id}' data-name='{escaped_name}' data-pool='{escaped_pool_raw}' data-protocol='{}' data-host='{escaped_host}' data-port='{}' data-account='{escaped_account}' data-country='{escaped_cc_raw}' data-tags='{escaped_tags}' data-enabled='{enabled_str}' data-sticky-enabled='{sticky_enabled_str}' data-sticky-ttl='{sticky_ttl}' data-sticky-template='{escaped_sticky_tmpl}' onclick='openEditProxyModal(this)' title='Edit this proxy record'>Edit</button> ",
+            "<button class='btn-sm btn-secondary' data-proxy-id='{escaped_id}' data-name='{escaped_name}' data-pool='{escaped_pool_raw}' data-protocol='{}' data-host='{escaped_host}' data-port='{}' data-account='{escaped_account}' data-country='{escaped_cc_raw}' data-region='{escaped_reg_raw}' data-region-only='{region_only_str}' data-tags='{escaped_tags}' data-enabled='{enabled_str}' data-sticky-enabled='{sticky_enabled_str}' data-sticky-ttl='{sticky_ttl}' data-sticky-template='{escaped_sticky_tmpl}' onclick='openEditProxyModal(this)' title='Edit this proxy record'>Edit</button> ",
             p.protocol.scheme(),
             p.port,
         );
@@ -149,7 +172,7 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
 
         let escaped_name = html_escape(&p.name);
         proxy_rows.push_str(&format!(
-            r#"<tr data-proxy-row="1" data-pool="{escaped_pool}" data-country="{escaped_cc}" data-tags="{escaped_tags_attr}" data-status="{status_key}">
+            r#"<tr data-proxy-row="1" data-pool="{escaped_pool}" data-country="{escaped_cc}" data-region="{escaped_reg_raw}" data-region-only="{region_only_str}" data-tags="{escaped_tags_attr}" data-status="{status_key}">
                 <td style='text-align:center;'><input type='checkbox' class='proxy-select-chk' value='{}' aria-label='Select proxy {}' onchange='updateSelectedProxiesBar()' style='width:auto;margin:0;'></td>
                 <td><strong>{}</strong></td>
                 <td><span class='badge info'>{}</span></td>
@@ -169,7 +192,7 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
             p.protocol,
             host_cell,
             user_display,
-            html_escape(country_display),
+            country_cell_html,
             tags_display,
             p.success_count,
             p.failure_count,

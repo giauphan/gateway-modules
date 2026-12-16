@@ -2,7 +2,7 @@
 //!
 //! Clean Architecture: Infrastructure Adapter Layer (`proxy_server`).
 //! Executes bounded, SSRF-safe connectivity & authentication probes through an upstream proxy
-//! (`http://`, `https://`, or `socks5://`) and reports HTTP status, latency, and exit IP.
+//! (`http://`, `https://`, or `socks5://`) and reports HTTP status, latency, exit IP, and exit region.
 
 use super::upstream_stream::UpstreamStream;
 use super::utils::{
@@ -10,13 +10,14 @@ use super::utils::{
     is_private_or_restricted, parse_content_length, perform_socks5_connect_detailed,
     resolve_cached_addrs, split_host_port,
 };
-use crate::domain::{ProxyProtocol, UpstreamProxy};
+use crate::domain::{extract_exit_country_and_region_from_body, ProxyProtocol, UpstreamProxy};
 use serde::Serialize;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_PROBE_TARGET_URL: &str = "http://api.ipify.org?format=json";
+pub const AUTO_REGION_GEOIP_TARGET_URL: &str = "https://proxy.enzonic.com/api/app/v1/ip";
 pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 8;
 pub const MAX_PROBE_TIMEOUT_SECS: u64 = 20;
 const MAX_PROBE_RESPONSE_BYTES: usize = 8192;
@@ -33,6 +34,10 @@ pub struct ProxyProbeResult {
     pub auth_error: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_country: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_region: Option<String>,
     pub latency_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body_preview: Option<String>,
@@ -40,7 +45,6 @@ pub struct ProxyProbeResult {
     pub error: Option<String>,
 }
 
-/// Validates that `target_url` is a safe public `http://` or `https://` URL (SSRF-protected).
 pub fn validate_probe_target_url(target_url: &str) -> Result<(bool, String, u16, String), String> {
     let trimmed = target_url.trim();
     if trimmed.is_empty() {
@@ -169,6 +173,14 @@ fn extract_exit_ip_from_body(body: &str) -> Option<String> {
     None
 }
 
+fn populate_exit_metadata_from_body(res: &mut ProxyProbeResult, body_str: &str) {
+    res.exit_ip = extract_exit_ip_from_body(body_str);
+    let (cc, reg) = extract_exit_country_and_region_from_body(body_str);
+    res.exit_country = cc;
+    res.exit_region = reg;
+    res.body_preview = Some(body_str.chars().take(240).collect());
+}
+
 fn read_bounded_bytes<R: Read>(stream: &mut R) -> Vec<u8> {
     let mut out = Vec::with_capacity(1024);
     let mut buf = [0u8; 2048];
@@ -257,6 +269,8 @@ fn make_result_base(proxy: &UpstreamProxy, target_url: &str, started: Instant) -
         http_status: None,
         auth_error: false,
         exit_ip: None,
+        exit_country: None,
+        exit_region: None,
         latency_ms: started.elapsed().as_millis() as u64,
         body_preview: None,
         error: None,
@@ -318,8 +332,7 @@ fn send_tunneled_http_get<S: Read + Write>(
     let status = parse_http_status_code(&raw);
     res.http_status = status;
     if let Some(body_str) = extract_probe_body(&raw) {
-        res.exit_ip = extract_exit_ip_from_body(&body_str);
-        res.body_preview = Some(body_str.chars().take(240).collect());
+        populate_exit_metadata_from_body(&mut res, &body_str);
     }
     if let Some(code) = status {
         if (200..400).contains(&code) {
@@ -416,7 +429,6 @@ fn probe_via_http_or_https_proxy(
         return res;
     }
 
-    // Forward HTTP proxies require absolute-form request targets (`GET http://host/path HTTP/1.1`).
     let abs_target = format!("http://{host_hdr}{}", target.path_and_query);
     let request = format!(
         "GET {abs_target} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: proxy-guard/{}\r\nAccept: application/json, text/plain, */*\r\n{auth_hdr}Connection: close\r\n\r\n",
@@ -450,13 +462,11 @@ fn probe_via_http_or_https_proxy(
     res.auth_error = status == Some(407);
 
     if let Some(body_str) = extract_probe_body(&raw) {
-        res.exit_ip = extract_exit_ip_from_body(&body_str);
-        res.body_preview = Some(body_str.chars().take(240).collect());
+        populate_exit_metadata_from_body(&mut res, &body_str);
     }
 
     match status {
         Some(code) if (200..300).contains(&code) && target.is_https && !use_tls => {
-            // Complete end-to-end TLS handshake over the established CONNECT tunnel to fetch exit_ip
             if let UpstreamStream::Plain(tunneled_tcp) = stream {
                 if let Ok(mut target_tls) = UpstreamStream::connect_tls(tunneled_tcp, target.host) {
                     let inner_req = format!(
@@ -482,8 +492,7 @@ fn probe_via_http_or_https_proxy(
                             res.ok = true;
                         }
                         if let Some(body_str) = extract_probe_body(&inner_raw) {
-                            res.exit_ip = extract_exit_ip_from_body(&body_str);
-                            res.body_preview = Some(body_str.chars().take(240).collect());
+                            populate_exit_metadata_from_body(&mut res, &body_str);
                         }
                         return res;
                     }
@@ -505,8 +514,6 @@ fn probe_via_http_or_https_proxy(
             res.error = Some(format_407_error(proxy));
         }
         Some(code) => {
-            // Some HTTPS/forward proxies (e.g. Surfshark) reject un-tunneled plain HTTP GET
-            // with 503/403/405/502 while allowing HTTP CONNECT tunneling.
             if let Some(tunnel_res) =
                 probe_via_http_connect_tunnel(proxy, target, timeout, started, use_tls)
             {
@@ -523,8 +530,6 @@ fn probe_via_http_or_https_proxy(
     res
 }
 
-/// Fallback probe that tunnels plain HTTP `GET` inside an HTTP `CONNECT` tunnel
-/// for upstream proxies that only accept `CONNECT` (matching `curl` / browser tunnels).
 fn probe_via_http_connect_tunnel(
     proxy: &UpstreamProxy,
     target: &ProbeTarget<'_>,
@@ -666,7 +671,6 @@ fn probe_via_socks5_proxy(
     send_tunneled_http_get(&mut tunnel_stream, proxy, target, started, "SOCKS5 proxy")
 }
 
-/// Probes an upstream proxy against `target_url` with SSRF validation and bounded timeout.
 pub fn probe_upstream_proxy(
     proxy: &UpstreamProxy,
     target_url: &str,
@@ -699,8 +703,24 @@ pub fn probe_upstream_proxy(
     Ok(result)
 }
 
-/// Best-effort startup lookup of this host's public IPv4 so reverse-proxied gateways
-/// behind Cloudflare can advertise their direct IP for raw TCP `:3128` proxy clients.
+/// Best-effort live GeoIP region resolver when a proxy is added with `region: "auto"` / `auto_region: true`
+/// and its hostname does not encode a regional subdomain (e.g. raw IP or custom domain).
+/// Never assigns `proxy.country`; only populates `proxy.region` while keeping `proxy.region_only = true`.
+pub fn maybe_auto_probe_proxy_region(proxy: &mut UpstreamProxy, requested_auto_region: bool) {
+    if !requested_auto_region || proxy.region.is_some() {
+        return;
+    }
+    proxy.country = None;
+    proxy.region_only = true;
+    if let Ok(probe) = probe_upstream_proxy(proxy, AUTO_REGION_GEOIP_TARGET_URL, 5) {
+        if probe.ok {
+            if let Some(reg) = probe.exit_region {
+                proxy.region = Some(reg);
+            }
+        }
+    }
+}
+
 pub fn detect_public_ipv4() -> Option<String> {
     let addrs = resolve_cached_addrs("api.ipify.org:80")?;
     let addr = addrs

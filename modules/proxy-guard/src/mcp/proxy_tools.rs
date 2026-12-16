@@ -4,8 +4,9 @@
 
 use super::{make_mcp_error, make_mcp_success};
 use crate::domain::{
-    is_resi_allowed_for_provider, parse_proxy_input_with_mode, prefers_group_proxy, ProxyProtocol,
-    ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxyUpdate,
+    is_resi_allowed_for_provider, json_requests_auto_region, parse_proxy_input_with_mode,
+    prefers_group_proxy, ProxyProtocol, ProxyRotationStrategy, ProxySelectionQuery,
+    UpstreamProxyUpdate,
 };
 use crate::handlers::proxy_lease::{
     apply_server_protocol, build_module_proxy_credentials, build_module_proxy_json,
@@ -13,6 +14,7 @@ use crate::handlers::proxy_lease::{
 };
 use crate::handlers::proxy_pool::{is_interceptor_reachable, parse_explicit_interceptor};
 use crate::ports::ProxyPoolManagementPort;
+use crate::proxy_server::probe::maybe_auto_probe_proxy_region;
 use crate::service::ProxyGuardService;
 use serde_json::{json, Value};
 
@@ -23,6 +25,7 @@ pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardSer
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let default_group = prefers_group_proxy(arguments);
+    let top_auto_region = json_requests_auto_region(arguments);
 
     if let Some(arr) = arguments.get("proxies").and_then(|v| v.as_array()) {
         let mut parsed_items = Vec::with_capacity(arr.len());
@@ -38,8 +41,14 @@ pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardSer
             } else {
                 default_group
             };
+            let item_auto_region = top_auto_region || json_requests_auto_region(item);
             match parse_proxy_input_with_mode(item, gp) {
-                Ok(items) => parsed_items.extend(items),
+                Ok(mut items) => {
+                    for p in &mut items {
+                        maybe_auto_probe_proxy_region(p, item_auto_region);
+                    }
+                    parsed_items.extend(items);
+                }
                 Err(e) => errors.push(format!("Index {idx}: {e}")),
             }
         }
@@ -64,30 +73,40 @@ pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardSer
         }))
     } else {
         match parse_proxy_input_with_mode(arguments, default_group) {
-            Ok(items) if items.len() > 1 => match service.add_proxies_batch(items) {
-                Ok(added_ids) => {
-                    if switch_rr && !added_ids.is_empty() {
-                        if let Err(err) = service.set_strategy(ProxyRotationStrategy::RoundRobin) {
-                            eprintln!(
-                                "[proxy-guard] failed to switch strategy to round_robin: {err}"
-                            );
-                        }
-                    }
-                    make_mcp_success(&json!({
-                        "status": "success",
-                        "message": format!("Expanded range and registered {} proxies", added_ids.len()),
-                        "id": added_ids.first().cloned().unwrap_or_default(),
-                        "added_count": added_ids.len(),
-                        "added_ids": added_ids,
-                        "expanded_range": true,
-                        "group_proxy": false
-                    }))
+            Ok(mut items) if items.len() > 1 => {
+                for p in &mut items {
+                    maybe_auto_probe_proxy_region(p, top_auto_region);
                 }
-                Err(e) => make_mcp_error(&e),
-            },
+                match service.add_proxies_batch(items) {
+                    Ok(added_ids) => {
+                        if switch_rr && !added_ids.is_empty() {
+                            if let Err(err) =
+                                service.set_strategy(ProxyRotationStrategy::RoundRobin)
+                            {
+                                eprintln!(
+                                    "[proxy-guard] failed to switch strategy to round_robin: {err}"
+                                );
+                            }
+                        }
+                        make_mcp_success(&json!({
+                            "status": "success",
+                            "message": format!("Expanded range and registered {} proxies", added_ids.len()),
+                            "id": added_ids.first().cloned().unwrap_or_default(),
+                            "added_count": added_ids.len(),
+                            "added_ids": added_ids,
+                            "expanded_range": true,
+                            "group_proxy": false
+                        }))
+                    }
+                    Err(e) => make_mcp_error(&e),
+                }
+            }
             Ok(mut items) => match items.pop() {
-                Some(p) => {
+                Some(mut p) => {
+                    maybe_auto_probe_proxy_region(&mut p, top_auto_region);
                     let group_size = p.group_size();
+                    let resolved_region = p.region.clone();
+                    let is_region_only = p.is_region_only();
                     match service.add_proxy(p) {
                         Ok(id) => {
                             if switch_rr {
@@ -107,6 +126,8 @@ pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardSer
                                     "Proxy registered in pool".to_string()
                                 },
                                 "id": id,
+                                "region": resolved_region,
+                                "region_only": is_region_only,
                                 "group_proxy": group_size > 1,
                                 "group_size": group_size
                             }))
@@ -169,6 +190,10 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
             .map(|s| s.to_string()),
         country: arguments
             .get("country")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        region: arguments
+            .get("region")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
         tag: arguments
@@ -294,9 +319,10 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
             }))
         }
         None => {
-            let mut msg = match &query.country {
-                Some(c) => format!("No available upstream proxy for country '{c}' in pool"),
-                None => "No available upstream proxy in pool".to_string(),
+            let mut msg = match (query.normalized_country(), query.normalized_region()) {
+                (Some(c), _) => format!("No available upstream proxy for country '{c}' in pool"),
+                (None, Some(r)) => format!("No available upstream proxy for region '{r}' in pool"),
+                (None, None) => "No available upstream proxy in pool".to_string(),
             };
             let resi_allowed = service.get_resi_allowed_providers();
             if !resi_allowed.is_empty()

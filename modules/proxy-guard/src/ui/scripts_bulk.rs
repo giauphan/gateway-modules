@@ -128,6 +128,8 @@ function openBatchEditProxyModal() {
   document.getElementById('batchEditProxyPassword').value = '';
   document.getElementById('batchEditProxyAccount').value = '';
   document.getElementById('batchEditProxyCountry').value = '';
+  const batchRegEl = document.getElementById('batchEditProxyRegion');
+  if (batchRegEl) batchRegEl.value = '';
   document.getElementById('batchEditProxyPool').value = '';
   document.getElementById('batchEditProxyTags').value = '';
   document.getElementById('batchEditProxyWeight').value = '';
@@ -152,6 +154,7 @@ async function submitBatchEditProxies() {
   const password = document.getElementById('batchEditProxyPassword').value;
   const account = document.getElementById('batchEditProxyAccount').value.trim();
   const country = document.getElementById('batchEditProxyCountry').value.trim();
+  const regionVal = (document.getElementById('batchEditProxyRegion')?.value || '').trim();
   const poolName = document.getElementById('batchEditProxyPool').value.trim();
   const tagsRaw = document.getElementById('batchEditProxyTags').value.trim();
   const weightVal = document.getElementById('batchEditProxyWeight').value.trim();
@@ -162,6 +165,14 @@ async function submitBatchEditProxies() {
   if (password) shared.password = password;
   if (account) shared.account = account;
   if (country) shared.country = country;
+  if (regionVal === 'CLEAR') {
+    shared.region = '';
+    shared.region_only = false;
+  } else if (regionVal) {
+    shared.region = regionVal;
+    shared.region_only = true;
+    delete shared.country;
+  }
   if (poolName) shared.pool_name = poolName;
   if (tagsRaw) shared.tags = tagsRaw.split(',').map((t) => t.trim()).filter(Boolean);
   if (weightVal) shared.weight = Number(weightVal);
@@ -215,6 +226,22 @@ async function submitBatchEditProxies() {
   }
 }
 
+function onEditProxyRegionChange() {
+  const regEl = document.getElementById('editProxyRegion');
+  const ccEl = document.getElementById('editProxyCountry');
+  if (regEl && regEl.value && ccEl) {
+    ccEl.value = '';
+  }
+}
+
+function onEditProxyCountryInput() {
+  const regEl = document.getElementById('editProxyRegion');
+  const ccEl = document.getElementById('editProxyCountry');
+  if (ccEl && ccEl.value.trim() && regEl) {
+    regEl.value = '';
+  }
+}
+
 function openEditProxyModal(btn) {
   const modal = document.getElementById('editProxyModal');
   if (!modal || !btn) return;
@@ -229,6 +256,10 @@ function openEditProxyModal(btn) {
   document.getElementById('editProxyAccount').value = ds.account || '';
   document.getElementById('editProxyPassword').value = '';
   document.getElementById('editProxyCountry').value = ds.country || '';
+  const editRegEl = document.getElementById('editProxyRegion');
+  if (editRegEl) {
+    editRegEl.value = (ds.regionOnly === 'true' && ds.region) ? ds.region : '';
+  }
   syncQuickSelect('editProxyTagSelect', 'editProxyTags', ds.tags || '');
   document.getElementById('editProxyEnabled').checked = ds.enabled !== 'false';
   document.getElementById('editProxyResetHealth').checked = false;
@@ -264,6 +295,8 @@ async function submitEditProxy() {
   const sticky_session = (stickyEnabled || stickyTemplate)
     ? { enabled: true, ttl_secs: stickyTtl, username_template: stickyTemplate || null }
     : null;
+  const editCountry = (document.getElementById('editProxyCountry')?.value || '').trim();
+  const editRegion = (document.getElementById('editProxyRegion')?.value || '').trim();
   const payload = {
     id,
     name: (document.getElementById('editProxyName')?.value || '').trim() || undefined,
@@ -272,7 +305,9 @@ async function submitEditProxy() {
     server_address: host,
     port,
     account: (document.getElementById('editProxyAccount')?.value || '').trim(),
-    country: (document.getElementById('editProxyCountry')?.value || '').trim(),
+    country: editRegion ? '' : editCountry,
+    region: editRegion,
+    region_only: Boolean(editRegion),
     tags: (document.getElementById('editProxyTags')?.value || '').trim(),
     sticky_session,
     enabled: !!document.getElementById('editProxyEnabled')?.checked,
@@ -300,6 +335,21 @@ function onStickyTemplateSelectChange(selectId, inputId) {
   const chk = document.getElementById(chkId);
   if (sel && chk && sel.value) {
     chk.checked = true;
+  }
+}
+
+function onAddProxyRegionChange() {
+  const regVal = (document.getElementById('proxyRegionCode')?.value || '').trim();
+  const ccEl = document.getElementById('countryCode');
+  const appendEl = document.getElementById('appendCc');
+  const isRegionMode = regVal.length > 0;
+  if (ccEl) {
+    if (isRegionMode) ccEl.value = '';
+    ccEl.disabled = isRegionMode;
+  }
+  if (appendEl) {
+    if (isRegionMode) appendEl.checked = false;
+    appendEl.disabled = isRegionMode;
   }
 }
 
@@ -334,7 +384,8 @@ function buildStructuredProxyPayload(forceGroupMode) {
   }
   if (password && !account) { showToast('Please enter your account', true); return null; }
 
-  let country = document.getElementById('countryCode')?.value.trim() || undefined;
+  const regionRaw = (document.getElementById('proxyRegionCode')?.value || '').trim();
+  let country = regionRaw ? undefined : (document.getElementById('countryCode')?.value.trim() || undefined);
   const appendCc = document.getElementById('appendCc')?.checked;
   if (country && appendCc && !country.toLowerCase().startsWith('-cc-') && !country.toLowerCase().startsWith('_cc_')) {
     country = '-cc-' + country.toLowerCase();
@@ -349,6 +400,10 @@ function buildStructuredProxyPayload(forceGroupMode) {
   const sticky_session = readAddStickySessionConfig();
 
   const payload = { protocol, server_address, country, pool_name, tags, group_proxy, round_robin };
+  if (regionRaw) {
+    payload.region = regionRaw;
+    payload.region_only = true;
+  }
   if (sticky_session) payload.sticky_session = sticky_session;
   if (port !== undefined) payload.port = port;
   if (account) payload.account = account;
@@ -377,7 +432,8 @@ function renderRangeCheckResults(container, data) {
     const tr = document.createElement('tr');
     const cHost = document.createElement('td');
     cHost.style.cssText = 'padding:4px 8px;font-family:monospace;';
-    cHost.textContent = r.host + ':' + r.port + (r.country ? (' (' + r.country + ')') : '');
+    const geoBadge = r.country ? (' (' + r.country + ')') : (r.region ? (' (Region ' + r.region + ')') : '');
+    cHost.textContent = r.host + ':' + r.port + geoBadge;
     const cMode = document.createElement('td');
     cMode.style.padding = '4px 8px';
     cMode.textContent = r.check_mode || '';
@@ -432,11 +488,12 @@ async function submitStructuredProxy() {
   try {
     const data = await postJson('/proxies/add', payload);
     if (data.status === 'ok') {
+      const regHint = data.region ? (' [Region ' + data.region + ' · no country]') : '';
       const msg = data.group_proxy
-        ? ('Group Proxy registered (' + data.group_size + ' IPs' + (payload.round_robin ? ', round_robin' : '') + ')')
+        ? ('Group Proxy registered (' + data.group_size + ' IPs' + (payload.round_robin ? ', round_robin' : '') + ')' + regHint)
         : (data.expanded_range
-            ? ('Expanded & added ' + data.added_count + ' proxies' + (payload.round_robin ? ' (round_robin)' : ''))
-            : ('Proxy registered: ' + (data.id || payload.server_address)));
+            ? ('Expanded & added ' + data.added_count + ' proxies' + (payload.round_robin ? ' (round_robin)' : '') + regHint)
+            : ('Proxy registered: ' + (data.id || payload.server_address) + regHint));
       showToast(msg, false);
       setTimeout(() => location.reload(), 450);
     } else {
@@ -451,7 +508,8 @@ async function submitMultiProxy() {
   const raw = document.getElementById('proxyLines').value.trim();
   if (!raw) { showToast('Please enter at least one proxy URL', true); return; }
   const lines = raw.split('\n').map(l => l.trim()).filter(l => l.length > 0);
-  let country = document.getElementById('countryCode').value.trim() || undefined;
+  const regionRaw = (document.getElementById('proxyRegionCode')?.value || '').trim();
+  let country = regionRaw ? undefined : (document.getElementById('countryCode').value.trim() || undefined);
   const appendCc = document.getElementById('appendCc').checked;
   if (country && appendCc && !country.toLowerCase().startsWith('-cc-') && !country.toLowerCase().startsWith('_cc_')) {
     country = '-cc-' + country.toLowerCase();
@@ -463,9 +521,21 @@ async function submitMultiProxy() {
   const group_proxy = !!document.getElementById('groupProxyChk')?.checked;
   const round_robin = !!document.getElementById('autoRoundRobinChk')?.checked;
   const sticky_session = readAddStickySessionConfig();
-  const proxies = lines.map(url => ({ url, country, tags, pool_name, group_proxy, sticky_session }));
+  const proxies = lines.map(url => {
+    const item = { url, country, tags, pool_name, group_proxy, sticky_session };
+    if (regionRaw) {
+      item.region = regionRaw;
+      item.region_only = true;
+    }
+    return item;
+  });
   try {
-    const data = await postJson('/proxies/add', { proxies, group_proxy, round_robin });
+    const body = { proxies, group_proxy, round_robin };
+    if (regionRaw) {
+      body.region = regionRaw;
+      body.region_only = true;
+    }
+    const data = await postJson('/proxies/add', body);
     if (data.status === 'ok' && data.added_count > 0) {
       const warn = (data.errors && data.errors.length) ? (' (' + data.errors.length + ' failed: ' + data.errors[0] + ')') : '';
       showToast('Added ' + data.added_count + ' proxies to pool!' + warn, false);

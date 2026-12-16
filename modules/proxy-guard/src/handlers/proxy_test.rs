@@ -311,6 +311,10 @@ pub fn execute_proxy_test_report(
                 .get("country")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
+            region: body
+                .get("region")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
             pool: body
                 .get("pool")
                 .or_else(|| body.get("pool_name"))

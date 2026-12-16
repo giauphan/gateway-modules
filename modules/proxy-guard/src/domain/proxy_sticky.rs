@@ -11,16 +11,10 @@ use super::proxy_parser::{
 use sha2::{Digest, Sha256};
 
 impl UpstreamProxy {
-    /// Returns a copy of this proxy pinned to a sticky session token.
-    ///
-    /// Rewrites inline `-session-<id>` / `_session_<id>` segments (e.g. Bifrost),
-    /// renders configured `sticky_session.username_template`s, or appends
-    /// `-sessid-<token>-sesstime-<mins>` for residential gateways.
     pub fn with_sticky_session(&self, session_id: &str) -> Self {
         self.with_sticky_session_for(session_id, None)
     }
 
-    /// Variant of `with_sticky_session` that also accepts an optional country override for template rendering.
     pub fn with_sticky_session_for(
         &self,
         session_id: &str,
@@ -35,7 +29,6 @@ impl UpstreamProxy {
             None => return self.clone(),
         };
 
-        // Compute deterministic 12-char alphanumeric token safe for all proxy vendors
         let digest = Sha256::digest(trimmed.as_bytes());
         let mut token = String::with_capacity(12);
         const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -52,8 +45,6 @@ impl UpstreamProxy {
         self.apply_session_token_for(a, &token, country_override)
     }
 
-    /// Pins an already-minted session token (e.g. extracted from `id-<host>:<port>:<username>`
-    /// returned by `/proxies/next`) verbatim onto this proxy's auth username/password & URL.
     pub fn with_pinned_session_token(&self, token: &str, country_override: Option<&str>) -> Self {
         let trimmed = token.trim();
         let Some(a) = self.auth.as_ref() else {
@@ -84,6 +75,7 @@ impl UpstreamProxy {
                 }
             } else if let Some(ref tmpl) = cfg.username_template {
                 let country_lower = country_override
+                    .filter(|_| !self.is_region_only())
                     .or(self.country.as_deref())
                     .unwrap_or("us")
                     .trim()
@@ -135,6 +127,10 @@ impl UpstreamProxy {
             } else if let Some(replaced) = replace_inline_session_segment(&a.username, token) {
                 let with_ttl = replace_inline_ttl_segment(&replaced, 900).unwrap_or(replaced);
                 (with_ttl, a.password.clone())
+            } else if self.is_region_only()
+                || self.host.to_ascii_lowercase().ends_with(".enzonic.com")
+            {
+                return self.clone();
             } else {
                 let user_lower = a.username.to_ascii_lowercase();
                 let base_username = if let Some(idx) = user_lower.find("-sessid-") {
@@ -166,10 +162,10 @@ impl UpstreamProxy {
         updated
     }
 
-    /// Dynamically adapts a residential proxy to target another country if supported by its auth scheme.
-    /// E.g., for Oxylabs/BrightData/Bifrost residential pools (`-cc-vn` -> `-cc-us`, `-country-us` -> `-country-jp`),
-    /// or when a `sticky_session.username_template` contains `{country}` / `{COUNTRY}`.
     pub fn adapt_country(&self, target_country: &str) -> Option<Self> {
+        if self.is_region_only() {
+            return None;
+        }
         let a = self.auth.as_ref()?;
         if has_malformed_auth_username(&a.username) {
             return None;
@@ -237,8 +233,6 @@ impl UpstreamProxy {
     }
 }
 
-/// Extracts an explicit inline sticky-session token from a proxy username or concrete proxy ID
-/// (`host:port:username`), ignoring unrendered template placeholders like `{session}`.
 pub fn extract_inline_session_token_from_id(id_or_user: &str) -> Option<&str> {
     let username = id_or_user
         .rsplit_once(':')
@@ -258,8 +252,6 @@ pub fn extract_inline_session_token_from_id(id_or_user: &str) -> Option<&str> {
     None
 }
 
-/// Replaces an inline `-session-<id>`, `_session_<id>`, `-sessid-<id>`, or `_sid.<id>` segment
-/// in place while preserving trailing parameters such as `-ttl-300` (e.g. Bifrost residential).
 fn replace_inline_session_segment(username: &str, token: &str) -> Option<String> {
     let lower = username.to_ascii_lowercase();
     for marker in ["-session-", "_session_", "-sessid-", "_sid."] {
@@ -278,8 +270,6 @@ fn replace_inline_session_segment(username: &str, token: &str) -> Option<String>
     None
 }
 
-/// Replaces an inline `-ttl-<digits>` or `_ttl_<digits>` segment when sticky session config
-/// explicitly specifies `ttl_secs`, keeping exit IPs pinned for full Camoufox GeoIP sessions (600-900s).
 fn replace_inline_ttl_segment(username: &str, ttl_secs: u64) -> Option<String> {
     let lower = username.to_ascii_lowercase();
     for marker in ["-ttl-", "_ttl_"] {
