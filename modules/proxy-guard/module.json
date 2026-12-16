@@ -2,7 +2,7 @@
   "id": "proxy-guard",
   "name": "Proxy Guard",
   "short_name": "Proxy Guard",
-  "version": "1.65.1",
+  "version": "1.66.0",
   "namespace": "/custom/proxy-guard",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -418,7 +418,7 @@
         "properties": {
           "strategy": {
             "type": "string",
-            "enum": ["round_robin", "random", "sticky_session", "sticky_10m", "lowest_failures", "dynamic_clean"],
+            "enum": ["round_robin", "random", "sticky_session", "sticky_10m", "lowest_failures", "dynamic_clean", "clean_strict", "cost_bandit", "p2c_peak_ewma"],
             "description": "Rotation strategy (sticky_session / sticky_10m holds 1 IP per 10m window then switches IP; dynamic_clean prioritizes high-success-rate static_ip proxies then round-robins residential)"
           }
         },

@@ -7,7 +7,7 @@
 //! - The proxy does not enter a global `Recovering` / `Failing` state.
 
 use super::identity::{now_epoch_secs, same_proxy_identity};
-use crate::domain::UpstreamProxy;
+use crate::domain::{evict_oldest_by_key, UpstreamProxy};
 use std::collections::HashMap;
 use std::sync::RwLock;
 
@@ -48,7 +48,7 @@ impl ClientIpBlockStore {
             if map.len() >= MAX_CLIENT_BLOCK_ENTRIES {
                 map.retain(|_, exp| *exp > now);
                 if map.len() >= MAX_CLIENT_BLOCK_ENTRIES {
-                    map.clear();
+                    evict_oldest_by_key(&mut map, MAX_CLIENT_BLOCK_ENTRIES, |_, exp| *exp);
                 }
             }
             map.insert((cip.to_string(), prov, pid.to_string()), expires);

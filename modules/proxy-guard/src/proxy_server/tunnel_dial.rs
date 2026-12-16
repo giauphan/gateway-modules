@@ -356,9 +356,20 @@ fn try_dial_connect_proxy(
     proxy: &UpstreamProxy,
     host_port: &str,
 ) -> Result<(UpstreamStream, Vec<u8>), ConnectError> {
+    if matches!(proxy.protocol, ProxyProtocol::Http | ProxyProtocol::Https) {
+        if let Some(prewarmed) = super::upstream_pool::try_checkout_prewarmed(proxy) {
+            match perform_connect_handshake(prewarmed, host_port, proxy.auth.as_ref()) {
+                Ok(established) => return Ok(established),
+                Err(ConnectError::Auth407) => return Err(ConnectError::Auth407),
+                // Stale idle close race: transparently fall through to a fresh socket dial
+                Err(_) => {}
+            }
+        }
+    }
+
     let addr = format!("{}:{}", proxy.host, proxy.port);
     let stream = try_connect_socket(&addr).ok_or(ConnectError::Other)?;
-    match proxy.protocol {
+    let res = match proxy.protocol {
         ProxyProtocol::Socks5 => {
             let (th, port_num) = split_host_port(host_port, 443);
             perform_socks5_connect(stream, th, port_num, proxy.auth.as_ref())
@@ -375,7 +386,11 @@ fn try_dial_connect_proxy(
             host_port,
             proxy.auth.as_ref(),
         ),
+    };
+    if res.is_ok() {
+        super::upstream_pool::schedule_background_prewarm(proxy);
     }
+    res
 }
 
 const GROUP_HOST_FAILURE_QUARANTINE_SECS: u64 = 300;
@@ -482,8 +497,11 @@ fn dial_named_pool_connect_tunnel<'a>(
             current = service.select_fallback(&current.id, &attempt_query)?;
             continue;
         };
+        let dial_started = std::time::Instant::now();
         match try_dial_connect_proxy(&current, host_port) {
             Ok((stream, leftover)) => {
+                let rtt_us = u64::try_from(dial_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                service.record_proxy_latency_us(&current.concrete_id(), rtt_us, true);
                 service.record_proxy_result(&current.id, true);
                 if let Some(ref prov) = attempt_query.provider {
                     service.record_provider_proxy_outcome(&current.concrete_id(), prov, true);
@@ -499,6 +517,8 @@ fn dial_named_pool_connect_tunnel<'a>(
                 ));
             }
             Err(err) => {
+                let rtt_us = u64::try_from(dial_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                service.record_proxy_latency_us(&current.concrete_id(), rtt_us, false);
                 drop(slot_guard);
                 let is_group_host_failure =
                     current.is_group_proxy_member() && err != ConnectError::Auth407;

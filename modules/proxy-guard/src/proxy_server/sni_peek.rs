@@ -71,6 +71,10 @@ impl TlsClientHelloBuffer {
         None
     }
 
+    pub(super) const fn is_done(&self) -> bool {
+        self.done
+    }
+
     pub(super) fn finish(&mut self) -> Vec<u8> {
         self.done = true;
         std::mem::take(&mut self.buf)

@@ -126,6 +126,8 @@ pub(super) fn filter_candidates<'a>(
                         | ProxyRotationStrategy::DynamicClean
                         | ProxyRotationStrategy::LowestFailures
                         | ProxyRotationStrategy::Random
+                        | ProxyRotationStrategy::CostBandit
+                        | ProxyRotationStrategy::P2cPeakEwma
                 )))
     {
         return eligible;
@@ -357,6 +359,7 @@ pub(super) fn select_dynamic_clean_candidate(
     resi_rr_counter: &AtomicUsize,
     provider_snap: &ProviderDistributionSnapshot,
     client_cursor: Option<usize>,
+    bandit_ewma: Option<(&super::bandit_ewma::BanditEwmaEngine, Option<&str>)>,
 ) -> Option<UpstreamProxy> {
     if active.is_empty() {
         return None;
@@ -377,12 +380,16 @@ pub(super) fn select_dynamic_clean_candidate(
     if !static_tier.is_empty() {
         let key_for = |p: &UpstreamProxy| {
             let load = active_slots.get(&p.id).copied().unwrap_or(0);
+            let decayed_fail = bandit_ewma.map_or(0, |(b, prov)| b.decayed_failure_tenths(p, prov));
+            let rtt_bucket = bandit_ewma.map_or(12, |(b, _)| b.latency_10ms_bucket(p));
             (
                 provider_snap.in_use_by_same_provider_other_client(p),
                 std::cmp::Reverse(provider_snap.clean_score(p)),
                 std::cmp::Reverse(provider_snap.effective_success_rate_bps(p)),
                 provider_snap.effective_failure_count(p),
+                decayed_fail,
                 load,
+                rtt_bucket,
                 provider_snap.last_leased_seq(p),
             )
         };
@@ -482,6 +489,7 @@ pub(super) fn select_fallback_candidate(
                     ctx.resi_rr_counter,
                     ctx.provider_snap,
                     ctx.client_cursor,
+                    None,
                 );
             }
             return exact.into_iter().min_by_key(|p| p.failure_count).cloned();
@@ -500,6 +508,7 @@ pub(super) fn select_fallback_candidate(
                     ctx.resi_rr_counter,
                     ctx.provider_snap,
                     ctx.client_cursor,
+                    None,
                 );
             }
             return adapted.into_iter().min_by_key(|p| p.failure_count);
@@ -516,6 +525,7 @@ pub(super) fn select_fallback_candidate(
             ctx.resi_rr_counter,
             ctx.provider_snap,
             ctx.client_cursor,
+            None,
         );
     }
 

@@ -3,7 +3,9 @@
 //! Clean Architecture: Application Layer Submodule (`proxy_pool`).
 
 use super::ProxyPool;
-use crate::domain::{ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy};
+use crate::domain::{
+    evict_oldest_by_key, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
+};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -59,7 +61,7 @@ impl ProxyPool {
             if sessions.len() >= MAX_STICKY_SESSIONS {
                 sessions.retain(|_, v| now < v.expires_at);
                 if sessions.len() >= MAX_STICKY_SESSIONS {
-                    sessions.clear();
+                    evict_oldest_by_key(&mut sessions, MAX_STICKY_SESSIONS, |_, v| v.expires_at);
                 }
             }
             sessions.insert(

@@ -5,6 +5,7 @@
 //! same concrete static IP within a short `15s` in-flight window while letting a single
 //! caller rotate smoothly through all clean IPs without self-blocking.
 
+use crate::domain::{evict_oldest_by_key, GenerationalMap};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, RwLock};
 
@@ -17,14 +18,14 @@ const MAX_PROVIDER_RR_CURSORS: usize = 2048;
 /// reservations and per-provider tie-break cursors for `select_provider_aware_round_robin`.
 pub(super) struct InflightReservationStore {
     reservations: RwLock<HashMap<(String, String), (String, u64)>>,
-    provider_cursors: Mutex<HashMap<String, usize>>,
+    provider_cursors: Mutex<GenerationalMap<String, usize>>,
 }
 
 impl InflightReservationStore {
     pub(super) fn new() -> Self {
         Self {
             reservations: RwLock::new(HashMap::new()),
-            provider_cursors: Mutex::new(HashMap::new()),
+            provider_cursors: Mutex::new(GenerationalMap::new(MAX_PROVIDER_RR_CURSORS)),
         }
     }
 
@@ -41,7 +42,7 @@ impl InflightReservationStore {
             if map.len() >= MAX_INFLIGHT_RESERVATIONS && !map.contains_key(&key) {
                 map.retain(|_, (_, exp)| *exp > now);
                 if map.len() >= MAX_INFLIGHT_RESERVATIONS {
-                    map.clear();
+                    evict_oldest_by_key(&mut map, MAX_INFLIGHT_RESERVATIONS, |_, (_, exp)| *exp);
                 }
             }
             map.insert(key, (holder_key.to_string(), expires_at));
@@ -103,10 +104,7 @@ impl InflightReservationStore {
         let Ok(mut map) = self.provider_cursors.lock() else {
             return 0;
         };
-        if map.len() >= MAX_PROVIDER_RR_CURSORS && !map.contains_key(prov) {
-            map.clear();
-        }
-        let entry = map.entry(prov.to_string()).or_insert(0);
+        let entry = map.get_mut_or_insert_with(prov.to_string(), || 0);
         let current = *entry;
         *entry = current.wrapping_add(1);
         current

@@ -29,7 +29,9 @@ impl ProxyPool {
     ) -> Option<UpstreamProxy> {
         let strategy_supports_affinity = !matches!(
             strategy,
-            ProxyRotationStrategy::RoundRobin | ProxyRotationStrategy::Random
+            ProxyRotationStrategy::RoundRobin
+                | ProxyRotationStrategy::Random
+                | ProxyRotationStrategy::P2cPeakEwma
         );
         let should_reuse = query.lease_affinity
             && !query.round_robin

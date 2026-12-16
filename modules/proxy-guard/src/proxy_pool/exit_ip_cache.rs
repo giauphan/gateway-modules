@@ -6,6 +6,7 @@
 //! and `/proxies/next` responses (`LEAK-4`).
 
 use super::identity::now_epoch_secs;
+use crate::domain::evict_oldest_by_key;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::RwLock;
@@ -68,7 +69,9 @@ impl ExitIpCache {
             if map.len() >= MAX_EXIT_IP_CACHE_ENTRIES && !map.contains_key(&key) {
                 map.retain(|_, v| v.expires_at_epoch_secs > now);
                 if map.len() >= MAX_EXIT_IP_CACHE_ENTRIES {
-                    map.clear();
+                    evict_oldest_by_key(&mut map, MAX_EXIT_IP_CACHE_ENTRIES, |_, v| {
+                        v.expires_at_epoch_secs
+                    });
                 }
             }
             map.insert(

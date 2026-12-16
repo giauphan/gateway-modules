@@ -109,11 +109,19 @@ impl ProxyPool {
                 Some(selected)
             }
             ProxyRotationStrategy::LowestFailures => {
-                let min_failures = candidates.iter().map(|p| p.failure_count).min()?;
+                let prov = query.provider.as_deref();
+                let key_for = |p: &UpstreamProxy| {
+                    (
+                        p.failure_count,
+                        self.bandit_ewma.decayed_failure_tenths(p, prov),
+                        self.bandit_ewma.latency_10ms_bucket(p),
+                    )
+                };
+                let min_key = candidates.iter().map(|p| key_for(p)).min()?;
                 let tied: Vec<&UpstreamProxy> = candidates
                     .iter()
                     .map(Cow::as_ref)
-                    .filter(|p| p.failure_count == min_failures)
+                    .filter(|p| key_for(p) == min_key)
                     .collect();
                 if tied.len() == 1 {
                     return Some(tied[0].clone());
@@ -182,8 +190,21 @@ impl ProxyPool {
                     &self.resi_rr_counter,
                     provider_snap,
                     client_cursor,
+                    Some((&self.bandit_ewma, query.provider.as_deref())),
                 )
             }
+            ProxyRotationStrategy::CostBandit => self.bandit_ewma.select_cost_bandit(
+                &active,
+                active_slots,
+                query.provider.as_deref(),
+                provider_snap,
+            ),
+            ProxyRotationStrategy::P2cPeakEwma => self.bandit_ewma.select_p2c_peak_ewma(
+                &active,
+                active_slots,
+                query.provider.as_deref(),
+                provider_snap,
+            ),
         }
     }
 }

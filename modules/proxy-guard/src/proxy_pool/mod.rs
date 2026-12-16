@@ -4,6 +4,7 @@
 //! Manages multiple upstream proxies (residential, datacenter, mobile), health status,
 //! rotation strategies (Round-Robin, Sticky Session, Lowest Failures), and automatic failover.
 
+mod bandit_ewma;
 mod client_blocks;
 mod dispatch;
 mod exit_ip_cache;
@@ -19,6 +20,7 @@ mod selection;
 mod sticky;
 mod strategy;
 
+use bandit_ewma::BanditEwmaEngine;
 use client_blocks::ClientIpBlockStore;
 use exit_ip_cache::ExitIpCache;
 use provider_distribution::ProviderDistributionStore;
@@ -68,6 +70,7 @@ pub struct ProxyPool {
     resi_providers_env_override: AtomicBool,
     client_ip_blocks: ClientIpBlockStore,
     provider_dist: ProviderDistributionStore,
+    bandit_ewma: BanditEwmaEngine,
     exit_ip_cache: ExitIpCache,
     group_unhealthy_hosts: RwLock<HashMap<String, HashMap<String, u64>>>,
 }
@@ -119,6 +122,7 @@ impl ProxyPool {
             resi_providers_env_override: AtomicBool::new(false),
             client_ip_blocks: ClientIpBlockStore::new(),
             provider_dist,
+            bandit_ewma: BanditEwmaEngine::new(),
             exit_ip_cache: ExitIpCache::new(),
             group_unhealthy_hosts: RwLock::new(HashMap::new()),
         }
@@ -305,12 +309,16 @@ impl ProxyPoolManagementPort for ProxyPool {
     fn record_provider_proxy_outcome(&self, id: &str, provider: &str, success: bool) {
         self.provider_dist
             .record_outcome(id, Some(provider), success, None);
+        self.bandit_ewma
+            .record_outcome(id, Some(provider), success, 1.0);
         self.persist_provider_health_if_due(!success);
     }
 
     fn record_provider_rate_limit_cooldown(&self, id: &str, provider: &str) {
         self.provider_dist
             .record_rate_limit_cooldown(id, Some(provider));
+        self.bandit_ewma
+            .record_outcome(id, Some(provider), false, 2.5);
         self.persist_provider_health_if_due(true);
     }
 
@@ -476,5 +484,9 @@ impl ProxyPoolManagementPort for ProxyPool {
 
     fn invalidate_proxy_exit_ip(&self, id: &str, tok: Option<&str>) {
         self.exit_ip_cache.invalidate(id, tok);
+    }
+
+    fn record_proxy_latency_us(&self, id: &str, rtt_us: u64, ok: bool) {
+        self.bandit_ewma.record_latency_us(id, rtt_us, ok);
     }
 }

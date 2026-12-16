@@ -508,6 +508,9 @@ pub trait ProxyPoolManagementPort: Send + Sync {
 
     /// Invalidates a cached Exit IP for `(proxy_id, session_token)` (or all sessions if `None`).
     fn invalidate_proxy_exit_ip(&self, _proxy_id: &str, _session_token: Option<&str>) {}
+
+    /// Records measured upstream dial/handshake RTT (`rtt_us`) into the Peak-EWMA latency tracker.
+    fn record_proxy_latency_us(&self, _id: &str, _rtt_us: u64, _ok: bool) {}
 }
 
 /// Outward Port: Storage abstraction for upstream proxy pool persistence.

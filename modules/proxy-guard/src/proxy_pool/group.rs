@@ -200,7 +200,11 @@ impl ProxyPool {
             if sessions.len() >= MAX_STICKY_SESSIONS {
                 sessions.retain(|_, v| now < v.expires_at);
                 if sessions.len() >= MAX_STICKY_SESSIONS {
-                    sessions.clear();
+                    crate::domain::evict_oldest_by_key(
+                        &mut sessions,
+                        MAX_STICKY_SESSIONS,
+                        |_, v| v.expires_at,
+                    );
                 }
             }
             sessions.insert(

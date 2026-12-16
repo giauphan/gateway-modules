@@ -5,6 +5,7 @@
 //! across 2+ Exit IPs (TLS/JS fingerprint or flagged payload: fail fast instead of burning
 //! 5x RESI bandwidth on doomed retries).
 
+use crate::domain::evict_oldest_by_key;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -78,7 +79,9 @@ impl Provider403CircuitBreaker {
                 now.saturating_sub(v.updated_at_epoch_secs) <= CIRCUIT_BREAKER_TTL_SECS
             });
             if map.len() >= MAX_TRACKER_ENTRIES {
-                map.clear();
+                evict_oldest_by_key(&mut map, MAX_TRACKER_ENTRIES, |_, v| {
+                    v.updated_at_epoch_secs
+                });
             }
         }
         let entry = map.entry(key).or_insert_with(|| Consecutive403State {

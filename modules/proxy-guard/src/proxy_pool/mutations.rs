@@ -585,6 +585,7 @@ impl ProxyPool {
                 restored += 1;
             }
         }
+        self.bandit_ewma.reset_all();
         if restored > 0 {
             self.storage.save_proxy_health(&list)?;
             if let Ok(seq) = self.storage.bump_health_reset_seq() {

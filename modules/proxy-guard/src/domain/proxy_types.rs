@@ -73,6 +73,11 @@ pub enum ProxyRotationStrategy {
     /// Strict verified-clean SLA (`clean_strict`):
     /// fails closed (`None` / HTTP 503) unless `CleanScore >= 85`, non-datacenter lineage, and 0 anti-bot penalties.
     CleanStrict,
+    /// Cost-Aware Discounted Thompson Sampling (`gamma = 0.999`):
+    /// minimizes expected cost per clean response across `StaticIp` vs `Residential` tiers.
+    CostBandit,
+    /// Finagle/Linkerd Power-of-Two-Choices (`P2C`) with `Peak-EWMA` (`tau = 10s`) RTT scoring.
+    P2cPeakEwma,
 }
 
 impl ProxyRotationStrategy {
@@ -87,6 +92,12 @@ impl ProxyRotationStrategy {
             "clean_strict" | "strict_clean" | "clean-strict" | "strict-clean" | "strictclean" => {
                 Some(Self::CleanStrict)
             }
+            "cost_bandit" | "cost-bandit" | "bandit" | "thompson" | "thompson_sampling" => {
+                Some(Self::CostBandit)
+            }
+            "p2c_peak_ewma" | "p2c-peak-ewma" | "p2c" | "peak_ewma" | "p2c_ewma" => {
+                Some(Self::P2cPeakEwma)
+            }
             _ => None,
         }
     }
@@ -99,6 +110,8 @@ impl ProxyRotationStrategy {
             Self::LowestFailures => "lowest_failures",
             Self::DynamicClean => "dynamic_clean",
             Self::CleanStrict => "clean_strict",
+            Self::CostBandit => "cost_bandit",
+            Self::P2cPeakEwma => "p2c_peak_ewma",
         }
     }
 }

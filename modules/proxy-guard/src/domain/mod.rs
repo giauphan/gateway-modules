@@ -3,6 +3,7 @@
 //! Clean Architecture: Core Domain Layer.
 //! Pure business rules with zero transport, framework, or database dependencies.
 
+mod bounded_map;
 mod metrics;
 pub mod provider;
 pub mod proxy;
@@ -14,6 +15,7 @@ mod proxy_types;
 mod proxy_update;
 pub mod rules;
 
+pub use bounded_map::{evict_oldest_by_key, GenerationalMap};
 pub use metrics::{
     format_bytes_compact, FlowMetrics, FlowOptimizationResult, PoolTrafficStats,
     ProxyReportMetrics, RequestLogEntry,
