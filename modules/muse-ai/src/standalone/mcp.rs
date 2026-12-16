@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use super::rpc::make_json_resp;
-use super::service::{rewrite_mount_urls, MuseStandaloneService, DEFAULT_MOUNT_PREFIX};
+use super::service::{rewrite_mount_urls, MuseStandaloneService, DEFAULT_MOUNT_PREFIX, MODULE_ID};
 use crate::providers::museai::accounts::MuseAccount;
 use crate::providers::museai::media::ArtifactWait;
 use serde_json::{json, Value};
@@ -133,28 +133,172 @@ pub fn get_mcp_tools_list() -> Value {
     ])
 }
 
+const SUPPORTED_MCP_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+fn make_empty_mcp_resp(status: u16) -> Value {
+    json!({
+        "status": status,
+        "headers": {
+            "x-content-type-options": "nosniff",
+            "x-module-engine": "rust-native",
+            "x-module-id": MODULE_ID
+        },
+        "body": ""
+    })
+}
+
+fn strip_module_tool_prefix(raw: &str) -> &str {
+    raw.strip_prefix("muse-ai__")
+        .or_else(|| raw.strip_prefix("muse_ai__"))
+        .unwrap_or(raw)
+        .trim()
+}
+
 pub fn handle_mcp_tool_request(
     service: &MuseStandaloneService,
     body: &Value,
     header_tool: Option<&str>,
     mount_prefix: &str,
 ) -> Value {
-    let tool_name = header_tool
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| body.get("name").and_then(Value::as_str))
-        .or_else(|| body.get("tool").and_then(Value::as_str))
-        .unwrap_or("");
-    let args = body
-        .get("arguments")
-        .or_else(|| body.get("params"))
-        .filter(|v| v.is_object())
-        .unwrap_or(body);
-
     let mount = if mount_prefix.is_empty() {
         DEFAULT_MOUNT_PREFIX
     } else {
         mount_prefix
     };
+
+    if let Some(batch) = body.as_array() {
+        if batch.is_empty() {
+            return make_json_resp(
+                400,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": "Invalid Request: empty batch" }
+                }),
+            );
+        }
+        let mut responses = Vec::with_capacity(batch.len());
+        for item in batch {
+            if item.get("method").is_some() && item.get("id").is_none() {
+                continue;
+            }
+            let single = handle_mcp_tool_request(service, item, header_tool, mount);
+            if let Some(raw_body) = single.get("body").and_then(Value::as_str) {
+                if let Ok(val) = serde_json::from_str::<Value>(raw_body) {
+                    responses.push(val);
+                }
+            }
+        }
+        if responses.is_empty() {
+            return make_empty_mcp_resp(202);
+        }
+        return make_json_resp(200, Value::Array(responses));
+    }
+
+    if let Some(method) = body.get("method").and_then(Value::as_str) {
+        let Some(id) = body.get("id").cloned() else {
+            return make_empty_mcp_resp(202);
+        };
+        return match method {
+            "initialize" => {
+                let requested = body
+                    .get("params")
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("2024-11-05");
+                let negotiated = if SUPPORTED_MCP_VERSIONS.contains(&requested) {
+                    requested
+                } else {
+                    "2024-11-05"
+                };
+                make_json_resp(
+                    200,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": negotiated,
+                            "serverInfo": { "name": MODULE_ID, "version": env!("CARGO_PKG_VERSION") },
+                            "capabilities": { "tools": {} }
+                        }
+                    }),
+                )
+            }
+            "notifications/initialized" | "initialized" | "ping" => {
+                make_json_resp(200, json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+            }
+            m if m.starts_with("notifications/") => {
+                make_json_resp(200, json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+            }
+            "tools/list" => make_json_resp(
+                200,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "tools": get_mcp_tools_list() }
+                }),
+            ),
+            "tools/call" => {
+                let params = body.get("params").unwrap_or(&Value::Null);
+                let raw_name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .or(header_tool)
+                    .unwrap_or("");
+                let clean_name = strip_module_tool_prefix(raw_name);
+                let call_args = params
+                    .get("arguments")
+                    .filter(|v| v.is_object())
+                    .unwrap_or(params);
+                let outcome = match execute_tool(service, clean_name, call_args, mount) {
+                    Ok(mut result) => {
+                        rewrite_mount_urls(&mut result, mount);
+                        json!({
+                            "isError": false,
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::to_string_pretty(&result).unwrap_or_default()
+                            }]
+                        })
+                    }
+                    Err((_status, msg)) => json!({
+                        "isError": true,
+                        "content": [{ "type": "text", "text": format!("Error: {msg}") }]
+                    }),
+                };
+                make_json_resp(
+                    200,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": outcome }),
+                )
+            }
+            _ => make_json_resp(
+                400,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": format!("Unsupported MCP method: {method}") }
+                }),
+            ),
+        };
+    }
+
+    let raw_tool_name = header_tool
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| body.get("name").and_then(Value::as_str))
+        .or_else(|| body.get("tool").and_then(Value::as_str))
+        .unwrap_or("");
+    let tool_name = strip_module_tool_prefix(raw_tool_name);
+    let args = body
+        .get("arguments")
+        .or_else(|| body.get("params"))
+        .filter(|v| v.is_object())
+        .unwrap_or(body);
 
     match execute_tool(service, tool_name, args, mount) {
         Ok(mut result) => {
