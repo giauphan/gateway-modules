@@ -1,7 +1,7 @@
 //! Interface Adapters: HTTP / JSON-RPC Route Dispatcher.
 
 use crate::domain::{
-    extract_sapisid_from_cookie, mask_secret_preview, summarize_cookie_preview,
+    extract_sapisid_from_cookie, mask_proxy_url, mask_secret_preview, summarize_cookie_preview,
     validate_base_origin, DomainError, GeminiConfig, DEFAULT_MODEL, GATEWAY_MOUNT_PREFIX,
     MODULE_ID, MOUNT_PREFIX, PHYSICAL_TABLE_TASK,
 };
@@ -455,6 +455,9 @@ fn apply_config_patch(cfg: &mut GeminiConfig, body: &Value) {
     if let Some(v) = extract_u64_param(body, "timeout_secs") {
         cfg.timeout_secs = v;
     }
+    if let Some(raw_proxy) = body.get("proxy_url").and_then(Value::as_str) {
+        cfg.proxy_url = raw_proxy.trim().to_string();
+    }
 }
 
 fn set_non_empty_str(body: &Value, key: &str, target: &mut String) -> bool {
@@ -485,6 +488,8 @@ fn redacted_config_json(cfg: &GeminiConfig, task_count: usize) -> Value {
         "sapisid_configured": !cfg.sapisid.is_empty(),
         "api_key_configured": !cfg.api_key.is_empty(),
         "api_key_preview": mask_secret_preview(&cfg.api_key),
+        "proxy_configured": !cfg.proxy_url.trim().is_empty(),
+        "proxy_url": mask_proxy_url(&cfg.proxy_url),
         "task_count": task_count,
         "timeout_secs": cfg.timeout_secs
     })

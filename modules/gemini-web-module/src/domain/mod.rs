@@ -7,9 +7,10 @@ mod validation;
 pub use validation::{
     compute_sapisidhash, compute_turn_fingerprint, derive_title_from_prompt,
     extract_candidate_id_from_metadata, extract_https_origin, extract_sapisid_from_cookie,
-    extract_thread_mode_from_metadata, mask_secret_preview, merge_candidate_id_into_metadata,
-    merge_thread_mode_into_metadata, normalize_opt_str, now_iso_or_epoch, summarize_cookie_preview,
-    truncate_chars, validate_base_origin, validate_header_safe, validate_metadata_json,
+    extract_thread_mode_from_metadata, mask_proxy_url, mask_secret_preview,
+    merge_candidate_id_into_metadata, merge_thread_mode_into_metadata, normalize_opt_str,
+    now_iso_or_epoch, summarize_cookie_preview, truncate_chars, validate_base_origin,
+    validate_header_safe, validate_metadata_json, validate_optional_proxy_url,
     validate_upstream_url,
 };
 
@@ -332,6 +333,8 @@ pub struct GeminiConfig {
     pub api_key: String,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    #[serde(default)]
+    pub proxy_url: String,
 }
 
 const fn default_authuser() -> i64 {
@@ -366,6 +369,7 @@ impl Default for GeminiConfig {
             sapisid: String::new(),
             api_key: String::new(),
             timeout_secs: default_timeout_secs(),
+            proxy_url: String::new(),
         }
     }
 }
@@ -380,6 +384,7 @@ impl GeminiConfig {
         validate_header_safe("at_token", &self.at_token)?;
         validate_header_safe("build_label", &self.build_label)?;
         validate_header_safe("sapisid", &self.sapisid)?;
+        validate_optional_proxy_url(&self.proxy_url)?;
         Ok(())
     }
 }

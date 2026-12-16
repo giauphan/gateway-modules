@@ -84,6 +84,24 @@ impl GeminiWebService {
         self.repo.count_tasks()
     }
 
+    fn persist_refreshed_session_if_any(&self) -> Option<i64> {
+        let refreshed = self.client.take_refreshed_session()?;
+        let mut stored = self.repo.load_config();
+        let mut changed = false;
+        if !refreshed.at_token.trim().is_empty() && refreshed.at_token != stored.at_token {
+            stored.at_token = refreshed.at_token;
+            changed = true;
+        }
+        if !refreshed.build_label.trim().is_empty() && refreshed.build_label != stored.build_label {
+            stored.build_label = refreshed.build_label;
+            changed = true;
+        }
+        if changed {
+            let _ = self.repo.save_config(&stored);
+        }
+        Some(refreshed.authuser)
+    }
+
     fn resolve_continuation(
         &self,
         task: &GeminiTask,
@@ -153,6 +171,7 @@ impl GeminiWebService {
                 }
                 Err(err) => Err(err),
             };
+        let refreshed_authuser = self.persist_refreshed_session_if_any();
         match outcome {
             Ok(reply) => {
                 let metadata_json = merge_candidate_id_into_metadata(
@@ -169,6 +188,7 @@ impl GeminiWebService {
                     &task.id,
                     &UpdateTaskInput {
                         status: Some(TaskStatus::Completed.as_str().to_string()),
+                        authuser: refreshed_authuser,
                         conversation_id: next_conversation_id,
                         response_id: reply.response_id,
                         result_text: Some(reply.text),
@@ -315,7 +335,9 @@ impl GeminiWebService {
         limit: usize,
     ) -> Result<Vec<ConversationSummary>, DomainError> {
         let cfg = self.repo.load_config();
-        self.client.list_conversations(&cfg, limit)
+        let res = self.client.list_conversations(&cfg, limit);
+        let _ = self.persist_refreshed_session_if_any();
+        res
     }
 
     pub fn get_conversation(
@@ -324,7 +346,9 @@ impl GeminiWebService {
         limit: usize,
     ) -> Result<Vec<ConversationTurn>, DomainError> {
         let cfg = self.repo.load_config();
-        self.client.get_conversation(&cfg, conversation_id, limit)
+        let res = self.client.get_conversation(&cfg, conversation_id, limit);
+        let _ = self.persist_refreshed_session_if_any();
+        res
     }
 
     /// 1-step session setup: parses Cookie / Copy-as-cURL / Netscape cookies.txt,

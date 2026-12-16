@@ -1,9 +1,10 @@
 //! HTTP Transport Abstraction (`ureq` implementation) and URL/Error Redaction Helpers.
 
-use crate::domain::DomainError;
+use crate::domain::{validate_optional_proxy_url, DomainError};
 use crate::wire::{percent_decode, read_webchannel_stream};
 use std::collections::HashMap;
 use std::io::BufReader;
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Outbound HTTP response captured by `HttpTransport`.
@@ -29,20 +30,77 @@ pub trait HttpTransport: Send + Sync {
         headers: &[(String, String)],
         timeout_secs: u64,
     ) -> Result<RawHttpResponse, DomainError>;
+
+    fn post_with_proxy(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        timeout_secs: u64,
+        _proxy_url: &str,
+    ) -> Result<RawHttpResponse, DomainError> {
+        self.post(url, headers, body, timeout_secs)
+    }
+
+    fn get_with_proxy(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout_secs: u64,
+        _proxy_url: &str,
+    ) -> Result<RawHttpResponse, DomainError> {
+        self.get(url, headers, timeout_secs)
+    }
 }
 
+const MAX_POOLED_PROXY_AGENTS: usize = 8;
+
 pub(super) struct UreqTransport {
-    agent: ureq::Agent,
+    direct_agent: ureq::Agent,
+    proxy_agents: Mutex<HashMap<String, ureq::Agent>>,
 }
 
 impl UreqTransport {
     pub(super) fn new() -> Self {
-        let agent = ureq::Agent::config_builder()
+        let direct_agent = ureq::Agent::config_builder()
+            .proxy(None)
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(30)))
             .build()
             .into();
-        Self { agent }
+        Self {
+            direct_agent,
+            proxy_agents: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn agent_for_proxy(&self, raw_proxy_url: &str) -> Result<ureq::Agent, DomainError> {
+        let normalized = validate_optional_proxy_url(raw_proxy_url)?;
+        if normalized.is_empty() {
+            return Ok(self.direct_agent.clone());
+        }
+        if let Ok(guard) = self.proxy_agents.lock() {
+            if let Some(existing) = guard.get(&normalized) {
+                return Ok(existing.clone());
+            }
+        }
+        let proxy = ureq::Proxy::new(&normalized).map_err(|e| {
+            let safe = redact_upstream_error(&e.to_string());
+            DomainError::Validation(format!("Invalid proxy_url configuration: {safe}"))
+        })?;
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .proxy(Some(proxy))
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build()
+            .into();
+        if let Ok(mut guard) = self.proxy_agents.lock() {
+            if guard.len() >= MAX_POOLED_PROXY_AGENTS {
+                guard.clear();
+            }
+            guard.insert(normalized, agent.clone());
+        }
+        Ok(agent)
     }
 }
 
@@ -54,9 +112,29 @@ impl HttpTransport for UreqTransport {
         body: &[u8],
         timeout_secs: u64,
     ) -> Result<RawHttpResponse, DomainError> {
+        self.post_with_proxy(url, headers, body, timeout_secs, "")
+    }
+
+    fn get(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout_secs: u64,
+    ) -> Result<RawHttpResponse, DomainError> {
+        self.get_with_proxy(url, headers, timeout_secs, "")
+    }
+
+    fn post_with_proxy(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        timeout_secs: u64,
+        proxy_url: &str,
+    ) -> Result<RawHttpResponse, DomainError> {
+        let agent = self.agent_for_proxy(proxy_url)?;
         let secs = timeout_secs.clamp(5, 120);
-        let mut req = self
-            .agent
+        let mut req = agent
             .post(url)
             .config()
             .timeout_global(Some(Duration::from_secs(secs)))
@@ -71,15 +149,16 @@ impl HttpTransport for UreqTransport {
         read_ureq_response(&mut resp)
     }
 
-    fn get(
+    fn get_with_proxy(
         &self,
         url: &str,
         headers: &[(String, String)],
         timeout_secs: u64,
+        proxy_url: &str,
     ) -> Result<RawHttpResponse, DomainError> {
+        let agent = self.agent_for_proxy(proxy_url)?;
         let secs = timeout_secs.clamp(5, 120);
-        let mut req = self
-            .agent
+        let mut req = agent
             .get(url)
             .config()
             .timeout_global(Some(Duration::from_secs(secs)))
@@ -151,10 +230,11 @@ pub fn append_query_params(base_url: &str, query_params: &str) -> String {
 }
 
 /// Strips sensitive session query tokens (`gsessionid`, `SID`, `key`, `api_key`, `at`, `$httpHeaders`)
-/// from upstream error strings before logging or persisting.
+/// and URL userinfo credentials (`http://user:password@host`) from upstream error strings.
 pub fn redact_upstream_error(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
+    let without_userinfo = redact_url_userinfo(raw);
+    let mut out = String::with_capacity(without_userinfo.len());
+    let bytes = without_userinfo.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -170,7 +250,7 @@ pub fn redact_upstream_error(raw: &str) -> String {
             {
                 i += 1;
             }
-            let key_raw = &raw[key_start..i];
+            let key_raw = &without_userinfo[key_start..i];
             out.push_str(key_raw);
             if i < bytes.len() && bytes[i] == b'=' {
                 out.push('=');
@@ -188,15 +268,43 @@ pub fn redact_upstream_error(raw: &str) -> String {
                 if is_sensitive_query_key(&decoded_key) {
                     out.push_str("[REDACTED]");
                 } else {
-                    out.push_str(&raw[val_start..i]);
+                    out.push_str(&without_userinfo[val_start..i]);
                 }
             }
         } else {
-            let ch = raw[i..].chars().next().unwrap_or('\0');
+            let ch = without_userinfo[i..].chars().next().unwrap_or('\0');
             out.push(ch);
             i += ch.len_utf8().max(1);
         }
     }
+    out
+}
+
+fn redact_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("://") {
+        let after_scheme = pos + 3;
+        out.push_str(&rest[..after_scheme]);
+        rest = &rest[after_scheme..];
+        let end = rest
+            .find(['/', '?', '#', ' ', '\t', '\r', '\n', '"', '\''])
+            .unwrap_or(rest.len());
+        let authority = &rest[..end];
+        if let Some((userinfo, host_part)) = authority.rsplit_once('@') {
+            if let Some((user, _pass)) = userinfo.split_once(':') {
+                out.push_str(user);
+                out.push_str(":[REDACTED]@");
+            } else {
+                out.push_str("[REDACTED]@");
+            }
+            out.push_str(host_part);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
     out
 }
 

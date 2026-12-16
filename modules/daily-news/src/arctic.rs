@@ -38,6 +38,8 @@ pub fn is_safe_feed_slug(slug: &str) -> bool {
 
 fn build_feed_http_agent(allow_loopback: bool) -> Agent {
     let config = Agent::config_builder()
+        .proxy(None)
+        .max_redirects(3)
         .timeout_global(Some(Duration::from_secs(10)))
         .timeout_connect(Some(Duration::from_secs(3)))
         .tls_config(

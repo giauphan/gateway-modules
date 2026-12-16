@@ -77,8 +77,8 @@ pub fn try_parse_request_body(req: &Value, query: &str) -> Result<Value, String>
         } else {
             serde_json::from_str(trimmed).map_err(|e| format!("Invalid JSON request body: {e}"))?
         }
-    } else if let Some(obj) = req.get("body").filter(|v| v.is_object()) {
-        obj.clone()
+    } else if let Some(val) = req.get("body").filter(|v| v.is_object() || v.is_array()) {
+        val.clone()
     } else {
         json!({})
     };

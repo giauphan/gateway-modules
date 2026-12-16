@@ -72,7 +72,13 @@ impl GeminiClientPort for LiveGeminiClient {
         );
         let hs_resp = self
             .transport
-            .post(&handshake_url, &hs_headers, b"count=0", cfg.timeout_secs)
+            .post_with_proxy(
+                &handshake_url,
+                &hs_headers,
+                b"count=0",
+                cfg.timeout_secs,
+                &cfg.proxy_url,
+            )
             .map_err(|e| {
                 let safe = redact_upstream_error(&e.to_string());
                 DomainError::Upstream(format!("processSession handshake failed: {safe}"))
@@ -109,11 +115,12 @@ impl GeminiClientPort for LiveGeminiClient {
             true,
         );
         self.transport
-            .post(
+            .post_with_proxy(
                 &send_url,
                 &send_headers,
                 send_body.as_bytes(),
                 cfg.timeout_secs,
+                &cfg.proxy_url,
             )
             .map_err(|e| {
                 let safe = redact_upstream_error(&e.to_string());
@@ -133,7 +140,7 @@ impl GeminiClientPort for LiveGeminiClient {
         let poll_headers = Self::build_headers(cfg, &origin, None, true);
         let poll_resp = self
             .transport
-            .get(&poll_url, &poll_headers, cfg.timeout_secs)
+            .get_with_proxy(&poll_url, &poll_headers, cfg.timeout_secs, &cfg.proxy_url)
             .map_err(|e| {
                 let safe = redact_upstream_error(&e.to_string());
                 DomainError::Upstream(format!("processSession stream read failed: {safe}"))
@@ -238,11 +245,18 @@ impl GeminiClientPort for LiveGeminiClient {
         ];
         let resp = self
             .transport
-            .get(&url, &headers, cfg.timeout_secs)
+            .get_with_proxy(&url, &headers, cfg.timeout_secs, &cfg.proxy_url)
             .map_err(|e| {
                 let safe = redact_upstream_error(&e.to_string());
                 DomainError::Upstream(format!("Failed fetching Gemini /app page: {safe}"))
             })?;
         Ok(resp.body)
+    }
+
+    fn take_refreshed_session(&self) -> Option<GeminiConfig> {
+        self.last_refreshed_cfg
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 }
