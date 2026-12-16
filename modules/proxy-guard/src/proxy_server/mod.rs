@@ -11,6 +11,7 @@ mod http_media_guard;
 mod http_response;
 mod http_stream;
 pub(crate) use http_stream::is_chunked_body_complete;
+pub mod kernel_io;
 pub mod probe;
 mod sni_peek;
 pub mod socks5;
@@ -21,6 +22,7 @@ mod splice;
 mod splice_tls;
 pub mod tunnel;
 mod tunnel_dial;
+pub mod upstream_pool;
 pub mod upstream_stream;
 pub mod utils;
 
@@ -40,8 +42,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-const MAX_ACTIVE_CONNECTIONS: usize = 256;
-const IDLE_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const MAX_ACTIVE_CONNECTIONS: usize = 2048;
+const WORKER_THREAD_STACK_BYTES: usize = 512 * 1024;
+const IDLE_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// RAII concurrency slot guard for per-upstream-proxy connection limiting.
 /// Automatically calls `release_proxy_slot` on drop, even on early return or error.
@@ -173,23 +176,28 @@ impl ProxyServer {
                         let svc = Arc::clone(&service);
                         let up = upstream.clone();
                         let conns_counter = Arc::clone(&active_conns);
-                        thread::spawn(move || {
-                            struct ConnGuard(Arc<AtomicUsize>);
-                            impl Drop for ConnGuard {
-                                fn drop(&mut self) {
-                                    self.0.fetch_sub(1, Ordering::Release);
+                        let spawn_res = thread::Builder::new()
+                            .stack_size(WORKER_THREAD_STACK_BYTES)
+                            .spawn(move || {
+                                struct ConnGuard(Arc<AtomicUsize>);
+                                impl Drop for ConnGuard {
+                                    fn drop(&mut self) {
+                                        self.0.fetch_sub(1, Ordering::Release);
+                                    }
                                 }
-                            }
-                            let _guard = ConnGuard(conns_counter);
-                            handle_client_connection(client_stream, svc, up);
-                        });
+                                let _guard = ConnGuard(conns_counter);
+                                handle_client_connection(client_stream, svc, up);
+                            });
+                        if spawn_res.is_err() {
+                            active_conns.fetch_sub(1, Ordering::Release);
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(IDLE_ACCEPT_POLL_INTERVAL);
+                        kernel_io::wait_listener_ready(&listener, IDLE_ACCEPT_POLL_INTERVAL);
                         break;
                     }
                     Err(_) => {
-                        thread::sleep(IDLE_ACCEPT_POLL_INTERVAL);
+                        kernel_io::wait_listener_ready(&listener, IDLE_ACCEPT_POLL_INTERVAL);
                         break;
                     }
                 }

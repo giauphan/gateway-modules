@@ -5,6 +5,7 @@
 //! never stalls reads in the other, sends TLS `close_notify` on client half-close, and
 //! propagates upstream TLS EOF cleanly to the client write half.
 
+use super::kernel_io::wait_bidirectional_ready;
 use super::sni_peek::{HelloFeedResult, TlsClientHelloBuffer};
 use super::splice::drain_pending_tcp_write;
 use super::upstream_stream::{
@@ -14,7 +15,6 @@ use super::upstream_stream::{
 use rustls::{ClientConnection, StreamOwned};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::thread;
 use std::time::{Duration, Instant};
 
 pub fn bidirectional_splice_tls(
@@ -73,7 +73,6 @@ pub(super) fn bidirectional_splice_tls_with_policy(
     let mut client_write_closed = false;
     let mut tls_close_sent = false;
     let mut last_activity = Instant::now();
-    let mut idle_sleep_us = 200u64;
     let mut abort_reason: Option<&'static str> = None;
     let mut win_started = Instant::now();
     let mut win_rx = 0u64;
@@ -279,14 +278,33 @@ pub(super) fn bidirectional_splice_tls_with_policy(
             }
         }
 
-        if did_work {
-            idle_sleep_us = 200;
-        } else {
-            if last_activity.elapsed() >= TLS_SPLICE_IDLE_TIMEOUT {
+        if !did_work {
+            let elapsed = last_activity.elapsed();
+            if elapsed >= TLS_SPLICE_IDLE_TIMEOUT {
                 break;
             }
-            thread::sleep(Duration::from_micros(idle_sleep_us));
-            idle_sleep_us = (idle_sleep_us * 2).min(2_000);
+            let want_write_up = upstream.conn.wants_write();
+            let want_read_client = !client_eof && !want_write_up;
+            let want_write_client = rx_pos < rx_len;
+            let want_read_up = !upstream_tcp_eof
+                && !upstream_tls_drained
+                && rx_pos >= rx_len
+                && upstream.conn.wants_read();
+            if !want_read_client && !want_write_client && !want_read_up && !want_write_up {
+                break;
+            }
+            let wait_dur = TLS_SPLICE_IDLE_TIMEOUT
+                .saturating_sub(elapsed)
+                .min(Duration::from_millis(500));
+            wait_bidirectional_ready(
+                client,
+                want_read_client,
+                want_write_client,
+                &upstream.sock,
+                want_read_up,
+                want_write_up,
+                wait_dur,
+            );
         }
     }
 

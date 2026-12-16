@@ -131,7 +131,12 @@ impl ProxyPool {
             effective_client_key(query.client_ip.as_deref(), query.session_id.as_deref());
         let slots = self.active_slots_snapshot(
             max_concurrent,
-            strategy == ProxyRotationStrategy::DynamicClean || !caller_key.is_empty(),
+            matches!(
+                strategy,
+                ProxyRotationStrategy::DynamicClean
+                    | ProxyRotationStrategy::CostBandit
+                    | ProxyRotationStrategy::P2cPeakEwma
+            ) || !caller_key.is_empty(),
         );
         let blocked_for_client = self
             .client_ip_blocks
@@ -256,7 +261,12 @@ impl ProxyPool {
             effective_client_key(query.client_ip.as_deref(), query.session_id.as_deref());
         let slots = self.active_slots_snapshot(
             max_concurrent,
-            strategy == ProxyRotationStrategy::DynamicClean || !caller_key.is_empty(),
+            matches!(
+                strategy,
+                ProxyRotationStrategy::DynamicClean
+                    | ProxyRotationStrategy::CostBandit
+                    | ProxyRotationStrategy::P2cPeakEwma
+            ) || !caller_key.is_empty(),
         );
         let blocked_for_client = self
             .client_ip_blocks
@@ -360,6 +370,13 @@ impl ProxyPool {
         self.provider_dist
             .record_feedback_signal(id, provider, signal);
         let (delta, cd) = signal.penalty_and_cooldown();
+        let fb_weight = if delta > 0 {
+            (f64::from(delta) / 20.0).clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+        self.bandit_ewma
+            .record_outcome(id, provider, delta <= 0, fb_weight);
         if delta > 0 {
             if let Some(cip) = client_ip.filter(|s| !s.trim().is_empty()) {
                 self.client_ip_blocks.record_block(cip, provider, id);

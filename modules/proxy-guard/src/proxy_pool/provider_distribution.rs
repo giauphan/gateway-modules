@@ -12,7 +12,10 @@
 
 use super::identity::{now_epoch_secs, same_proxy_identity};
 use super::provider_rr::InflightReservationStore;
-use crate::domain::{CleanProxyTier, ProviderHealthRecord, ProxyFeedbackSignal, UpstreamProxy};
+use crate::domain::{
+    evict_oldest_by_key, CleanProxyTier, GenerationalMap, ProviderHealthRecord,
+    ProxyFeedbackSignal, UpstreamProxy,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
@@ -95,9 +98,18 @@ struct ActiveLease {
 
 type LeaseKey = (String, String, String, String);
 
+fn evict_provider_stats_if_full(map: &mut HashMap<(String, String), ProviderProxyStats>, now: u64) {
+    evict_oldest_by_key(map, MAX_PROVIDER_STATS, |_, v| {
+        (
+            u8::from(v.cooldown_until_epoch_secs.is_some_and(|t| t > now)),
+            v.updated_at_epoch_secs,
+        )
+    });
+}
+
 pub(super) struct ProviderDistributionStore {
     stats: RwLock<HashMap<(String, String), ProviderProxyStats>>,
-    cursors: Mutex<HashMap<(String, String), usize>>,
+    cursors: Mutex<GenerationalMap<(String, String), usize>>,
     active_leases: RwLock<HashMap<LeaseKey, ActiveLease>>,
     inflight: InflightReservationStore,
     lease_seq: AtomicU64,
@@ -107,7 +119,7 @@ impl ProviderDistributionStore {
     pub(super) fn new() -> Self {
         Self {
             stats: RwLock::new(HashMap::new()),
-            cursors: Mutex::new(HashMap::new()),
+            cursors: Mutex::new(GenerationalMap::new(MAX_CLIENT_CURSORS)),
             active_leases: RwLock::new(HashMap::new()),
             inflight: InflightReservationStore::new(),
             lease_seq: AtomicU64::new(1),
@@ -150,12 +162,7 @@ impl ProviderDistributionStore {
             if map.len() >= MAX_PROVIDER_STATS
                 && !map.contains_key(&(pid.to_string(), prov.clone()))
             {
-                map.retain(|_, v| {
-                    v.cooldown_until_epoch_secs.is_some_and(|t| t > now) || v.lease_count > 0
-                });
-                if map.len() >= MAX_PROVIDER_STATS {
-                    map.clear();
-                }
+                evict_provider_stats_if_full(&mut map, now);
             }
             let entry = map.entry((pid.to_string(), prov)).or_default();
             let first_obs = entry.success_count == 0 && entry.failure_count == 0;
@@ -214,12 +221,7 @@ impl ProviderDistributionStore {
             if map.len() >= MAX_PROVIDER_STATS
                 && !map.contains_key(&(pid.to_string(), prov.clone()))
             {
-                map.retain(|_, v| {
-                    v.cooldown_until_epoch_secs.is_some_and(|t| t > now) || v.lease_count > 0
-                });
-                if map.len() >= MAX_PROVIDER_STATS {
-                    map.clear();
-                }
+                evict_provider_stats_if_full(&mut map, now);
             }
             let entry = map.entry((pid.to_string(), prov.clone())).or_default();
             let cur_pen = decayed_penalty(entry.signal_penalty, entry.updated_at_epoch_secs, now);
@@ -260,7 +262,7 @@ impl ProviderDistributionStore {
             if map.len() >= MAX_PROVIDER_STATS
                 && !map.contains_key(&(pid.to_string(), prov.clone()))
             {
-                map.clear();
+                evict_provider_stats_if_full(&mut map, now);
             }
             let entry = map.entry((pid.to_string(), prov)).or_default();
             entry.last_leased_seq = seq;
@@ -338,7 +340,9 @@ impl ProviderDistributionStore {
             if leases.len() >= MAX_ACTIVE_LEASES && !leases.contains_key(&key) {
                 leases.retain(|_, v| v.expires_at_epoch_secs > now);
                 if leases.len() >= MAX_ACTIVE_LEASES {
-                    leases.clear();
+                    evict_oldest_by_key(&mut leases, MAX_ACTIVE_LEASES, |_, v| {
+                        v.last_used_epoch_secs
+                    });
                 }
             }
             leases.insert(
@@ -434,11 +438,7 @@ impl ProviderDistributionStore {
         let Ok(mut map) = self.cursors.lock() else {
             return None;
         };
-        let key = (client_key.to_string(), prov);
-        if map.len() >= MAX_CLIENT_CURSORS && !map.contains_key(&key) {
-            map.clear();
-        }
-        let entry = map.entry(key).or_insert(0);
+        let entry = map.get_mut_or_insert_with((client_key.to_string(), prov), || 0);
         let current = *entry;
         *entry = current.wrapping_add(1);
         Some(current)

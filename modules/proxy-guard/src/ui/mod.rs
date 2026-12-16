@@ -101,6 +101,8 @@ pub fn render_dashboard_html_with_context(
         ProxyRotationStrategy::Random => "Random",
         ProxyRotationStrategy::DynamicClean => "Dynamic Clean (Static → Resi RR)",
         ProxyRotationStrategy::CleanStrict => "Clean Strict (Verified ≥85 SLA)",
+        ProxyRotationStrategy::CostBandit => "Cost Bandit (Thompson γ=0.999)",
+        ProxyRotationStrategy::P2cPeakEwma => "P2C + Peak-EWMA (Low Latency)",
     };
 
     let default_route_str = html_escape(&default_route_label(&default_route));
@@ -301,6 +303,8 @@ pub fn render_dashboard_html_with_context(
           <button class="menu-item" onclick="setStrategy('sticky_session')"><span>Sticky 10m (Auto-Rotate)</span>{ss_chk}</button>
           <button class="menu-item" onclick="setStrategy('random')"><span>Random</span>{rn_chk}</button>
           <button class="menu-item" onclick="setStrategy('dynamic_clean')"><span>Dynamic Clean (Static → Resi RR)</span>{dc_chk}</button>
+          <button class="menu-item" onclick="setStrategy('cost_bandit')"><span>Cost Bandit (Thompson &gamma;=0.999)</span>{cb_chk}</button>
+          <button class="menu-item" onclick="setStrategy('p2c_peak_ewma')"><span>P2C + Peak-EWMA (Low Latency)</span>{pe_chk}</button>
           <div class="menu-divider"></div>
           <div class="menu-section">Default Split Route</div>
           <button class="menu-item" onclick="setDefaultRoute('forward_upstream')"><span>Forward Upstream</span>{up_chk}</button>
@@ -384,6 +388,8 @@ pub fn render_dashboard_html_with_context(
           <option value="sticky_session" {ss_sel}>Sticky 10m (Auto-Rotate)</option>
           <option value="random" {rn_sel}>Random</option>
           <option value="dynamic_clean" {dc_sel}>Dynamic Clean (Static → Resi RR)</option>
+          <option value="cost_bandit" {cb_sel}>Cost Bandit (Thompson &gamma;=0.999)</option>
+          <option value="p2c_peak_ewma" {pe_sel}>P2C + Peak-EWMA (Low Latency)</option>
         </select>
       </div>
     </div>
@@ -520,6 +526,8 @@ pub fn render_dashboard_html_with_context(
         ss_chk = check(strategy == ProxyRotationStrategy::StickySession),
         rn_chk = check(strategy == ProxyRotationStrategy::Random),
         dc_chk = check(strategy == ProxyRotationStrategy::DynamicClean),
+        cb_chk = check(strategy == ProxyRotationStrategy::CostBandit),
+        pe_chk = check(strategy == ProxyRotationStrategy::P2cPeakEwma),
         up_chk = check(is_upstream_default),
         dr_chk = check(is_direct_default),
         rr_sel = selected_attr(strategy == ProxyRotationStrategy::RoundRobin),
@@ -527,6 +535,8 @@ pub fn render_dashboard_html_with_context(
         ss_sel = selected_attr(strategy == ProxyRotationStrategy::StickySession),
         rn_sel = selected_attr(strategy == ProxyRotationStrategy::Random),
         dc_sel = selected_attr(strategy == ProxyRotationStrategy::DynamicClean),
+        cb_sel = selected_attr(strategy == ProxyRotationStrategy::CostBandit),
+        pe_sel = selected_attr(strategy == ProxyRotationStrategy::P2cPeakEwma),
         cache_hits = metrics.cache_hits,
     )
 }

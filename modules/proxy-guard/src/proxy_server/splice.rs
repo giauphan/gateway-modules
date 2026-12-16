@@ -1,19 +1,27 @@
-//! Single-Thread Non-Blocking Bidirectional Plain-TCP Stream Splicing (`BUG-7`).
+//! Single-Thread Event-Driven (`poll(2)`) & Adaptive Linux `splice(2)` Zero-Copy TCP Relay.
 //!
 //! Clean Architecture: Infrastructure Adapter Layer (Submodule of `proxy_server`).
-//! Splices client and upstream TCP streams with zero `try_clone()` FD duplication and zero
-//! extra OS threads per tunnel, enforcing `TunnelBudgetPolicy` and deferred SNI guards.
+//! - Uses kernel `poll(2)` readiness waiting instead of `thread::sleep(200..2000 µs)` polling
+//!   (`0%` idle tunnel CPU, microsecond wakeup latency).
+//! - Starts small flows in userspace (preserving 100% of Zero-MITM `TlsClientHelloBuffer` SNI
+//!   inspection and metered `RESI` `TunnelBudgetPolicy` guards), and promotes sustained unmetered
+//!   flows (`>= 64 KiB` after `ClientHello`) to pooled Linux `splice(2)` pipes (`0` userspace copies).
 
+use super::kernel_io::wait_bidirectional_ready;
+#[cfg(target_os = "linux")]
+use super::kernel_io::{splice_socket_direction, PooledSplicePipes};
 use super::sni_peek::{HelloFeedResult, TlsClientHelloBuffer};
 use super::upstream_stream::{
     flush_tcp_quiet, shutdown_tcp_quiet, TunnelBudgetPolicy, TLS_SPLICE_IDLE_TIMEOUT,
 };
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::thread;
 use std::time::{Duration, Instant};
 
 const SPLICE_BUF_SIZE: usize = 32 * 1024;
+#[cfg(target_os = "linux")]
+const ZERO_COPY_PROMOTION_BYTES: u64 = 64 * 1024;
+const MAX_POLL_SLICE: Duration = Duration::from_millis(500);
 
 /// Splices two TCP streams bidirectionally without TLS termination, returning `(bytes_a_to_b, bytes_b_to_a)`.
 pub fn bidirectional_splice(stream_a: &mut TcpStream, stream_b: &mut TcpStream) -> (u64, u64) {
@@ -55,9 +63,7 @@ pub(super) fn drain_pending_tcp_write(
     Ok(wrote)
 }
 
-/// Single-thread, zero-`try_clone()` non-blocking bidirectional TCP splice (`BUG-7`).
-/// Uses only the 2 original socket file descriptors and 1 OS thread (no 4x FD duplication or
-/// extra helper thread per tunnel), eliminating `ulimit -n` exhaustion under high concurrency.
+/// Event-driven zero-`try_clone()` non-blocking bidirectional TCP relay with adaptive Linux `splice(2)`.
 pub(super) fn bidirectional_splice_with_policy(
     stream_a: &mut TcpStream,
     stream_b: &mut TcpStream,
@@ -96,14 +102,120 @@ pub(super) fn bidirectional_splice_with_policy(
     let mut abort_reason: Option<&'static str> = None;
 
     let mut hello_buf = TlsClientHelloBuffer::new();
+    if sni_blocker.is_none() {
+        let _ = hello_buf.finish();
+    }
     let mut win_started = Instant::now();
     let mut win_rx = 0u64;
     let mut streak = 0u8;
     let mut last_activity = Instant::now();
-    let mut idle_sleep_us = 200u64;
 
-    while !(a_eof && tx_pos >= tx_queue.len() && b_eof && rx_pos >= rx_len) {
+    #[cfg(target_os = "linux")]
+    let mut zero_copy_pipes: Option<PooledSplicePipes> = None;
+    #[cfg(target_os = "linux")]
+    let mut zero_copy_disabled = budget.is_some();
+
+    loop {
+        #[cfg(target_os = "linux")]
+        let pipes_drained = zero_copy_pipes
+            .as_ref()
+            .is_none_or(|p| p.a_to_b.buffered == 0 && p.b_to_a.buffered == 0);
+        #[cfg(not(target_os = "linux"))]
+        let pipes_drained = true;
+
+        if a_eof && tx_pos >= tx_queue.len() && b_eof && rx_pos >= rx_len && pipes_drained {
+            break;
+        }
+
         let mut did_work = false;
+
+        // Promote sustained unmetered plain-TCP tunnels to zero-copy Linux `splice(2)` pipes
+        // once `ClientHello` SNI inspection is complete and scratch buffers are empty.
+        #[cfg(target_os = "linux")]
+        if !zero_copy_disabled
+            && zero_copy_pipes.is_none()
+            && hello_buf.is_done()
+            && tx_pos >= tx_queue.len()
+            && rx_pos >= rx_len
+            && tx_bytes.saturating_add(rx_bytes) >= ZERO_COPY_PROMOTION_BYTES
+        {
+            zero_copy_pipes = PooledSplicePipes::checkout();
+            if zero_copy_pipes.is_none() {
+                zero_copy_disabled = true;
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(ref mut pipes) = zero_copy_pipes {
+            let step_ab = splice_socket_direction(stream_a, stream_b, &mut pipes.a_to_b, a_eof);
+            if step_ab.unsupported {
+                zero_copy_pipes = None;
+                zero_copy_disabled = true;
+                continue;
+            }
+            if step_ab.did_work {
+                did_work = true;
+                last_activity = Instant::now();
+            }
+            tx_bytes = tx_bytes.saturating_add(step_ab.bytes_read_from_src);
+            a_eof = step_ab.src_eof;
+            if step_ab.fatal_err {
+                shutdown_tcp_quiet(stream_a, Shutdown::Both);
+                shutdown_tcp_quiet(stream_b, Shutdown::Both);
+                break;
+            }
+            if a_eof && pipes.a_to_b.buffered == 0 && !b_write_closed {
+                shutdown_tcp_quiet(stream_b, Shutdown::Write);
+                b_write_closed = true;
+            }
+
+            let step_ba = splice_socket_direction(stream_b, stream_a, &mut pipes.b_to_a, b_eof);
+            if step_ba.unsupported && pipes.a_to_b.buffered == 0 {
+                zero_copy_pipes = None;
+                zero_copy_disabled = true;
+                continue;
+            }
+            if step_ba.did_work {
+                did_work = true;
+                last_activity = Instant::now();
+            }
+            rx_bytes = rx_bytes.saturating_add(step_ba.bytes_read_from_src);
+            b_eof = step_ba.src_eof;
+            if step_ba.fatal_err {
+                shutdown_tcp_quiet(stream_a, Shutdown::Both);
+                shutdown_tcp_quiet(stream_b, Shutdown::Both);
+                break;
+            }
+            if b_eof && pipes.b_to_a.buffered == 0 && !a_write_closed {
+                shutdown_tcp_quiet(stream_a, Shutdown::Write);
+                a_write_closed = true;
+            }
+
+            if !did_work {
+                let elapsed = last_activity.elapsed();
+                if elapsed >= idle_timeout {
+                    break;
+                }
+                let want_read_a = !a_eof && pipes.a_to_b.buffered == 0;
+                let want_write_b = pipes.a_to_b.buffered > 0;
+                let want_read_b = !b_eof && pipes.b_to_a.buffered == 0;
+                let want_write_a = pipes.b_to_a.buffered > 0;
+                if !want_read_a && !want_write_a && !want_read_b && !want_write_b {
+                    break;
+                }
+                let wait_dur = idle_timeout.saturating_sub(elapsed).min(MAX_POLL_SLICE);
+                wait_bidirectional_ready(
+                    stream_a,
+                    want_read_a,
+                    want_write_a,
+                    stream_b,
+                    want_read_b,
+                    want_write_b,
+                    wait_dur,
+                );
+            }
+            continue;
+        }
 
         // 1. Flush pending client -> upstream bytes
         if tx_pos < tx_queue.len() {
@@ -162,16 +274,13 @@ pub(super) fn bidirectional_splice_with_policy(
                             if tx_pos >= tx_queue.len() {
                                 tx_queue.clear();
                                 tx_pos = 0;
-                                shutdown_tcp_quiet(stream_b, Shutdown::Write);
-                                b_write_closed = true;
                             }
                         }
-                        HelloFeedResult::Forward(_) | HelloFeedResult::Buffering => {
-                            if !b_write_closed {
-                                shutdown_tcp_quiet(stream_b, Shutdown::Write);
-                                b_write_closed = true;
-                            }
-                        }
+                        HelloFeedResult::Forward(_) | HelloFeedResult::Buffering => {}
+                    }
+                    if tx_pos >= tx_queue.len() && !b_write_closed {
+                        shutdown_tcp_quiet(stream_b, Shutdown::Write);
+                        b_write_closed = true;
                     }
                 }
                 Ok(n) => {
@@ -306,14 +415,28 @@ pub(super) fn bidirectional_splice_with_policy(
             }
         }
 
-        if did_work {
-            idle_sleep_us = 200;
-        } else {
-            if last_activity.elapsed() >= idle_timeout {
+        if !did_work {
+            let elapsed = last_activity.elapsed();
+            if elapsed >= idle_timeout {
                 break;
             }
-            thread::sleep(Duration::from_micros(idle_sleep_us));
-            idle_sleep_us = (idle_sleep_us * 2).min(2_000);
+            let want_read_a = !a_eof && tx_pos >= tx_queue.len();
+            let want_write_b = tx_pos < tx_queue.len();
+            let want_read_b = !b_eof && rx_pos >= rx_len;
+            let want_write_a = rx_pos < rx_len;
+            if !want_read_a && !want_write_a && !want_read_b && !want_write_b {
+                break;
+            }
+            let wait_dur = idle_timeout.saturating_sub(elapsed).min(MAX_POLL_SLICE);
+            wait_bidirectional_ready(
+                stream_a,
+                want_read_a,
+                want_write_a,
+                stream_b,
+                want_read_b,
+                want_write_a_or_b_flag(want_write_b),
+                wait_dur,
+            );
         }
     }
 
@@ -326,4 +449,9 @@ pub(super) fn bidirectional_splice_with_policy(
         eprintln!("[proxy-guard] Warning: Failed to restore upstream blocking mode: {e}");
     }
     (tx_bytes, rx_bytes, abort_reason)
+}
+
+#[inline]
+const fn want_write_a_or_b_flag(flag: bool) -> bool {
+    flag
 }

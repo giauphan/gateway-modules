@@ -156,7 +156,12 @@ impl SlidingQuotaBucket {
     }
 
     /// Returns `true` when the bucket has had no activity within `idle_ttl_secs`.
+    /// Returns the last monotonic second this quota bucket observed activity.
     #[must_use]
+    pub fn last_active_epoch_sec(&self) -> u64 {
+        self.inner.lock().map_or(0, |g| g.last_active_sec)
+    }
+
     pub fn is_idle_at(&self, now_sec: u64) -> bool {
         let Ok(guard) = self.inner.lock() else {
             return false;

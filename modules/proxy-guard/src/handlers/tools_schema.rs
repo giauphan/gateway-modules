@@ -198,7 +198,7 @@ pub(super) fn get_mcp_tools_list() -> Value {
                 "properties": {
                     "strategy": {
                         "type": "string",
-                        "enum": ["round_robin", "random", "sticky_session", "sticky_10m", "lowest_failures"],
+                        "enum": ["round_robin", "random", "sticky_session", "sticky_10m", "lowest_failures", "dynamic_clean", "clean_strict", "cost_bandit", "p2c_peak_ewma"],
                         "description": "Rotation strategy (sticky_session / sticky_10m holds 1 IP per 10m window then switches to a different IP)"
                     }
                 },

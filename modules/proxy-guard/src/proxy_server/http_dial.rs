@@ -160,9 +160,16 @@ pub(super) fn dial_named_pool_upstream<'a>(
             local_query.exclude_ids.push(proxy.id.clone());
             continue;
         };
+        let dial_started = std::time::Instant::now();
         match try_dial_proxy(&proxy, target_host_port) {
-            Ok(stream) => return Some((stream, proxy, slot_guard)),
+            Ok(stream) => {
+                let rtt_us = u64::try_from(dial_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                service.record_proxy_latency_us(&proxy.concrete_id(), rtt_us, true);
+                return Some((stream, proxy, slot_guard));
+            }
             Err(reason) => {
+                let rtt_us = u64::try_from(dial_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                service.record_proxy_latency_us(&proxy.concrete_id(), rtt_us, false);
                 drop(slot_guard);
                 local_query.preferred_id = None;
                 if proxy.is_group_proxy_member() {
@@ -186,10 +193,15 @@ pub(super) fn dial_named_pool_upstream<'a>(
 }
 
 fn try_dial_proxy(proxy: &UpstreamProxy, target_host_port: &str) -> Result<UpstreamStream, String> {
+    if matches!(proxy.protocol, ProxyProtocol::Http | ProxyProtocol::Https) {
+        if let Some(prewarmed) = super::upstream_pool::try_checkout_prewarmed(proxy) {
+            return Ok(prewarmed);
+        }
+    }
     let addr = format!("{}:{}", proxy.host, proxy.port);
     let stream =
         try_connect_socket(&addr).ok_or_else(|| "Upstream proxy TCP dial failed".to_string())?;
-    match proxy.protocol {
+    let res = match proxy.protocol {
         ProxyProtocol::Socks5 => {
             let (th, port_num) = split_host_port(target_host_port, 80);
             perform_socks5_connect(stream, th, port_num, proxy.auth.as_ref())
@@ -198,7 +210,11 @@ fn try_dial_proxy(proxy: &UpstreamProxy, target_host_port: &str) -> Result<Upstr
         }
         ProxyProtocol::Https => UpstreamStream::connect_tls(stream, &proxy.host),
         ProxyProtocol::Http => Ok(UpstreamStream::Plain(stream)),
+    };
+    if res.is_ok() {
+        super::upstream_pool::schedule_background_prewarm(proxy);
     }
+    res
 }
 
 /// Connects to upstream with multi-proxy selection, concurrency slot limiting, and automatic failover retry.

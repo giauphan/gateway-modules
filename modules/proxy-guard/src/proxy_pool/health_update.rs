@@ -16,6 +16,9 @@ impl ProxyPool {
         cooldown_ttl_secs: Option<u64>,
         error_reason: Option<&str>,
     ) {
+        self.bandit_ewma
+            .record_outcome(id, None, success, f64::from(failure_weight.max(1)));
+
         let mut flush_now = !success
             || quarantine_ttl_secs.is_some()
             || cooldown_ttl_secs.is_some()

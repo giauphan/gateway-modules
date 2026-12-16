@@ -301,4 +301,8 @@ impl ProxyPoolManagementPort for ProxyGuardService {
         self.proxy_pool
             .invalidate_proxy_exit_ip(proxy_id, session_token);
     }
+
+    fn record_proxy_latency_us(&self, id: &str, rtt_us: u64, ok: bool) {
+        self.proxy_pool.record_proxy_latency_us(id, rtt_us, ok);
+    }
 }

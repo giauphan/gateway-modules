@@ -129,7 +129,11 @@ impl ProxyGuardService {
                 if sigs.len() >= MAX_WATERMARK_ENTRIES {
                     sigs.retain(|_, ts| now.saturating_sub(*ts) < CROSS_SESSION_REPLAY_WINDOW_SECS);
                     if sigs.len() >= MAX_WATERMARK_ENTRIES {
-                        sigs.clear();
+                        crate::domain::evict_oldest_by_key(
+                            &mut sigs,
+                            MAX_WATERMARK_ENTRIES,
+                            |_, ts| *ts,
+                        );
                     }
                 }
                 if let Some(&prev_ts) = sigs.get(&sig) {
@@ -152,7 +156,11 @@ impl ProxyGuardService {
             if map.len() >= MAX_WATERMARK_ENTRIES {
                 map.retain(|_, (ts, _)| now.saturating_sub(*ts) < REPORT_WATERMARK_TTL_SECS);
                 if map.len() >= MAX_WATERMARK_ENTRIES {
-                    map.clear();
+                    crate::domain::evict_oldest_by_key(
+                        &mut map,
+                        MAX_WATERMARK_ENTRIES,
+                        |_, (ts, _)| *ts,
+                    );
                 }
             }
             if let Some((prev_ts, prev_metrics)) = map.get(&key) {
@@ -185,7 +193,11 @@ impl ProxyGuardService {
                         !tracks.is_empty()
                     });
                     if fam_map.len() >= MAX_WATERMARK_ENTRIES {
-                        fam_map.clear();
+                        crate::domain::evict_oldest_by_key(
+                            &mut fam_map,
+                            MAX_WATERMARK_ENTRIES,
+                            |_, tracks| tracks.iter().map(|(ts, _)| *ts).max().unwrap_or(0),
+                        );
                     }
                 }
                 let tracks = fam_map.entry(family).or_default();

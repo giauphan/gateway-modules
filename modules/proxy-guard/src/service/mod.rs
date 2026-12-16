@@ -342,7 +342,9 @@ impl ProxyGuardService {
             if map.len() >= 4096 && !map.contains_key(&key) {
                 map.retain(|_, bucket| !bucket.is_idle());
                 if map.len() >= 4096 {
-                    map.clear();
+                    crate::domain::evict_oldest_by_key(&mut map, 4096, |_, b| {
+                        b.last_active_epoch_sec()
+                    });
                 }
             }
             let entry = map.entry(key).or_insert_with(|| {
@@ -370,7 +372,9 @@ impl ProxyGuardService {
             if map.len() >= 4096 && !map.contains_key(&key) {
                 map.retain(|_, bucket| !bucket.is_idle());
                 if map.len() >= 4096 {
-                    map.clear();
+                    crate::domain::evict_oldest_by_key(&mut map, 4096, |_, b| {
+                        b.last_active_epoch_sec()
+                    });
                 }
             }
             let entry = map

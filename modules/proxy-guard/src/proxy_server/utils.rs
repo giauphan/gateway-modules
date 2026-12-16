@@ -7,7 +7,7 @@ pub use super::auth_routing::{
     extract_proxy_query_from_headers, extract_proxy_query_from_headers_with_password,
     extract_proxy_query_from_socks5_username, verify_proxy_auth_header,
 };
-use crate::domain::ProxyAuth;
+use crate::domain::{evict_oldest_by_key, ProxyAuth};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -15,17 +15,18 @@ use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
-const DNS_CACHE_MAX_ENTRIES: usize = 512;
+const DNS_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(10);
+const DNS_CACHE_MAX_ENTRIES: usize = 1024;
 
-type DnsCacheMap = HashMap<String, (Vec<SocketAddr>, Instant)>;
+type DnsCacheMap = HashMap<String, (Option<Vec<SocketAddr>>, Instant)>;
 
 fn dns_cache() -> &'static RwLock<DnsCacheMap> {
     static CACHE: OnceLock<RwLock<DnsCacheMap>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::with_capacity(64)))
 }
 
-/// Resolves `host_port` using a fast O(1) numeric IP fast-path and a 60s bounded TTL DNS cache
-/// to avoid blocking `getaddrinfo()` calls on every CONNECT / HTTP request.
+/// Resolves `host_port` using a fast O(1) numeric IP fast-path, a 60s positive TTL DNS cache,
+/// a 10s negative (`NXDOMAIN`) TTL cache, and zero-cliff oldest-25% eviction.
 pub fn resolve_cached_addrs(host_port: &str) -> Option<Vec<SocketAddr>> {
     if let Ok(addr) = host_port.parse::<SocketAddr>() {
         return Some(vec![addr]);
@@ -33,26 +34,32 @@ pub fn resolve_cached_addrs(host_port: &str) -> Option<Vec<SocketAddr>> {
     let key = host_port.to_ascii_lowercase();
     let now = Instant::now();
     if let Ok(cache) = dns_cache().read() {
-        if let Some((addrs, expires_at)) = cache.get(&key) {
+        if let Some((cached_opt, expires_at)) = cache.get(&key) {
             if now < *expires_at {
-                return Some(addrs.clone());
+                return cached_opt.clone();
             }
         }
     }
-    let addrs: Vec<SocketAddr> = host_port.to_socket_addrs().ok()?.collect();
-    if addrs.is_empty() {
-        return None;
-    }
+    let resolved: Option<Vec<SocketAddr>> = host_port
+        .to_socket_addrs()
+        .ok()
+        .map(|it| it.collect::<Vec<_>>())
+        .filter(|v| !v.is_empty());
+    let ttl = if resolved.is_some() {
+        DNS_CACHE_TTL
+    } else {
+        DNS_NEGATIVE_CACHE_TTL
+    };
     if let Ok(mut cache) = dns_cache().write() {
-        if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+        if cache.len() >= DNS_CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
             cache.retain(|_, (_, exp)| now < *exp);
             if cache.len() >= DNS_CACHE_MAX_ENTRIES {
-                cache.clear();
+                evict_oldest_by_key(&mut cache, DNS_CACHE_MAX_ENTRIES, |_, (_, exp)| *exp);
             }
         }
-        cache.insert(key, (addrs.clone(), now + DNS_CACHE_TTL));
+        cache.insert(key, (resolved.clone(), now + ttl));
     }
-    Some(addrs)
+    resolved
 }
 
 /// Returns true if an IP address belongs to loopback, private, link-local,

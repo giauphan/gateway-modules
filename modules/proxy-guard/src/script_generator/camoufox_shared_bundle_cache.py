@@ -255,6 +255,18 @@ DEFAULT_CACHEABLE_BUNDLE_DOMAINS: Tuple[str, ...] = (
     "maxcdn.bootstrapcdn.com",
     "use.fontawesome.com",
     "ka-f.fontawesome.com",
+    "gcore.jsdelivr.net",
+    "cdn.skypack.dev",
+    "ga.jspm.io",
+    "cdn.oaistatic.com",
+    "assets.vercel.com",
+    "static.cdninstagram.com",
+    "abs.twimg.com",
+    "pbs.twimg.com",
+    "www.redditstatic.com",
+    "static.licdn.com",
+    "ttwstatic.com",
+    "dlcdnimgs.asus.com",
 )
 
 # Content-hashed immutable bundle path signatures (Next.js, Vite, Webpack, Parcel, Rollup).
@@ -423,6 +435,9 @@ def _parse_cc_directives(cc_lower: str) -> set[str]:
     }
 
 
+IMMUTABLE_MAX_TTL_SECS: int = 604_800  # 7 days for RFC 9111 `immutable` bundles
+
+
 def parse_public_cache_ttl_secs(
     headers_lower: Dict[str, str],
     *,
@@ -452,25 +467,29 @@ def parse_public_cache_ttl_secs(
     if raw_age.isdigit():
         age_secs = int(raw_age)
 
+    effective_cap = max(max_ttl_secs, IMMUTABLE_MAX_TTL_SECS) if "immutable" in directives else max_ttl_secs
+    m_swr = re.search(r"(?:^|,)\s*stale-while-revalidate=(\d+)", cc)
+    swr_bonus = min(int(m_swr.group(1)), max_ttl_secs) if m_swr else 0
+
     m_shared = re.search(r"(?:^|,)\s*s-maxage=(\d+)", cc)
     m_max = re.search(r"(?:^|,)\s*max-age=(\d+)", cc)
     if m_shared or m_max:
         lifetime = int((m_shared or m_max).group(1))
         remaining = lifetime - age_secs
-        return min(remaining, max_ttl_secs) if remaining > 0 else 0
+        return min(remaining + swr_bonus, effective_cap) if remaining > 0 else 0
 
     if "expires" in headers_lower:
         try:
             exp_dt = email.utils.parsedate_to_datetime(headers_lower["expires"])
             ttl = int(exp_dt.timestamp() - time.time()) - age_secs
-            return min(ttl, max_ttl_secs) if ttl > 0 else 0
+            return min(ttl + swr_bonus, effective_cap) if ttl > 0 else 0
         except Exception:
             return 0
 
     if default_ttl_secs <= 0:
         return 0
     remaining = default_ttl_secs - age_secs
-    return min(remaining, max_ttl_secs) if remaining > 0 else 0
+    return min(remaining, effective_cap) if remaining > 0 else 0
 
 
 def parse_cookie_safe_shared_ttl_secs(
@@ -1670,6 +1689,7 @@ async def attach_shared_cache_async(
         return {k.lower(): v for k, v in (obj.headers or {}).items()}, False
 
     locally_fulfilled_ids: OrderedDict[int, None] = OrderedDict()
+    inflight_fetches: Dict[str, asyncio.Event] = {}
 
     async def _handle_static_or_image(route: Any) -> None:
         req = route.request
@@ -1695,6 +1715,12 @@ async def attach_shared_cache_async(
                 shared_hit = disk_store.get_ram(canonical)
                 if shared_hit is None:
                     shared_hit = await asyncio.to_thread(disk_store.get, canonical)
+                if shared_hit is None and canonical in inflight_fetches:
+                    try:
+                        await asyncio.wait_for(inflight_fetches[canonical].wait(), timeout=3.0)
+                        shared_hit = disk_store.get_ram(canonical)
+                    except Exception:
+                        shared_hit = None
                 if shared_hit is not None:
                     hdrs = _record_cache_hit_headers(
                         shared_hit, stats, clean_path_lower, from_context_cache=False
@@ -1702,6 +1728,8 @@ async def attach_shared_cache_async(
                     _mark_locally_fulfilled(locally_fulfilled_ids, req)
                     await route.fulfill(status=200, headers=hdrs, body=shared_hit.body)
                     return
+                if len(inflight_fetches) < 256 and canonical not in inflight_fetches:
+                    inflight_fetches[canonical] = asyncio.Event()
             stats.cache_misses += 1
             await route.continue_()
             return
@@ -1766,6 +1794,13 @@ async def attach_shared_cache_async(
                 ctx_cache.put(ctx_key, body, resp_hdrs, ttl_secs, expires_at_ms=expires_at_ms)
         except Exception:
             pass
+        finally:
+            try:
+                done_ev = inflight_fetches.pop(canonicalize_cache_url(resp.url), None)
+                if done_ev is not None:
+                    done_ev.set()
+            except Exception:
+                pass
 
     if cfg.block_nextjs_rsc_prefetch:
         async def _handle_rsc_prefetch(route: Any) -> None:
