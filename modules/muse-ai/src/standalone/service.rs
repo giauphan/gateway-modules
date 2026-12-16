@@ -5,6 +5,7 @@ use super::storage::{apply_json_overrides, load_config_from_env_and_disk, Sqlite
 use crate::config::{Config, ConfigStore};
 use crate::features::har::{
     extract_muse_config_from_har, mask_secret, safe_ws_url, HarExtractError,
+    SANITIZED_HAR_COOKIE_WARNING,
 };
 use crate::providers::museai::accounts::{MuseAccount, MuseAccountPool, RotationStrategy};
 use crate::providers::museai::queue::MuseJobQueue;
@@ -52,6 +53,22 @@ fn apply_account_json_patch(existing: &mut MuseAccount, body: &Value) {
         .filter(|s| !s.is_empty() && !s.contains('…') && *s != "****")
     {
         existing.cookie = c.to_string();
+    }
+    if let Some(t) = body
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.contains('…') && *s != "****")
+    {
+        existing.access_token = t.to_string();
+    }
+    if let Some(n) = body
+        .get("notary_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.contains('…') && *s != "****")
+    {
+        existing.notary_token = n.to_string();
     }
     if let Some(p) = body.get("proxy_url").and_then(Value::as_str) {
         let trimmed = p.trim();
@@ -435,6 +452,25 @@ impl MuseStandaloneService {
             .map(str::to_string)
             .unwrap_or_else(|| format!("HAR Account ({id})"));
 
+        let cookie_missing = extracted.cookie.is_none();
+        // When updating an existing account ID with a sanitized HAR (`cookie == None`),
+        // preserve its stored cookie only if the VM ID did not change to a different account.
+        let preserved_cookie = if cookie_missing {
+            self.pool
+                .accounts()
+                .into_iter()
+                .find(|a| a.id == id)
+                .filter(|prev| {
+                    extracted.vm_id.is_none()
+                        || prev.vm_id.is_empty()
+                        || extracted.vm_id.as_deref() == Some(prev.vm_id.as_str())
+                })
+                .map(|prev| prev.cookie)
+                .unwrap_or_default()
+        } else {
+            extracted.cookie.clone().unwrap_or_default()
+        };
+
         let acc = MuseAccount {
             id: id.clone(),
             label: acc_label.clone(),
@@ -442,7 +478,7 @@ impl MuseStandaloneService {
                 .base_url
                 .clone()
                 .unwrap_or_else(|| cfg.museai_base_url.clone()),
-            cookie: extracted.cookie.clone().unwrap_or_default(),
+            cookie: preserved_cookie.clone(),
             ws_url: extracted.ws_url.clone().unwrap_or_default(),
             vm_id: extracted.vm_id.clone().unwrap_or_default(),
             access_token: extracted.access_token.clone().unwrap_or_default(),
@@ -452,19 +488,29 @@ impl MuseStandaloneService {
         };
         let added = self.upsert_accounts_and_persist(vec![acc])?;
 
-        Ok(json!({
+        let mut resp = json!({
             "status": "imported",
             "account_id": id,
             "label": acc_label,
             "newly_added": added > 0,
             "found_fields": extracted.found_fields(),
-            "has_cookie": extracted.cookie.is_some(),
+            "has_cookie": !preserved_cookie.is_empty(),
+            "cookie_missing_in_har": cookie_missing,
             "has_access_token": extracted.access_token.is_some(),
             "has_notary_token": extracted.notary_token.is_some(),
             "vm_id": extracted.vm_id,
             "ws_url": extracted.ws_url.as_deref().map(safe_ws_url),
             "total_accounts": self.pool.account_count(),
-        }))
+        });
+        if cookie_missing && preserved_cookie.is_empty() {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert(
+                    "warning".to_string(),
+                    Value::String(SANITIZED_HAR_COOKIE_WARNING.to_string()),
+                );
+            }
+        }
+        Ok(resp)
     }
 }
 

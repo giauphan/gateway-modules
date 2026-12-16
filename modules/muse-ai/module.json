@@ -2,7 +2,7 @@
   "id": "muse-ai",
   "name": "Muse AI Standalone Module",
   "short_name": "Muse AI",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "namespace": "/custom/muse-ai",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
