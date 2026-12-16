@@ -670,3 +670,94 @@ fn test_p2_happy_eyeballs_hedged_dialing_rescues_stalled_primary() {
     let _ = fast_handle.join();
     let _ = slow_handle.join();
 }
+
+#[test]
+fn test_v1_68_1_explicit_proxy_port_exits_nonzero_on_bind_conflict_and_stdio_skips_bind() {
+    use std::io::{BufRead, Write};
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_proxy-guard");
+    let temp_dir = std::env::temp_dir().join(format!("pg_v1681_bind_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(temp_dir.join(".state")).expect("mkdir");
+
+    let occupied_v4_any = TcpListener::bind("0.0.0.0:0").expect("bind 0.0.0.0:0");
+    let occupied_port = occupied_v4_any.local_addr().expect("addr").port();
+    let _occupied_loopback = TcpListener::bind(("127.0.0.1", occupied_port)).ok();
+
+    let mut daemon_child = Command::new(bin)
+        .arg("--proxy-port")
+        .arg(occupied_port.to_string())
+        .env("PROXY_GUARD_BASE_DIR", &temp_dir)
+        .env_remove("PROXY_GUARD_DB_PATH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn --proxy-port child");
+
+    let status = daemon_child.wait().expect("wait --proxy-port child");
+    assert!(
+        !status.success(),
+        "Explicit --proxy-port must exit non-zero on bind conflict so systemd retries"
+    );
+    drop(occupied_v4_any);
+    drop(_occupied_loopback);
+
+    let probe_listener = TcpListener::bind("127.0.0.1:0").expect("pick free port");
+    let free_port = probe_listener.local_addr().expect("addr").port();
+    drop(probe_listener);
+
+    std::fs::write(
+        temp_dir.join("config.json"),
+        format!(r#"{{"proxy_listener_port":{free_port}}}"#),
+    )
+    .expect("write config.json");
+
+    let mut stdio_child = Command::new(bin)
+        .env("PROXY_GUARD_BASE_DIR", &temp_dir)
+        .env_remove("PROXY_GUARD_DB_PATH")
+        .env_remove("PROXY_GUARD_PROXY_PORT")
+        .env_remove("PROXY_GUARD_STDIO_AUTO_BIND")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn stdio-stream worker");
+
+    {
+        let child_in = stdio_child.stdin.as_mut().expect("child stdin");
+        child_in
+            .write_all(b"{\"method\":\"GET\",\"path\":\"/custom/proxy-guard/config\"}\n")
+            .expect("write rpc request");
+        child_in.flush().expect("flush rpc");
+    }
+
+    let mut out_reader = std::io::BufReader::new(stdio_child.stdout.take().expect("child stdout"));
+    let mut resp_line = String::new();
+    out_reader
+        .read_line(&mut resp_line)
+        .expect("read rpc response");
+    let rpc_val: serde_json::Value =
+        serde_json::from_str(&resp_line).expect("parse stdio rpc envelope");
+    let body_str = rpc_val["body"].as_str().expect("rpc body string");
+    let body_val: serde_json::Value = serde_json::from_str(body_str).expect("parse config body");
+    assert_eq!(
+        body_val["proxy_listener_port"].as_u64(),
+        Some(u64::from(free_port)),
+        "stdio-stream worker must preserve proxy_listener_port metadata"
+    );
+
+    let daemon_can_bind = TcpListener::bind(("127.0.0.1", free_port));
+    assert!(
+        daemon_can_bind.is_ok(),
+        "stdio-stream worker must NOT auto-bind/steal proxy_listener_port {free_port}"
+    );
+    drop(daemon_can_bind);
+
+    drop(stdio_child.stdin.take());
+    let stdio_status = stdio_child.wait().expect("wait stdio worker");
+    assert!(stdio_status.success());
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
