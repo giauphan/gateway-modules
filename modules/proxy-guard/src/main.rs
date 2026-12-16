@@ -532,34 +532,67 @@ fn init_proxies(
     effective_port
 }
 
-fn start_optional_proxy_server(proxy_port: Option<u16>, service: Arc<ProxyGuardService>) {
-    if let Some(port) = proxy_port {
-        if port > 0 {
-            service.enable_daemon_batching();
-            let svc_ip = Arc::clone(&service);
-            let self_rotate = std::env::var("PROXY_GUARD_SELF_ROTATE")
-                .map(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
-                .unwrap_or(true);
-            let default_upstream = service.list_proxies().first().map(|p| p.url.clone());
-            let server = ProxyServer::new(port, default_upstream, service)
-                .with_self_binary_watch(self_rotate);
-            match server.start_background() {
-                Ok((_handle, bound_port)) => {
+fn stdio_auto_bind_enabled() -> bool {
+    std::env::var("PROXY_GUARD_STDIO_AUTO_BIND")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+fn resolve_listener_bind_port(
+    explicit_cli_port: Option<u16>,
+    configured_metadata_port: Option<u16>,
+    stdio_auto_bind: bool,
+) -> (Option<u16>, bool) {
+    match explicit_cli_port {
+        Some(0) => (None, false),
+        Some(port) => (Some(port), true),
+        None if stdio_auto_bind => (configured_metadata_port.filter(|&p| p > 0), false),
+        None => (None, false),
+    }
+}
+
+fn start_optional_proxy_server(
+    proxy_port: Option<u16>,
+    fail_fast_on_bind_error: bool,
+    service: Arc<ProxyGuardService>,
+) -> Result<(), String> {
+    if let Some(port) = proxy_port.filter(|&p| p > 0) {
+        service.enable_daemon_batching();
+        let svc_ip = Arc::clone(&service);
+        let self_rotate = std::env::var("PROXY_GUARD_SELF_ROTATE")
+            .map(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let default_upstream = service.list_proxies().first().map(|p| p.url.clone());
+        let server =
+            ProxyServer::new(port, default_upstream, service).with_self_binary_watch(self_rotate);
+        match server.start_background() {
+            Ok((_handle, bound_port)) => {
+                eprintln!(
+                    "[proxy-guard] Intercepting traffic optimizer proxy listening on 0.0.0.0:{bound_port}"
+                );
+                std::thread::spawn(move || {
+                    if let Some(ip) = proxy_guard::proxy_server::probe::detect_public_ipv4() {
+                        svc_ip.set_detected_public_ip(ip);
+                    }
+                });
+            }
+            Err(e) => {
+                if fail_fast_on_bind_error {
                     eprintln!(
-                        "[proxy-guard] Intercepting traffic optimizer proxy listening on 0.0.0.0:{bound_port}"
+                        "[proxy-guard] Fatal: Failed to bind explicit proxy port {port}: {e}"
                     );
-                    std::thread::spawn(move || {
-                        if let Some(ip) = proxy_guard::proxy_server::probe::detect_public_ipv4() {
-                            svc_ip.set_detected_public_ip(ip);
-                        }
-                    });
+                    return Err(e);
                 }
-                Err(e) => {
-                    eprintln!("[proxy-guard] Warning: Failed to start proxy server: {e}");
-                }
+                eprintln!("[proxy-guard] Warning: Failed to start proxy server: {e}");
             }
         }
     }
+    Ok(())
 }
 
 const MAX_STDIN_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -678,16 +711,25 @@ fn main() {
             .with_debug_log_archive(debug_log_cache),
     );
 
-    let effective_port = init_proxies(
+    let explicit_cli_port = config.proxy_port;
+    let configured_metadata_port = init_proxies(
         &service,
         config.raw_upstream_inputs,
         config.configured_strategy,
         config.round_robin,
-        config.proxy_port,
+        explicit_cli_port,
         config.resi_allowed_providers,
         &base_dir,
     );
-    start_optional_proxy_server(effective_port, Arc::clone(&service));
+    let (bind_port, fail_fast) = resolve_listener_bind_port(
+        explicit_cli_port,
+        configured_metadata_port,
+        stdio_auto_bind_enabled(),
+    );
+    if start_optional_proxy_server(bind_port, fail_fast, Arc::clone(&service)).is_err() {
+        let _ = service.flush_dirty_state();
+        std::process::exit(1);
+    }
     run_stdio_loop(&service);
     if let Err(e) = service.flush_dirty_state() {
         eprintln!("[proxy-guard] Warning: Failed to flush metrics on exit: {e}");
