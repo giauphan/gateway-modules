@@ -149,12 +149,10 @@ def validate_rust_crate_sync(mod_dir: pathlib.Path, mver: str, sonar_props: str)
 
 
 def validate_python_module_sync(mod_dir: pathlib.Path, mver: str) -> None:
-    dom_py = mod_dir / "facebook_suite" / "domain.py"
-    if not dom_py.is_file():
-        return
-    m_py = re.search(r'^MODULE_VERSION\s*=\s*"([^"]+)"', dom_py.read_text(encoding="utf-8"), re.M)
-    if m_py and m_py.group(1) != mver:
-        fail(f"{dom_py} MODULE_VERSION '{m_py.group(1)}' != {MODULE_JSON_NAME} '{mver}'")
+    for dom_py in sorted(mod_dir.glob("*/domain.py")):
+        m_py = re.search(r'^MODULE_VERSION\s*=\s*"([^"]+)"', dom_py.read_text(encoding="utf-8"), re.M)
+        if m_py and m_py.group(1) != mver:
+            fail(f"{dom_py} MODULE_VERSION '{m_py.group(1)}' != {MODULE_JSON_NAME} '{mver}'")
 
 
 def verify_single_module(mod_dir: pathlib.Path, readme: str, ci_yml: str, sonar_props: str) -> int:
@@ -221,6 +219,8 @@ def build_smoke_env(tmp: str) -> dict[str, str]:
         "MUSE_AI_NO_DAEMON": "1",
         "PROXY_GUARD_BASE_DIR": tmp,
         "FACEBOOK_SUITE_CONFIG_DIR": tmp,
+        "TIKTOK_STUDIO_CONFIG_DIR": tmp,
+        "TIKTOK_STUDIO_MEDIA_DIR": tmp,
     }
 
 

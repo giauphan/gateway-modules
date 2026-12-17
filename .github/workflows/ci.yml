@@ -28,8 +28,8 @@ jobs:
       - name: Install Ruff & lint Python modules and tests
         run: |
           python3 -m pip install --quiet --only-binary :all: ruff==0.9.10
-          python3 -m py_compile modules/facebook-suite/adapter.py modules/facebook-suite/facebook_suite/*.py modules/facebook-suite/tests/*.py scripts/verify_all_modules.py
-          python3 -m ruff check --select E,F,W,B --ignore E501 modules/facebook-suite modules/proxy-guard/tests/*.py modules/gemini-web-module/tests/*.py scripts/verify_all_modules.py
+          python3 -m py_compile modules/facebook-suite/adapter.py modules/facebook-suite/facebook_suite/*.py modules/facebook-suite/tests/*.py modules/tiktok-studio/adapter.py modules/tiktok-studio/tiktok_studio/*.py modules/tiktok-studio/tests/*.py scripts/verify_all_modules.py
+          python3 -m ruff check --select E,F,W,B --ignore E501 modules/facebook-suite modules/tiktok-studio modules/proxy-guard/tests/*.py modules/gemini-web-module/tests/*.py scripts/verify_all_modules.py
 
   rust-check:
     name: Rust (${{ matrix.module }})
@@ -86,13 +86,19 @@ jobs:
         run: python3 ../../scripts/verify_all_modules.py --smoke ${{ matrix.module }}
 
   python-check:
-    name: Python (facebook-suite)
+    name: Python (${{ matrix.module }})
     runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        module:
+          - facebook-suite
+          - tiktok-studio
     env:
       PYTHONDONTWRITEBYTECODE: "1"
     defaults:
       run:
-        working-directory: modules/facebook-suite
+        working-directory: modules/${{ matrix.module }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -101,4 +107,4 @@ jobs:
         run: python3 -m unittest discover -s tests -v
 
       - name: Run out-of-process stdio-stream /health & MCP smoke check
-        run: python3 ../../scripts/verify_all_modules.py --smoke facebook-suite
+        run: python3 ../../scripts/verify_all_modules.py --smoke ${{ matrix.module }}
