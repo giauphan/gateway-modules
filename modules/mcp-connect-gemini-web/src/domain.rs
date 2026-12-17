@@ -25,6 +25,54 @@ pub const DEFAULT_MAX_TIMEOUT_SEC: u64 = 600;
 pub const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TOP_DIRS: usize = 30;
 
+/// Sensitive directory/file segments protected across write, cleanup, and install operations.
+const PROTECTED_CORE_SEGMENTS: [&str; 14] = [
+    ".git",
+    ".ssh",
+    ".aws",
+    ".gemini",
+    ".cloudflared",
+    "agy-mcp-bridge",
+    ".bashrc",
+    ".profile",
+    ".zshrc",
+    ".bash_profile",
+    "secret.key",
+    "cert.pem",
+    "config.json",
+    ".env",
+];
+
+const PROTECTED_CLEANUP_ONLY_SEGMENTS: [&str; 3] = ["Cargo.toml", "Cargo.lock", "module.json"];
+const PROTECTED_CLEANUP_EXTENSIONS: [&str; 5] = ["pem", "key", "db", "sqlite", "sqlite3"];
+
+/// Returns true if a single path segment is a protected credential, dotfile, or system config.
+#[must_use]
+pub fn is_protected_path_segment(segment: &str, include_manifest_files: bool) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    if PROTECTED_CORE_SEGMENTS
+        .iter()
+        .any(|b| segment.eq_ignore_ascii_case(b))
+        || lower.starts_with(".env.")
+        || lower.starts_with("id_rsa")
+        || lower.starts_with("id_ed25519")
+    {
+        return true;
+    }
+    include_manifest_files
+        && PROTECTED_CLEANUP_ONLY_SEGMENTS
+            .iter()
+            .any(|b| segment.eq_ignore_ascii_case(b))
+}
+
+/// Returns true if a file extension is protected against cleanup deletion.
+#[must_use]
+pub fn is_protected_cleanup_extension(ext: &str) -> bool {
+    PROTECTED_CLEANUP_EXTENSIONS
+        .iter()
+        .any(|b| ext.eq_ignore_ascii_case(b))
+}
+
 pub const SERVER_INSTRUCTIONS: &str =
     "Controls Antigravity CLI (agy) workspaces on server-vps-compute and allowlisted SSH peers. \
 Use agy_server_status to check server health and git state, agy_ask_readonly \

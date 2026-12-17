@@ -238,6 +238,7 @@ fn handle_connection<R: CommandRunner>(
     service: &BridgeService<R>,
 ) -> io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let peer = stream
         .peer_addr()
         .map_or_else(|_| "unknown".to_string(), |a| a.to_string());
@@ -311,19 +312,28 @@ fn read_http_request(stream: &TcpStream) -> Result<Option<ParsedHttpRequest>, Re
         }
     }
 
-    let content_len = headers
-        .get("content-length")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0);
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
 
-    if content_len > MAX_HTTP_BODY_BYTES {
-        return Err(ReadHttpError::BodyTooLarge);
-    }
+    let body = if is_chunked {
+        read_chunked_body(&mut reader)?
+    } else {
+        let content_len = headers
+            .get("content-length")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
 
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body).map_err(ReadHttpError::Io)?;
-    }
+        if content_len > MAX_HTTP_BODY_BYTES {
+            return Err(ReadHttpError::BodyTooLarge);
+        }
+
+        let mut buf = vec![0u8; content_len];
+        if content_len > 0 {
+            reader.read_exact(&mut buf).map_err(ReadHttpError::Io)?;
+        }
+        buf
+    };
 
     Ok(Some(ParsedHttpRequest {
         method,
@@ -331,6 +341,46 @@ fn read_http_request(stream: &TcpStream) -> Result<Option<ParsedHttpRequest>, Re
         headers,
         body,
     }))
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, ReadHttpError> {
+    let mut out = Vec::new();
+    let mut size_line = String::new();
+
+    loop {
+        let n = read_bounded_header_line(reader, &mut size_line)?;
+        if n == 0 {
+            return Err(ReadHttpError::Malformed);
+        }
+        let hex_part = size_line.split(';').next().map_or("", str::trim);
+        let chunk_size =
+            usize::from_str_radix(hex_part, 16).map_err(|_| ReadHttpError::Malformed)?;
+        if chunk_size == 0 {
+            // Consume trailing headers until empty line
+            let mut trailer = String::new();
+            for _ in 0..MAX_HEADER_COUNT {
+                let tn = read_bounded_header_line(reader, &mut trailer)?;
+                if tn == 0 || trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
+            break;
+        }
+        if out.len().saturating_add(chunk_size) > MAX_HTTP_BODY_BYTES {
+            return Err(ReadHttpError::BodyTooLarge);
+        }
+        let start = out.len();
+        out.resize(start + chunk_size, 0);
+        reader
+            .read_exact(&mut out[start..])
+            .map_err(ReadHttpError::Io)?;
+
+        // Consume chunk trailing CRLF / LF
+        let mut crlf = String::new();
+        let _ = read_bounded_header_line(reader, &mut crlf)?;
+    }
+
+    Ok(out)
 }
 
 fn read_bounded_header_line<R: BufRead>(

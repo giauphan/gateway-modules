@@ -3,7 +3,7 @@
 //! Validates all target paths against `ALLOWED_ROOT` and blocked sensitive directories
 //! before writing any bytes to disk (fail-closed, all-or-nothing pre-validation).
 
-use crate::domain::{BridgeConfig, DomainError, MAX_HTTP_BODY_BYTES};
+use crate::domain::{is_protected_path_segment, BridgeConfig, DomainError, MAX_HTTP_BODY_BYTES};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use serde::Serialize;
@@ -15,15 +15,6 @@ use std::path::{Component, Path, PathBuf};
 use std::os::unix::fs::PermissionsExt;
 
 pub const MAX_FILES_PER_BATCH: usize = 100;
-
-const BLOCKED_PATH_SEGMENTS: [&str; 6] = [
-    ".git",
-    ".ssh",
-    ".aws",
-    ".gemini",
-    ".cloudflared",
-    "agy-mcp-bridge",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileEncoding {
@@ -79,12 +70,9 @@ pub fn validate_relative_file_path(raw: &str) -> Result<PathBuf, DomainError> {
         match comp {
             Component::Normal(seg) => {
                 let seg_str = seg.to_string_lossy();
-                if BLOCKED_PATH_SEGMENTS
-                    .iter()
-                    .any(|blocked| seg_str.eq_ignore_ascii_case(blocked))
-                {
+                if is_protected_path_segment(&seg_str, false) {
                     return Err(DomainError::InvalidParam(format!(
-                        "File path '{trimmed}' targets a protected directory segment '{seg_str}'"
+                        "File path '{trimmed}' targets a protected segment '{seg_str}'"
                     )));
                 }
                 clean.push(seg);
@@ -219,6 +207,7 @@ pub fn execute_write_files(
 
     for spec in &specs {
         let dest = workdir.join(&spec.rel_path);
+        ensure_no_symlink_components(&dest, &workdir)?;
         ensure_within_canonical_root(&dest, &canonical_root)?;
     }
 
@@ -310,6 +299,24 @@ fn parse_file_specs(raw_files: &[Value]) -> Result<Vec<FileWriteSpec>, DomainErr
     }
 
     Ok(specs)
+}
+
+fn ensure_no_symlink_components(dest: &Path, workdir: &Path) -> Result<(), DomainError> {
+    let mut cur = workdir.to_path_buf();
+    if let Ok(rel) = dest.strip_prefix(workdir) {
+        for comp in rel.components() {
+            cur.push(comp);
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    return Err(DomainError::InvalidParam(format!(
+                        "Refusing to write through symlink '{}'",
+                        cur.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn ensure_within_canonical_root(path: &Path, canonical_root: &Path) -> Result<(), DomainError> {

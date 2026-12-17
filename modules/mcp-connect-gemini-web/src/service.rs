@@ -44,6 +44,11 @@ impl<R: CommandRunner> BridgeService<R> {
     }
 
     #[must_use]
+    pub fn is_http_listener_started(&self) -> bool {
+        self.http_listener_started.load(Ordering::Acquire)
+    }
+
+    #[must_use]
     pub fn cloudflare_status(&self, include_raw_secret_url: bool) -> TunnelStatus {
         let cfg = self.config_snapshot();
         let sec = self.secret_snapshot();
@@ -260,6 +265,21 @@ impl<R: CommandRunner> BridgeService<R> {
 
     fn execute_cleanup_tool(&self, arguments: &Map<String, Value>) -> Result<Value, DomainError> {
         let cfg = self.config_snapshot();
+        let dry_run = arguments
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let wants_reload = arguments
+            .get("reload_bridge")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if wants_reload && !dry_run && !self.is_http_listener_started() {
+            return Err(DomainError::InvalidParam(
+                "reload_bridge is only permitted in standalone --serve HTTP daemon mode"
+                    .to_string(),
+            ));
+        }
+
         let report = execute_cleanup(&cfg, self.runner.as_ref(), arguments)?;
         if report.reload_scheduled {
             std::thread::spawn(|| {
