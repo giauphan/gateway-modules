@@ -1,8 +1,11 @@
 //! Safe workspace cleanup, temp artifact pruning, and atomic binary swap (`agy_cleanup`).
 //!
-//! Enforces strict fail-closed path boundaries: only files/temp dirs inside
-//! `ALLOWED_ROOT` or `/tmp` may be removed; protected paths, symlinks escaping
-//! boundaries, and git repository roots are always rejected.
+//! Enforces defense-in-depth fail-closed guards:
+//! - Only files/temp dirs inside `ALLOWED_ROOT` or `/tmp` (with safe temp prefix) may be removed.
+//! - Rejects symlinks, protected segments/dotfiles, sensitive extensions (`.db`, `.pem`, `.key`, `.env`),
+//!   git repository roots, directories > 500 entries, and ANY git-tracked files.
+//! - `atomic_install_binary` validates both `src` and `dst` against all protected path rules and symlinks,
+//!   and uses staged `rename()` to avoid `ETXTBSY` (`Text file busy`).
 
 use crate::domain::{BridgeConfig, DomainError};
 use crate::ports::CommandRunner;
@@ -15,26 +18,39 @@ use std::path::{Component, Path, PathBuf};
 use std::os::unix::fs::PermissionsExt;
 
 pub const MAX_REMOVE_PATHS: usize = 50;
+pub const MAX_REMOVE_DIR_ENTRIES: usize = 500;
 
-const BLOCKED_SEGMENTS: [&str; 9] = [
+const BLOCKED_SEGMENTS: [&str; 17] = [
     ".git",
     ".ssh",
     ".aws",
     ".gemini",
     ".cloudflared",
     "agy-mcp-bridge",
+    ".bashrc",
+    ".profile",
+    ".zshrc",
+    ".bash_profile",
     "secret.key",
     "cert.pem",
     "config.json",
+    ".env",
+    "Cargo.toml",
+    "Cargo.lock",
+    "module.json",
 ];
 
-const SAFE_TMP_PREFIXES: [&str; 6] = [
+const BLOCKED_EXTENSIONS: [&str; 5] = ["pem", "key", "db", "sqlite", "sqlite3"];
+
+const SAFE_TMP_PREFIXES: [&str; 8] = [
     "wt-",
     "test_",
     "muse_smoke_",
     "mcp_connect_gemini_web_test_",
     "release_notes_",
     ".release_notes_",
+    "tmp_",
+    "agy_",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,7 +107,7 @@ pub fn execute_cleanup<R: CommandRunner>(
     let canonical_tmp = fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
 
     let remove_targets =
-        parse_remove_targets(arguments, &workdir, &canonical_root, &canonical_tmp)?;
+        parse_remove_targets(arguments, runner, &workdir, &canonical_root, &canonical_tmp)?;
     let install_pair = parse_atomic_install(arguments, &workdir, &canonical_root)?;
 
     let mut actions = Vec::new();
@@ -145,8 +161,9 @@ pub fn execute_cleanup<R: CommandRunner>(
     })
 }
 
-fn parse_remove_targets(
+fn parse_remove_targets<R: CommandRunner>(
     arguments: &Map<String, Value>,
+    runner: &R,
     workdir: &Path,
     canonical_root: &Path,
     canonical_tmp: &Path,
@@ -167,49 +184,82 @@ fn parse_remove_targets(
                 "remove_paths[{idx}] must be a non-empty path string"
             )));
         };
-        let resolved = resolve_safe_cleanup_path(raw, workdir, canonical_root, canonical_tmp)?;
+        let resolved =
+            resolve_safe_cleanup_path(raw, runner, workdir, canonical_root, canonical_tmp)?;
         out.push(resolved);
     }
     Ok(out)
 }
 
-fn resolve_safe_cleanup_path(
-    raw: &str,
-    workdir: &Path,
-    canonical_root: &Path,
-    canonical_tmp: &Path,
-) -> Result<PathBuf, DomainError> {
+fn check_blocked_components(raw: &str, path: &Path) -> Result<(), DomainError> {
     if raw.contains('\0') {
         return Err(DomainError::InvalidParam(
-            "Cleanup path must not contain NUL bytes".to_string(),
+            "Path must not contain NUL bytes".to_string(),
         ));
     }
-    let p = Path::new(raw);
-    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+    if Path::new(raw)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
         return Err(DomainError::InvalidParam(format!(
-            "Cleanup path '{raw}' must not contain '..'"
+            "Path '{raw}' must not contain '..'"
         )));
     }
 
-    let candidate = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        workdir.join(p)
-    };
-
-    for comp in candidate.components() {
+    for comp in path.components() {
         if let Component::Normal(seg) = comp {
             let s = seg.to_string_lossy();
-            if BLOCKED_SEGMENTS.iter().any(|b| s.eq_ignore_ascii_case(b)) {
+            let lower = s.to_ascii_lowercase();
+            if BLOCKED_SEGMENTS.iter().any(|b| s.eq_ignore_ascii_case(b))
+                || lower.starts_with(".env.")
+                || lower.starts_with("id_rsa")
+                || lower.starts_with("id_ed25519")
+            {
                 return Err(DomainError::InvalidParam(format!(
-                    "Cleanup path '{raw}' targets protected segment '{s}'"
+                    "Path '{raw}' targets protected segment '{s}'"
                 )));
             }
         }
     }
 
-    if !candidate.exists() {
-        if candidate.starts_with(canonical_root) || candidate.starts_with(canonical_tmp) {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if BLOCKED_EXTENSIONS
+            .iter()
+            .any(|b| ext.eq_ignore_ascii_case(b))
+        {
+            return Err(DomainError::InvalidParam(format!(
+                "Path '{raw}' has protected extension '.{ext}'"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_safe_cleanup_path<R: CommandRunner>(
+    raw: &str,
+    runner: &R,
+    workdir: &Path,
+    canonical_root: &Path,
+    canonical_tmp: &Path,
+) -> Result<PathBuf, DomainError> {
+    let candidate = resolve_in_workdir(raw, workdir);
+    check_blocked_components(raw, &candidate)?;
+
+    if let Ok(meta) = fs::symlink_metadata(&candidate) {
+        if meta.file_type().is_symlink() {
+            return Err(DomainError::InvalidParam(format!(
+                "Refusing to remove symlink '{raw}'"
+            )));
+        }
+    } else {
+        let in_root = candidate.starts_with(canonical_root);
+        let in_tmp = candidate.starts_with(canonical_tmp);
+        if in_tmp && !in_root {
+            validate_tmp_prefix(&candidate, canonical_tmp, raw)?;
+            return Ok(candidate);
+        }
+        if in_root {
             return Ok(candidate);
         }
         return Err(DomainError::InvalidParam(format!(
@@ -226,19 +276,92 @@ fn resolve_safe_cleanup_path(
             canon.display()
         )));
     }
-    if !canon.starts_with(canonical_root) && !canon.starts_with(canonical_tmp) {
+
+    let in_tmp = canon.starts_with(canonical_tmp);
+    let in_root = canon.starts_with(canonical_root);
+    if !in_root && !in_tmp {
         return Err(DomainError::InvalidParam(format!(
             "Cleanup path '{raw}' escapes ALLOWED_ROOT and /tmp"
         )));
     }
-    if canon.is_dir() && canon.join(".git").exists() {
-        return Err(DomainError::InvalidParam(format!(
-            "Refusing to delete git repository root '{}'",
-            canon.display()
-        )));
+
+    if in_tmp && !in_root {
+        validate_tmp_prefix(&canon, canonical_tmp, raw)?;
+    }
+
+    if canon.is_dir() {
+        if canon.join(".git").exists() {
+            return Err(DomainError::InvalidParam(format!(
+                "Refusing to delete git repository root '{}'",
+                canon.display()
+            )));
+        }
+        let count = count_dir_entries_bounded(&canon, MAX_REMOVE_DIR_ENTRIES + 1);
+        if count > MAX_REMOVE_DIR_ENTRIES {
+            return Err(DomainError::InvalidParam(format!(
+                "Directory '{}' exceeds {MAX_REMOVE_DIR_ENTRIES} entries safety limit (use cargo_clean for target/)",
+                canon.display()
+            )));
+        }
+    }
+
+    if let Some(repo_root) = find_enclosing_git_repo(&canon, canonical_root) {
+        ensure_not_git_tracked(runner, &repo_root, &canon, raw)?;
     }
 
     Ok(canon)
+}
+
+fn validate_tmp_prefix(canon: &Path, canonical_tmp: &Path, raw: &str) -> Result<(), DomainError> {
+    let rel = canon.strip_prefix(canonical_tmp).map_err(|_| {
+        DomainError::InvalidParam(format!("Cleanup path '{raw}' is not inside /tmp"))
+    })?;
+    let first_seg = rel
+        .components()
+        .next()
+        .and_then(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    if !SAFE_TMP_PREFIXES.iter().any(|p| first_seg.starts_with(p)) {
+        return Err(DomainError::InvalidParam(format!(
+            "/tmp cleanup target '{raw}' must start with an approved temp prefix ({})",
+            SAFE_TMP_PREFIXES.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+fn find_enclosing_git_repo(path: &Path, stop_at: &Path) -> Option<PathBuf> {
+    let mut cur = if path.is_dir() { path } else { path.parent()? };
+    loop {
+        if cur.join(".git").exists() {
+            return Some(cur.to_path_buf());
+        }
+        if cur == stop_at {
+            return None;
+        }
+        cur = cur.parent()?;
+    }
+}
+
+fn ensure_not_git_tracked<R: CommandRunner>(
+    runner: &R,
+    repo_root: &Path,
+    target: &Path,
+    raw: &str,
+) -> Result<(), DomainError> {
+    let rel = target.strip_prefix(repo_root).unwrap_or(target);
+    let rel_str = rel.to_string_lossy();
+    let out = runner.run_short_cmd("git", &["ls-files", "--", &rel_str], repo_root, 10);
+    let trimmed = out.trim();
+    if !trimmed.is_empty() && !trimmed.starts_with("(exit 0)") {
+        return Err(DomainError::InvalidParam(format!(
+            "Refusing to remove git-tracked path '{raw}' (only untracked/temp files may be cleaned)"
+        )));
+    }
+    Ok(())
 }
 
 fn apply_remove_target(target: &Path, dry_run: bool) -> Result<CleanupActionEntry, DomainError> {
@@ -293,7 +416,7 @@ fn apply_clean_tmp(
             continue;
         }
         let path = entry.path();
-        if path.is_symlink() {
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
             continue;
         }
         results.push(apply_remove_target(&path, dry_run)?);
@@ -379,6 +502,19 @@ fn parse_atomic_install(
 
     let src_candidate = resolve_in_workdir(raw_src, workdir);
     let dst_candidate = resolve_in_workdir(raw_dst, workdir);
+    check_blocked_components(raw_src, &src_candidate)?;
+    check_blocked_components(raw_dst, &dst_candidate)?;
+
+    if fs::symlink_metadata(&src_candidate).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(DomainError::InvalidParam(
+            "atomic_install_binary.src must not be a symlink".to_string(),
+        ));
+    }
+    if fs::symlink_metadata(&dst_candidate).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(DomainError::InvalidParam(
+            "atomic_install_binary.dst must not be a symlink".to_string(),
+        ));
+    }
 
     let src = fs::canonicalize(&src_candidate).map_err(|e| {
         DomainError::InvalidParam(format!(
@@ -473,6 +609,28 @@ fn resolve_in_workdir(raw: &str, workdir: &Path) -> PathBuf {
     } else {
         workdir.join(p)
     }
+}
+
+fn count_dir_entries_bounded(path: &Path, limit: usize) -> usize {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for entry in entries.flatten() {
+        total = total.saturating_add(1);
+        if total >= limit {
+            return total;
+        }
+        let p = entry.path();
+        if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+            total =
+                total.saturating_add(count_dir_entries_bounded(&p, limit.saturating_sub(total)));
+            if total >= limit {
+                return total;
+            }
+        }
+    }
+    total
 }
 
 fn compute_path_bytes(path: &Path) -> u64 {
