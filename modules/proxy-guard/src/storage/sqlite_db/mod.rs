@@ -8,7 +8,7 @@
 mod provider_health;
 mod queries;
 
-use super::config_sync::{apply_config_json, resolve_config_file};
+use super::config_sync::{apply_config_json, compute_salted_config_hash, resolve_config_file};
 use crate::domain::{
     BanditEwmaSnapshot, DefaultRoute, FlowMetrics, ProviderHealthRecord, ProxyRotationStrategy,
     RequestLogEntry, Rule, UpstreamProxy,
@@ -29,7 +29,6 @@ use queries::{
 };
 use rusqlite::Connection;
 use serde::de::DeserializeOwned;
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -248,13 +247,7 @@ impl GatewaySqliteStorage {
         let Ok(raw) = fs::read_to_string(&cfg_path) else {
             return Ok(());
         };
-        let digest = Sha256::digest(raw.as_bytes());
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut cfg_hash = String::with_capacity(digest.len() * 2);
-        for &b in digest.as_slice() {
-            cfg_hash.push(HEX[(b >> 4) as usize] as char);
-            cfg_hash.push(HEX[(b & 0x0f) as usize] as char);
-        }
+        let cfg_hash = compute_salted_config_hash(&raw);
 
         let mut conn = self.lock_conn()?;
         if load_setting_conn::<String>(&conn, "config_sync_hash").as_deref()
@@ -272,6 +265,9 @@ impl GatewaySqliteStorage {
         let mut whitelist: Vec<String> = load_setting_conn(&conn, "whitelist").unwrap_or_default();
         let mut rules = load_rules_conn(&conn);
         let mut cache_config = load_cache_config_setting(&conn);
+        let mut default_route = load_default_route_setting(&conn);
+        let mut resi_providers: Vec<String> =
+            load_setting_conn(&conn, "resi_allowed_providers").unwrap_or_default();
 
         let outcome = apply_config_json(
             &val,
@@ -280,8 +276,11 @@ impl GatewaySqliteStorage {
             &mut whitelist,
             &mut rules,
             &mut cache_config,
+            &mut default_route,
+            &mut resi_providers,
         );
 
+        let mut bump_rules = false;
         if outcome.proxies_changed {
             save_proxies_conn(&mut conn, &proxies)?;
         }
@@ -290,10 +289,20 @@ impl GatewaySqliteStorage {
         }
         if outcome.whitelist_changed {
             save_setting_conn(&conn, "whitelist", &whitelist)?;
-            bump_setting_epoch(&conn, "rules_epoch")?;
+            bump_rules = true;
         }
         if outcome.rules_changed {
             save_rules_conn(&mut conn, &rules)?;
+            bump_rules = true;
+        }
+        if outcome.default_route_changed {
+            save_setting_conn(&conn, "default_route", &default_route)?;
+            bump_rules = true;
+        }
+        if outcome.resi_providers_changed {
+            save_setting_conn(&conn, "resi_allowed_providers", &resi_providers)?;
+        }
+        if bump_rules {
             bump_setting_epoch(&conn, "rules_epoch")?;
         }
         if outcome.cache_changed {

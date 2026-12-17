@@ -1,4 +1,4 @@
-# Proxy Guard & Traffic Optimizer (`v1.69.0`)
+# Proxy Guard & Traffic Optimizer (`v1.70.0`)
 
 > **Native Rust intercepting proxy, multi-tier upstream load balancer, bandwidth optimizer, and isolated MCP server for Toolcase Gateway (`v0.18.1+`).**
 > Blocks high-bandwidth bloat, mocks ad/telemetry scripts, split-routes public static CDNs direct, and load-balances paid upstream HTTP/HTTPS/SOCKS5 proxy pools—cutting proxy bandwidth costs by **60% to 95%** per automation flow.
@@ -26,13 +26,13 @@ A flow that previously consumed **16 MB – 30 MB** drops to **< 1 MB – 6 MB**
 - **Unthrottled Unmetered Static/VPN Pools**: Traffic routed over flat-rate `static_ip`, `static_isp`, `vpn`, or `datacenter` pools bypasses heavy-content blocks and routine log churn so full media/CDN payloads load untouched without inflating residential USD savings, while still recording accurate per-pool `pool_stats` TX/RX bytes and surfacing genuine upstream errors (`407`, `502`, `404`).
 - **Dedicated RESI Metrics & UI Panel**: `GET /custom/proxy-guard/metrics` exposes `resi_only_optimization: true`, `resi_bytes_saved`, `gb_resi_saved`, `resi_upstream_bytes`, `gb_resi_upstream_used`, `resi_data_reduction_percentage`, and `resi_cost_saved_usd`, rendered live in the `#resi-efficiency` (**RESI Used vs. RESI Saved**) dashboard panel.
 
-## 2. Clean Architecture & Source Layout (`v1.69.0`)
+## 2. Clean Architecture & Source Layout (`v1.70.0`)
 
 `proxy-guard` is written in **100% safe Native Rust** (zero `unsafe`, static musl binary support, `< 800` LOC per file) organized along Clean Architecture boundaries:
 
 ```text
 modules/proxy-guard/
-├── Cargo.toml                  # Crate manifest (v1.69.0)
+├── Cargo.toml                  # Crate manifest (v1.70.0)
 ├── module.json                 # Declarative gateway manifest, SQLite schema & 17 MCP tools
 ├── run.sh                      # Precompiled binary launcher for stdio-stream & daemon modes
 ├── proxy-guard                 # Prebuilt static release binary
@@ -295,7 +295,7 @@ When mounted inside `toolcase-gateway` (`http://127.0.0.1:20129/custom/proxy-gua
 
 | Method & Path | Purpose |
 | :--- | :--- |
-| `GET /health` | Liveness & crate version check (`{"status":"healthy","module":"proxy-guard","version":"1.69.0"}`) |
+| `GET /health` | Liveness & crate version check (`{"status":"healthy","module":"proxy-guard","version":"1.70.0"}`) |
 | `GET /ui` | Self-contained zero-CDN Interactive Dashboard HTML |
 | `GET, POST /config` | Read or update module configuration (`proxy_password`, `client_ip_allowlist`, `max_concurrent_per_proxy`, `resi_allowed_providers`, `upstream_proxy_pool`) |
 | `GET, POST /module-proxy` | Build 4-field `:3128` client credentials (`server_address`, `port`, `account`, `password`), `socks5_proxy`, `local_url`, and `ssh_tunnel` |

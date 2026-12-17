@@ -26,6 +26,10 @@ pub fn browser_noise_rules() -> Vec<Rule> {
         catalog_rule!("firefox-shavar", "Mozilla Shavar Tracking List Sync", Telemetry, DomainSuffix, "shavar.services.mozilla.com", Block204, 82, "Blocks Firefox Shavar tracking-protection list downloads on fresh profiles"),
         catalog_rule!("firefox-pocket-spocs", "Mozilla Pocket Sponsored Stories", Telemetry, DomainSuffix, "spocs.getpocket.com", Block204, 82, "Blocks Firefox New Tab Pocket sponsored content fetches"),
         catalog_rule!("firefox-detectportal", "Mozilla Captive Portal Detection", Telemetry, DomainSuffix, "detectportal.firefox.com", Block204, 82, "Blocks Firefox captive portal probe requests over paid proxies"),
+        catalog_rule!("firefox-classify-client", "Mozilla Classify-Client Geo/Region Probe", Telemetry, DomainSuffix, "classify-client.services.mozilla.com", Block204, 82, "Blocks Firefox background region classification pings over paid RESI proxies"),
+        catalog_rule!("firefox-location-mls", "Mozilla Location Service Probe", Telemetry, DomainSuffix, "location.services.mozilla.com", Block204, 82, "Blocks Firefox MLS geolocation background probes over paid RESI proxies"),
+        catalog_rule!("firefox-normandy-cdn", "Mozilla Normandy Experiment Shield CDN", Telemetry, DomainSuffix, "normandy.cdn.mozilla.net", Block204, 82, "Blocks Firefox Normandy study/experiment bundle fetches over paid RESI proxies"),
+        catalog_rule!("firefox-addons-services", "Mozilla Add-ons Background Metadata Sync", Telemetry, DomainSuffix, "services.addons.mozilla.org", Block204, 82, "Blocks Firefox background add-on metadata sync over paid RESI proxies"),
         catalog_rule!("google-safebrowsing", "Google SafeBrowsing List Sync", Telemetry, DomainSuffix, "safebrowsing.googleapis.com", Block204, 82, "Blocks browser background SafeBrowsing list downloads over paid proxies"),
         catalog_rule!("chrome-optimization-guide", "Chrome Optimization Guide Models", Telemetry, DomainSuffix, "optimizationguide-pa.googleapis.com", Block204, 82, "Blocks Chrome background optimization guide model downloads"),
         catalog_rule!("chrome-content-autofill", "Chrome Content Autofill Service", Telemetry, DomainSuffix, "content-autofill.googleapis.com", Block204, 82, "Blocks Chrome background autofill schema downloads"),
@@ -35,6 +39,7 @@ pub fn browser_noise_rules() -> Vec<Rule> {
         // ── Meta AI VM & 3rd-Party Marketing Pixels ──────────────────────────
         catalog_rule!("meta-hatch-ai-assets", "Meta AI VM Asset Downloads (hatch.metaaivm.com)", HeavyMedia, DomainSuffix, "hatch.metaaivm.com", Block204, 85, "Blocks heavy Meta AI VM asset downloads (100MB+) without affecting Meta/Accounts Center auth"),
         catalog_rule!("meta-third-party-pixel", "Meta Third-Party Marketing Pixel", Advertising, DomainSuffix, "fbthirdpartypixel.com", Block204, 85, "Blocks x-marketing.fbthirdpartypixel.com tracking beacons"),
+        catalog_rule!("meta-error-beacons", "Facebook Client Error & Crash Beacons", Telemetry, DomainSuffix, "error.facebook.com", Block204, 84, "Blocks error.facebook.com client crash report uploads over paid RESI proxies"),
         // ── Android / Mobile Telemetry & Emulator Bloat (Activation-Safe) ────
         catalog_rule!("firebase-app-measurement", "Firebase App Measurement Analytics", Analytics, DomainSuffix, "app-measurement.com", Block204, 80, "Blocks mobile Firebase analytics collection beacons"),
         catalog_rule!("android-safebrowsing-bg", "Android SafeBrowsing Background Updates", Telemetry, DomainSuffix, "android-safebrowsing.google.com", Block204, 80, "Blocks background SafeBrowsing list syncs"),

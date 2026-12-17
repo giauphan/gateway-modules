@@ -206,7 +206,7 @@ fn is_mismatched_sni_disallowed(
     sni_host: &str,
     tunnel_host: &str,
     is_residential: bool,
-    allow_heavy: bool,
+    _allow_heavy: bool,
     client_ip: Option<&str>,
 ) -> bool {
     if sni_host.eq_ignore_ascii_case(tunnel_host)
@@ -219,7 +219,7 @@ fn is_mismatched_sni_disallowed(
     if dec.is_blocked() {
         return true;
     }
-    if is_residential && !allow_heavy {
+    if is_residential {
         if dec.action == RuleAction::BypassDirect {
             return true;
         }

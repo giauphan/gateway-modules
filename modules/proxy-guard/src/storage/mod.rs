@@ -3,7 +3,7 @@
 //! Clean Architecture: Interface Adapters / Infrastructure Layer.
 //! Implements RuleRepositoryPort and MetricsStoragePort with atomic file replacement.
 
-mod config_sync;
+pub(crate) mod config_sync;
 pub mod debug_log_cache;
 mod io;
 pub mod sqlite_db;
@@ -62,6 +62,12 @@ pub(crate) fn merge_builtin_rules_with_tombstones(
     for r in loaded.iter_mut() {
         if (r.id == "fonts-google" || r.id == "fonts-gstatic") && r.priority < 85 {
             r.priority = 85;
+        } else if r.id == "media-fbcdn" && r.priority < 86 {
+            r.priority = 86;
+        } else if (r.id == "split-static-fbcdn" || r.id == "split-static-cdninstagram")
+            && r.priority < 83
+        {
+            r.priority = 83;
         } else if r.id == "posthog" && r.pattern.eq_ignore_ascii_case("app.posthog.com") {
             r.pattern = "posthog.com".to_string();
         } else if r.id == "service-worker" && r.action == crate::domain::RuleAction::Block204 {
