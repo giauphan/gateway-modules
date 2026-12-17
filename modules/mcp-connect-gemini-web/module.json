@@ -2,7 +2,7 @@
   "id": "mcp-connect-gemini-web",
   "name": "MCP Connect Gemini Web",
   "short_name": "Agy MCP Bridge",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "namespace": "/custom/mcp-connect-gemini-web",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -399,6 +399,43 @@
         "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": true
+      }
+    },
+    {
+      "name": "agy_cleanup",
+      "description": "Safely cleans up temporary/release files inside ALLOWED_ROOT or /tmp, prunes stale git worktrees, runs cargo clean, atomically installs compiled binaries without 'Text file busy' (ETXTBSY), and optionally triggers a graceful bridge reload.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workdir": { "type": "string", "description": "Optional workspace path inside ALLOWED_ROOT." },
+          "dry_run": { "type": "boolean", "description": "If true, previews cleanup actions without modifying disk." },
+          "remove_paths": {
+            "type": "array",
+            "description": "Specific files or temp directories to remove inside ALLOWED_ROOT or /tmp (max 50).",
+            "items": { "type": "string" }
+          },
+          "clean_tmp_artifacts": { "type": "boolean", "description": "Remove safe known temp entries under /tmp." },
+          "prune_worktrees": { "type": "boolean", "description": "Run git worktree prune -v in workdir." },
+          "cargo_clean": { "type": "boolean", "description": "Run cargo clean in workdir when Cargo.toml exists." },
+          "atomic_install_binary": {
+            "type": "object",
+            "properties": {
+              "src": { "type": "string" },
+              "dst": { "type": "string" }
+            },
+            "required": ["src", "dst"],
+            "additionalProperties": false
+          },
+          "reload_bridge": { "type": "boolean", "description": "Schedule a graceful self-exit 500ms after replying for watchdog restart." }
+        },
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Cleanup Workspace Artifacts & Atomic Reload",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     }
   ]

@@ -1,6 +1,7 @@
 //! Application Layer: `BridgeService` orchestrating MCP JSON-RPC 2.0 dispatch
 //! and Antigravity CLI (`agy`) tool invocations.
 
+use crate::cleanup::execute_cleanup;
 use crate::cmd_guard::{
     parse_and_approve_command, validate_ssh_exec, DEFAULT_CMD_TIMEOUT_SEC, DEFAULT_SSH_TIMEOUT_SEC,
     MAX_CMD_TIMEOUT_SEC, MAX_SSH_TIMEOUT_SEC, MIN_CMD_TIMEOUT_SEC,
@@ -252,8 +253,25 @@ impl<R: CommandRunner> BridgeService<R> {
             "agy_write_files" => self.execute_write_files_tool(arguments),
             "agy_run_command" => self.execute_run_command_tool(arguments),
             "agy_ssh_exec" => self.execute_ssh_exec_tool(arguments),
+            "agy_cleanup" => self.execute_cleanup_tool(arguments),
             other => Err(DomainError::UnknownTool(format!("Unknown tool: {other}"))),
         }
+    }
+
+    fn execute_cleanup_tool(&self, arguments: &Map<String, Value>) -> Result<Value, DomainError> {
+        let cfg = self.config_snapshot();
+        let report = execute_cleanup(&cfg, self.runner.as_ref(), arguments)?;
+        if report.reload_scheduled {
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                std::process::exit(0);
+            });
+        }
+        let pretty = serde_json::to_string_pretty(&report).unwrap_or_default();
+        Ok(json!({
+            "isError": false,
+            "content": [{ "type": "text", "text": pretty }]
+        }))
     }
 
     fn execute_ssh_exec_tool(&self, arguments: &Map<String, Value>) -> Result<Value, DomainError> {
