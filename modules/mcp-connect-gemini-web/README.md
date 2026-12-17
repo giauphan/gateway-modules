@@ -1,4 +1,4 @@
-# MCP Connect Gemini Web (`mcp-connect-gemini-web`)
+# MCP Connect Gemini Web (`mcp-connect-gemini-web` `v1.6.2`)
 
 Native Rust **MCP Streamable HTTP** (`2025-03-26` → `2025-11-25`) bridge wrapping **Antigravity CLI (`agy -p`)** for **Google Gemini Web Connected Apps** (`https://gemini.google.com/devmode`) and **Toolcase Gateway**.
 
@@ -98,3 +98,51 @@ systemctl --user enable --now agy-mcp-bridge.service
 | `AGY_CF_TUNNEL_TOKEN` | *(empty)* | Optional Cloudflare Named Tunnel token (empty = Quick Tunnel) |
 | `AGY_CF_PUBLIC_HOSTNAME` | *(empty)* | Optional custom HTTPS hostname for Named Tunnel URL display |
 | `AGY_SSH_ALLOWED_HOSTS` | *(empty)* | Comma-separated SSH host aliases from `~/.ssh/config` allowed for `agy_ssh_exec` |
+
+---
+
+## Separate Isolated Per-Module MCP Server (`toolcase-gateway v0.17.0+` / `v0.18.1+`)
+
+`mcp-connect-gemini-web` (`v1.6.2`) exposes its own **isolated, zero-leakage MCP control plane** (`serverInfo.name = "toolcase-gateway/mcp-connect-gemini-web"`) compliant with MCP specifications **`2024-11-05`**, **`2025-03-26`**, **`2025-06-18`**, and **`2025-11-25`** (JSON-RPC 2.0 single & batch requests, `202 Accepted` notifications, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`).
+
+| Transport Mode | Endpoint / Command | Tool Naming & Isolation |
+| :--- | :--- | :--- |
+| **Isolated Streamable HTTP (Recommended)** | `POST /mcp/mcp-connect-gemini-web` (`DELETE /mcp/mcp-connect-gemini-web` -> `204`) | **Unprefixed** tools; zero `gateway_*` admin or sibling module leakage |
+| **Isolated Legacy SSE** | `GET /mcp/mcp-connect-gemini-web/sse` + `POST /mcp/mcp-connect-gemini-web/messages?sessionId=<uuid>` | **Unprefixed**; SSE `sessionId` bound strictly to `mcp-connect-gemini-web` (`403` on cross-scope reuse) |
+| **Headerless Web-Client Path-Token** | `POST /mcp/mcp-connect-gemini-web/t/<TOKEN>` and `GET /mcp/mcp-connect-gemini-web/t/<TOKEN>/sse` | **Unprefixed**; path token redacted as `/t/[MASKED]` in gateway access logs |
+| **Direct Standalone Module MCP** | `POST /custom/mcp-connect-gemini-web/mcp` | **Unprefixed**; handled directly by the `mcp-connect-gemini-web` process |
+| **Local IDE `stdio` CLI** | `toolcase-gateway --mcp --module mcp-connect-gemini-web` | **Unprefixed** JSON-RPC 2.0 over `stdin`/`stdout` |
+| **Global Aggregated Gateway MCP** | `POST /mcp` and `GET /mcp/sse` | **Prefixed** as `mcp-connect-gemini-web__<tool_name>` alongside other enabled modules |
+
+### Scoped Authentication & Security Controls
+
+- **Least-Privilege Module Token**: Issue a token restricted exclusively to `mcp-connect-gemini-web` via `GW_MCP_KEY_MCP_CONNECT_GEMINI_WEB=<secret>` or `GW_MCP_MODULE_KEYS="mcp-connect-gemini-web:<secret>"`. Verified in fixed-iteration constant time; using this token on global `/mcp`, `/api/v1/*`, or another module returns **`HTTP 403 Forbidden`**.
+- **Direct Loopback vs. Reverse-Proxy Enforcement (`GW_TRUST_LOOPBACK=true`)**: Direct `127.0.0.1` / `::1` callers without reverse-proxy headers (`Cf-Connecting-Ip`, `Cf-Ray`, `X-Forwarded-For`, `Forwarded`) are trusted locally when `GW_TRUST_LOOPBACK=true`, while external / Cloudflare Tunnel callers must authenticate via `Authorization: Bearer <TOKEN>`, `X-API-Key: <TOKEN>`, or `/mcp/mcp-connect-gemini-web/t/<TOKEN>`.
+- **DNS-Rebinding & Argument Guards**: Browser `Origin` headers must match loopback or `GW_MCP_ALLOWED_ORIGINS` (`403` otherwise), unsupported `MCP-Protocol-Version` headers return `400`, and all `tools/call` payloads enforce JSON Schema + recursive NUL-byte (`\0`) rejection (`-32602`).
+
+```json
+{
+  "mcpServers": {
+    "mcp-connect-gemini-web": {
+      "type": "streamable-http",
+      "url": "https://gateway.genrostore.com/mcp/mcp-connect-gemini-web",
+      "headers": {
+        "Authorization": "Bearer <GW_MCP_KEY_MCP_CONNECT_GEMINI_WEB>"
+      }
+    }
+  }
+}
+```
+
+### Complete 8-Tool MCP Catalog
+
+| Unprefixed Tool (`/mcp/mcp-connect-gemini-web`) | Required Args | Key Optional Parameters | Description |
+| :--- | :--- | :--- | :--- |
+| `agy_server_status` | *(none)* | `workdir` | Checks Antigravity CLI version, remote-control daemon state, available project folders under the allowed root, and git status of a target workspace. |
+| `agy_ask_readonly` | `prompt` | `workdir`, `conversation_id`, `model`, `effort`, `timeout_sec` | Runs Antigravity CLI (agy -p) in read-only 'plan' mode to analyze code, review diffs, debug logs, or design implementation plans without modifying files. |
+| `agy_run_task` | `prompt` | `workdir`, `conversation_id`, `model`, `effort`, `auto_approve`, `timeout_sec` | Executes an agentic coding or shell task via `agy -p` inside a workspace on server-vps-compute. Returns the agent response and `conversation_id` for follow-ups. |
+| `agy_cloudflare_tunnel` | *(none)* | `action`, `tunnel_token`, `public_hostname` | Manages the local Cloudflare Tunnel (cloudflared) exposing this MCP bridge over HTTPS for Gemini Web Connected Apps. |
+| `agy_write_files` | `files` | `workdir`, `create_workdir`, `dry_run` | Writes one or more files (up to 100 per call, UTF-8 text or base64) directly into a workspace inside ALLOWED_ROOT, creating subdirectories automatically. Ideal for pushing a generated codebase folder from Gemini Web before building/testing with agy_run_task. |
+| `agy_run_command` | `command` | `workdir`, `timeout_sec` | Executes a single allowlist-approved dev command directly (no shell, no chaining/pipes) inside an allowed VPS workspace with enforced timeout (max 180s). Includes safe non-force git push/pull/checkout/worktree, gh pr create/merge, and gh release view/list/create/edit (no delete). |
+| `agy_ssh_exec` | `host`, `command` | `timeout_sec` | Executes a command over non-interactive SSH (BatchMode=yes) on an allowlisted remote host alias configured in ~/.ssh/config. Blocks destructive commands and credential paths. |
+| `agy_cleanup` | *(none)* | `workdir`, `dry_run`, `remove_paths`, `clean_tmp_artifacts`, `prune_worktrees`, `cargo_clean`, `atomic_install_binary`, `reload_bridge` | Safely cleans up temporary/release files inside ALLOWED_ROOT or /tmp, prunes stale git worktrees, runs cargo clean, atomically installs compiled binaries without 'Text file busy' (ETXTBSY), and optionally triggers a graceful bridge reload. |

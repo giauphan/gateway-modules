@@ -1,6 +1,6 @@
 # TikTok Creator Studio Adapter (`tiktok-studio`)
 
-Self-contained **TikTok Creator Studio** provider & Streamable HTTP MCP module (`v1.1.0`) for [Toolcase Gateway](https://github.com/giauphan/toolcase-gateway-rs).
+Self-contained **TikTok Creator Studio** provider & Streamable HTTP MCP module (`v1.1.0`) for [Toolcase Gateway](https://github.com/giauphan/toolcase-gateway).
 
 Provides creator post listings, watermark-free CDN video download link resolution (`playAddr`), HAR capture credential extraction (`download-tiktok.har`), ByteDance TOS (`AWS4-HMAC-SHA256`) video upload + `_signature` / `X-Bogus` signing, immediate or scheduled video publishing, Streamable HTTP MCP (`2025-11-25` / `2025-03-26`), and an XSS-hardened configuration UI in the Gateway Dashboard.
 
@@ -50,7 +50,50 @@ Local `video_path` uploads are strictly sandboxed inside `TIKTOK_STUDIO_MEDIA_DI
 
 See the [Video Publishing Guide](./docs/PUBLISHING.md) for end-to-end 1-step and scheduled publishing examples.
 
-## 4. Running Tests & Lints
+## 4. Separate Isolated Per-Module MCP Server (`toolcase-gateway v0.17.0+` / `v0.18.1+`)
+
+`tiktok-studio` (`v1.1.0`) exposes its own **isolated, zero-leakage MCP control plane** (`serverInfo.name = "toolcase-gateway/tiktok-studio"`) compliant with MCP specifications **`2024-11-05`**, **`2025-03-26`**, **`2025-06-18`**, and **`2025-11-25`** (JSON-RPC 2.0 single & batch requests, `202 Accepted` notifications, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`).
+
+| Transport Mode | Endpoint / Command | Tool Naming & Isolation |
+| :--- | :--- | :--- |
+| **Isolated Streamable HTTP (Recommended)** | `POST /mcp/tiktok-studio` (`DELETE /mcp/tiktok-studio` -> `204`) | **Unprefixed** tools; zero `gateway_*` admin or sibling module leakage |
+| **Isolated Legacy SSE** | `GET /mcp/tiktok-studio/sse` + `POST /mcp/tiktok-studio/messages?sessionId=<uuid>` | **Unprefixed**; SSE `sessionId` bound strictly to `tiktok-studio` (`403` on cross-scope reuse) |
+| **Headerless Web-Client Path-Token** | `POST /mcp/tiktok-studio/t/<TOKEN>` and `GET /mcp/tiktok-studio/t/<TOKEN>/sse` | **Unprefixed**; path token redacted as `/t/[MASKED]` in gateway access logs |
+| **Direct Standalone Module MCP** | `POST /custom/tiktok/mcp` | **Unprefixed**; handled directly by the `tiktok-studio` process |
+| **Local IDE `stdio` CLI** | `toolcase-gateway --mcp --module tiktok-studio` | **Unprefixed** JSON-RPC 2.0 over `stdin`/`stdout` |
+| **Global Aggregated Gateway MCP** | `POST /mcp` and `GET /mcp/sse` | **Prefixed** as `tiktok-studio__<tool_name>` alongside other enabled modules |
+
+### Scoped Authentication & Security Controls
+
+- **Least-Privilege Module Token**: Issue a token restricted exclusively to `tiktok-studio` via `GW_MCP_KEY_TIKTOK_STUDIO=<secret>` or `GW_MCP_MODULE_KEYS="tiktok-studio:<secret>"`. Verified in fixed-iteration constant time; using this token on global `/mcp`, `/api/v1/*`, or another module returns **`HTTP 403 Forbidden`**.
+- **Direct Loopback vs. Reverse-Proxy Enforcement (`GW_TRUST_LOOPBACK=true`)**: Direct `127.0.0.1` / `::1` callers without reverse-proxy headers (`Cf-Connecting-Ip`, `Cf-Ray`, `X-Forwarded-For`, `Forwarded`) are trusted locally when `GW_TRUST_LOOPBACK=true`, while external / Cloudflare Tunnel callers must authenticate via `Authorization: Bearer <TOKEN>`, `X-API-Key: <TOKEN>`, or `/mcp/tiktok-studio/t/<TOKEN>`.
+- **DNS-Rebinding & Argument Guards**: Browser `Origin` headers must match loopback or `GW_MCP_ALLOWED_ORIGINS` (`403` otherwise), unsupported `MCP-Protocol-Version` headers return `400`, and all `tools/call` payloads enforce JSON Schema + recursive NUL-byte (`\0`) rejection (`-32602`).
+
+```json
+{
+  "mcpServers": {
+    "tiktok-studio": {
+      "type": "streamable-http",
+      "url": "https://gateway.genrostore.com/mcp/tiktok-studio",
+      "headers": {
+        "Authorization": "Bearer <GW_MCP_KEY_TIKTOK_STUDIO>"
+      }
+    }
+  }
+}
+```
+
+### Complete 5-Tool MCP Catalog
+
+| Unprefixed Tool (`/mcp/tiktok-studio`) | Required Args | Key Optional Parameters | Description |
+| :--- | :--- | :--- | :--- |
+| `get_status` | *(none)* | *(none)* | Retrieve masked TikTok Creator Studio configuration, readiness, and session credential status. |
+| `get_profile` | *(none)* | *(none)* | Fetch the authenticated TikTok Creator Studio user profile (user_id, nickname, avatar_thumb). |
+| `list_items` | *(none)* | `cursor`, `count` | List TikTok Creator Studio video posts with stats, schedule status, and watermark-free download URLs. |
+| `resolve_download` | `item_id` | *(none)* | Resolve a direct watermark-free CDN video download URL for a specific TikTok item_id. |
+| `publish_video` | *(none)* | `video_id`, `video_path`, `text`, `visibility`, `schedule_time`, `tz_name`, `allow_comment`, `allow_duet` ... | Upload, publish, or schedule a video post on TikTok Creator Studio. |
+
+## 5. Running Tests & Lints
 
 ```bash
 python3 -m unittest discover -s tests -v
