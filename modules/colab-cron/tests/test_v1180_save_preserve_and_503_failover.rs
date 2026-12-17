@@ -1,11 +1,11 @@
 use colab_cron::domain::{AccountId, ColabAccount, ColabAuthMode, DomainError, GpuType};
 use colab_cron::handlers::handle_request;
 use colab_cron::ports::{
-    ClockPort, ColabApiPort, ColabRuntimeInfo, GitHubActionsPort, GitHubActionsRunnerInfo,
-    GitHubRegistrationToken, NoopDispatcher,
+    ClockPort, ClusterStoragePort, ColabApiPort, ColabRuntimeInfo, GitHubActionsPort,
+    GitHubActionsRunnerInfo, GitHubRegistrationToken, NoopDispatcher,
 };
 use colab_cron::service::ColabCronService;
-use colab_cron::storage::FileStorageAdapter;
+use colab_cron::storage::{FileStorageAdapter, SqliteClusterStorage};
 use serde_json::{json, Value};
 use std::error::Error;
 use std::sync::{Arc, Mutex};
@@ -306,6 +306,108 @@ fn v1180_http_503_and_tos_places_account_on_cooldown_and_fails_over_immediately(
         .find(|a| a.id.as_str() == "acct-healthy")
         .ok_or("missing acct-healthy")?;
     assert!(good.cooldown_until.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn v1181_multi_worker_background_heal_never_clobbers_concurrent_save_target(
+) -> Result<(), Box<dyn Error>> {
+    let dir = std::env::temp_dir().join(format!("cc_mw_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir)?;
+    let db_path = dir.join("gateway.db");
+    let now = 1_760_000_000_u64;
+
+    let storage_a: Arc<dyn ClusterStoragePort> =
+        Arc::new(SqliteClusterStorage::open(&db_path, &dir)?);
+    let worker_a = ColabCronService::new(
+        storage_a,
+        Arc::new(NoopDispatcher),
+        Arc::new(NoopDispatcher),
+        Arc::new(StaticClock(now)),
+    )?
+    .with_colab_api(Arc::new(Mock503FailoverColabApi {
+        attempts: Mutex::new(Vec::new()),
+    }))
+    .with_github_actions(Arc::new(MockMultiTargetGitHubApi));
+
+    worker_a.set_secret("GITHUB_TOKEN", "ghp_v1181_pat")?;
+    worker_a.upsert_colab_account(make_account("acct-503-tos", vec![])?)?;
+    worker_a.upsert_colab_account(make_account("acct-healthy", vec![])?)?;
+
+    // Worker A saves initial target count=16
+    let init = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/targets/upsert",
+            "body": json!({
+                "repo_full_name": "giauphan-kingking",
+                "runner_name": "colab-rust-ci",
+                "gpu": "CPU",
+                "count": 16,
+                "keep_alive": true
+            }).to_string()
+        }),
+        &worker_a,
+    );
+    assert_eq!(init.get("status").and_then(Value::as_u64), Some(200));
+
+    // Sibling stdio-stream Worker B boots with count=16 in its in-memory ClusterState
+    let storage_b: Arc<dyn ClusterStoragePort> =
+        Arc::new(SqliteClusterStorage::open(&db_path, &dir)?);
+    let worker_b = ColabCronService::new(
+        storage_b,
+        Arc::new(NoopDispatcher),
+        Arc::new(NoopDispatcher),
+        Arc::new(StaticClock(now + 5)),
+    )?
+    .with_colab_api(Arc::new(Mock503FailoverColabApi {
+        attempts: Mutex::new(Vec::new()),
+    }))
+    .with_github_actions(Arc::new(MockMultiTargetGitHubApi));
+
+    // User clicks Save Target (count=18) -> handled by Worker A!
+    let save_18 = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/targets/upsert",
+            "body": json!({
+                "repo_full_name": "giauphan-kingking",
+                "runner_name": "colab-cpu-worker",
+                "gpu": "CPU",
+                "count": 18,
+                "keep_alive": true
+            }).to_string()
+        }),
+        &worker_a,
+    );
+    assert_eq!(save_18.get("status").and_then(Value::as_u64), Some(200));
+
+    // Sibling Worker B runs a single-runner launch (triggering 503 cooldown + session slot persist)
+    // WITHOUT having received the Save Target request — MUST NOT clobber count=18 back to count=16!
+    let _ = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/github-runners/launch",
+            "body": json!({
+                "repo_full_name": "giauphan-kingking",
+                "runner_name": "colab-rust-ci-11",
+                "account_id": "acct-503-tos",
+                "gpu": "CPU"
+            }).to_string()
+        }),
+        &worker_b,
+    );
+    let _ = worker_b.reconcile_saved_runner_targets(true)?;
+
+    let targets_a = worker_a.list_saved_runner_targets_live()?;
+    assert_eq!(targets_a.len(), 1);
+    assert_eq!(
+        targets_a[0].count, 18,
+        "sibling stdio-stream worker background persistence must never revert Save Target count=18"
+    );
+    assert_eq!(targets_a[0].runner_name, "colab-rust-ci");
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

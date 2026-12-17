@@ -17,7 +17,7 @@ impl ColabCronService {
         mut account: ColabAccount,
     ) -> Result<ColabAccountSummary, DomainError> {
         let now = self.now();
-        self.mutate_and_persist(|state| {
+        self.sync_mutate_and_persist(|state| {
             account.updated_at = now;
 
             if let Some(existing) = state.colab_accounts.iter_mut().find(|a| a.id == account.id) {
@@ -86,7 +86,7 @@ impl ColabCronService {
     /// Returns `DomainError::NotFound` if the account does not exist.
     pub fn delete_colab_account(&self, raw_id: &str) -> Result<(), DomainError> {
         let id = AccountId::parse(raw_id)?;
-        self.mutate_and_persist(|state| {
+        self.sync_mutate_and_persist(|state| {
             let before = state.colab_accounts.len();
             state.colab_accounts.retain(|a| a.id != id);
             if state.colab_accounts.len() == before {
@@ -103,6 +103,7 @@ impl ColabCronService {
         &self,
         raw_id: &str,
     ) -> Result<ColabAccount, DomainError> {
+        self.sync_from_storage();
         let id = AccountId::parse(raw_id)?;
         let guard = self
             .state
@@ -127,7 +128,7 @@ impl ColabCronService {
         let account = self.get_colab_account_cloned(raw_id)?;
         let tier = self.colab_api.check_auth_status(&account)?;
         let now = self.now();
-        self.mutate_and_persist(|state| {
+        self.sync_mutate_and_persist(|state| {
             let acc = state
                 .colab_accounts
                 .iter_mut()
@@ -172,7 +173,7 @@ impl ColabCronService {
             Ok(rt) => {
                 let is_gpu = rt.classify_is_gpu().unwrap_or_else(|| !target_gpu.is_cpu());
                 let rt_name = rt.name.clone();
-                self.mutate_and_persist(|state| {
+                self.sync_mutate_and_persist(|state| {
                     if let Some(acc) = state.colab_accounts.iter_mut().find(|a| a.id == account.id)
                     {
                         acc.record_runtime_provisioned(rt_name, is_gpu);
@@ -184,7 +185,7 @@ impl ColabCronService {
                 Ok(rt)
             }
             Err(e) => {
-                self.mutate_and_persist(|state| {
+                self.sync_mutate_and_persist(|state| {
                     if let Some(acc) = state.colab_accounts.iter_mut().find(|a| a.id == account.id)
                     {
                         acc.cooldown_until = Some(now.saturating_add(300));
@@ -212,7 +213,7 @@ impl ColabCronService {
             .map(|r| (r.name.clone(), r.classify_is_gpu()))
             .collect();
         let now = self.now();
-        self.mutate_and_persist(|state| {
+        self.sync_mutate_and_persist(|state| {
             if let Some(acc) = state.colab_accounts.iter_mut().find(|a| a.id == account.id) {
                 acc.resync_active_runtimes(&classified);
                 acc.updated_at = now;
@@ -234,7 +235,7 @@ impl ColabCronService {
         let account = self.get_colab_account_cloned(raw_account_id)?;
         self.colab_api.delete_runtime(&account, runtime_name)?;
         let now = self.now();
-        self.mutate_and_persist(|state| {
+        self.sync_mutate_and_persist(|state| {
             if let Some(acc) = state.colab_accounts.iter_mut().find(|a| a.id == account.id) {
                 acc.record_runtime_deleted(runtime_name);
                 acc.updated_at = now;

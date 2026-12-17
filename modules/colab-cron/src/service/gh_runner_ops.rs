@@ -389,7 +389,7 @@ impl ColabCronService {
     fn record_headless_503_cooldown(&self, account_id: &str, duration_secs: u64) {
         let now = self.now();
         let until = now.saturating_add(duration_secs);
-        if let Err(e) = self.mutate_and_persist(|state| {
+        if let Err(e) = self.sync_mutate_and_persist(|state| {
             if let Some(acct) = state
                 .colab_accounts
                 .iter_mut()
@@ -418,7 +418,7 @@ impl ColabCronService {
         is_gpu: bool,
     ) {
         let now = self.now();
-        if let Err(e) = self.mutate_and_persist(|state| {
+        if let Err(e) = self.sync_mutate_and_persist(|state| {
             let mut changed = false;
             for acct in &mut state.colab_accounts {
                 if acct.id.as_str() == account_id {
@@ -462,7 +462,7 @@ impl ColabCronService {
         let target_id = account.id.clone();
         let expected_access = account.access_token.clone();
         let expected_refresh = account.refresh_token.clone();
-        if let Err(e) = self.mutate_and_persist(|state| {
+        if let Err(e) = self.sync_mutate_and_persist(|state| {
             if let Some(acct) = state.colab_accounts.iter_mut().find(|a| a.id == target_id) {
                 // CAS guard: only update if no concurrent re-login replaced credentials meanwhile.
                 if acct.access_token == expected_access

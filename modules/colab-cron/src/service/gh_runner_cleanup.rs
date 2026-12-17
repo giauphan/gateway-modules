@@ -158,7 +158,7 @@ impl ColabCronService {
         let acct_id = account.id.clone();
         let live_pairs: Vec<(String, Option<bool>)> =
             live_names.iter().map(|n| (n.clone(), None)).collect();
-        if let Err(e) = self.mutate_and_persist(|state| {
+        if let Err(e) = self.sync_mutate_and_persist(|state| {
             let mut changed = false;
             if let Some(acc) = state.colab_accounts.iter_mut().find(|a| a.id == acct_id) {
                 let before = acc.active_runtime_names.clone();

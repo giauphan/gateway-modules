@@ -184,11 +184,33 @@ impl ColabCronService {
     where
         F: FnOnce(&mut ClusterState) -> Result<(T, bool), DomainError>,
     {
+        self.mutate_with_sync_opt(false, f)
+    }
+
+    /// Reloads the freshest persisted snapshot while holding `self.state.write()`, applies `f`,
+    /// and persists atomically so multi-process `stdio-stream` worker pools never overwrite
+    /// concurrent `Save Target`, `cooldown_until`, or `active_runtime_names` updates.
+    pub(crate) fn sync_mutate_and_persist<T, F>(&self, f: F) -> Result<T, DomainError>
+    where
+        F: FnOnce(&mut ClusterState) -> Result<(T, bool), DomainError>,
+    {
+        self.mutate_with_sync_opt(true, f)
+    }
+
+    fn mutate_with_sync_opt<T, F>(&self, reload_storage_first: bool, f: F) -> Result<T, DomainError>
+    where
+        F: FnOnce(&mut ClusterState) -> Result<(T, bool), DomainError>,
+    {
         let now = self.now();
         let mut guard = self
             .state
             .write()
             .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        if reload_storage_first {
+            if let Ok(fresh) = self.storage.load_snapshot() {
+                Self::restore_state(&mut guard, fresh);
+            }
+        }
         let backup = guard.to_snapshot();
         let result = f(&mut guard);
         let (out, should_persist) = match result {
