@@ -15,7 +15,7 @@ pub const MAX_CMD_TIMEOUT_SEC: u64 = 180;
 pub const DEFAULT_SSH_TIMEOUT_SEC: u64 = 120;
 pub const MAX_SSH_TIMEOUT_SEC: u64 = 300;
 
-const ALLOWED_DIRECT_BINARIES: [&str; 24] = [
+const ALLOWED_DIRECT_BINARIES: [&str; 23] = [
     "rustc",
     "rustup",
     "rustfmt",
@@ -34,12 +34,15 @@ const ALLOWED_DIRECT_BINARIES: [&str; 24] = [
     "head",
     "tail",
     "cat",
-    "find",
     "grep",
     "file",
     "sha256sum",
     "echo",
     "mkdir",
+];
+
+const BLOCKED_FIND_FLAGS: [&str; 9] = [
+    "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
 ];
 
 const ALLOWED_GIT_SUBCOMMANDS: [&str; 17] = [
@@ -62,7 +65,7 @@ const ALLOWED_GIT_SUBCOMMANDS: [&str; 17] = [
     "tag",
 ];
 
-const BLOCKED_ARG_SUBSTRINGS: [&str; 9] = [
+const BLOCKED_ARG_SUBSTRINGS: [&str; 11] = [
     ".ssh",
     ".aws",
     ".gemini",
@@ -70,6 +73,8 @@ const BLOCKED_ARG_SUBSTRINGS: [&str; 9] = [
     "agy-mcp-bridge",
     "secret.key",
     "cert.pem",
+    "config.json",
+    ".env",
     "/etc/shadow",
     "/etc/passwd",
 ];
@@ -173,11 +178,24 @@ fn approve_binary_and_subcommand(program: &str, args: &[String]) -> Result<(), D
             }
             Ok(())
         }
+        "find" => approve_find_args(args),
         "gh" => approve_gh_subcommand(args),
         other => Err(DomainError::InvalidParam(format!(
             "Command '{other}' is not in the allowlist (allowed: cargo, rustc, rustup, rustfmt, git [safe subcommands incl. non-force push/pull/checkout/worktree], pytest, python3 [-m pytest/unittest], npm, pnpm, yarn, go, gh [run/pr/issue + pr create/merge, release view/list/create/edit], rg, fd, jq, ls, pwd, wc, stat, head, tail, cat, find, grep, file, sha256sum, echo, mkdir)"
         ))),
     }
+}
+
+fn approve_find_args(args: &[String]) -> Result<(), DomainError> {
+    for arg in args {
+        let lower = arg.to_ascii_lowercase();
+        if BLOCKED_FIND_FLAGS.contains(&lower.as_str()) {
+            return Err(DomainError::InvalidParam(format!(
+                "find flag '{arg}' is blocked by security policy (read-only search only)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn approve_git_subcommand(args: &[String]) -> Result<(), DomainError> {

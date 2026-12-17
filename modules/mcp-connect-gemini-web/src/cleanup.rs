@@ -7,7 +7,9 @@
 //! - `atomic_install_binary` validates both `src` and `dst` against all protected path rules and symlinks,
 //!   and uses staged `rename()` to avoid `ETXTBSY` (`Text file busy`).
 
-use crate::domain::{BridgeConfig, DomainError};
+use crate::domain::{
+    is_protected_cleanup_extension, is_protected_path_segment, BridgeConfig, DomainError,
+};
 use crate::ports::CommandRunner;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -19,28 +21,6 @@ use std::os::unix::fs::PermissionsExt;
 
 pub const MAX_REMOVE_PATHS: usize = 50;
 pub const MAX_REMOVE_DIR_ENTRIES: usize = 500;
-
-const BLOCKED_SEGMENTS: [&str; 17] = [
-    ".git",
-    ".ssh",
-    ".aws",
-    ".gemini",
-    ".cloudflared",
-    "agy-mcp-bridge",
-    ".bashrc",
-    ".profile",
-    ".zshrc",
-    ".bash_profile",
-    "secret.key",
-    "cert.pem",
-    "config.json",
-    ".env",
-    "Cargo.toml",
-    "Cargo.lock",
-    "module.json",
-];
-
-const BLOCKED_EXTENSIONS: [&str; 5] = ["pem", "key", "db", "sqlite", "sqlite3"];
 
 const SAFE_TMP_PREFIXES: [&str; 8] = [
     "wt-",
@@ -209,12 +189,7 @@ fn check_blocked_components(raw: &str, path: &Path) -> Result<(), DomainError> {
     for comp in path.components() {
         if let Component::Normal(seg) = comp {
             let s = seg.to_string_lossy();
-            let lower = s.to_ascii_lowercase();
-            if BLOCKED_SEGMENTS.iter().any(|b| s.eq_ignore_ascii_case(b))
-                || lower.starts_with(".env.")
-                || lower.starts_with("id_rsa")
-                || lower.starts_with("id_ed25519")
-            {
+            if is_protected_path_segment(&s, true) {
                 return Err(DomainError::InvalidParam(format!(
                     "Path '{raw}' targets protected segment '{s}'"
                 )));
@@ -223,10 +198,7 @@ fn check_blocked_components(raw: &str, path: &Path) -> Result<(), DomainError> {
     }
 
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if BLOCKED_EXTENSIONS
-            .iter()
-            .any(|b| ext.eq_ignore_ascii_case(b))
-        {
+        if is_protected_cleanup_extension(ext) {
             return Err(DomainError::InvalidParam(format!(
                 "Path '{raw}' has protected extension '.{ext}'"
             )));

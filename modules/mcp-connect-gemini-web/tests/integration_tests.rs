@@ -468,6 +468,15 @@ fn standalone_http_server_streamable_http_contract() {
     assert!(ping_resp.starts_with("HTTP/1.1 200 OK"));
     assert!(ping_resp.contains(r#""id":7"#));
 
+    // 6. Transfer-Encoding: chunked POST -> 200 JSON-RPC ping
+    let chunked_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {secret}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{ping_body}\r\n0\r\n\r\n",
+        ping_body.len()
+    );
+    let chunked_resp = send_raw_http(addr, &chunked_req);
+    assert!(chunked_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(chunked_resp.contains(r#""id":7"#));
+
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -674,6 +683,7 @@ fn agy_run_command_executes_and_blocks_dangerous_commands() {
         "git checkout main",
         "git worktree list",
         "git tag v0.16.8",
+        "find . -maxdepth 2 -name '*.rs'",
         "gh pr create --fill",
         "gh pr merge --merge --delete-branch",
     ] {
@@ -704,6 +714,10 @@ fn agy_run_command_executes_and_blocks_dangerous_commands() {
         "python3 -c 'import os'",
         "cat ~/.ssh/id_rsa",
         "cat ~/.config/agy-mcp-bridge/secret.key",
+        "cat config.json",
+        "cat .env",
+        "find . -exec sh -c id \\;",
+        "find . -delete",
     ] {
         let resp = service
             .dispatch_jsonrpc(&json!({
@@ -950,6 +964,78 @@ fn agy_cleanup_blocks_tracked_files_protected_paths_and_install_targets() {
             resp["error"]["code"], -32602,
             "expected blocked install dst: {bad_dst}"
         );
+    }
+
+    // 5. Blocks reload_bridge when not running in standalone --serve HTTP daemon mode
+    let reload_stdio = service
+        .dispatch_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 44,
+            "method": "tools/call",
+            "params": {
+                "name": "agy_cleanup",
+                "arguments": { "reload_bridge": true }
+            }
+        }))
+        .unwrap_or_default();
+    assert_eq!(reload_stdio["error"]["code"], -32602);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn agy_write_files_blocks_dotfiles_and_dangling_symlinks() {
+    let root = make_temp_dir("write_files_security");
+    let runner = Arc::new(MockRunner::new(CommandOutput {
+        exit_code: 0,
+        stdout: "ok".to_string(),
+        stderr: String::new(),
+        timed_out: false,
+    }));
+    let service = BridgeService::new(
+        make_test_config(&root, false),
+        "wf-sec-secret-0123456789".to_string(),
+        runner,
+    );
+
+    for bad_write in [".bashrc", "config.json", ".env"] {
+        let resp = service
+            .dispatch_jsonrpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 45,
+                "method": "tools/call",
+                "params": {
+                    "name": "agy_write_files",
+                    "arguments": {
+                        "files": [{ "path": bad_write, "content": "nope" }]
+                    }
+                }
+            }))
+            .unwrap_or_default();
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected blocked write_files path: {bad_write}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let dangling = root.join("dangling_link.txt");
+        let _ = std::os::unix::fs::symlink("/tmp/should_never_be_created_by_mcp.txt", &dangling);
+        let resp = service
+            .dispatch_jsonrpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 46,
+                "method": "tools/call",
+                "params": {
+                    "name": "agy_write_files",
+                    "arguments": {
+                        "files": [{ "path": "dangling_link.txt", "content": "escape" }]
+                    }
+                }
+            }))
+            .unwrap_or_default();
+        assert_eq!(resp["error"]["code"], -32602);
     }
 
     let _ = std::fs::remove_dir_all(&root);
