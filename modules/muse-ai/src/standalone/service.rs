@@ -1,5 +1,6 @@
 //! Application service coordinating `MuseAccountPool`, `MuseJobQueue`, SQLite accounts,
-//! HAR session imports, `config.json` hot-reloading, and namespace URL rewriting.
+//! HAR session imports, first-use skill pack bootstrap, `config.json` hot-reloading, and
+//! namespace URL rewriting.
 
 use super::storage::{apply_json_overrides, load_config_from_env_and_disk, SqliteAccountStore};
 use crate::config::{Config, ConfigStore};
@@ -9,6 +10,9 @@ use crate::features::har::{
 };
 use crate::providers::museai::accounts::{MuseAccount, MuseAccountPool, RotationStrategy};
 use crate::providers::museai::queue::MuseJobQueue;
+use crate::providers::museai::skills::{
+    ensure_account_skills_bootstrapped, BUILTIN_SKILL_PACK_VERSION,
+};
 use serde_json::{json, Value};
 use std::fs;
 use std::io;
@@ -18,6 +22,14 @@ use std::time::SystemTime;
 
 pub const MODULE_ID: &str = "muse-ai";
 pub const DEFAULT_MOUNT_PREFIX: &str = "/custom/muse-ai";
+
+fn bootstrap_enabled_accounts(accounts: &[MuseAccount]) {
+    for acc in accounts {
+        if acc.enabled {
+            let _ = ensure_account_skills_bootstrapped(&acc.id, &acc.vm_id);
+        }
+    }
+}
 
 fn apply_account_json_patch(existing: &mut MuseAccount, body: &Value) {
     if let Some(l) = body
@@ -125,7 +137,9 @@ impl MuseStandaloneService {
             RotationStrategy::parse(&cfg.museai_rotation_strategy).unwrap_or_default(),
             cfg.museai_pool_wait_timeout_secs,
         );
-        let _ = account_store.save_all_accounts(&pool.accounts());
+        let current_accounts = pool.accounts();
+        let _ = account_store.save_all_accounts(&current_accounts);
+        bootstrap_enabled_accounts(&current_accounts);
 
         crate::providers::museai::threads::register_cleanup_account_pool(&pool);
 
@@ -189,7 +203,6 @@ impl MuseStandaloneService {
     }
 
     /// Hot-reloads `config.json` if modified on disk by `toolcase-gateway` Dashboard UI.
-    /// Serialized under `persist_lock -> last_config_mtime` so reloads never clobber concurrent API edits.
     pub fn refresh_config_if_changed(&self) -> Arc<Config> {
         let cfg_path = self.base_dir.join("config.json");
         let fast_mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
@@ -309,6 +322,7 @@ impl MuseStandaloneService {
         );
         self.pool.upsert_default_from_config(&next);
         let accounts = self.pool.accounts();
+        bootstrap_enabled_accounts(&accounts);
         if let Err(e) = self.account_store.save_all_accounts(&accounts) {
             crate::runtime::logger::log_message(
                 "WARN",
@@ -356,7 +370,7 @@ impl MuseStandaloneService {
         self.account_store.save_all_accounts(&accounts)
     }
 
-    /// Atomically upserts accounts into `MuseAccountPool` and persists the snapshot to SQLite.
+    /// Atomically upserts accounts into `MuseAccountPool`, bootstraps skills, and persists to SQLite.
     pub fn upsert_accounts_and_persist(&self, accounts: Vec<MuseAccount>) -> io::Result<usize> {
         let _guard = self
             .persist_lock
@@ -365,6 +379,7 @@ impl MuseStandaloneService {
         let added = self.pool.upsert_accounts(accounts);
         let snapshot = self.pool.accounts();
         self.account_store.save_all_accounts(&snapshot)?;
+        bootstrap_enabled_accounts(&snapshot);
         Ok(added)
     }
 
@@ -379,6 +394,9 @@ impl MuseStandaloneService {
         }
         let snapshot = self.pool.accounts();
         self.account_store.save_all_accounts(&snapshot)?;
+        if enabled {
+            bootstrap_enabled_accounts(&snapshot);
+        }
         Ok(true)
     }
 
@@ -409,6 +427,7 @@ impl MuseStandaloneService {
         self.pool.upsert_accounts(vec![existing]);
         let snapshot = self.pool.accounts();
         self.account_store.save_all_accounts(&snapshot)?;
+        bootstrap_enabled_accounts(&snapshot);
         Ok(true)
     }
 
@@ -453,8 +472,6 @@ impl MuseStandaloneService {
             .unwrap_or_else(|| format!("HAR Account ({id})"));
 
         let cookie_missing = extracted.cookie.is_none();
-        // When updating an existing account ID with a sanitized HAR (`cookie == None`),
-        // preserve its stored cookie only if the VM ID did not change to a different account.
         let preserved_cookie = if cookie_missing {
             self.pool
                 .accounts()
@@ -471,6 +488,7 @@ impl MuseStandaloneService {
             extracted.cookie.clone().unwrap_or_default()
         };
 
+        let vm_str = extracted.vm_id.clone().unwrap_or_default();
         let acc = MuseAccount {
             id: id.clone(),
             label: acc_label.clone(),
@@ -480,13 +498,14 @@ impl MuseStandaloneService {
                 .unwrap_or_else(|| cfg.museai_base_url.clone()),
             cookie: preserved_cookie.clone(),
             ws_url: extracted.ws_url.clone().unwrap_or_default(),
-            vm_id: extracted.vm_id.clone().unwrap_or_default(),
+            vm_id: vm_str.clone(),
             access_token: extracted.access_token.clone().unwrap_or_default(),
             notary_token: extracted.notary_token.clone().unwrap_or_default(),
             proxy_url: (!cfg.museai_proxy_url.is_empty()).then(|| cfg.museai_proxy_url.clone()),
             enabled: true,
         };
         let added = self.upsert_accounts_and_persist(vec![acc])?;
+        let skill_status = ensure_account_skills_bootstrapped(&id, &vm_str).ok();
 
         let mut resp = json!({
             "status": "imported",
@@ -501,6 +520,8 @@ impl MuseStandaloneService {
             "vm_id": extracted.vm_id,
             "ws_url": extracted.ws_url.as_deref().map(safe_ws_url),
             "total_accounts": self.pool.account_count(),
+            "skills_bootstrapped": skill_status.is_some(),
+            "skill_pack_version": BUILTIN_SKILL_PACK_VERSION,
         });
         if cookie_missing && preserved_cookie.is_empty() {
             if let Some(obj) = resp.as_object_mut() {

@@ -8,6 +8,10 @@ use super::rpc::{
     parse_json_body_with_query,
 };
 use super::service::{rewrite_mount_urls, MuseStandaloneService, MODULE_ID};
+use super::skill_memory_routes::{
+    handle_account_bootstrap_skills, handle_memories_collection, handle_memory_item,
+    handle_skills_collection,
+};
 use crate::providers::museai::accounts::MuseAccount;
 use crate::providers::museai::media::ArtifactWait;
 use serde_json::{json, Value};
@@ -115,6 +119,8 @@ pub fn handle_request(req: &Value, service: &MuseStandaloneService) -> Value {
             }
             handle_create_video(req, query, service, &mount)
         }
+        "/skills" | "/v1/skills" => handle_skills_collection(req, query, is_get, is_post),
+        "/memories" | "/v1/memories" => handle_memories_collection(req, query, is_get, is_post),
         "/v1/threads/cleanup" | "/threads/cleanup" | "/cron/cleanup" => {
             if !is_post {
                 return make_method_not_allowed_resp("POST");
@@ -171,6 +177,8 @@ fn handle_health(service: &MuseStandaloneService, mount: &str) -> Value {
             "pid": std::process::id(),
             "mount": mount,
             "sqlite_table": service.account_table_name(),
+            "memory_table": crate::providers::museai::memory::memory_table_name(),
+            "skills": crate::providers::museai::skills::skills_health_summary(service.base_dir()),
             "accounts": {
                 "total": service.pool().account_count(),
                 "healthy": service.pool().healthy_account_count(),
@@ -458,7 +466,7 @@ fn dispatch_dynamic_route(
     is_patch: bool,
     is_delete: bool,
 ) -> Value {
-    // 1. /accounts/{id} & /accounts/{id}/toggle
+    // 1. /accounts/{id}[/toggle|/bootstrap-skills]
     if let Some(rest) = route
         .strip_prefix("/accounts/")
         .or_else(|| route.strip_prefix("/v1/accounts/"))
@@ -468,7 +476,15 @@ fn dispatch_dynamic_route(
         );
     }
 
-    // 2. /v1/threads/{id}
+    // 2. /memories/{key} & /v1/memories/{key}
+    if let Some(rest) = route
+        .strip_prefix("/v1/memories/")
+        .or_else(|| route.strip_prefix("/memories/"))
+    {
+        return handle_memory_item(rest, req, query, is_get, is_put, is_patch, is_delete);
+    }
+
+    // 3. /v1/threads/{id}
     if let Some(tid) = route
         .strip_prefix("/v1/threads/")
         .or_else(|| route.strip_prefix("/threads/"))
@@ -497,7 +513,7 @@ fn dispatch_dynamic_route(
         };
     }
 
-    // 3. /v1/images/{id}[/content]
+    // 4. /v1/images/{id}[/content]
     if let Some(rest) = route
         .strip_prefix("/v1/images/")
         .or_else(|| route.strip_prefix("/image/v1/images/"))
@@ -505,7 +521,7 @@ fn dispatch_dynamic_route(
         return handle_image_item(rest, query, req, mount, is_get, is_head);
     }
 
-    // 4. /v1/videos/{id}[/content|/download|/prompt]
+    // 5. /v1/videos/{id}[/content|/download|/prompt]
     if let Some(rest) = route
         .strip_prefix("/v1/videos/")
         .or_else(|| route.strip_prefix("/video/v1/videos/"))
@@ -527,6 +543,9 @@ fn handle_account_item(
     is_patch: bool,
     is_delete: bool,
 ) -> Value {
+    if let Some(id) = rest.strip_suffix("/bootstrap-skills") {
+        return handle_account_bootstrap_skills(id, req, query, service, is_post);
+    }
     if let Some(id) = rest.strip_suffix("/toggle") {
         if !is_post {
             return make_method_not_allowed_resp("POST");

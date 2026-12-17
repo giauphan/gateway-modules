@@ -1,9 +1,13 @@
-# `muse-ai` Standalone Module (v0.2.10)
+# `muse-ai` Standalone Module (v0.3.0)
 
 Native Rust standalone module for [`gateway-modules`](https://github.com/giauphan/gateway-modules) and [`toolcase-gateway`](https://github.com/giauphan/toolcase-gateway), mounted under `/custom/muse-ai`.
 
 ## Highlights
 
+- **First-Use Account Skill Bootstrap (`MuseSkillBootstrap` v1.0.0) & Cross-Account Video Continuity Memory (`MuseVideoMemory`)**:
+  - Automatically seeds and registers 3 production `SKILL.md` modules (`director-dramaturgy`, `continuity-i2v-delta`, `audio-dialogue-isolation`) in SQLite (`mod_muse_ai__account_skill`) whenever a new account is imported via HAR, upserted into `MuseAccountPool`, first leased for generation, or migrated to a new CVM `vm_id`.
+  - Persists cross-account `VideoMemoryRecord`s (`mod_muse_ai__memory`: `character_bible`, `style_grade`, `camera_lens_anchor`, `voice_profile`, `prop_state_json`, `last_frame_path`, `last_scene_index`, `last_account_id`) and compiles every scene through `Recall -> I2V Motion Delta + Monotonic Prop State -> Render -> Save`, preserving 100% visual and narrative continuity even when mid-render quota errors rotate jobs across pooled Muse accounts.
+  - Exposes REST endpoints (`GET/POST /v1/skills`, `POST /v1/accounts/{id}/bootstrap-skills`, `GET/POST /v1/memories`, `GET/PUT/PATCH/DELETE /v1/memories/{key}`) and MCP tools (`list_video_skills`, `recall_video_memory`, `save_video_memory`).
 - **Encrypted Noise XX CVM Transport + 10s Active WS Heartbeat + Explicit Rustls `ring` CryptoProvider**: Full WebSocket + Noise XX handshake, process-wide `rustls` `ring` `CryptoProvider` initialization (`ensure_rustls_crypto_provider`) preventing dual-feature TLS panics, chunked service frame reassembly (capped at 64 MiB), HTTP CONNECT proxy tunneling (`proxy_url`, including `proxy-guard`), and 10s default active WebSocket `Ping` keepalive frames (`GW_MUSEAI_WS_HEARTBEAT_SECS`) during 60–180s video renders so residential carrier-NAT and Static ISP proxies never drop idle sockets.
 - **Zero-Copy Large Video Sendfile Delegation & Bounded `stdio-stream` Safety**: Supports zero-copy disk-to-socket streaming (`X-Gateway-Sendfile-Capable: 1` -> `x-gateway-sendfile` / `x-gateway-sendfile-range`) for multi-hundred-megabyte stitched MP4 videos across both Toolcase Gateway `stdio-stream` and `--serve` (`local-http`), while automatically bounding legacy inline `stdio-stream` transfers to 16 MiB `206 Partial Content` windows so large 60s MP4 downloads never hit IPC frame limits (`502 Bad Gateway`).
 - **Zero-RESI Media Routing (`static_ip~~unmetered`)**: Automatically rewrites residential `proxy-guard` URLs to `static_ip~~unmetered` on video and image generation flows while using direct-first CDN downloads (`GW_MUSEAI_MEDIA_BYPASS_PROXY=true`) for external attachments and remote clips.

@@ -3,8 +3,15 @@ use std::sync::Arc;
 
 use super::rpc::make_json_resp;
 use super::service::{rewrite_mount_urls, MuseStandaloneService, DEFAULT_MOUNT_PREFIX, MODULE_ID};
+use super::skill_memory_routes::parse_memory_record_from_json;
 use crate::providers::museai::accounts::MuseAccount;
 use crate::providers::museai::media::ArtifactWait;
+use crate::providers::museai::memory::{
+    list_video_memories, recall_video_memory, save_video_memory,
+};
+use crate::providers::museai::skills::{
+    list_bootstrapped_accounts, list_video_skills, BUILTIN_SKILL_PACK_VERSION,
+};
 use serde_json::{json, Value};
 
 pub fn get_mcp_tools_list() -> Value {
@@ -50,16 +57,20 @@ pub fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "create_video",
-            "description": "Create or enqueue a Muse AI video generation job (single <=10s clip or multi-scene up to 60s FFmpeg-stitched video).",
+            "description": "Create or enqueue a Muse AI video generation job (single <=10s clip or multi-scene up to 60s FFmpeg-stitched video with cross-account continuity memory).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "prompt": { "type": "string", "description": "Video generation prompt" },
+                    "prompt": { "type": "string", "description": "Video generation prompt or multi-scene screenplay" },
                     "aspect_ratio": { "type": "string", "description": "Aspect ratio (16:9, 9:16, 1:1, 4:3, 5:4)" },
                     "duration": { "type": "integer", "description": "Target duration in seconds (1..=60; >10s auto-expands into stitched multi-scene plan)" },
                     "negative_prompt": { "type": "string", "description": "Optional negative prompt" },
                     "image_url": { "type": "string", "description": "Optional HTTPS, data:image/*, or internal image attachment URL" },
                     "parent_id": { "type": "string", "description": "Optional parent video job ID for revision editing" },
+                    "memory_key": { "type": "string", "description": "Optional continuity memory key (e.g. 'series:fox-stones') shared across scenes and pooled accounts" },
+                    "use_memory": { "type": "boolean", "description": "Enable persistent cross-account video continuity memory & I2V Motion Delta compilation (default: true)" },
+                    "character_bible": { "type": "string", "description": "Optional character identity, wardrobe, and facial traits anchor persisted into video memory" },
+                    "style_grade": { "type": "string", "description": "Optional color grade, lighting, and visual aesthetic anchor persisted into video memory" },
                     "wait": { "type": "boolean", "description": "Wait synchronously for completion (default: false — enqueues async background job)" }
                 },
                 "required": ["prompt"]
@@ -78,7 +89,7 @@ pub fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "import_har_session",
-            "description": "Extract Muse AI session cookies, WebSocket tokens, and VM ID from an inline .har JSON string or file path and add/update the account in SQLite & MuseAccountPool.",
+            "description": "Extract Muse AI session cookies, WebSocket tokens, and VM ID from an inline .har JSON string or file path, persist to SQLite & MuseAccountPool, and auto-bootstrap video skills.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -96,7 +107,7 @@ pub fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "upsert_accounts",
-            "description": "Add or update one or more Muse AI accounts in the multi-account pool and persist to SQLite.",
+            "description": "Add or update one or more Muse AI accounts in the multi-account pool, auto-bootstrap video skills, and persist to SQLite.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -128,6 +139,41 @@ pub fn get_mcp_tools_list() -> Value {
                 "properties": {
                     "older_than_secs": { "type": "integer", "description": "TTL threshold in seconds (0 purges all completed jobs & expired threads)" }
                 }
+            }
+        },
+        {
+            "name": "list_video_skills",
+            "description": "List built-in and custom video production SKILL.md modules (Director Dramaturgy, Continuity I2V Delta, Audio Dialogue Isolation) and per-account bootstrap status.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "recall_video_memory",
+            "description": "Recall a cross-account persistent VideoMemoryRecord (Character Bible, Style Grade, Camera Lens, Monotonic Prop State, and last frame) by memory_key, or list recent memories.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "memory_key": { "type": "string", "description": "Memory key to recall (omit to list recent video memories)" },
+                    "limit": { "type": "integer", "description": "Maximum memories to list when memory_key is omitted (default: 20)" }
+                }
+            }
+        },
+        {
+            "name": "save_video_memory",
+            "description": "Create or update a persistent cross-account VideoMemoryRecord in SQLite so multi-scene and multi-episode video renders preserve character, style, and prop continuity across account rotation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "memory_key": { "type": "string", "description": "Unique continuity memory key (e.g. 'series:fox-stones')" },
+                    "scope": { "type": "string", "description": "Memory scope (default: 'series')" },
+                    "character_bible": { "type": "string", "description": "Locked character anatomy, wardrobe, and facial features" },
+                    "style_grade": { "type": "string", "description": "Locked color grade, lighting mood, and rendering aesthetic" },
+                    "camera_lens_anchor": { "type": "string", "description": "Camera lens & movement style anchor" },
+                    "voice_profile": { "type": "string", "description": "Narrator / character voice profile" },
+                    "prop_state_json": { "type": "string", "description": "JSON snapshot of monotonic prop & scene state" },
+                    "last_frame_path": { "type": "string", "description": "Optional last continuity frame or clip path" },
+                    "last_scene_index": { "type": "integer", "description": "Last completed scene index" }
+                },
+                "required": ["memory_key"]
             }
         }
     ])
@@ -489,6 +535,47 @@ fn execute_tool(
                 "jobs_purged": jobs_purged,
                 "status": "completed"
             }))
+        }
+        "list_video_skills" => {
+            let skills = list_video_skills();
+            let bootstrapped = list_bootstrapped_accounts().unwrap_or_default();
+            Ok(json!({
+                "pack_version": BUILTIN_SKILL_PACK_VERSION,
+                "count": skills.len(),
+                "skills": skills,
+                "bootstrapped_accounts": bootstrapped,
+            }))
+        }
+        "recall_video_memory" => {
+            if let Some(mk) = args
+                .get("memory_key")
+                .or_else(|| args.get("key"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let rec = recall_video_memory(mk).map_err(|e| (500, e.to_string()))?;
+                Ok(json!({
+                    "memory_key": mk,
+                    "found": rec.is_some(),
+                    "memory": rec,
+                }))
+            } else {
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                let items = list_video_memories(limit).map_err(|e| (500, e.to_string()))?;
+                Ok(json!({
+                    "count": items.len(),
+                    "memories": items,
+                }))
+            }
+        }
+        "save_video_memory" => {
+            let rec = parse_memory_record_from_json(None, args);
+            let saved = save_video_memory(&rec).map_err(|e| {
+                let (code, _) = crate::http::io_error_to_http_status(e.kind());
+                (code, e.to_string())
+            })?;
+            Ok(json!({ "status": "saved", "memory": saved }))
         }
         other => Err((404, format!("Unknown MCP tool '{other}'"))),
     }

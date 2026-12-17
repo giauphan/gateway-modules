@@ -2,7 +2,7 @@
   "id": "muse-ai",
   "name": "Muse AI Standalone Module",
   "short_name": "Muse AI",
-  "version": "0.2.10",
+  "version": "0.3.0",
   "namespace": "/custom/muse-ai",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -12,6 +12,8 @@
     "models",
     "image",
     "video",
+    "skills",
+    "memory",
     "threads",
     "cron",
     "mcp",
@@ -49,72 +51,43 @@
       {
         "name": "account",
         "columns": [
-          {
-            "name": "id",
-            "type": "TEXT",
-            "primary_key": true,
-            "not_null": true
-          },
-          {
-            "name": "label",
-            "type": "TEXT",
-            "primary_key": false,
-            "not_null": true
-          },
-          {
-            "name": "base_url",
-            "type": "TEXT",
-            "primary_key": false,
-            "not_null": true
-          },
-          {
-            "name": "cookie",
-            "type": "TEXT",
-            "primary_key": false,
-            "not_null": true
-          },
-          {
-            "name": "ws_url",
-            "type": "TEXT",
-            "primary_key": false,
-            "not_null": true
-          },
-          {
-            "name": "vm_id",
-            "type": "TEXT",
-            "primary_key": false,
-            "not_null": true
-          },
-          {
-            "name": "access_token",
-            "type": "TEXT",
-            "primary_key": false,
-            "not_null": true
-          },
-          {
-            "name": "notary_token",
-            "type": "TEXT",
-            "primary_key": false,
-            "not_null": true
-          },
-          {
-            "name": "proxy_url",
-            "type": "TEXT",
-            "primary_key": false,
-            "not_null": false
-          },
-          {
-            "name": "enabled",
-            "type": "INTEGER",
-            "primary_key": false,
-            "not_null": true
-          },
-          {
-            "name": "updated_at",
-            "type": "INTEGER",
-            "primary_key": false,
-            "not_null": true
-          }
+          { "name": "id", "type": "TEXT", "primary_key": true, "not_null": true },
+          { "name": "label", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "base_url", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "cookie", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "ws_url", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "vm_id", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "access_token", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "notary_token", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "proxy_url", "type": "TEXT", "primary_key": false, "not_null": false },
+          { "name": "enabled", "type": "INTEGER", "primary_key": false, "not_null": true },
+          { "name": "updated_at", "type": "INTEGER", "primary_key": false, "not_null": true }
+        ]
+      },
+      {
+        "name": "account_skill",
+        "columns": [
+          { "name": "account_id", "type": "TEXT", "primary_key": true, "not_null": true },
+          { "name": "skill_pack_version", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "active_skills_json", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "last_vm_id", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "bootstrapped_at", "type": "INTEGER", "primary_key": false, "not_null": true }
+        ]
+      },
+      {
+        "name": "memory",
+        "columns": [
+          { "name": "memory_key", "type": "TEXT", "primary_key": true, "not_null": true },
+          { "name": "scope", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "character_bible", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "style_grade", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "camera_lens_anchor", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "voice_profile", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "prop_state_json", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "last_frame_path", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "last_scene_index", "type": "INTEGER", "primary_key": false, "not_null": true },
+          { "name": "last_account_id", "type": "TEXT", "primary_key": false, "not_null": true },
+          { "name": "updated_at", "type": "INTEGER", "primary_key": false, "not_null": true }
         ]
       }
     ]
@@ -210,22 +183,11 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "prompt": {
-            "type": "string",
-            "description": "User prompt text"
-          },
-          "reply_thread_id": {
-            "type": "string",
-            "description": "Optional existing Muse thread/session ID"
-          },
-          "model": {
-            "type": "string",
-            "description": "Model alias (default: muse)"
-          }
+          "prompt": { "type": "string", "description": "User prompt text" },
+          "reply_thread_id": { "type": "string", "description": "Optional existing Muse thread/session ID" },
+          "model": { "type": "string", "description": "Model alias (default: muse)" }
         },
-        "required": [
-          "prompt"
-        ]
+        "required": ["prompt"]
       }
     },
     {
@@ -234,30 +196,13 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "prompt": {
-            "type": "string",
-            "description": "Image generation prompt"
-          },
-          "model": {
-            "type": "string",
-            "description": "Image model (default: nano-banana-pro)"
-          },
-          "aspect_ratio": {
-            "type": "string",
-            "description": "Aspect ratio (1:1, 16:9, 9:16, 4:3, 3:4)"
-          },
-          "wait": {
-            "type": "boolean",
-            "description": "Wait synchronously for completion (default: false)"
-          },
-          "idempotency_key": {
-            "type": "string",
-            "description": "Optional idempotency submission key"
-          }
+          "prompt": { "type": "string", "description": "Image generation prompt" },
+          "model": { "type": "string", "description": "Image model (default: nano-banana-pro)" },
+          "aspect_ratio": { "type": "string", "description": "Aspect ratio (1:1, 16:9, 9:16, 4:3, 3:4)" },
+          "wait": { "type": "boolean", "description": "Wait synchronously for completion (default: false)" },
+          "idempotency_key": { "type": "string", "description": "Optional idempotency submission key" }
         },
-        "required": [
-          "prompt"
-        ]
+        "required": ["prompt"]
       }
     },
     {
@@ -266,54 +211,30 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "id": {
-            "type": "string",
-            "description": "Image job ID"
-          }
+          "id": { "type": "string", "description": "Image job ID" }
         },
-        "required": [
-          "id"
-        ]
+        "required": ["id"]
       }
     },
     {
       "name": "create_video",
-      "description": "Create or enqueue a Muse AI video generation job (single <=10s clip or multi-scene up to 60s FFmpeg-stitched video).",
+      "description": "Create or enqueue a Muse AI video generation job (single <=10s clip or multi-scene up to 60s FFmpeg-stitched video with cross-account continuity memory).",
       "inputSchema": {
         "type": "object",
         "properties": {
-          "prompt": {
-            "type": "string",
-            "description": "Video generation prompt"
-          },
-          "aspect_ratio": {
-            "type": "string",
-            "description": "Aspect ratio (16:9, 9:16, 1:1, 4:3, 5:4)"
-          },
-          "duration": {
-            "type": "integer",
-            "description": "Target duration in seconds (1..=60)"
-          },
-          "negative_prompt": {
-            "type": "string",
-            "description": "Optional negative prompt"
-          },
-          "image_url": {
-            "type": "string",
-            "description": "Optional HTTPS, data:image/*, or internal image attachment URL"
-          },
-          "parent_id": {
-            "type": "string",
-            "description": "Optional parent video job ID for revision editing"
-          },
-          "wait": {
-            "type": "boolean",
-            "description": "Wait synchronously for completion (default: false)"
-          }
+          "prompt": { "type": "string", "description": "Video generation prompt or multi-scene screenplay" },
+          "aspect_ratio": { "type": "string", "description": "Aspect ratio (16:9, 9:16, 1:1, 4:3, 5:4)" },
+          "duration": { "type": "integer", "description": "Target duration in seconds (1..=60)" },
+          "negative_prompt": { "type": "string", "description": "Optional negative prompt" },
+          "image_url": { "type": "string", "description": "Optional HTTPS, data:image/*, or internal image attachment URL" },
+          "parent_id": { "type": "string", "description": "Optional parent video job ID for revision editing" },
+          "memory_key": { "type": "string", "description": "Optional continuity memory key shared across scenes and pooled accounts" },
+          "use_memory": { "type": "boolean", "description": "Enable cross-account continuity memory & I2V Motion Delta compilation (default: true)" },
+          "character_bible": { "type": "string", "description": "Optional character identity & wardrobe anchor" },
+          "style_grade": { "type": "string", "description": "Optional color grade & visual aesthetic anchor" },
+          "wait": { "type": "boolean", "description": "Wait synchronously for completion (default: false)" }
         },
-        "required": [
-          "prompt"
-        ]
+        "required": ["prompt"]
       }
     },
     {
@@ -322,38 +243,22 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "id": {
-            "type": "string",
-            "description": "Video job ID"
-          }
+          "id": { "type": "string", "description": "Video job ID" }
         },
-        "required": [
-          "id"
-        ]
+        "required": ["id"]
       }
     },
     {
       "name": "import_har_session",
-      "description": "Extract Muse AI session cookies, WebSocket tokens, and VM ID from an inline .har JSON string or raw Cookie header and upsert into SQLite & MuseAccountPool.",
+      "description": "Extract Muse AI session cookies, WebSocket tokens, and VM ID from an inline .har JSON string or raw Cookie header, upsert into SQLite & MuseAccountPool, and auto-bootstrap video skills.",
       "inputSchema": {
         "type": "object",
         "properties": {
-          "har_content": {
-            "type": "string",
-            "description": "Inline .har JSON or raw Cookie header text"
-          },
-          "label": {
-            "type": "string",
-            "description": "Optional human-readable account label"
-          },
-          "account_id": {
-            "type": "string",
-            "description": "Optional account ID to upsert"
-          }
+          "har_content": { "type": "string", "description": "Inline .har JSON or raw Cookie header text" },
+          "label": { "type": "string", "description": "Optional human-readable account label" },
+          "account_id": { "type": "string", "description": "Optional account ID to upsert" }
         },
-        "required": [
-          "har_content"
-        ]
+        "required": ["har_content"]
       }
     },
     {
@@ -366,21 +271,17 @@
     },
     {
       "name": "upsert_accounts",
-      "description": "Add or update one or more Muse AI accounts in the multi-account pool and persist to SQLite.",
+      "description": "Add or update one or more Muse AI accounts in the multi-account pool, auto-bootstrap video skills, and persist to SQLite.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "accounts": {
             "type": "array",
-            "items": {
-              "type": "object"
-            },
+            "items": { "type": "object" },
             "description": "Array of account objects"
           }
         },
-        "required": [
-          "accounts"
-        ]
+        "required": ["accounts"]
       }
     },
     {
@@ -389,14 +290,9 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "id": {
-            "type": "string",
-            "description": "Account ID to remove"
-          }
+          "id": { "type": "string", "description": "Account ID to remove" }
         },
-        "required": [
-          "id"
-        ]
+        "required": ["id"]
       }
     },
     {
@@ -405,11 +301,46 @@
       "inputSchema": {
         "type": "object",
         "properties": {
-          "older_than_secs": {
-            "type": "integer",
-            "description": "TTL threshold in seconds"
-          }
+          "older_than_secs": { "type": "integer", "description": "TTL threshold in seconds" }
         }
+      }
+    },
+    {
+      "name": "list_video_skills",
+      "description": "List built-in and custom video production SKILL.md modules and per-account bootstrap status.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "recall_video_memory",
+      "description": "Recall a cross-account persistent VideoMemoryRecord by memory_key, or list recent video memories.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "memory_key": { "type": "string", "description": "Memory key to recall (omit to list recent video memories)" },
+          "limit": { "type": "integer", "description": "Maximum memories to list when memory_key is omitted" }
+        }
+      }
+    },
+    {
+      "name": "save_video_memory",
+      "description": "Create or update a persistent cross-account VideoMemoryRecord in SQLite.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "memory_key": { "type": "string", "description": "Unique continuity memory key" },
+          "scope": { "type": "string", "description": "Memory scope (default: 'series')" },
+          "character_bible": { "type": "string", "description": "Locked character anatomy, wardrobe, and facial features" },
+          "style_grade": { "type": "string", "description": "Locked color grade and visual aesthetic" },
+          "camera_lens_anchor": { "type": "string", "description": "Camera lens & movement style anchor" },
+          "voice_profile": { "type": "string", "description": "Narrator / character voice profile" },
+          "prop_state_json": { "type": "string", "description": "JSON snapshot of monotonic prop & scene state" },
+          "last_frame_path": { "type": "string", "description": "Optional last continuity frame or clip path" },
+          "last_scene_index": { "type": "integer", "description": "Last completed scene index" }
+        },
+        "required": ["memory_key"]
       }
     }
   ]

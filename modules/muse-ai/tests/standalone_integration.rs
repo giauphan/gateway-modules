@@ -54,7 +54,7 @@ fn standalone_health_models_and_mcp_tools_catalog() {
     );
     assert_eq!(tools_resp["status"], 200);
     let tools_body = parse_rpc_body(&tools_resp);
-    assert_eq!(tools_body["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(tools_body["tools"].as_array().unwrap().len(), 13);
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -429,6 +429,7 @@ fn standalone_tgbot_thumbnail_webp_to_jpeg_metadata_and_redaction() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
 #[test]
 fn standalone_mt1_mt2_mt3_mt4_multithread_stress_and_wal_concurrency() {
     use std::collections::HashSet;
@@ -584,7 +585,6 @@ fn standalone_mt1_mt2_mt3_mt4_multithread_stress_and_wal_concurrency() {
     assert_eq!(final_job.status, "completed");
     assert!(final_job.pinned);
 
-    // Verify all 8 concurrent WAL account writes actually persisted to SQLite (not just in memory)
     let reloaded_svc = muse_ai::standalone::service::MuseStandaloneService::new(dir.clone())
         .expect("reload service from WAL SQLite");
     let persisted_resp = handle_request(
@@ -706,7 +706,6 @@ fn standalone_mt5_multiprocess_stdio_stream_shares_singleton_daemon() {
         serde_json::from_str(line.trim()).expect("valid JSON-RPC line from relay worker")
     };
 
-    // Worker 0 adds an account into the shared pool
     let (_, ref mut w0_in, ref mut w0_out) = workers[0];
     let add_resp = send_rpc(
         w0_in,
@@ -725,8 +724,6 @@ fn standalone_mt5_multiprocess_stdio_stream_shares_singleton_daemon() {
     );
     assert_eq!(add_resp["status"], 200);
 
-    // All 4 separate OS stdio-stream worker processes MUST hit the exact same daemon PID
-    // and immediately see `shared-daemon-acc` in memory!
     let mut daemon_pids = Vec::new();
     for (_, ref mut stdin, ref mut stdout) in workers.iter_mut() {
         let health = send_rpc(
