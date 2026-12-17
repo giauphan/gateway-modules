@@ -99,7 +99,7 @@ Modules declare their explicit MCP toolset in `module.json` via the `tools` arra
   "id": "daily-news",
   "name": "Daily News & Content Discovery Service",
   "short_name": "Daily News",
-  "version": "1.22.1",
+  "version": "1.22.9",
   "namespace": "/custom/daily-news",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -415,3 +415,29 @@ modules/daily-news/
 - `src/mcp/mod.rs` & `src/mcp/tools.rs`: modularized below the 450-line file-size target.
 - `src/handlers/mod.rs`: dispatches `"/tools/call"` and `"/tools/list"` cleanly while keeping `main.rs` focused on process composition.
 - Preserves 100% backward compatibility for all existing HTTP and JSON-RPC endpoints.
+
+---
+
+## 7. Separate Isolated Per-Module MCP Control Planes (`toolcase-gateway v0.17.0+` / `v0.18.1+`)
+
+In addition to the global aggregated `/mcp` plane (`<module_id>__<tool_name>`), Toolcase Gateway `v0.17.0+` exposes a **dedicated, zero-leakage MCP control plane for every registered personal and built-in module**:
+
+### 7.1 Transport Matrix per Module (`McpScope::Module(id)`)
+
+- **Streamable HTTP (`2024-11-05` .. `2025-11-25`)**:
+  - `POST /mcp/<module_id>` — JSON-RPC 2.0 single & batch (`[...]`) requests (`initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, `completion/complete`, `logging/setLevel`); JSON-RPC notifications return `202 Accepted`.
+  - `DELETE /mcp/<module_id>` — Terminates `?sessionId=<uuid>` / `Mcp-Session-Id` sessions (`204 No Content` or `404 Not Found`; `204` for stateless Streamable HTTP).
+  - `GET /mcp/<module_id>` — Returns `405 Method Not Allowed` (`Allow: POST, DELETE`) directing SSE clients to `GET /mcp/<module_id>/sse`.
+- **Legacy SSE**: `GET /mcp/<module_id>/sse` emits `event: endpoint\ndata: /mcp/<module_id>?sessionId=<uuid>` paired with `POST /mcp/<module_id>/messages?sessionId=<uuid>`.
+- **Headerless Web-Client Path-Token Auth**: `POST /mcp/<module_id>/t/<token>` and `GET /mcp/<module_id>/t/<token>/sse` (redacted in access logs as `/t/[MASKED]`).
+- **Built-in Namespace Aliases**: `/omniroute/mcp`, `/muse-ai/mcp`, `/jev/mcp`, plus `/mcp/core` for `gateway_*` admin tools.
+- **Direct Standalone Module MCP**: `POST /custom/<namespace>/mcp` (implemented natively across all 8 modules in `gateway-modules`, including `colab-cron v1.17.8+` and `facebook-suite v1.3.3+`).
+- **Local CLI `stdio`**: `toolcase-gateway --mcp --module <module_id>` (or `--mcp=<module_id>`).
+
+### 7.2 Defense-in-Depth Isolation & Security Invariants
+
+1. **Zero-Leakage Scope Firewall**: `/mcp/<module_id>` advertises and executes **only** `<module_id>`'s unprefixed tools and `gateway://modules/<module_id>` resource (`serverInfo.name = "toolcase-gateway/<module_id>"`). Calling `gateway_*` admin tools or another module's tools/resources fails closed with JSON-RPC `-32602`.
+2. **Cross-Scope SSE Session Binding**: Every SSE `sessionId` records its originating `McpScope`. Reusing a `/mcp/proxy-guard/sse` session on `/mcp/muse-ai/messages` or global `/mcp/messages` returns `HTTP 403 Forbidden`.
+3. **Constant-Time Scoped Module Keys (`GW_MCP_MODULE_KEYS` / `GW_MCP_KEY_<MODULE>`)**: Verified via fixed-iteration bitwise `constant_time_eq` (with folded length XOR). Module-scoped tokens fail closed with `403 Forbidden` outside their assigned module—even if global `GW_API_KEY` is unset.
+4. **Reverse-Proxy-Aware Loopback Trust (`GW_TRUST_LOOPBACK=true`, `v0.18.1+`)**: Direct loopback processes (`127.0.0.1` / `::1`) without forwarding headers (`Cf-Connecting-Ip`, `Cf-Ray`, `X-Forwarded-For`, `Forwarded`) are permitted locally when `GW_TRUST_LOOPBACK=true`, while all tunnel/external traffic enforces API keys.
+5. **DNS-Rebinding `Origin` & Header Validation**: Browser `Origin` headers must match loopback or `GW_MCP_ALLOWED_ORIGINS` (`403` otherwise); invalid `MCP-Protocol-Version` headers return `400`; all responses carry `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`, and all tool arguments block recursive NUL bytes (`\0`) with `-32602`.

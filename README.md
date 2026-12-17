@@ -41,6 +41,8 @@ gateway-modules/
     ├── facebook-suite/       # Meta Business Suite / Creator Studio Adapter (Python 3)
     ├── tiktok-studio/        # TikTok Creator Studio & ByteDance TOS Adapter (Python 3)
     ├── colab-cron/           # Self-Hosted Multi-Colab CI/CD & Cron Orchestrator (Native Rust)
+    ├── gemini-web-module/    # Gemini Web HAR Session, Task & Chat Module (Native Rust)
+    ├── mcp-connect-gemini-web/ # Antigravity CLI & SSH DevOps MCP Bridge (Native Rust)
     ├── muse-ai/              # Standalone Muse AI CVM Chat, Image & 60s Video Module (Native Rust)
     └── <future-module>/      # Future feature modules (native Rust)
         ├── Cargo.toml
@@ -64,6 +66,24 @@ gateway-modules/
 | **`colab-cron`** | **Colab CI/CD & Cron Orchestrator** | `1.17.9` | `/custom/colab-cron` | `cron`, `cicd`, `colab_cluster`, `tasks`, `mcp`, `persistent_stdio`, `models`, `chat_completions` | [`modules/colab-cron`](modules/colab-cron) |
 | **`muse-ai`** | **Muse AI Standalone Module** | `0.3.0` | `/custom/muse-ai` | `chat_completions`, `chat`, `models`, `image`, `video`, `skills`, `memory`, `threads`, `cron`, `mcp`, `persistent_stdio` | [`modules/muse-ai`](modules/muse-ai) |
 | **`mcp-connect-gemini-web`** | **MCP Connect Gemini Web** | `1.6.2` | `/custom/mcp-connect-gemini-web` | `mcp`, `streamable_http`, `agy_bridge`, `cloudflare_tunnel`, `tasks` | [`modules/mcp-connect-gemini-web`](modules/mcp-connect-gemini-web) |
+
+### 2.1 Separate Isolated Per-Module MCP Control Planes (`toolcase-gateway v0.17.0+` / `v0.18.1+`)
+
+Every module in this repository exposes **both** an isolated gateway MCP control plane (`/mcp/<module_id>`, advertising **only** that module's unprefixed tools with zero `gateway_*` admin or cross-module leakage) and a direct standalone MCP endpoint (`/custom/<namespace>/mcp`), totaling **106 declarative MCP tools** across all 8 modules:
+
+| Module ID | Version | Tools | Isolated Gateway MCP | Headerless Path-Token MCP | Direct Standalone MCP | Scoped Env Key |
+| :--- | :--- | :---: | :--- | :--- | :--- | :--- |
+| `colab-cron` | `1.17.9` | 37 | `POST /mcp/colab-cron` | `/mcp/colab-cron/t/<tok>` | `POST /custom/colab-cron/mcp` | `GW_MCP_KEY_COLAB_CRON` |
+| `proxy-guard` | `1.69.0` | 17 | `POST /mcp/proxy-guard` | `/mcp/proxy-guard/t/<tok>` | `POST /custom/proxy-guard/mcp` | `GW_MCP_KEY_PROXY_GUARD` |
+| `muse-ai` | `0.3.0` | 13 | `POST /mcp/muse-ai` | `/mcp/muse-ai/t/<tok>` | `POST /custom/muse-ai/mcp` | `GW_MCP_KEY_MUSE_AI` |
+| `daily-news` | `1.22.9` | 11 | `POST /mcp/daily-news` | `/mcp/daily-news/t/<tok>` | `POST /custom/daily-news/mcp` | `GW_MCP_KEY_DAILY_NEWS` |
+| `gemini-web-module` | `0.3.9` | 11 | `POST /mcp/gemini-web-module` | `/mcp/gemini-web-module/t/<tok>` | `POST /custom/gemini-web/mcp` | `GW_MCP_KEY_GEMINI_WEB_MODULE` |
+| `mcp-connect-gemini-web` | `1.6.2` | 8 | `POST /mcp/mcp-connect-gemini-web` | `/mcp/mcp-connect-gemini-web/t/<tok>` | `POST /custom/mcp-connect-gemini-web/mcp/<secret>` | `GW_MCP_KEY_MCP_CONNECT_GEMINI_WEB` |
+| `tiktok-studio` | `1.1.0` | 5 | `POST /mcp/tiktok-studio` | `/mcp/tiktok-studio/t/<tok>` | `POST /custom/tiktok/mcp` | `GW_MCP_KEY_TIKTOK_STUDIO` |
+| `facebook-suite` | `1.3.3` | 4 | `POST /mcp/facebook-suite` | `/mcp/facebook-suite/t/<tok>` | `POST /custom/facebook/mcp` | `GW_MCP_KEY_FACEBOOK_SUITE` |
+
+- **SSE & Local `stdio` Transports**: Every module also serves legacy SSE at `GET /mcp/<module_id>/sse` (`POST /mcp/<module_id>/messages?sessionId=<uuid>`, bound strictly to `<module_id>` so cross-module session reuse fails with `403 Forbidden`) and local CLI `stdio` via `toolcase-gateway --mcp --module <module_id>`.
+- **Least-Privilege Security (`v0.18.1+`)**: Per-module tokens configured via `GW_MCP_MODULE_KEYS="<id>:<token>,..."` or `GW_MCP_KEY_<MODULE>` are verified in constant time and rejected (`403`) on any other module or global `/mcp`. Direct loopback processes (`127.0.0.1`) remain trusted when `GW_TRUST_LOOPBACK=true` (strictly disabled whenever `Cf-Connecting-Ip`, `Cf-Ray`, `X-Forwarded-For`, or `Forwarded` headers are present).
 
 ### Module Highlights: `muse-ai`
 - **First-Use Account Skill Bootstrap & Cross-Account Video Continuity Memory (`v0.3.0`)**: Automatically seeds and registers 3 production `SKILL.md` modules (`director-dramaturgy`, `continuity-i2v-delta`, `audio-dialogue-isolation`) in SQLite (`mod_muse_ai__account_skill`) on first account import/lease or CVM migration, and compiles multi-scene & episodic video prompts through persistent cross-account `VideoMemoryRecord`s (`mod_muse_ai__memory`) so mid-render quota failover across accounts preserves 100% Character Bible, Style Grade, and Monotonic Prop State.
@@ -111,6 +131,14 @@ gateway-modules/
 - **Video Flow Compatibility**: Generates full 6-beat engineering storyboard fields (`symptom`, `root_cause`, `remedy`, `evidence_excerpt`, `hook`, `viewer_question`, `source_snapshot`, `snapshot_sha256`).
 - **Tiered Discovery**: Priority cascading (Tier 1 Curated Specs $\to$ Tier 2 Automated Feeds $\to$ Tier 3 Fail-Closed).
 - **Topic & Date-Range Filtering**: Supports filtering candidates by topic families (`agent_tool_use`, `context_memory`, etc.) and calendar date ranges (`from_date` / `to_date`).
+
+### Module Highlights: `gemini-web-module` (`v0.3.9`)
+- **HAR Session Bootstrap & Task Persistence**: Imports `gemini.google.com.har` (`/har/import` and MCP `import_har_session`) to extract `authuser`, `at` XSRF tokens, `bl` build labels, and cookies, persisting async prompt tasks in SQLite (`mod_gemini_web_module__task`).
+- **Native Rust `batchexecute` & WebChannel Streaming**: Executes `MaZiqc` / `hNvQHb` RPCs and `processSession` streaming behind OpenAI-compatible `/v1/chat/completions` and 11 isolated MCP tools on `/mcp/gemini-web-module`.
+
+### Module Highlights: `mcp-connect-gemini-web` (`v1.6.2`)
+- **Dual-Mode DevOps & Gemini Web Connected App Bridge**: Runs either as a standalone Streamable HTTP server (`--serve` on `127.0.0.1:8788` with optional built-in `cloudflared` tunnel) or inside Toolcase Gateway (`/custom/mcp-connect-gemini-web` & `/mcp/mcp-connect-gemini-web`).
+- **8 Guarded Workspace & SSH Tools**: Provides `agy_server_status`, `agy_ask_readonly`, `agy_run_task`, `agy_cloudflare_tunnel`, `agy_write_files` (up to 100 files atomically), `agy_run_command` (shell-free allowlisted `cargo`/`git`/`pytest`/`npm`/`go`/`gh` PR & `gh release view/list/create/edit` without `--admin` or `delete`), `agy_ssh_exec` (`BatchMode=yes` allowlisted hosts), and `agy_cleanup` (`install -m 755` `ETXTBSY`-safe binary swaps).
 
 ---
 

@@ -1,6 +1,6 @@
 # Proxy Guard & Multi-Proxy API Payload Reference
 
-> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.53.0).**
+> **Comprehensive API Reference & Request/Response Payload Specifications for `proxy-guard` (v1.69.0).**
 > Covers REST endpoints, query parameters, JSON payloads, Toolcase Gateway `gateway.db` persistence (`mod_proxy_guard__*` tables), auto-detection rules, dashboard UI, and MCP tool arguments.
 
 ---
@@ -44,31 +44,32 @@ All REST endpoints are served via **Toolcase Gateway** under the `/custom/proxy-
 
 | Method | Endpoint Path | Purpose | Request Body / Query |
 | :--- | :--- | :--- | :--- |
-| **GET** | `/health` | Diagnostic module health check (`{"status": "healthy", "module": "proxy-guard", "version": "1.53.0"}`) | *(none)* |
+| **GET** | `/health` | Diagnostic module health check (`{"status": "healthy", "module": "proxy-guard", "version": "1.69.0"}`) | *(none)* |
 | **POST** / **GET** | `/module-proxy` | Get 4-field module proxy connection info (`protocol`, `server_address`, `port`, `account`, `password`, `socks5_proxy`), `password_required`, `local_url`, `ssh_tunnel`, & Cloudflare note (alias `/proxy/connection`) | Query `?protocol=http\|socks5&pool=&country=&session_id=&provider=&round_robin=true&dynamic_clean=true&preferred_id=` |
 | **GET** / **POST** | `/config` | Read or update module config (`upstream_proxy_pool`, 4-field proxy, `proxy_listener_port`, `proxy_password`, `client_ip_allowlist`, `max_concurrent_per_proxy`, rules, cache) | JSON config fields (`proxy_password: null` clears auth) |
-| **POST** / **GET** | `/proxies/next` | Select next upstream proxy with strategy, country, pool, & provider filtering | JSON or Query Params |
+| **POST** / **GET** | `/proxies/next` | Select next upstream proxy with strategy, country, region, pool, & provider filtering | JSON or Query Params |
 | **POST** | `/proxies/add` | Register a single proxy (`url` or `server_address`+`port`+`account`+`password`) or batch | JSON (`url`, 4-field object, or `proxies`) |
 | **POST** | `/proxies/remove` | Unregister one proxy (`id`) or multiple proxies (`ids`; alias `/proxies/remove-batch`) from the pool | `{"id": "host:port"}` or `{"ids": ["id1", "id2"]}` |
-| **POST** | `/proxies/update` | Edit an existing proxy record (`name`, `pool_name`, `protocol`, `server_address`, `port`, `account`, `password`, `country`, `tags`, `enabled`, `reset_health`; alias `/proxies/edit`) | `{"id": "...", "country": "US", "pool_name": "vip"}` |
-| **POST** | `/proxies/batch-update` | Bulk edit multiple selected proxy records (`ids`, `pool_name`, `country`, `tags`, `enabled`, `reset_health`; alias `/proxies/update-batch`) | `{"ids": ["id1", "id2"], "pool_name": "static_ip"}` |
-| **POST** | `/proxies/range-check` | Expand a host/IP range (`jp-tok-v150-159.prod.surfshark.com:443`, `{050-059}`, `[1-10]`, `150..159`), concurrently check reachability/exit IPs, and register as 1 Group Proxy record by default (or `"expand_mode": "list"`) with `round_robin` (alias `/proxies/check-range`) | `{"server_address": "jp-tok-v150-159.prod.surfshark.com:443", "add_healthy": true, "round_robin": true}` |
+| **POST** | `/proxies/update` | Edit an existing proxy record (`name`, `pool_name`, `protocol`, `server_address`, `port`, `account`, `password`, `country`, `region`, `region_only`, `tags`, `enabled`, `reset_health`; alias `/proxies/edit`) | `{"id": "...", "country": "US", "pool_name": "vip"}` |
+| **POST** | `/proxies/batch-update` | Bulk edit multiple selected proxy records (`ids`, `updates`, `pool_name`, `country`, `tags`, `enabled`, `reset_health`; alias `/proxies/update-batch`) | `{"ids": ["id1", "id2"], "pool_name": "static_ip"}` |
+| **POST** | `/proxies/range-check` | Expand a host/IP range (`jp-tok-v150-159.prod.surfshark.com:443`, `na[1-2].px.enzonic.com:21403`, `{050-059}`, `[1-10]`, `150..159`), concurrently check reachability/exit IPs, and register as 1 Group Proxy record by default (or `"expand_mode": "list"`) with `round_robin` (alias `/proxies/check-range`) | `{"server_address": "jp-tok-v150-159.prod.surfshark.com:443", "add_healthy": true, "round_robin": true}` |
 | **GET** | `/proxies/list` | List all registered proxies with credentials masked | *(none)* |
-| **POST** | `/proxies/strategy` | Update global default rotation strategy | `{"strategy": "..."}` |
+| **POST** | `/proxies/strategy` | Update global default rotation strategy | `{"strategy": "cost_bandit"}` |
 | **POST** | `/proxies/report` | Report proxy health (`success: true` restores/unquarantines; `status_code: 407` triggers 300s quarantine; `status_code: 429\|403` or `rate_limited: true` triggers 60s cooldown) | `{"id": "...", "success": false, "status_code": 429}` |
 | **POST** / **GET** | `/proxies/test` | Send a live SSRF-protected test request through a registered proxy `id`, ad-hoc `url`, or next Round-Robin proxy | `{"id": "...", "target_url": "http://api.ipify.org?format=json"}` |
 | **POST** / **GET** | `/proxies/test-all` | Concurrently probe all registered (or country/pool-filtered) proxies and update health counters | `{"country": "US", "timeout_secs": 6}` |
 | **POST** | `/proxies/restore-all` | Clear 407 quarantine, cooldowns, and failure counts across all registered proxies | *(none)* |
-| **GET** | `/ui` or `/` | Interactive HTML dashboard (`GET /custom/proxy-guard` or `/custom/proxy-guard/ui`) with `⚡ Actions` menu, inline SVG charts, 407 quarantine restore & split-routing editor | *(none)* |
+| **GET** | `/ui` or `/` | Interactive HTML dashboard (`GET /custom/proxy-guard` or `/custom/proxy-guard/ui`) with `#resi-efficiency` panel, `⚡ Actions` menu, inline SVG charts, 407 quarantine restore & split-routing editor | *(none)* |
 | **GET** | `/logs` | Get recent intercepted request audit trail & reduction % | Query `?limit=50` |
 | **POST** | `/logs/clear` | Clear the request audit log buffer | *(none)* |
-| **GET** | `/metrics` | Get cumulative bandwidth and dollar savings counters | *(none)* |
+| **GET** | `/metrics` | Get cumulative bandwidth, RESI-only optimization stats, and dollar savings counters | *(none)* |
 | **POST** | `/metrics/reset`| Reset cumulative metrics counters | *(none)* |
 | **POST** | `/evaluate` | Test if a single URL will be blocked, mocked, direct-bypassed, or forwarded | `{"url": "...", "method": "..."}` |
 | **POST** | `/optimize-flow`| Analyze batch of requests for bandwidth and USD savings | `{"requests": [{"url": "...", "size_bytes": 524288}]}` |
 | **GET** / **POST** | `/rules` | Read or update category toggles, whitelist/blocked/direct-bypass domains, named `add_pool_routes`, `default_route`, or `cache` settings | `{"add_pool_routes": [...], "default_route": "direct"}` |
 | **POST** | `/cache/clear` | Clear the in-memory bounded HTTP response cache | *(none)* |
 | **GET** | `/custom/proxy-guard/scripts/<target>` | Generate ready-to-use client interceptor code (`playwright_ts`, `playwright_py`, `puppeteer_ts`, `mitmproxy_py`) | Path param `<target>` |
+| **POST** | `/mcp` | Standalone Streamable HTTP MCP JSON-RPC 2.0 endpoint (`initialize`, `tools/list`, `tools/call`) | JSON-RPC 2.0 single or batch |
 | **GET** | `/tools/list` | List all declarative Model Context Protocol (MCP) tools & JSON schemas | *(none)* |
 | **POST** | `/tools/call` | Model Context Protocol (MCP) tool execution | `{"name": "...", "arguments": {...}}` |
 
@@ -85,7 +86,7 @@ This is the primary endpoint used by automation runners, web crawlers, and headl
 ```json
 {
   "country": "VN",
-  "strategy": "lowest_failures",
+  "strategy": "cost_bandit",
   "session_id": "worker-profile-42",
   "pool": "residential",
   "tag": "residential",
@@ -99,8 +100,9 @@ This is the primary endpoint used by automation runners, web crawlers, and headl
 
 | Field | Type | Required? | Default | Description & Allowed Values |
 | :--- | :--- | :---: | :---: | :--- |
-| `country` | `string` | Optional | `null` | Two-letter ISO 3166-1 alpha-2 country code (e.g. `"VN"`, `"US"`, `"DE"`, `"SG"`). **Case-insensitive**. Filters to proxies tagged with this country or dynamically adapts multi-country provider usernames; fails closed (`404`) if no matching/adaptable healthy proxy exists. |
-| `strategy` | `string` | Optional | Global pool strategy | Per-request balancing algorithm (`"round_robin"`, `"sticky_session"` / `"sticky_10m"` / `"timed_10m"`, `"lowest_failures"`, `"random"`, or `"dynamic_clean"` / `"clean_balance"` / `"clean"` / `"static_then_resi"`). |
+| `country` | `string` | Optional | `null` | Two-letter ISO 3166-1 alpha-2 country code (e.g. `"VN"`, `"US"`, `"DE"`, `"SG"`). **Case-insensitive**. Strictly excludes `region_only: true` gateways; fails closed (`404`) if no matching/adaptable healthy proxy exists. |
+| `region` | `string` | Optional | `null` | Macro-region filter (`"NA"`, `"EU"`, `"APAC"` / `"AS"`, `"SA"`, `"OC"`, `"AF"`, `"ME"`). Used when `country` is omitted to select regional gateways (`na1`/`eu1`). |
+| `strategy` | `string` | Optional | Global pool strategy | Per-request balancing algorithm (`"cost_bandit"`, `"p2c_peak_ewma"`, `"dynamic_clean"`, `"clean_strict"`, `"round_robin"`, `"sticky_session"` / `"sticky_10m"`, `"lowest_failures"`, or `"random"`). |
 | `round_robin` | `boolean` | Optional | `false` | When `true`, forces strict `"round_robin"` rotation on every request instead of keeping a sticky, leased, or `dynamic_clean`-pinned proxy (alias: `round_robin_proxy`). |
 | `dynamic_clean` | `boolean` | Optional | `false` | When `true`, overrides strategy to `"dynamic_clean"` for this request (prioritizes high-success-rate `static_ip` / Surfshark proxies, then overflows to `residential` round-robin). |
 | `client_ip` | `string` | Optional | `null` | Optional client IP address for session-aware load balancing, per-`(client_ip, provider)` failure isolation, and request audit logs. |
@@ -117,14 +119,16 @@ This is the primary endpoint used by automation runners, web crawlers, and headl
 ### 2.2 Field Specifications & Behaviors
 
 #### `strategy` Options:
-1. **`round_robin`**: Sequences requests across all eligible upstream proxies sequentially. Also supports **1-IP pools**: if only 1 healthy enabled proxy matches the query, `exclude_ids` will reuse it instead of returning `404` (while still failing closed on HTTP 407 quarantine or `>= 3` failures), and gateways with `sticky_session.enabled = true` automatically rotate a fresh `auto-rr-<epoch>` session token on every call when `session_id` is omitted.
-2. **`sticky_session`** (aliases: `"sticky"`, `"sticky_10m"`, `"timed_10m"`): Holds 1 proxy IP for a **10-minute (600s)** TTL window (keyed by `session_id`, or automatically keyed by `(pool, country, tag)` when `session_id` is omitted). When the 10-minute window expires, Proxy Guard automatically switches to a **different** healthy proxy IP in the pool; if the pinned proxy fails 3 consecutive times or returns HTTP 407 before expiry, it fails over immediately.
-3. **`lowest_failures`**: Selects candidate proxy with `min(failure_count)` and ties broken by `max(success_count)`. Ideal for high-stakes flows like account verification.
-4. **`random`**: Cryptographically pseudo-random uniform selection across eligible candidates.
-5. **`dynamic_clean`** (aliases: `"clean_balance"`, `"clean"`, `"static_then_resi"`, or `"dynamic_clean": true`): Cleanliness-first tiered load balancer designed to keep IPs clean and avoid hammering residential proxies:
-   - **Tier 1 (`StaticIp` — Surfshark, `static_ip`, `static_isp`, `vpn`, `isp`)**: Selects eligible clean, non-saturated, non-cooldown static proxies ranked by **highest `success_rate_bps()`** (`0..=10_000`; untested `0/0` scores `9_500`), **lowest `failure_count`**, and **lowest active connections**, tie-breaking via round-robin.
-   - **Tier 2 (`Residential` — Bifrost, Oxylabs Resi, DataImpulse, Evomi, IPRoyal, `residential`/`resi`)**: When Tier 1 has no eligible clean/available proxy (none for that country, saturated at `max_concurrent_per_proxy`, in 429/403 cooldown, or unhealthy), automatically overflows to residential proxies within the top **500 bps (5%) success-rate band** using anti-collision LRU spread + dedicated **strict Round-Robin** cursor.
-   - **Tier 3 (`Other`)**: Graceful fallback to remaining high-success-rate proxies via round-robin.
+1. **`cost_bandit`** (`v1.66.0+`): Cost-Aware UCB Bandit balancing $/GB pool cost tier (`static_ip`/`datacenter` before `residential`), EWMA latency, and empirical success rate.
+2. **`p2c_peak_ewma`** (`v1.66.0+`): Power-of-Two-Choices Peak-EWMA latency × active-load selection for high-concurrency traffic bursts.
+3. **`round_robin`** (`v1.64.0+`): Provider-aware smart round-robin sequencing requests across providers/subnets evenly. Also supports **1-IP pools**: if only 1 healthy enabled proxy matches the query, `exclude_ids` will reuse it instead of returning `404` (while still failing closed on HTTP 407 quarantine or `>= 3` failures).
+4. **`sticky_session`** (aliases: `"sticky"`, `"sticky_10m"`, `"timed_10m"`): Holds 1 proxy IP for a **10-minute (600s)** TTL window (keyed by `session_id`, or automatically keyed by `(pool, country, tag)` when `session_id` is omitted).
+5. **`lowest_failures`**: Selects candidate proxy with `min(failure_count)` and ties broken by `max(success_count)`.
+6. **`random`**: Uniform selection across eligible candidates.
+7. **`dynamic_clean`** (aliases: `"clean_balance"`, `"clean"`, `"static_then_resi"`, or `"dynamic_clean": true`) & **`clean_strict`**:
+   - **Tier 1 (`StaticIp` — Surfshark, `static_ip`, `static_isp`, `vpn`, `isp`)**: Selects eligible clean, non-saturated, non-cooldown static proxies ranked by **highest `success_rate_bps()`**, **lowest `failure_count`**, and **lowest active connections**.
+   - **Tier 2 (`Residential` — Bifrost, Oxylabs Resi, DataImpulse, Evomi, IPRoyal, `residential`/`resi`)**: Overflows to residential proxies within the top **500 bps (5%) success-rate band** using dedicated **strict Round-Robin**.
+   - **Tier 3 (`Other`)**: Graceful fallback to remaining high-success-rate proxies via round-robin (`clean_strict` skips lower-reputation fallbacks).
 
 ---
 
@@ -136,7 +140,8 @@ Proxy Guard uses a deterministic, geo-safe country resolution workflow so geo-fe
 Request Payload: {"country": "VN"}
          │
          ▼
-1. Scan healthy/non-quarantined/non-cooldown candidates for country == "VN" (case-insensitive)
+1. Exclude all region_only == true gateways (e.g. na1/eu1 regional endpoints),
+   then scan healthy/non-quarantined/non-cooldown candidates for country == "VN"
    or untagged multi-country rotating gateways adaptable to "VN" (-cc-vn, -country-vn, {country})
          │
     ┌────┴──────────────────────────────┐
@@ -151,11 +156,11 @@ Request Payload: {"country": "VN"}
     │                    [Adaptable]      [None Adaptable]
     ▼                          ▼                 ▼
 2. Apply rotation strategy on VN Candidates   HTTP 404 Fail-Closed
-   (round_robin / dynamic_clean / sticky)     ("No healthy upstream proxy available
+   (cost_bandit / dynamic_clean / sticky)     ("No healthy upstream proxy available
                                                for country 'VN' in pool")
 ```
 
-1. **Exact Match Prioritization**: Proxies tagged with `VN` (or dynamically adaptable untagged gateways) are prioritized first.
+1. **Exact Match Prioritization & Regional Isolation (`v1.67.0+`)**: Proxies tagged with `VN` are prioritized first, and `region_only: true` gateways (`na1.px.enzonic.com`, `eu1.px.enzonic.com`) are strictly excluded whenever `country` is specified.
 2. **Dynamic Residential Country Adaptation**: Multi-country rotating gateways using `-cc-<iso>`, `_cc_<iso>`, `-country-<iso>`, `-zone-<iso>`, or `{country}` / `{COUNTRY}` templates automatically rewrite their username token to target the requested ISO country.
 3. **Strict Geo Fail-Closed (`HTTP 404`)**: If an explicit `country` (or `pool`) is requested and **zero** healthy proxies match or can adapt to that country, Proxy Guard returns `HTTP 404` rather than silently leaking traffic through another country's IP.
 
@@ -347,11 +352,12 @@ Or structured 4-field registration (compatible with the Dashboard Quick-Add form
 
 | Field | Type | Required? | Description |
 | :--- | :--- | :---: | :--- |
-| `url` | `string` | **Yes*** | Upstream proxy URL. Supports standard formats, HTTPS, SOCKS5, host ranges, and vendor shorthand (*or pass 4-field `server_address` + `port` + `account` + `password`). |
+| `url` | `string` | **Yes*** | Upstream proxy URL or pasted `curl -x` snippet. Supports standard formats, `https://`, `socks5://`, host ranges, and vendor shorthand (*or pass 4-field `server_address` + `port` + `account` + `password`). |
 | `server_address`, `port`, `account`, `password` | `string` / `integer` | Optional | Alternative 4-field proxy specification (`host` and `username` aliases supported). |
 | `name` | `string` | Optional | Friendly identifier (defaults to `host:port`). |
 | `pool_name` | `string` | Optional | Named upstream pool assignment (alias `pool`, e.g. `"residential"`, `"static_ip"`). |
-| `country` | `string` | Optional | ISO alpha-2 country code (or `-cc-xx`). If omitted, Proxy Guard inspects username/hostname for country hints. |
+| `country` | `string` | Optional | ISO alpha-2 country code (or `-cc-xx`). Omitted/`null` when `region_only: true`. |
+| `region`, `region_only`, `auto_region` | `string` / `boolean` | Optional | Macro-region (`"NA"`, `"EU"`, `"APAC"`, or `"auto"`). Auto-detected from regional hostnames (`na1.px.enzonic.com` -> `region: "NA"`, `region_only: true`, `country: null`, `v1.67.0+`). |
 | `tags` | `array[string]`| Optional | Custom categorizations (e.g. `["residential", "mobile"]`). |
 | `round_robin` | `boolean` | Optional | Automatically switches pool strategy to `"round_robin"` after registration when `true`. |
 
@@ -413,7 +419,7 @@ Add an array of proxy objects (`url` or structured 4-field `server_address` + `p
 | :--- | :--- | :--- |
 | **Bare IPv4 / IPv6 (Default `:8080`)** | `198.51.100.4`, `198.51.100.4#US`, `[2001:db8::1]` | HTTP (`:8080`) |
 | **User/Pass + Bare IP (Default `:8080`)** | `user:pass@198.51.100.4`, `user:pass@2001:db8::1` | HTTP (`:8080`) |
-| **Copy-Pasted `curl` Proxy Snippet** | `curl -x https://user:pass@host:443`, `--proxy=...` | Auto-stripped (`HTTP` / `HTTPS` / `SOCKS5`) |
+| **Copy-Pasted `curl` Proxy Snippet** | `curl -x https://user:pass@na1.px.enzonic.com:21403 ...` | Auto-stripped (`HTTP` / `HTTPS` / `SOCKS5`, auto-region `NA`) |
 | **Standard HTTP / HTTPS URL** | `http://user:pass@proxy.example.com:7777`, `https://u:p@host:443` | HTTP / HTTPS (TLS) |
 | **SOCKS5 URL** | `socks5://user:pass@198.51.100.10:1080` | SOCKS5 (RFC 1928/1929) |
 | **Group / Host Range Expression** | `https://u:p@jp-tok-v150-159.prod.surfshark.com:443` | Group Proxy (auto round-robin) |
@@ -451,7 +457,7 @@ Returns all registered upstream proxies with passwords masked.
 ```json
 {
   "status": "ok",
-  "strategy": "lowest_failures",
+  "strategy": "cost_bandit",
   "total_proxies": 1,
   "proxies": [
     {
@@ -519,16 +525,16 @@ Updates the global rotation strategy for the pool.
 #### Request Payload:
 ```json
 {
-  "strategy": "lowest_failures"
+  "strategy": "cost_bandit"
 }
 ```
-*Valid values*: `"round_robin"`, `"sticky_session"` (`"sticky_10m"`), `"lowest_failures"`, `"random"`, `"dynamic_clean"`.
+*Valid values*: `"cost_bandit"`, `"p2c_peak_ewma"`, `"dynamic_clean"`, `"clean_strict"`, `"round_robin"`, `"sticky_session"` (`"sticky_10m"`), `"lowest_failures"`, `"random"`.
 
 #### Response (HTTP 200):
 ```json
 {
   "status": "ok",
-  "message": "Strategy updated to LowestFailures"
+  "message": "Strategy updated to CostBandit"
 }
 ```
 
@@ -585,16 +591,17 @@ Port `:3128` auto-detects both **HTTP/HTTPS CONNECT** and **inbound SOCKS5 (RFC 
 | Account Pattern | Example | Behavior |
 | :--- | :--- | :--- |
 | `auto` (or empty when auth disabled) | `http://auto:<pw>@host:3128` | Uses configured pool & rotation strategy across all healthy upstream proxies. |
+| **`region-<REG>`** | `http://region-NA:<pw>@host:3128`, `http://region-EU:<pw>@host:3128` | Filters to regional gateways (`NA`, `EU`, `APAC`) without selecting a fixed country (`v1.67.0+`). |
 | **`rr` / `round_robin` / `rr-<CC>` / `rr-<CC>-<provider>`** | `http://rr:<pw>@host:3128`, `socks5h://rr-US-muse:<pw>@host:3128` | Forces strict per-request Round-Robin rotation across healthy proxies instead of keeping a sticky/leased proxy, optionally filtered to `<CC>` and `<provider>`. |
 | **`<pool>~<CC>~<session>[~<provider>]~rr`** | `http://~US~w1~rr:<pw>@host:3128`, `socks5h://residential~US~worker~domain~rr:<pw>@host:3128` | Forces strict Round-Robin rotation with optional pool, country, and provider scope (disables `:3128` lease affinity and sticky session pinning). |
 | **`clean` / `clean-<CC>` / `clean-<CC>-<provider>`** | `http://clean:<pw>@host:3128`, `socks5h://clean-US-muse:<pw>@host:3128` | Activates `dynamic_clean` tiered load balancing (high-success-rate `static_ip` → `residential` RR), optionally filtered to `<CC>` and scoped to `<provider>`. |
 | **`<pool>~<CC>~<session>[~<provider>]~clean`** | `http://~US~w1~domain~clean:<pw>@host:3128`, `socks5h://residential~US~worker~east~domain~clean:<pw>@host:3128` | Activates `dynamic_clean` with optional pool, country, session, and provider scope (preserves `~` inside `<session>` when trailing `~<provider>~clean` is used; keeps literal pool names like `clean` distinct when `~clean` is omitted). |
-| **Bare 2-letter ISO code** (`CC`) | `http://us:<pw>@host:3128`, `http://jp:<pw>@host:3128` | Filters to proxies matching country `US` / `JP` and applies the active rotation strategy (`round_robin` cycles all matching proxies for that country automatically; does **not** treat 2-letter codes as `session_id`; fails closed if none match). |
+| **Bare 2-letter ISO code** (`CC`) | `http://us:<pw>@host:3128`, `http://jp:<pw>@host:3128` | Filters to proxies matching country `US` / `JP` (excluding `region_only` gateways) and applies the active rotation strategy. |
 | `<pool>~<CC>~<session>[~<provider>]` | `http://surfshark~US~w1:<pw>@host:3128`, `http://static_ip~GB~w1~muse:<pw>@host:3128` | Selects named pool, ISO country, sticky session key, and optional provider scope together (any segment may be omitted, e.g. `~VN~s1` or `~~s1~domain`). |
 | `id-<proxy_id>` | `http://id-proxy.example.com:8080:<pw>@host:3128` | Pins traffic directly to the specific upstream proxy ID (available in 1 click via **Use Module** in the dashboard). |
 | `<session_id>` (length != 2) | `http://worker1:<pw>@host:3128` | Treats custom token as sticky `session_id`. |
 
-*(For plain-HTTP requests or HTTP `CONNECT` handshakes sent directly to `:3128`, you can also pass `X-Proxy-Round-Robin: true`, `X-Proxy-Dynamic-Clean: true`, `X-Proxy-Strategy: round_robin|dynamic_clean`, and `X-Proxy-Provider: <name>` proxy headers; in Playwright/Puppeteer, prefer `proxy.username` so custom headers are never leaked to target websites over HTTPS.)*
+*(For plain-HTTP requests or HTTP `CONNECT` handshakes sent directly to `:3128`, you can also pass `X-Proxy-Round-Robin: true`, `X-Proxy-Dynamic-Clean: true`, `X-Proxy-Strategy: round_robin|dynamic_clean|cost_bandit`, and `X-Proxy-Provider: <name>` proxy headers; in Playwright/Puppeteer, prefer `proxy.username` so custom headers are never leaked to target websites over HTTPS.)*
 
 ### 4.6 `GET` / `POST /config`
 
@@ -607,7 +614,7 @@ Reads or persists gateway configuration in `gateway.db` (`mod_proxy_guard__*` ta
 ## 5. Traffic Optimization & Audit Logs
 
 ### 5.1 `GET /logs` & Request Reduction %
-Retrieves live entries from the bounded request audit log buffer (up to 100 entries).
+Retrieves live entries from the bounded request audit log buffer (up to 100 entries; routine `LEASE` / `Report OK` / `Forwarded (Upstream)` logs are recorded for metered `RESI` pools while errors `407`/`502`/`404` are recorded across all pools as of `v1.69.0`).
 
 #### Query Parameters:
 - `limit` (integer, optional, default `50`): Maximum entries to return.
@@ -651,7 +658,6 @@ Retrieves live entries from the bounded request audit log buffer (up to 100 entr
   ]
 }
 ```
-*(Each log entry includes `client_ip` and `upstream_proxy` when present: TCP `peer_addr` for local `:3128` proxy traffic, or `CF-Connecting-IP` / `X-Real-IP` / `X-Forwarded-For` / `X-Client-IP` / `remote_addr` for REST & JSON-RPC requests.)*
 
 ---
 
@@ -669,7 +675,7 @@ Clears the request audit log buffer.
 ---
 
 ### 5.3 `GET /metrics` & `POST /metrics/reset`
-Returns cumulative counters for bandwidth, wire transfer (`bytes_tx` / `bytes_rx`), per-pool usage, HTTP cache hits, and USD cost savings.
+Returns cumulative counters for bandwidth, wire transfer (`bytes_tx` / `bytes_rx`), per-pool usage, HTTP cache hits, RESI-only optimization savings (`v1.69.0+`), and USD cost savings.
 
 #### Response (HTTP 200):
 ```json
@@ -697,7 +703,14 @@ Returns cumulative counters for bandwidth, wire transfer (`bytes_tx` / `bytes_rx
   "gb_saved": 0.1328,
   "gb_upstream_used": 0.0146,
   "gb_total_original": 0.1475,
-  "data_reduction_percentage": 90.1
+  "data_reduction_percentage": 90.1,
+  "resi_only_optimization": true,
+  "resi_bytes_saved": 142606336,
+  "gb_resi_saved": 0.1328,
+  "resi_upstream_bytes": 4380000,
+  "gb_resi_upstream_used": 0.0041,
+  "resi_data_reduction_percentage": 97.0,
+  "resi_cost_saved_usd": 0.4648
 }
 ```
 
@@ -775,33 +788,33 @@ Analyzes a batch of HTTP request objects (`url`, optional `method`, optional `re
   ]
 }
 ```
-*(Note: The MCP tool `proxy-guard__optimize_flow` additionally accepts raw HAR 1.2 entries with nested `request.url` and `response.bodySize` / `response.content.size`.)*
+*(Note: The MCP tool `optimize_flow` / `proxy-guard__optimize_flow` additionally accepts raw HAR 1.2 entries with nested `request.url` and `response.bodySize` / `response.content.size`.)*
 
 ---
 
 ## 6. MCP (Model Context Protocol) Tool Reference
 
-When using AI agents (Gemini, Antigravity, Claude, OpenAI), Proxy Guard registers native MCP tools under the `proxy-guard__` namespace.
+Proxy Guard exposes all **17 MCP tools** unprefixed on its isolated MCP endpoint (`POST /mcp/proxy-guard`, `GET /mcp/proxy-guard/sse`, `POST /mcp/proxy-guard/t/<token>`, `POST /custom/proxy-guard/mcp`, or `toolcase-gateway --mcp --module proxy-guard`, authenticated via `GW_MCP_KEY_PROXY_GUARD`), and prefixed as `proxy-guard__<tool>` on the global gateway endpoint (`POST /mcp`).
 
-| MCP Tool Name | Arguments Schema | Expected Output |
+| MCP Tool Name (`/mcp/proxy-guard` unprefixed \| `/mcp` prefixed) | Arguments Schema | Expected Output |
 | :--- | :--- | :--- |
-| `proxy-guard__get_next_proxy` | `{"country": "VN", "strategy": "dynamic_clean", "session_id": "profile-1", "provider": "meta"}` | Leased proxy credentials, `module_proxy`, and Playwright launch config. |
-| `proxy-guard__add_upstream_proxy` | `{"url": "...", "name": "...", "country": "US", "tags": ["res"]}` | Registration confirmation with proxy ID. |
-| `proxy-guard__list_upstream_proxies` | `{}` | JSON array of active proxies with masked secrets. |
-| `proxy-guard__remove_upstream_proxy` | `{"id": "proxy.example.com:7777"}` or `{"ids": ["id1", "id2"]}` | Confirmation message with removed count & IDs. |
-| `proxy-guard__update_upstream_proxy` | `{"id": "...", "name": "...", "country": "US", "pool_name": "vip", "enabled": true}` | Updated masked proxy record (preserves password/counters unless specified). |
-| `proxy-guard__batch_update_proxies` | `{"ids": ["id1", "id2"], "pool_name": "static_ip", "reset_health": true}` | Bulk-updated proxy count and IDs. |
-| `proxy-guard__range_check_proxies` | `{"server_address": "jp-tok-v150-159.prod.surfshark.com:443", "add_healthy": true, "round_robin": true}` | Expanded range probe results (`exit_ip` / `resolved_ip`, `latency_ms`) and registered IDs. |
-| `proxy-guard__set_rotation_strategy` | `{"strategy": "dynamic_clean"}` | Updated strategy acknowledgment. |
-| `proxy-guard__test_proxy` | `{"id": "...", "target_url": "http://api.ipify.org?format=json"}` | Live probe status, HTTP status code, latency (`ms`), and resolved exit IP. |
-| `proxy-guard__get_request_logs` | `{"limit": 25}` | Ring-buffer logs and request reduction percentage. |
-| `proxy-guard__get_metrics` | `{}` | Cumulative metrics counters and dollar savings. |
-| `proxy-guard__evaluate_url` | `{"url": "...", "method": "GET", "resource_type": "script"}` | Diagnostic `FilterDecision` (`block204`, `mock_script`, `bypass_direct`, `route_pool`, `forward_upstream`). |
-| `proxy-guard__optimize_flow` | `{"requests": [{"url": "...", "size_bytes": 524288}]}` | Batch flow or HAR 1.2 bandwidth & dollar savings summary. |
-| `proxy-guard__generate_script` | `{"target": "playwright_ts"}` | Ready-to-run client automation script (`playwright_ts`, `playwright_py`, `puppeteer_ts`, `mitmproxy_py`). |
-| `proxy-guard__configure_rules` | `{"add_pool_routes": [{"domain": "services.domain.example", "pool": "residential"}], "add_direct_bypass_domains": ["cdn.jsdelivr.net"], "default_route": "direct", "cache": {"enabled": true}}` | Updates category toggles, custom block/whitelist/direct-bypass rules, named pool split-routing, fallback route, and bounded HTTP response cache. |
-| `proxy-guard__chat` | `{"prompt": "https://www.google-analytics.com/analytics.js"}` | OpenAI-compatible chat response for status and URL evaluation queries. |
-| `proxy-guard__list_models` | `{}` | Lists OpenAI-compatible models exposed by Proxy Guard. |
+| `get_next_proxy` (`proxy-guard__get_next_proxy`) | `{"country": "VN", "strategy": "cost_bandit", "session_id": "profile-1", "provider": "meta"}` | Leased proxy credentials, `module_proxy`, and Playwright launch config. |
+| `add_upstream_proxy` (`proxy-guard__add_upstream_proxy`) | `{"url": "...", "name": "...", "country": "US", "tags": ["res"]}` | Registration confirmation with proxy ID and auto-detected region metadata. |
+| `list_upstream_proxies` (`proxy-guard__list_upstream_proxies`) | `{}` | JSON array of active proxies with masked secrets. |
+| `remove_upstream_proxy` (`proxy-guard__remove_upstream_proxy`) | `{"id": "proxy.example.com:7777"}` or `{"ids": ["id1", "id2"]}` | Confirmation message with removed count & IDs. |
+| `update_upstream_proxy` (`proxy-guard__update_upstream_proxy`) | `{"id": "...", "name": "...", "country": "US", "pool_name": "vip", "enabled": true}` | Updated masked proxy record (preserves password/counters unless specified). |
+| `batch_update_proxies` (`proxy-guard__batch_update_proxies`) | `{"ids": ["id1", "id2"], "pool_name": "static_ip", "reset_health": true}` | Bulk-updated proxy count and IDs. |
+| `range_check_proxies` (`proxy-guard__range_check_proxies`) | `{"server_address": "jp-tok-v150-159.prod.surfshark.com:443", "add_healthy": true, "round_robin": true}` | Expanded range probe results (`exit_ip` / `resolved_ip`, `latency_ms`) and registered IDs. |
+| `set_rotation_strategy` (`proxy-guard__set_rotation_strategy`) | `{"strategy": "cost_bandit"}` | Updated strategy acknowledgment. |
+| `test_proxy` (`proxy-guard__test_proxy`) | `{"id": "...", "target_url": "http://api.ipify.org?format=json"}` | Live probe status, HTTP status code, latency (`ms`), and resolved exit IP. |
+| `get_request_logs` (`proxy-guard__get_request_logs`) | `{"limit": 25}` | Ring-buffer logs and request reduction percentage. |
+| `get_metrics` (`proxy-guard__get_metrics`) | `{}` | Cumulative metrics counters, RESI-only optimization breakdown, and dollar savings. |
+| `evaluate_url` (`proxy-guard__evaluate_url`) | `{"url": "...", "method": "GET", "resource_type": "script"}` | Diagnostic `FilterDecision` (`block204`, `mock_script`, `bypass_direct`, `route_pool`, `forward_upstream`). |
+| `optimize_flow` (`proxy-guard__optimize_flow`) | `{"requests": [{"url": "...", "size_bytes": 524288}]}` | Batch flow or HAR 1.2 bandwidth & dollar savings summary. |
+| `generate_script` (`proxy-guard__generate_script`) | `{"target": "playwright_ts"}` | Ready-to-run client automation script (`playwright_ts`, `playwright_py`, `puppeteer_ts`, `mitmproxy_py`). |
+| `configure_rules` (`proxy-guard__configure_rules`) | `{"add_pool_routes": [{"domain": "services.domain.example", "pool": "residential"}], "add_direct_bypass_domains": ["cdn.jsdelivr.net"], "default_route": "direct", "cache": {"enabled": true}}` | Updates category toggles, custom block/whitelist/direct-bypass rules, named pool split-routing, fallback route, and bounded HTTP response cache. |
+| `chat` (`proxy-guard__chat`) | `{"prompt": "https://www.google-analytics.com/analytics.js"}` | OpenAI-compatible chat response for status and URL evaluation queries. |
+| `list_models` (`proxy-guard__list_models`) | `{}` | Lists OpenAI-compatible models exposed by Proxy Guard. |
 
 ---
 
@@ -810,7 +823,7 @@ When using AI agents (Gemini, Antigravity, Claude, OpenAI), Proxy Guard register
 | HTTP Status | Error Body / Cause | Solution |
 | :---: | :--- | :--- |
 | **407** | `HTTP 407 Proxy Authentication Required` (on local `:3128`) | Public module proxy password protection (`proxy_password` / `PROXY_GUARD_PROXY_PASSWORD`) is active. Provide the configured password in `http://<account>:<password>@host:3128` (e.g. `auto:<pw>` or `us:<pw>`). |
-| **404** | `{"error": "No healthy upstream proxy available in pool"}` (or `... for country '<CC>' in pool`) | Pool is empty, all proxies are in quarantine/cooldown, or no proxy matches/adapts to the requested country/pool. Add proxies via UI (`/custom/proxy-guard/ui`), Settings (`/modules/proxy-guard/config`), or `POST /proxies/add`. |
+| **404** | `{"error": "No healthy upstream proxy available in pool"}` (or `... for country '<CC>' in pool`) | Pool is empty, all proxies are in quarantine/cooldown, or no proxy matches/adapts to the requested country/pool (note `region_only: true` gateways are intentionally excluded when `country` is set). Add proxies via UI (`/custom/proxy-guard/ui`), Settings (`/modules/proxy-guard/config`), or `POST /proxies/add`. |
 | **400** | `{"error": "Invalid proxy definition: ..."}` / `{"error": "No valid proxy resolved from payload"}` | The payload sent to `/proxies/add` did not include a valid `"url"`, 4-field `server_address` + `port`, or `proxies` array. |
 | **400** | `{"error": "Missing required 'id' field"}` | The payload sent to `/proxies/remove`, `/proxies/update`, or `/proxies/report` omitted `"id"` (or `"ids"` on `/proxies/remove`). |
 | **502** | `HTTP/1.1 502 Bad Gateway` when calling REST paths on `:3128` | Port `:3128` is strictly the forward HTTP/CONNECT & SOCKS5 proxy listener. Send REST API requests to Toolcase Gateway on port `:28130` (`http://127.0.0.1:28130/custom/proxy-guard/...`). |

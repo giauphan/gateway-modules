@@ -1,4 +1,4 @@
-# Proxy Guard & Multi-Proxy Gateway Integration Guide
+# Proxy Guard & Multi-Proxy Gateway Integration Guide (`v1.69.0`)
 
 > **Native Rust proxy interceptor, multi-upstream rotation pool, and 60%+ to 95% bandwidth cost reducer for Toolcase Gateway.**  
 > Optimized for automated scrapers, headless browsers (Playwright, Puppeteer), and AI agents.
@@ -164,7 +164,7 @@ Instead of changing the global strategy for all workers, individual requests or 
    | `exclude_ids` | `string[]` (Optional) | Failed proxy IDs to skip on retry. |
 
 3. **Via MCP Tool**:
-   Call `proxy-guard__get_next_proxy` with arguments:
+   Call `get_next_proxy` on `/mcp/proxy-guard` (or `proxy-guard__get_next_proxy` on `/mcp`) with arguments:
    ```json
    {
      "country": "VN",
@@ -183,13 +183,13 @@ You can manage and save multi-proxies in two places within the user interface:
 - **Path**: Navigate to **Modules** > **proxy-guard** > **Configuration** (or open `http://127.0.0.1:28130/modules/proxy-guard/config`).
 - **Field**: In the **"Upstream Multi-Proxy Pool (1 per line)"** textarea, paste clean unique proxies (`http://username:password@host:port` or `socks5://username:password@host:port`, one per line — duplicates are automatically deduplicated).
 - **Country Acronym & `-cc-<country>`**: Set **"Country Acronym (2-Letter ISO or -cc-XX)"** (`default_country`, e.g. `VN` or `-cc-vn`). Enable **"Append `-cc-<country>` to Username"** (or enter `-cc-vn` directly) to automatically inject `-cc-<country>` into each proxy's username without modifying every line.
-- **Rotation Strategy**: Set the default strategy in the **"Proxy Rotation Strategy"** input (`round_robin`, `dynamic_clean`, `sticky_session`, `lowest_failures`, `random`).
+- **Rotation Strategy**: Set the default strategy in the **"Proxy Rotation Strategy"** input (`round_robin`, `dynamic_clean`, `sticky_session`, `lowest_failures`, `random`, `cost_bandit`, `p2c_peak_ewma`).
 - **Save**: Click **Save Settings**. Proxy Guard persists the pool to `gateway.db` (`mod_proxy_guard__proxies`) or `.state/proxies.json` and instantly reloads the pool into memory.
 
 #### Method B: Interactive Proxy Guard Dashboard
 - **Path**: Open `http://127.0.0.1:28130/custom/proxy-guard/ui` in your browser.
 - **Features**:
-  - Live metrics: Total active proxies, current rotation strategy, Request Reduction %, **Data Optimized (GB Saved)**, **Upstream Used (GB)**, **Data Optimization Efficiency** progress bar, and estimated cost savings in USD.
+  - Live metrics: Total active proxies, current rotation strategy, Request Reduction %, **RESI Used vs. RESI Saved** (`#resi-efficiency`), **Data Optimized (GB Saved)**, **Upstream Used (GB)**, and estimated cost savings in USD.
   - Proxy health table: Collapsible country groups, protocol, masked auth, host:port, country, tags, success/failure counts, and real-time status badges (`Healthy`, `Cooldown`, `Quarantined 407`, `Failing`).
   - **➕ Add Upstream Proxies / Group Range Check**: Register single 4-field proxies, multi-line batches, or host ranges (`jp-tok-v150-159.prod.surfshark.com:443`) stored as compact Group Proxy rows.
   - Per-row **Edit**, **Use Module**, **Restore**, and multi-select bulk **Remove**.
@@ -484,7 +484,7 @@ Route only sensitive domains through paid upstream proxies; **reject** trackers/
 | `scontent*.fbcdn.net`, `*.gvt1.com`, `fonts.gstatic.com`, trackers/ads | **`REJECT`** (204 / 403 CONNECT / Stub) | `Block204` / `MockScript` | **0 GB** |
 
 **Dynamic Split Routing in Proxy Guard:**
-Add custom `DIRECT` bypass domains dynamically via REST API or MCP (`proxy-guard__configure_rules`):
+Add custom `DIRECT` bypass domains dynamically via REST API or MCP (`configure_rules` / `proxy-guard__configure_rules`):
 ```bash
 curl -X POST http://127.0.0.1:28130/custom/proxy-guard/rules \
   -H "Content-Type: application/json" \
@@ -641,25 +641,27 @@ print("Status:", response.status_code)
 
 ## 5. Model Context Protocol (MCP) Tools for AI Agents
 
-When interacting with AI agents (e.g. Gemini, Antigravity, Claude), Proxy Guard registers the following declarative MCP tools under the `proxy-guard__` namespace:
+Proxy Guard exposes all 17 MCP tools **unprefixed** on its isolated MCP server (`POST /mcp/proxy-guard`, `GET /mcp/proxy-guard/sse`, `POST /mcp/proxy-guard/t/<token>`, `POST /custom/proxy-guard/mcp`, or `toolcase-gateway --mcp --module proxy-guard`), and **prefixed** as `proxy-guard__<tool>` on the global gateway endpoint (`POST /mcp`):
 
 | Tool Name | Purpose | Key Arguments |
 | :--- | :--- | :--- |
 | `proxy-guard__evaluate_url` | Evaluates a single URL and reports whether it will be mocked, blocked, direct-bypassed, or forwarded. | `url`, `method`, `resource_type` |
 | `proxy-guard__optimize_flow` | Analyzes a complete batch of HTTP requests or HAR 1.2 log entries and computes exact MB and dollar savings. | `requests` (Array of `{url, size_bytes}` or HAR entries) |
-| `proxy-guard__add_upstream_proxy` | Dynamically registers one or multiple paid upstream proxies into the rotation pool. | `url`, `name`, `country`, `tags`, `proxies` |
+| `proxy-guard__add_upstream_proxy` | Dynamically registers one or multiple paid upstream proxies into the rotation pool. | `url`, `name`, `country`, `region`, `region_only`, `tags`, `proxies` |
 | `proxy-guard__list_upstream_proxies` | Lists all registered upstream proxies with credentials securely masked. | *(none)* |
 | `proxy-guard__remove_upstream_proxy` | Unregisters one (`id`) or multiple (`ids`) proxies from the pool. | `id`, `ids` |
-| `proxy-guard__update_upstream_proxy` | Edits an existing upstream proxy record while preserving health counters. | `id`, `name`, `pool_name`, `country`, `enabled`, `reset_health` |
-| `proxy-guard__batch_update_proxies` | Bulk-updates pool, country, tags, enabled state, or health across multiple proxies. | `ids`, `pool_name`, `country`, `enabled`, `reset_health` |
+| `proxy-guard__update_upstream_proxy` | Edits an existing upstream proxy record while preserving health counters. | `id`, `name`, `pool_name`, `country`, `region`, `enabled`, `reset_health` |
+| `proxy-guard__batch_update_proxies` | Bulk-updates pool, country, tags, enabled state, or health across multiple proxies. | `ids`, `updates`, `pool_name`, `country`, `enabled`, `reset_health` |
 | `proxy-guard__range_check_proxies` | Expands a host/IP range, probes reachability/exit IPs concurrently, and registers healthy hosts. | `server_address` / `url`, `add_healthy`, `round_robin` |
-| `proxy-guard__set_rotation_strategy` | Updates rotation strategy (`round_robin`, `dynamic_clean`, `sticky_session`, `lowest_failures`, `random`). | `strategy` |
-| `proxy-guard__get_next_proxy` | Selects the next healthy upstream proxy according to strategy and filters. | `country`, `session_id`, `strategy`, `dynamic_clean`, `pool`, `provider` |
+| `proxy-guard__set_rotation_strategy` | Updates rotation strategy (`cost_bandit`, `p2c_peak_ewma`, `dynamic_clean`, `clean_strict`, `round_robin`, `sticky_session`, `lowest_failures`, `random`). | `strategy` |
+| `proxy-guard__get_next_proxy` | Selects the next healthy upstream proxy according to strategy and filters. | `country`, `region`, `session_id`, `strategy`, `dynamic_clean`, `pool`, `provider` |
 | `proxy-guard__test_proxy` | Sends a live SSRF-protected probe through a proxy ID, ad-hoc URL, or next Round-Robin proxy. | `id`, `url`, `target_url`, `timeout_secs` |
-| `proxy-guard__get_metrics` | Returns cumulative metrics on bytes saved, blocked requests, per-pool bytes, and USD saved. | *(none)* |
+| `proxy-guard__get_metrics` | Returns cumulative metrics on bytes saved, RESI savings, blocked requests, per-pool bytes, and USD saved. | *(none)* |
 | `proxy-guard__get_request_logs` | Retrieves live ring-buffer logs of intercepted requests and cumulative request reduction percentage. | `limit` (optional integer, default 50) |
 | `proxy-guard__configure_rules` | Toggles rule categories or configures custom whitelist, block, direct-bypass, pool-route, and cache rules. | `block_analytics`, `block_ads`, `add_whitelist_domains`, `add_blocked_domains`, `add_direct_bypass_domains`, `add_pool_routes`, `default_route`, `cache` |
 | `proxy-guard__generate_script` | Outputs ready-to-use interceptor code for Playwright, Puppeteer, or mitmproxy. | `target` (`playwright_ts`, `playwright_py`, `puppeteer_ts`, `mitmproxy_py`) |
+| `proxy-guard__chat` | OpenAI-compatible natural-language query interface for pool health and URL disposition. | `prompt`, `messages` |
+| `proxy-guard__list_models` | Lists OpenAI-compatible models exposed by Proxy Guard. | *(none)* |
 
 ---
 
@@ -705,3 +707,18 @@ Execute `run.sh` with `--proxy-port`:
    # Clear logs buffer
    curl -s -X POST http://127.0.0.1:28130/custom/proxy-guard/logs/clear
    ```
+
+---
+
+## 7. `v1.66.0` – `v1.69.0` Production Architecture Updates
+
+1. **RESI-Only Bandwidth Optimization (`v1.69.0`, `resi_only_optimization: true`)**:
+   - `Block204`, `MockScript`, Layer-2 streaming MIME Guard, `TunnelBudgetPolicy`, `resi_bytes_saved` / `resi_cost_saved_usd`, and routine request-log writes (`LEASE`, `Report OK`, `Forwarded (Upstream)`) execute **exclusively** on metered `RESI` pools (`residential`, `resi`, `mobile`, `bifrost`, `oxylabs`).
+   - Unmetered `static_ip`, `static_isp`, `vpn`, and `datacenter` traffic flows unthrottled without inflating residential savings metrics, while `/custom/proxy-guard/metrics` and `#resi-efficiency` report exact `RESI Used vs. RESI Saved` figures.
+2. **`:3128` Daemon vs. `stdio-stream` Worker Isolation (`v1.68.1+`)**:
+   - Dedicated `proxy-guard-proxy.service` (`--proxy-port 3128`) owns port `3128` with fail-fast `exit(1)` on bind conflicts and `BinaryIdentityWatcher` hot-reload, while gateway `stdio-stream` workers skip binding `:3128` and share live state through SQLite `mod_proxy_guard__*`.
+3. **8 Rotation Strategies & Auto-Region `https://` Gateways (`v1.66.0`–`v1.68.2`)**:
+   - Adds `cost_bandit` (UCB cost/latency/reliability bandit), `p2c_peak_ewma` (Power-of-Two-Choices Peak-EWMA), and `clean_strict`, plus kernel `poll`/`splice` zero-copy tunneling, prewarmed TLS/SOCKS5 pools, Happy-Eyeballs hedged dialing, and multi-record PQ-TLS SNI inspection.
+   - Auto-detects `https://` regional gateways (`na1.px.enzonic.com` -> `region: "NA"`, `region_only: true`, `country: null`) and strictly excludes `region_only` proxies whenever a specific `country` filter is requested.
+4. **Separate Isolated Per-Module MCP (`/mcp/proxy-guard`, `toolcase-gateway v0.17.0+` / `v0.18.1+`)**:
+   - Connect agents directly to `POST /mcp/proxy-guard` (unprefixed 17 tools, `GW_MCP_KEY_PROXY_GUARD` scoped auth, `/mcp/proxy-guard/t/<token>` headerless path-token support) in addition to global `POST /mcp` (`proxy-guard__<tool>`).

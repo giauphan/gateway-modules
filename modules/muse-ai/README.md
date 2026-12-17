@@ -21,3 +21,100 @@ Native Rust standalone module for [`gateway-modules`](https://github.com/giaupha
 - **Dual Transport Modes**:
   - `stdio-stream` (`persistent_stdio` JSON-RPC over stdin/stdout — default in `module.json`).
   - `local-http` (`./run.sh --serve 127.0.0.1:18991` — optional direct TCP HTTP server for >30s synchronous `?wait=true` calls).
+
+---
+
+## Separate Isolated Per-Module MCP Server (`toolcase-gateway v0.17.0+` / `v0.18.1+`)
+
+`muse-ai` (`v0.3.0`) exposes its own **isolated, zero-leakage MCP control plane** (`serverInfo.name = "toolcase-gateway/muse-ai"`) compliant with MCP specifications **`2024-11-05`**, **`2025-03-26`**, **`2025-06-18`**, and **`2025-11-25`** (JSON-RPC 2.0 single & batch requests, `202 Accepted` notifications, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`).
+
+| Transport Mode | Endpoint / Command | Tool Naming & Isolation |
+| :--- | :--- | :--- |
+| **Isolated Streamable HTTP (Recommended)** | `POST /mcp/muse-ai` (`DELETE /mcp/muse-ai` -> `204`) | **Unprefixed** tools; zero `gateway_*` admin or sibling module leakage |
+| **Isolated Legacy SSE** | `GET /mcp/muse-ai/sse` + `POST /mcp/muse-ai/messages?sessionId=<uuid>` | **Unprefixed**; SSE `sessionId` bound strictly to `muse-ai` (`403` on cross-scope reuse) |
+| **Headerless Web-Client Path-Token** | `POST /mcp/muse-ai/t/<TOKEN>` and `GET /mcp/muse-ai/t/<TOKEN>/sse` | **Unprefixed**; path token redacted as `/t/[MASKED]` in gateway access logs |
+| **Direct Standalone Module MCP** | `POST /custom/muse-ai/mcp` | **Unprefixed**; handled directly by the `muse-ai` process |
+| **Local IDE `stdio` CLI** | `toolcase-gateway --mcp --module muse-ai` | **Unprefixed** JSON-RPC 2.0 over `stdin`/`stdout` |
+| **Global Aggregated Gateway MCP** | `POST /mcp` and `GET /mcp/sse` | **Prefixed** as `muse-ai__<tool_name>` alongside other enabled modules |
+
+### Scoped Authentication & Security Controls
+
+- **Least-Privilege Module Token**: Issue a token restricted exclusively to `muse-ai` via `GW_MCP_KEY_MUSE_AI=<secret>` or `GW_MCP_MODULE_KEYS="muse-ai:<secret>"`. Verified in fixed-iteration constant time; using this token on global `/mcp`, `/api/v1/*`, or another module returns **`HTTP 403 Forbidden`**.
+- **Direct Loopback vs. Reverse-Proxy Enforcement (`GW_TRUST_LOOPBACK=true`)**: Direct `127.0.0.1` / `::1` callers without reverse-proxy headers (`Cf-Connecting-Ip`, `Cf-Ray`, `X-Forwarded-For`, `Forwarded`) are trusted locally when `GW_TRUST_LOOPBACK=true`, while external / Cloudflare Tunnel callers must authenticate via `Authorization: Bearer <TOKEN>`, `X-API-Key: <TOKEN>`, or `/mcp/muse-ai/t/<TOKEN>`.
+- **DNS-Rebinding & Argument Guards**: Browser `Origin` headers must match loopback or `GW_MCP_ALLOWED_ORIGINS` (`403` otherwise), unsupported `MCP-Protocol-Version` headers return `400`, and all `tools/call` payloads enforce JSON Schema + recursive NUL-byte (`\0`) rejection (`-32602`).
+
+```json
+{
+  "mcpServers": {
+    "muse-ai": {
+      "type": "streamable-http",
+      "url": "https://gateway.genrostore.com/mcp/muse-ai",
+      "headers": {
+        "Authorization": "Bearer <GW_MCP_KEY_MUSE_AI>"
+      }
+    }
+  }
+}
+```
+
+*(Note: Toolcase Gateway also exposes the built-in Muse MCP alias at `POST /muse-ai/mcp` and `POST /mcp/muse`.)*
+
+### Complete 13-Tool MCP Catalog
+
+| Unprefixed Tool (`/mcp/muse-ai`) | Required Args | Key Optional Parameters | Description |
+| :--- | :--- | :--- | :--- |
+| `chat` | `prompt` | `reply_thread_id`, `model` | Send a chat prompt (or multi-turn continuation via reply_thread_id) to Muse AI over Noise XX encrypted CVM transport with automatic account pool failover. |
+| `create_image` | `prompt` | `model`, `aspect_ratio`, `wait`, `idempotency_key` | Create or enqueue a Muse AI image generation job. |
+| `get_image_job` | `id` | *(none)* | Retrieve status and resolved media URL for an image generation job by ID. |
+| `create_video` | `prompt` | `aspect_ratio`, `duration`, `negative_prompt`, `image_url`, `parent_id`, `memory_key`, `use_memory`, `character_bible` ... | Create or enqueue a Muse AI video generation job (single <=10s clip or multi-scene up to 60s FFmpeg-stitched video with cross-account continuity memory). |
+| `get_video_job` | `id` | *(none)* | Retrieve status, multi-scene progress, revision history, and media URL for a video job by ID. |
+| `import_har_session` | `har_content` | `label`, `account_id` | Extract Muse AI session cookies, WebSocket tokens, and VM ID from an inline .har JSON string or raw Cookie header, upsert into SQLite & MuseAccountPool, and auto-bootstrap video skills. |
+| `list_accounts` | *(none)* | *(none)* | List all pooled Muse AI accounts with masked credentials, active concurrency leases, and cooldown state. |
+| `upsert_accounts` | `accounts` | *(none)* | Add or update one or more Muse AI accounts in the multi-account pool, auto-bootstrap video skills, and persist to SQLite. |
+| `remove_account` | `id` | *(none)* | Remove a Muse AI account by ID from the pool and SQLite storage. |
+| `cleanup_threads` | *(none)* | `older_than_secs` | Run a retention cleanup cycle across remote CVM sessions, local tracked threads, expired image_jobs, expired video_jobs, and multi-scene intermediate artifacts. |
+| `list_video_skills` | *(none)* | *(none)* | List built-in and custom video production SKILL.md modules and per-account bootstrap status. |
+| `recall_video_memory` | *(none)* | `memory_key`, `limit` | Recall a cross-account persistent VideoMemoryRecord by memory_key, or list recent video memories. |
+| `save_video_memory` | `memory_key` | `scope`, `character_bible`, `style_grade`, `camera_lens_anchor`, `voice_profile`, `prop_state_json`, `last_frame_path`, `last_scene_index` | Create or update a persistent cross-account VideoMemoryRecord in SQLite. |
+
+---
+
+## HTTP REST Endpoints (`/custom/muse-ai/*`)
+
+| Method & Path | Description |
+| :--- | :--- |
+| `GET /health` | Liveness, singleton daemon PID, active account pool health, and `MuseSkillBootstrap` pack status |
+| `GET /ui` | Zero-CDN interactive Muse AI studio, HAR importer, account pool manager, and video preview UI |
+| `GET /v1/models` | Lists available Muse chat, image, and 60s multi-scene video models |
+| `POST /v1/chat/completions` | OpenAI-compatible synchronous and SSE streaming chat completions via Noise XX CVM |
+| `POST /v1/create-image` & `POST /v1/images/generations` | Submits async or `?wait=true` image generation job on dedicated `image_queue` |
+| `GET /v1/images/{id}` & `GET /v1/images/{id}/content` | Polls image status or downloads image bytes (`?format=jpg` converts WebP for Telegram `sendPhoto`) |
+| `POST /v1/create-video` & `POST /v1/videos` | Submits single-clip or multi-scene (up to 60s, 24 fps) video job with continuity & optional HMAC webhook |
+| `GET /v1/videos/{id}` | Polls video render progress, scene breakdown, audio/dimension probe metadata, and local cache status |
+| `GET, HEAD /v1/videos/{id}/content` | Zero-copy `x-gateway-sendfile` + `HTTP 206 Partial Content` byte-range MP4 streaming |
+| `GET /v1/videos/{id}/thumbnail` | Singleflight `<= 320px` (`< 200 KB`) JPEG poster extraction for Telegram `sendVideo` |
+| `GET, POST /v1/accounts` & `POST /v1/har/import` | Multi-account pool management (`mod_muse_ai__account`) and 1-click browser HAR session import |
+| `GET, POST /v1/skills` & `POST /v1/accounts/{id}/bootstrap-skills` | Inspects or triggers `MuseSkillBootstrap` (`director-dramaturgy`, `continuity-i2v-delta`, `audio-dialogue-isolation`) |
+| `GET, POST /v1/memories` & `GET, PUT, PATCH, DELETE /v1/memories/{key}` | Reads or updates persistent cross-account `MuseVideoMemory` (`mod_muse_ai__memory`) continuity records |
+| `POST /mcp` & `GET /mcp/sse` | Direct standalone Streamable HTTP & SSE MCP endpoints |
+
+---
+
+## Key Environment & Configuration Settings
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `GW_MUSEAI_WS_HEARTBEAT_SECS` | `10` (`5` on carrier-NAT) | Active WebSocket `Ping` interval preventing idle proxy/NAT drops during 60–180s video diffusion |
+| `GW_MUSEAI_STATIC_PROXY_URL` | `static_ip~~unmetered` | Unmetered static proxy route for heavy media transfers (`0` bytes metered RESI) |
+| `GW_MUSEAI_MEDIA_BYPASS_PROXY` | `true` | Direct-first CDN download bypass for external reference attachments and finished clips |
+| `GW_MUSEAI_MAX_CONCURRENT_PER_ACCOUNT` | `2` | Per-account concurrency slot cap across `least_loaded_round_robin` |
+| `GW_MUSEAI_QUEUE_WORKERS` | `32` | Bounded async worker pool size (`max_queue_depth: 2000`) |
+
+## Build & Verification
+
+```bash
+cd modules/muse-ai
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked
+```
