@@ -123,6 +123,11 @@ pub fn render_dashboard_html_with_context(
     let resi_reqs = metrics.residential_requests();
     let resi_saved_bytes = metrics.effective_resi_bytes_saved();
     let resi_blocked_reqs = metrics.effective_resi_blocked_requests();
+    let direct_bypass_note = if metrics.direct_bypassed_requests > 0 {
+        format!(" &middot; {} direct CDN", metrics.direct_bypassed_requests)
+    } else {
+        String::new()
+    };
     let est_unmetered_bytes = metrics.estimated_unmetered_upstream_bytes;
     let mb_saved = (resi_saved_bytes as f64) / 1_048_576.0;
     let gb_saved = (resi_saved_bytes as f64) / 1_073_741_824.0;
@@ -398,7 +403,7 @@ pub fn render_dashboard_html_with_context(
       <div style="padding:8px 12px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);">
         <div class="muted" style="font-size:11px;">RESI Optimized (GB Saved)</div>
         <div style="font-size:16px;font-weight:700;color:#3fb950;">{gb_saved:.4} GB <span class="muted" style="font-size:12px;font-weight:400;">({mb_saved:.2} MB)</span></div>
-        <div class="muted" style="font-size:11px;">{resi_blocked_reqs} RESI blocked &middot; ${cost_saved:.4} saved</div>
+        <div class="muted" style="font-size:11px;">{resi_blocked_reqs} RESI blocked{direct_bypass_note} &middot; ${cost_saved:.4} saved</div>
       </div>
       <div style="padding:8px 12px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);">
         <div class="muted" style="font-size:11px;">Static / Unmetered Non-RESI</div>

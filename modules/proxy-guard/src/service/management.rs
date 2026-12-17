@@ -68,6 +68,44 @@ impl ProxyGuardService {
             self.mark_metrics_dirty();
         }
     }
+
+    /// Returns `true` when `raw_url_or_host` matches an explicitly whitelisted domain or parent suffix.
+    #[must_use]
+    pub fn is_host_whitelisted(&self, raw_url_or_host: &str) -> bool {
+        if let Ok(engine) = self.cached_engine.read() {
+            engine.is_host_whitelisted(raw_url_or_host)
+        } else {
+            false
+        }
+    }
+
+    /// Evaluates whether heavy/unmetered payload bypass is permitted for `query` on `target_url_or_host`.
+    ///
+    /// - Explicit `~allow_heavy` permits heavy streams unless RESI was forced onto a non-RESI client.
+    /// - `~unmetered` permits heavy pass-through on non-RESI pools, and on `RESI` **only** when
+    ///   `target_url_or_host` is explicitly whitelisted (e.g. `muse.ai` / `metaaivm.com` CVM WebSockets),
+    ///   keeping `TunnelBudgetPolicy` and Layer-2 MIME Guard active for all other hosts on RESI.
+    #[must_use]
+    pub fn allows_heavy_payload_for_route(
+        &self,
+        query: &ProxySelectionQuery,
+        target_url_or_host: &str,
+        routed_is_resi: bool,
+        rule_forced_resi: bool,
+        client_requested_non_resi: bool,
+    ) -> bool {
+        if routed_is_resi && (rule_forced_resi || client_requested_non_resi) {
+            return false;
+        }
+        let Some(raw_tag) = query.tag.as_deref() else {
+            return false;
+        };
+        match raw_tag.trim().to_ascii_lowercase().as_str() {
+            "allow_heavy" | "allowheavy" | "allow-heavy" => true,
+            "unmetered" => !routed_is_resi || self.is_host_whitelisted(target_url_or_host),
+            _ => false,
+        }
+    }
 }
 
 impl RuleManagementPort for ProxyGuardService {

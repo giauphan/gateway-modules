@@ -162,12 +162,6 @@ pub fn handle_http_request(
     }
 
     let client_requested_non_resi = is_explicit_non_resi_pool(attempt_query.pool.as_deref());
-    let base_allow_heavy = attempt_query.tag.as_deref().is_some_and(|t| {
-        matches!(
-            t.trim().to_ascii_lowercase().as_str(),
-            "allow_heavy" | "allowheavy" | "allow-heavy" | "unmetered"
-        )
-    });
     let mut decision_committed = false;
 
     for attempt in 0..max_attempts {
@@ -301,8 +295,13 @@ pub fn handle_http_request(
             }
         }
 
-        let allow_heavy = base_allow_heavy
-            && !(routed_is_resi && (rule_forced_resi || client_requested_non_resi));
+        let allow_heavy = service.allows_heavy_payload_for_route(
+            &attempt_query,
+            target,
+            routed_is_resi,
+            rule_forced_resi,
+            client_requested_non_resi,
+        );
         let is_resi_route = !allow_heavy && routed_is_resi;
         let max_resi_rx = is_resi_route.then_some(DEFAULT_RESI_MAX_PAYLOAD_BYTES);
         let resi_quotas = ResiQuotas::new(

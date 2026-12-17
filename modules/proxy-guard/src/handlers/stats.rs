@@ -55,6 +55,10 @@ pub fn handle_get_metrics(service: &ProxyGuardService) -> Value {
             "resi_blocked_requests".to_string(),
             json!(resi_blocked_requests),
         );
+        obj.insert(
+            "resi_direct_bypassed_requests".to_string(),
+            json!(metrics.direct_bypassed_requests),
+        );
         obj.insert("resi_requests".to_string(), json!(resi_requests));
         obj.insert("resi_bytes_tx".to_string(), json!(resi_bytes_tx));
         obj.insert("resi_bytes_rx".to_string(), json!(resi_bytes_rx));

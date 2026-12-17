@@ -119,8 +119,9 @@ pub(super) fn open_connect_tunnel_with_eval<'a>(
         resolved_query.client_ip = client_ip.map(str::to_string);
     }
     let client_requested_non_resi = is_explicit_non_resi_pool(resolved_query.pool.as_deref());
-    let mut allow_heavy = query_allows_heavy_payload(&resolved_query);
-    let forbid_resi = reject_unverified_resi && !allow_heavy;
+    let pre_allow_heavy = query_allows_heavy_payload(&resolved_query);
+    let mut rule_forced_resi_route = false;
+    let forbid_resi = reject_unverified_resi && !pre_allow_heavy;
     let force_round_robin = resolved_query.round_robin
         || resolved_query.strategy == Some(ProxyRotationStrategy::RoundRobin);
     resolved_query.lease_affinity = !force_round_robin;
@@ -197,9 +198,7 @@ pub(super) fn open_connect_tunnel_with_eval<'a>(
             ) {
                 Some((s, l, is_r, _lbl, pid, guard)) => {
                     let final_is_resi = is_r || is_residential_pool_or_tag(&effective_pool);
-                    if final_is_resi && (rule_forced_resi || client_requested_non_resi) {
-                        allow_heavy = false;
-                    }
+                    rule_forced_resi_route = rule_forced_resi;
                     (s, l, effective_pool, final_is_resi, Some(pid), Some(guard))
                 }
                 None if effective_forbid_resi => {
@@ -279,9 +278,13 @@ pub(super) fn open_connect_tunnel_with_eval<'a>(
         service.commit_live_proxy_decision(&decision, client_ip, selected_proxy_id);
     }
 
-    if is_resi && client_requested_non_resi {
-        allow_heavy = false;
-    }
+    let allow_heavy = service.allows_heavy_payload_for_route(
+        &resolved_query,
+        eval_host_port,
+        is_resi,
+        rule_forced_resi_route,
+        client_requested_non_resi,
+    );
 
     Ok(EstablishedTunnel {
         upstream,
