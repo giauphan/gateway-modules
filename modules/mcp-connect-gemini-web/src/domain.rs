@@ -31,7 +31,9 @@ Use agy_server_status to check server health and git state, agy_ask_readonly \
 for read-only code inspection or planning, agy_write_files to write codebase \
 files directly into an allowed workspace, agy_run_command to execute allowlisted \
 local dev/git/gh commands, agy_ssh_exec to run commands on configured SSH hosts \
-(such as sandbox-video), and agy_run_task for full autonomous agentic tasks.";
+(such as sandbox-video), agy_cleanup to safely remove temp/release files, prune \
+worktrees, run cargo clean, or atomically swap & reload the bridge binary, and \
+agy_run_task for full autonomous agentic tasks.";
 
 #[derive(Debug, Error)]
 pub enum DomainError {
@@ -358,8 +360,68 @@ pub fn tools_schema(
         cloudflare_tunnel_tool_schema(),
         write_files_tool_schema(),
         run_command_tool_schema(max_timeout_sec),
-        ssh_exec_tool_schema(ssh_allowed_hosts)
+        ssh_exec_tool_schema(ssh_allowed_hosts),
+        cleanup_tool_schema()
     ])
+}
+
+fn cleanup_tool_schema() -> Value {
+    json!({
+        "name": "agy_cleanup",
+        "description": "Safely cleans up temporary/release files inside ALLOWED_ROOT or /tmp, prunes stale git worktrees, runs cargo clean, atomically installs compiled binaries without 'Text file busy' (ETXTBSY), and optionally triggers a graceful bridge reload. Hard-blocks git repo roots and protected credential paths.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workdir": {
+                    "type": "string",
+                    "description": "Optional workspace path inside ALLOWED_ROOT (default: default_workdir)."
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "If true, previews all cleanup actions and bytes freed without modifying disk or reloading."
+                },
+                "remove_paths": {
+                    "type": "array",
+                    "description": "Specific files or temp directories to remove inside ALLOWED_ROOT or /tmp (max 50; blocks repo roots and protected paths).",
+                    "items": { "type": "string" }
+                },
+                "clean_tmp_artifacts": {
+                    "type": "boolean",
+                    "description": "If true, removes safe known temp entries under /tmp (wt-*, test_*, muse_smoke_*, release_notes_*)."
+                },
+                "prune_worktrees": {
+                    "type": "boolean",
+                    "description": "If true, runs 'git worktree prune -v' in workdir."
+                },
+                "cargo_clean": {
+                    "type": "boolean",
+                    "description": "If true, runs 'cargo clean' in workdir when Cargo.toml exists."
+                },
+                "atomic_install_binary": {
+                    "type": "object",
+                    "description": "Atomically copies src -> staged file -> rename(dst) to avoid ETXTBSY ('Text file busy').",
+                    "properties": {
+                        "src": { "type": "string", "description": "Source binary path inside ALLOWED_ROOT." },
+                        "dst": { "type": "string", "description": "Destination binary path inside ALLOWED_ROOT." }
+                    },
+                    "required": ["src", "dst"],
+                    "additionalProperties": false
+                },
+                "reload_bridge": {
+                    "type": "boolean",
+                    "description": "If true (and dry_run=false), schedules a graceful self-exit 500ms after replying so the watchdog/systemd restarts the updated bridge."
+                }
+            },
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "Cleanup Workspace Artifacts & Atomic Reload",
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }
+    })
 }
 
 fn ssh_exec_tool_schema(ssh_allowed_hosts: &[String]) -> Value {

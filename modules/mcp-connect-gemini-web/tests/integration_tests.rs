@@ -232,12 +232,12 @@ fn service_tools_and_jsonrpc_dispatch() {
     assert_eq!(init_val["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(init_val["result"]["serverInfo"]["name"], "agy-vps-bridge");
 
-    // tools/list returns 7 tools (including agy_cloudflare_tunnel, agy_write_files, agy_run_command, agy_ssh_exec)
+    // tools/list returns 8 tools (including agy_cloudflare_tunnel, agy_write_files, agy_run_command, agy_ssh_exec, agy_cleanup)
     let list_resp = service
         .dispatch_jsonrpc(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
         .unwrap_or_default();
     let tools = list_resp["result"]["tools"].as_array().map_or(0, Vec::len);
-    assert_eq!(tools, 7);
+    assert_eq!(tools, 8);
 
     // agy_server_status
     let status_resp = service
@@ -789,6 +789,97 @@ fn agy_ssh_exec_enforces_host_allowlist_and_command_guard() {
         assert_eq!(
             resp["error"]["code"], -32602,
             "expected blocked remote command: {blocked}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn agy_cleanup_removes_temp_files_atomically_installs_and_blocks_protected_paths() {
+    let root = make_temp_dir("cleanup");
+    let junk_file = root.join("file-clear.sh");
+    let src_bin = root.join("new-bin");
+    let dst_bin = root.join("live-bin");
+    let repo_dir = root.join("my-repo");
+    let _ = std::fs::write(&junk_file, "echo temp\n");
+    let _ = std::fs::write(&src_bin, b"new-binary-payload");
+    let _ = std::fs::write(&dst_bin, b"old-binary-payload");
+    let _ = std::fs::create_dir_all(repo_dir.join(".git"));
+
+    let runner = Arc::new(MockRunner::new(CommandOutput {
+        exit_code: 0,
+        stdout: "ok".to_string(),
+        stderr: String::new(),
+        timed_out: false,
+    }));
+    let service = BridgeService::new(
+        make_test_config(&root, false),
+        "cleanup-test-secret-0123456789".to_string(),
+        runner,
+    );
+
+    // 1. dry_run previews removal + reload without touching disk
+    let dry_resp = service
+        .dispatch_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": {
+                "name": "agy_cleanup",
+                "arguments": {
+                    "dry_run": true,
+                    "remove_paths": ["file-clear.sh"],
+                    "reload_bridge": true
+                }
+            }
+        }))
+        .unwrap_or_default();
+    assert_eq!(dry_resp["result"]["isError"], false);
+    assert!(junk_file.exists());
+
+    // 2. Real cleanup removes junk file and atomically swaps binary
+    let run_resp = service
+        .dispatch_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "tools/call",
+            "params": {
+                "name": "agy_cleanup",
+                "arguments": {
+                    "remove_paths": ["file-clear.sh"],
+                    "prune_worktrees": true,
+                    "atomic_install_binary": {
+                        "src": "new-bin",
+                        "dst": "live-bin"
+                    }
+                }
+            }
+        }))
+        .unwrap_or_default();
+    assert_eq!(run_resp["result"]["isError"], false);
+    assert!(!junk_file.exists());
+    assert_eq!(
+        std::fs::read(&dst_bin).unwrap_or_default(),
+        b"new-binary-payload"
+    );
+
+    // 3. Hard-blocks git repo roots, protected paths, and traversal
+    for blocked in ["my-repo", ".git/config", "../escape", "config.json"] {
+        let resp = service
+            .dispatch_jsonrpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "agy_cleanup",
+                    "arguments": { "remove_paths": [blocked] }
+                }
+            }))
+            .unwrap_or_default();
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected blocked cleanup path: {blocked}"
         );
     }
 
