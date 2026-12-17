@@ -114,8 +114,46 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
         None => (None, append_flag),
     };
 
-    // 1. Multi-proxy pool (authoritative when non-empty)
     let group_mode = prefers_group_proxy(body);
+
+    // 0. Declarative upstream_proxies array (additive when upstream_proxy_pool is omitted)
+    let mut declarative_added = false;
+    if body.get("upstream_proxy_pool").is_none() {
+        if let Some(arr) = body.get("upstream_proxies").and_then(|v| v.as_array()) {
+            let mut batch = Vec::new();
+            for item in arr {
+                let item_group = if item.is_object()
+                    && (item.get("group_proxy").is_some()
+                        || item.get("expand_mode").is_some()
+                        || item.get("expand_list").is_some())
+                {
+                    prefers_group_proxy(item)
+                } else {
+                    group_mode
+                };
+                match parse_proxy_input_with_mode(item, item_group) {
+                    Ok(expanded) => {
+                        for p in expanded {
+                            batch.push(apply_default_country(
+                                p,
+                                default_country.as_deref(),
+                                force_cc_username,
+                            ));
+                        }
+                    }
+                    Err(e) => return make_error_resp(400, &e),
+                }
+            }
+            if !batch.is_empty() {
+                if let Err(e) = service.add_proxies_batch(batch) {
+                    return make_error_resp(500, &e);
+                }
+                declarative_added = true;
+            }
+        }
+    }
+
+    // 1. Multi-proxy pool (authoritative when non-empty)
     let mut pool_populated = false;
     if let Some(pool_raw) = body.get("upstream_proxy_pool").and_then(|v| v.as_str()) {
         let mut new_proxies = Vec::new();
@@ -142,7 +180,7 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
     }
 
     // 2. Fallback single proxy url or structured 4-field proxy (server_address/host, port, account/username, password)
-    if !pool_populated {
+    if !pool_populated && !declarative_added {
         let single_url = body
             .get("upstream_proxy_url")
             .and_then(|v| v.as_str())
@@ -359,6 +397,52 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
         };
         if let Err(e) = service.set_resi_allowed_providers(parsed) {
             return make_error_resp(500, &e);
+        }
+    }
+
+    // 12. Optional declarative whitelist_domains, routing_rules, and custom_blocked_domains
+    if let Some(wl_arr) = body.get("whitelist_domains").and_then(|v| v.as_array()) {
+        for item in wl_arr {
+            if let Some(dom) = item.as_str() {
+                if let Err(e) = service.add_whitelist_domain(dom) {
+                    return make_error_resp(500, &e);
+                }
+            }
+        }
+    }
+    if let Some(rr_arr) = body.get("routing_rules").and_then(|v| v.as_array()) {
+        for item in rr_arr {
+            if let Some(rule) = crate::storage::config_sync::parse_routing_rule_entry(item) {
+                let res = match rule.action {
+                    crate::domain::RuleAction::BypassDirect => {
+                        service.add_direct_bypass_domain(&rule.pattern, Some(&rule.name))
+                    }
+                    crate::domain::RuleAction::RoutePool(ref pool) => {
+                        let dom = if rule.pattern_type == crate::domain::PatternType::DomainSuffix {
+                            format!("*.{}", rule.pattern)
+                        } else {
+                            rule.pattern.clone()
+                        };
+                        service.add_pool_route_domain(&dom, pool, Some(&rule.name))
+                    }
+                    _ => service.add_blocked_domain(&rule.pattern, Some(&rule.name)),
+                };
+                if let Err(e) = res {
+                    return make_error_resp(500, &e);
+                }
+            }
+        }
+    }
+    if let Some(cb_arr) = body
+        .get("custom_blocked_domains")
+        .and_then(|v| v.as_array())
+    {
+        for item in cb_arr {
+            if let Some(dom) = item.as_str() {
+                if let Err(e) = service.add_blocked_domain(dom, None) {
+                    return make_error_resp(500, &e);
+                }
+            }
         }
     }
 

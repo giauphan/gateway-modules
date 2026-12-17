@@ -446,14 +446,17 @@ impl super::UpstreamProxy {
 
     #[must_use]
     pub fn effective_pool_label(&self, requested_pool: Option<&str>) -> String {
-        if let Some(req) = requested_pool.map(str::trim).filter(|s| !s.is_empty()) {
+        let is_meaningful_pool = |s: &&str| {
+            !s.is_empty() && !s.eq_ignore_ascii_case("default") && !s.eq_ignore_ascii_case("auto")
+        };
+        if let Some(req) = requested_pool.map(str::trim).filter(is_meaningful_pool) {
             return req.to_string();
         }
         if let Some(pool) = self
             .pool_name
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(is_meaningful_pool)
         {
             return pool.to_string();
         }
@@ -461,6 +464,8 @@ impl super::UpstreamProxy {
             "residential".to_string()
         } else if self.is_static_ip_product() {
             "static_ip".to_string()
+        } else if self.is_datacenter_product() {
+            "datacenter".to_string()
         } else {
             "default".to_string()
         }

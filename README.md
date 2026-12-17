@@ -61,7 +61,7 @@ gateway-modules/
 | **`daily-news`** | **Daily News & Content Discovery Service** | `1.22.9` | `/custom/daily-news` | `news`, `content_discovery`, `chat_completions`, `models`, `redis`, `mcp` | [`modules/daily-news`](modules/daily-news) |
 | **`facebook-suite`** | **Meta Business Suite / Facebook Creator Studio Adapter** | `1.3.3` | `/custom/facebook` | `studio`, `composer`, `upload`, `publish`, `reels`, `stories`, `auto_translate`, `mcp` | [`modules/facebook-suite`](modules/facebook-suite) |
 | **`tiktok-studio`** | **TikTok Creator Studio Adapter** | `1.1.0` | `/custom/tiktok` | `studio`, `items`, `download`, `publish`, `upload`, `chat_completions`, `models`, `mcp` | [`modules/tiktok-studio`](modules/tiktok-studio) |
-| **`proxy-guard`** | **Proxy Guard & Traffic Optimizer** | `1.69.0` | `/custom/proxy-guard` | `traffic_optimization`, `adblock`, `proxy_interception`, `analytics_filtering`, `bandwidth_saving`, `mcp` | [`modules/proxy-guard`](modules/proxy-guard) |
+| **`proxy-guard`** | **Proxy Guard & Traffic Optimizer** | `1.70.0` | `/custom/proxy-guard` | `traffic_optimization`, `adblock`, `proxy_interception`, `analytics_filtering`, `bandwidth_saving`, `mcp` | [`modules/proxy-guard`](modules/proxy-guard) |
 | **`gemini-web-module`** | **Gemini Web Module** | `0.3.9` | `/custom/gemini-web` | `chat_completions`, `models`, `tasks`, `conversations`, `mcp` | [`modules/gemini-web-module`](modules/gemini-web-module) |
 | **`colab-cron`** | **Colab CI/CD & Cron Orchestrator** | `1.18.1` | `/custom/colab-cron` | `cron`, `cicd`, `colab_cluster`, `tasks`, `mcp`, `persistent_stdio`, `models`, `chat_completions` | [`modules/colab-cron`](modules/colab-cron) |
 | **`muse-ai`** | **Muse AI Standalone Module** | `0.3.0` | `/custom/muse-ai` | `chat_completions`, `chat`, `models`, `image`, `video`, `skills`, `memory`, `threads`, `cron`, `mcp`, `persistent_stdio` | [`modules/muse-ai`](modules/muse-ai) |
@@ -74,7 +74,7 @@ Every module in this repository exposes **both** an isolated gateway MCP control
 | Module ID | Version | Tools | Isolated Gateway MCP | Headerless Path-Token MCP | Direct Standalone MCP | Scoped Env Key |
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- |
 | `colab-cron` | `1.18.1` | 37 | `POST /mcp/colab-cron` | `/mcp/colab-cron/t/<tok>` | `POST /custom/colab-cron/mcp` | `GW_MCP_KEY_COLAB_CRON` |
-| `proxy-guard` | `1.69.0` | 17 | `POST /mcp/proxy-guard` | `/mcp/proxy-guard/t/<tok>` | `POST /custom/proxy-guard/mcp` | `GW_MCP_KEY_PROXY_GUARD` |
+| `proxy-guard` | `1.70.0` | 17 | `POST /mcp/proxy-guard` | `/mcp/proxy-guard/t/<tok>` | `POST /custom/proxy-guard/mcp` | `GW_MCP_KEY_PROXY_GUARD` |
 | `muse-ai` | `0.3.0` | 13 | `POST /mcp/muse-ai` | `/mcp/muse-ai/t/<tok>` | `POST /custom/muse-ai/mcp` | `GW_MCP_KEY_MUSE_AI` |
 | `daily-news` | `1.22.9` | 11 | `POST /mcp/daily-news` | `/mcp/daily-news/t/<tok>` | `POST /custom/daily-news/mcp` | `GW_MCP_KEY_DAILY_NEWS` |
 | `gemini-web-module` | `0.3.9` | 11 | `POST /mcp/gemini-web-module` | `/mcp/gemini-web-module/t/<tok>` | `POST /custom/gemini-web/mcp` | `GW_MCP_KEY_GEMINI_WEB_MODULE` |

@@ -181,6 +181,13 @@ impl RulesEngine {
         &self.default_route
     }
 
+    /// Returns `true` when `raw_url_or_host` matches an explicitly whitelisted domain or parent suffix.
+    #[must_use]
+    pub fn is_host_whitelisted(&self, raw_url_or_host: &str) -> bool {
+        let lower_host = extract_host(raw_url_or_host);
+        self.is_whitelisted(&lower_host)
+    }
+
     fn best_domain_index(
         lower_host: &str,
         exact_map: &HashMap<String, usize>,
@@ -418,17 +425,32 @@ impl RulesEngine {
         ) {
             0
         } else {
+            let is_connect_other =
+                method_upper == "CONNECT" && resource_type == ResourceType::Other;
             match rule.category {
-                RuleCategory::HeavyMedia => resource_type.typical_byte_size(),
+                RuleCategory::HeavyMedia => {
+                    if is_connect_other {
+                        524_288
+                    } else {
+                        resource_type.typical_byte_size()
+                    }
+                }
                 RuleCategory::Font => 120_000,
                 RuleCategory::Analytics | RuleCategory::Advertising | RuleCategory::Telemetry => {
                     match resource_type {
                         ResourceType::Script => 85_000,
                         ResourceType::Beacon | ResourceType::Image => 2_500,
+                        _ if is_connect_other => 45_000,
                         _ => 15_000,
                     }
                 }
-                RuleCategory::Custom => resource_type.typical_byte_size().max(20_000),
+                RuleCategory::Custom => {
+                    if is_connect_other {
+                        65_000
+                    } else {
+                        resource_type.typical_byte_size().max(20_000)
+                    }
+                }
             }
         };
 
