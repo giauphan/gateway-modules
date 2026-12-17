@@ -27,7 +27,7 @@ jobs:
 
       - name: Install Ruff & lint Python modules and tests
         run: |
-          python3 -m pip install --quiet ruff==0.9.10
+          python3 -m pip install --quiet --only-binary :all: ruff==0.9.10
           python3 -m py_compile modules/facebook-suite/adapter.py modules/facebook-suite/facebook_suite/*.py modules/facebook-suite/tests/*.py scripts/verify_all_modules.py
           python3 -m ruff check --select E,F,W,B --ignore E501 modules/facebook-suite modules/proxy-guard/tests/*.py modules/gemini-web-module/tests/*.py scripts/verify_all_modules.py
 
