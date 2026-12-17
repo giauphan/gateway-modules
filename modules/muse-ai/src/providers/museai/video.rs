@@ -9,6 +9,7 @@ mod handlers;
 pub mod inline_script;
 pub mod media;
 pub mod multi_scene;
+mod multi_scene_persist;
 pub(crate) mod multipart;
 mod pipeline;
 mod request;

@@ -125,6 +125,9 @@ jobs:
       - name: Run dedicated v0.2.8+ Noise XX + 6-scene FFmpeg video pipeline E2E suite
         run: cargo test --locked --test video_pipeline_v028_e2e -- --nocapture
 
+      - name: Run v0.3.0 Skill Bootstrap & Cross-Account Video Memory failover E2E suite
+        run: cargo test --locked --test skill_bootstrap_and_video_memory_v030_e2e -- --nocapture
+
       - name: Run full unit, MCP, WebSocket auth & multi-thread regression suite
         run: cargo test --locked --all-targets --all-features
 
@@ -166,6 +169,16 @@ jobs:
                   {"method": "GET", "path": "/custom/muse-ai/health"},
                   {"method": "GET", "path": "/custom/muse-ai/video/models"},
                   {"method": "GET", "path": "/custom/muse-ai/tools"},
+                  {"method": "GET", "path": "/custom/muse-ai/v1/skills"},
+                  {
+                      "method": "POST",
+                      "path": "/custom/muse-ai/v1/memories",
+                      "body": json.dumps({
+                          "memory_key": "series:ci-smoke",
+                          "character_bible": "CI Fox in woven tunic",
+                          "style_grade": "35mm Pixar warm grade"
+                      }),
+                  },
                   {
                       "method": "POST",
                       "path": "/custom/muse-ai/v1/create-video",
@@ -205,17 +218,28 @@ jobs:
                   check=True,
               )
               lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
-              assert len(lines) == 5, f"Expected 5 RPC responses, got {len(lines)}"
+              assert len(lines) == 7, f"Expected 7 RPC responses, got {len(lines)}"
               health = json.loads(lines[0]["body"])
               assert lines[0]["status"] == 200 and health["status"] == "ok", health
               assert health["version"] == expected_ver, f"{health['version']} != {expected_ver}"
               assert lines[1]["status"] == 200, lines[1]
               tools = json.loads(lines[2]["body"])["tools"]
               tool_names = {t["name"] for t in tools}
-              assert {"create_video", "get_video_job", "cleanup_threads"}.issubset(tool_names), tool_names
-              assert lines[3]["status"] == 400, f"SSRF callback_url must return 400: {lines[3]}"
-              assert lines[4]["status"] == 400, f"Invalid aspect_ratio must return 400: {lines[4]}"
-              print(f"Release binary stdio-stream activation & video security smoke OK (v{expected_ver})")
+              assert {
+                  "create_video",
+                  "get_video_job",
+                  "cleanup_threads",
+                  "list_video_skills",
+                  "recall_video_memory",
+                  "save_video_memory",
+              }.issubset(tool_names), tool_names
+              skills_resp = json.loads(lines[3]["body"])
+              assert lines[3]["status"] == 200 and skills_resp["count"] >= 3, skills_resp
+              mem_resp = json.loads(lines[4]["body"])
+              assert lines[4]["status"] == 200 and mem_resp["status"] == "saved", mem_resp
+              assert lines[5]["status"] == 400, f"SSRF callback_url must return 400: {lines[5]}"
+              assert lines[6]["status"] == 400, f"Invalid aspect_ratio must return 400: {lines[6]}"
+              print(f"Release binary stdio-stream activation, skills, memory & video security smoke OK (v{expected_ver})")
           finally:
               shutil.rmtree(tmp, ignore_errors=True)
           PY

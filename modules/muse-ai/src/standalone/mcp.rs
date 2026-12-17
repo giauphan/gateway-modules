@@ -3,133 +3,159 @@ use std::sync::Arc;
 
 use super::rpc::make_json_resp;
 use super::service::{rewrite_mount_urls, MuseStandaloneService, DEFAULT_MOUNT_PREFIX, MODULE_ID};
+use super::skill_memory_routes::parse_memory_record_from_json;
 use crate::providers::museai::accounts::MuseAccount;
 use crate::providers::museai::media::ArtifactWait;
+use crate::providers::museai::memory::{
+    list_video_memories, recall_video_memory, save_video_memory,
+};
+use crate::providers::museai::skills::{
+    list_bootstrapped_accounts, list_video_skills, BUILTIN_SKILL_PACK_VERSION,
+};
 use serde_json::{json, Value};
 
+fn tool_spec(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    let mut schema = json!({
+        "type": "object",
+        "properties": properties,
+    });
+    if !required.is_empty() {
+        schema["required"] = json!(required);
+    }
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": schema,
+    })
+}
+
 pub fn get_mcp_tools_list() -> Value {
-    json!([
-        {
-            "name": "chat",
-            "description": "Send a chat prompt (or multi-turn continuation via reply_thread_id) to Muse AI over Noise XX encrypted CVM transport with automatic account pool failover.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "prompt": { "type": "string", "description": "User prompt text" },
-                    "reply_thread_id": { "type": "string", "description": "Optional existing Muse thread/session ID for multi-turn continuation" },
-                    "model": { "type": "string", "description": "Model alias (default: muse)" }
-                },
-                "required": ["prompt"]
-            }
-        },
-        {
-            "name": "create_image",
-            "description": "Create or enqueue a Muse AI image generation job (supports async background queue or synchronous wait).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "prompt": { "type": "string", "description": "Image generation prompt" },
-                    "model": { "type": "string", "description": "Image model (default: nano-banana-pro)" },
-                    "aspect_ratio": { "type": "string", "description": "Aspect ratio (1:1, 16:9, 9:16, 4:3, 3:4)" },
-                    "wait": { "type": "boolean", "description": "Wait synchronously for completion (default: false — returns async job ID immediately)" },
-                    "idempotency_key": { "type": "string", "description": "Optional idempotency submission key" }
-                },
-                "required": ["prompt"]
-            }
-        },
-        {
-            "name": "get_image_job",
-            "description": "Retrieve status and resolved media URL for an image generation job by ID.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string", "description": "Image job ID" }
-                },
-                "required": ["id"]
-            }
-        },
-        {
-            "name": "create_video",
-            "description": "Create or enqueue a Muse AI video generation job (single <=10s clip or multi-scene up to 60s FFmpeg-stitched video).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "prompt": { "type": "string", "description": "Video generation prompt" },
-                    "aspect_ratio": { "type": "string", "description": "Aspect ratio (16:9, 9:16, 1:1, 4:3, 5:4)" },
-                    "duration": { "type": "integer", "description": "Target duration in seconds (1..=60; >10s auto-expands into stitched multi-scene plan)" },
-                    "negative_prompt": { "type": "string", "description": "Optional negative prompt" },
-                    "image_url": { "type": "string", "description": "Optional HTTPS, data:image/*, or internal image attachment URL" },
-                    "parent_id": { "type": "string", "description": "Optional parent video job ID for revision editing" },
-                    "wait": { "type": "boolean", "description": "Wait synchronously for completion (default: false — enqueues async background job)" }
-                },
-                "required": ["prompt"]
-            }
-        },
-        {
-            "name": "get_video_job",
-            "description": "Retrieve status, multi-scene progress, revision history, and media URL for a video job by ID.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string", "description": "Video job ID" }
-                },
-                "required": ["id"]
-            }
-        },
-        {
-            "name": "import_har_session",
-            "description": "Extract Muse AI session cookies, WebSocket tokens, and VM ID from an inline .har JSON string or file path and add/update the account in SQLite & MuseAccountPool.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "har_content": { "type": "string", "description": "Inline .har JSON or raw Cookie header text" },
-                    "label": { "type": "string", "description": "Optional human-readable account label" },
-                    "account_id": { "type": "string", "description": "Optional account ID to upsert" }
-                },
-                "required": ["har_content"]
-            }
-        },
-        {
-            "name": "list_accounts",
-            "description": "List all pooled Muse AI accounts with masked credentials, active concurrency leases, and cooldown state.",
-            "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
-            "name": "upsert_accounts",
-            "description": "Add or update one or more Muse AI accounts in the multi-account pool and persist to SQLite.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "accounts": {
-                        "type": "array",
-                        "description": "Array of account objects ({id, label, cookie, base_url, ws_url, vm_id, proxy_url, enabled})",
-                        "items": { "type": "object" }
-                    }
-                },
-                "required": ["accounts"]
-            }
-        },
-        {
-            "name": "remove_account",
-            "description": "Remove a Muse AI account by ID from the pool and SQLite storage.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string", "description": "Account ID to remove" }
-                },
-                "required": ["id"]
-            }
-        },
-        {
-            "name": "cleanup_threads",
-            "description": "Run a retention cleanup cycle across remote CVM sessions, local tracked threads, expired image_jobs, expired video_jobs, and multi-scene intermediate artifacts.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "older_than_secs": { "type": "integer", "description": "TTL threshold in seconds (0 purges all completed jobs & expired threads)" }
+    Value::Array(vec![
+        tool_spec(
+            "chat",
+            "Send a chat prompt (or multi-turn continuation via reply_thread_id) to Muse AI over Noise XX encrypted CVM transport with automatic account pool failover.",
+            json!({
+                "prompt": { "type": "string", "description": "User prompt text" },
+                "reply_thread_id": { "type": "string", "description": "Optional existing Muse thread/session ID for multi-turn continuation" },
+                "model": { "type": "string", "description": "Model alias (default: muse)" }
+            }),
+            &["prompt"],
+        ),
+        tool_spec(
+            "create_image",
+            "Create or enqueue a Muse AI image generation job (supports async background queue or synchronous wait).",
+            json!({
+                "prompt": { "type": "string", "description": "Image generation prompt" },
+                "model": { "type": "string", "description": "Image model (default: nano-banana-pro)" },
+                "aspect_ratio": { "type": "string", "description": "Aspect ratio (1:1, 16:9, 9:16, 4:3, 3:4)" },
+                "wait": { "type": "boolean", "description": "Wait synchronously for completion (default: false — returns async job ID immediately)" },
+                "idempotency_key": { "type": "string", "description": "Optional idempotency submission key" }
+            }),
+            &["prompt"],
+        ),
+        tool_spec(
+            "get_image_job",
+            "Retrieve status and resolved media URL for an image generation job by ID.",
+            json!({ "id": { "type": "string", "description": "Image job ID" } }),
+            &["id"],
+        ),
+        tool_spec(
+            "create_video",
+            "Create or enqueue a Muse AI video generation job (single <=10s clip or multi-scene up to 60s FFmpeg-stitched video with cross-account continuity memory).",
+            json!({
+                "prompt": { "type": "string", "description": "Video generation prompt or multi-scene screenplay" },
+                "aspect_ratio": { "type": "string", "description": "Aspect ratio (16:9, 9:16, 1:1, 4:3, 5:4)" },
+                "duration": { "type": "integer", "description": "Target duration in seconds (1..=60; >10s auto-expands into stitched multi-scene plan)" },
+                "negative_prompt": { "type": "string", "description": "Optional negative prompt" },
+                "image_url": { "type": "string", "description": "Optional HTTPS, data:image/*, or internal image attachment URL" },
+                "parent_id": { "type": "string", "description": "Optional parent video job ID for revision editing" },
+                "memory_key": { "type": "string", "description": "Optional continuity memory key shared across scenes and pooled accounts" },
+                "use_memory": { "type": "boolean", "description": "Enable persistent cross-account video continuity memory & I2V Motion Delta compilation (default: true)" },
+                "character_bible": { "type": "string", "description": "Optional character identity, wardrobe, and facial traits anchor" },
+                "style_grade": { "type": "string", "description": "Optional color grade, lighting, and visual aesthetic anchor" },
+                "wait": { "type": "boolean", "description": "Wait synchronously for completion (default: false — enqueues async background job)" }
+            }),
+            &["prompt"],
+        ),
+        tool_spec(
+            "get_video_job",
+            "Retrieve status, multi-scene progress, revision history, and media URL for a video job by ID.",
+            json!({ "id": { "type": "string", "description": "Video job ID" } }),
+            &["id"],
+        ),
+        tool_spec(
+            "import_har_session",
+            "Extract Muse AI session cookies, WebSocket tokens, and VM ID from an inline .har JSON string or file path, persist to SQLite & MuseAccountPool, and auto-bootstrap video skills.",
+            json!({
+                "har_content": { "type": "string", "description": "Inline .har JSON or raw Cookie header text" },
+                "label": { "type": "string", "description": "Optional human-readable account label" },
+                "account_id": { "type": "string", "description": "Optional account ID to upsert" }
+            }),
+            &["har_content"],
+        ),
+        tool_spec(
+            "list_accounts",
+            "List all pooled Muse AI accounts with masked credentials, active concurrency leases, and cooldown state.",
+            json!({}),
+            &[],
+        ),
+        tool_spec(
+            "upsert_accounts",
+            "Add or update one or more Muse AI accounts in the multi-account pool, auto-bootstrap video skills, and persist to SQLite.",
+            json!({
+                "accounts": {
+                    "type": "array",
+                    "description": "Array of account objects ({id, label, cookie, base_url, ws_url, vm_id, proxy_url, enabled})",
+                    "items": { "type": "object" }
                 }
-            }
-        }
+            }),
+            &["accounts"],
+        ),
+        tool_spec(
+            "remove_account",
+            "Remove a Muse AI account by ID from the pool and SQLite storage.",
+            json!({ "id": { "type": "string", "description": "Account ID to remove" } }),
+            &["id"],
+        ),
+        tool_spec(
+            "cleanup_threads",
+            "Run a retention cleanup cycle across remote CVM sessions, local tracked threads, expired image_jobs, expired video_jobs, and multi-scene intermediate artifacts.",
+            json!({
+                "older_than_secs": { "type": "integer", "description": "TTL threshold in seconds (0 purges all completed jobs & expired threads)" }
+            }),
+            &[],
+        ),
+        tool_spec(
+            "list_video_skills",
+            "List built-in and custom video production SKILL.md modules (Director Dramaturgy, Continuity I2V Delta, Audio Dialogue Isolation) and per-account bootstrap status.",
+            json!({}),
+            &[],
+        ),
+        tool_spec(
+            "recall_video_memory",
+            "Recall a cross-account persistent VideoMemoryRecord (Character Bible, Style Grade, Camera Lens, Monotonic Prop State, and last frame) by memory_key, or list recent memories.",
+            json!({
+                "memory_key": { "type": "string", "description": "Memory key to recall (omit to list recent video memories)" },
+                "limit": { "type": "integer", "description": "Maximum memories to list when memory_key is omitted (default: 20)" }
+            }),
+            &[],
+        ),
+        tool_spec(
+            "save_video_memory",
+            "Create or update a persistent cross-account VideoMemoryRecord in SQLite so multi-scene and multi-episode video renders preserve character, style, and prop continuity across account rotation.",
+            json!({
+                "memory_key": { "type": "string", "description": "Unique continuity memory key (e.g. 'series:fox-stones')" },
+                "scope": { "type": "string", "description": "Memory scope (default: 'series')" },
+                "character_bible": { "type": "string", "description": "Locked character anatomy, wardrobe, and facial features" },
+                "style_grade": { "type": "string", "description": "Locked color grade, lighting mood, and rendering aesthetic" },
+                "camera_lens_anchor": { "type": "string", "description": "Camera lens & movement style anchor" },
+                "voice_profile": { "type": "string", "description": "Narrator / character voice profile" },
+                "prop_state_json": { "type": "string", "description": "JSON snapshot of monotonic prop & scene state" },
+                "last_frame_path": { "type": "string", "description": "Optional last continuity frame or clip path" },
+                "last_scene_index": { "type": "integer", "description": "Last completed scene index" }
+            }),
+            &["memory_key"],
+        ),
     ])
 }
 
@@ -489,6 +515,47 @@ fn execute_tool(
                 "jobs_purged": jobs_purged,
                 "status": "completed"
             }))
+        }
+        "list_video_skills" => {
+            let skills = list_video_skills();
+            let bootstrapped = list_bootstrapped_accounts().unwrap_or_default();
+            Ok(json!({
+                "pack_version": BUILTIN_SKILL_PACK_VERSION,
+                "count": skills.len(),
+                "skills": skills,
+                "bootstrapped_accounts": bootstrapped,
+            }))
+        }
+        "recall_video_memory" => {
+            if let Some(mk) = args
+                .get("memory_key")
+                .or_else(|| args.get("key"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.trim().is_empty())
+            {
+                let rec = recall_video_memory(mk).map_err(|e| (500, e.to_string()))?;
+                Ok(json!({
+                    "memory_key": mk,
+                    "found": rec.is_some(),
+                    "memory": rec,
+                }))
+            } else {
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                let items = list_video_memories(limit).map_err(|e| (500, e.to_string()))?;
+                Ok(json!({
+                    "count": items.len(),
+                    "memories": items,
+                }))
+            }
+        }
+        "save_video_memory" => {
+            let rec = parse_memory_record_from_json(None, args);
+            let saved = save_video_memory(&rec).map_err(|e| {
+                let (code, _) = crate::http::io_error_to_http_status(e.kind());
+                (code, e.to_string())
+            })?;
+            Ok(json!({ "status": "saved", "memory": saved }))
         }
         other => Err((404, format!("Unknown MCP tool '{other}'"))),
     }

@@ -1,9 +1,9 @@
 [package]
 name = "muse-ai"
-version = "0.2.10"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.75"
-description = "Standalone Muse AI module (Noise XX CVM chat, image & multi-scene video generation, multi-account pool, HAR import, and MCP tools) for gateway-modules and toolcase-gateway"
+description = "Standalone Muse AI module (Noise XX CVM chat, image & multi-scene video generation, MuseSkillBootstrap, cross-account MuseVideoMemory, multi-account pool, HAR import, and MCP tools) for gateway-modules and toolcase-gateway"
 license = "MIT"
 
 [lints.rust]
