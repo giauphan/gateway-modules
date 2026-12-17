@@ -1,5 +1,6 @@
 //! Interface Adapters: HTTP Handlers for Saved GitHub Actions Runner Targets (SQLite CRUD).
 
+use crate::domain::MAX_TARGET_RUNNERS;
 use crate::handlers::gh_runners::parse_runner_spec;
 use crate::handlers::require_methods;
 use crate::rpc::{domain_error_resp, extract_request_body, make_error_resp, make_json_resp};
@@ -94,11 +95,12 @@ fn handle_upsert_target(req: &Value, service: &ColabCronService) -> Value {
         Err(e) => return make_error_resp(400, &e),
     };
     let spec = parse_runner_spec(&body);
+    let max_runners_u64 = u64::try_from(MAX_TARGET_RUNNERS).unwrap_or(32);
     let count = usize::try_from(
         body.get("count")
             .and_then(Value::as_u64)
             .unwrap_or(1)
-            .clamp(1, 16),
+            .clamp(1, max_runners_u64),
     )
     .unwrap_or(1);
     let id = body
@@ -107,6 +109,10 @@ fn handle_upsert_target(req: &Value, service: &ColabCronService) -> Value {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let allow_runner_rename = body
+        .get("allow_runner_rename")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let input = SaveRunnerTargetInput {
         id,
         repo_full_name: spec.repo_full_name,
@@ -121,7 +127,7 @@ fn handle_upsert_target(req: &Value, service: &ColabCronService) -> Value {
         keep_alive: body.get("keep_alive").and_then(Value::as_bool),
         check_interval_secs: body.get("check_interval_secs").and_then(Value::as_u64),
     };
-    match service.upsert_saved_runner_target(&input) {
+    match service.upsert_saved_runner_target_with_opts(&input, allow_runner_rename) {
         Ok(target) => make_json_resp(200, &json!({ "status": "ok", "target": target })),
         Err(e) => domain_error_resp(&e),
     }

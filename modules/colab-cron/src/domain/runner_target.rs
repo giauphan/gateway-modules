@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const MAX_SAVED_RUNNER_TARGETS: usize = 64;
-pub const MAX_TARGET_RUNNERS: usize = 16;
+pub const MAX_TARGET_RUNNERS: usize = 32;
 pub const DEFAULT_KEEP_ALIVE_INTERVAL_SECS: u64 = 120;
 pub const MIN_KEEP_ALIVE_INTERVAL_SECS: u64 = 60;
 pub const MAX_KEEP_ALIVE_INTERVAL_SECS: u64 = 3600;

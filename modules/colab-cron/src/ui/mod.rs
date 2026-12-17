@@ -315,7 +315,7 @@ const ACCOUNTS_AND_GITHUB_HTML: &str = r##"  <div class="tab-section" data-tab="
           </div>
           <div class="row">
             <input id="acc-id" style="flex:1;min-width:160px" placeholder="Account ID (optional — auto)">
-            <select id="acc-gpu"><option>CPU</option><option>T4</option><option>L4</option><option>A100</option><option>V100</option><option>TPU_V2</option></select>
+            <select id="acc-gpu"><option>CPU</option><option>T4</option><option>L4</option><option>A100</option><option>V100</option>            <option>TPU_V2</option></select>
             <button type="button" class="ok" onclick="saveColabAccount(true)">⚡ Save &amp; Verify</button>
             <button type="button" class="sec" onclick="saveColabAccount(false)">Save Only</button>
           </div>
@@ -371,7 +371,7 @@ const ACCOUNTS_AND_GITHUB_HTML: &str = r##"  <div class="tab-section" data-tab="
           <input id="ghr-repo" style="flex:2;min-width:190px" placeholder="GitHub Repo (owner/repo) or Org (e.g. giauphan-kingking)" oninput="onGhRunnerRepoManualInput()">
           <select id="ghr-account" style="flex:1;min-width:160px"><option value="">(All Logged-In Accounts — Round-Robin)</option></select>
           <select id="ghr-gpu" onchange="saveGhRunnerTemplateLocal()"><option>CPU</option><option>T4</option><option>L4</option><option>A100</option><option>V100</option></select>
-          <input id="ghr-count" type="number" min="1" max="16" value="2" style="width:72px" title="Number of parallel runners (1-16)" oninput="saveGhRunnerTemplateLocal()">
+          <input id="ghr-count" type="number" min="1" max="32" value="2" style="width:72px" title="Number of parallel runners (1-32)" oninput="saveGhRunnerTemplateLocal()">
         </div>
         <div class="row">
           <input id="ghr-runner-token" type="password" style="flex:2;min-width:220px" placeholder="Paste GitHub Runner Token (Settings → Actions → Runners → New runner)">
@@ -419,8 +419,8 @@ giauphan/gateway-modules = AYYYY_TOKEN_2
         <details class="adv-details" id="ghr-options-details">
           <summary>⚙ Runner Options &amp; Optional GitHub PAT (auto-fetch token)</summary>
           <div class="row">
-            <input id="ghr-name" placeholder="Runner Name (optional)" oninput="saveGhRunnerTemplateLocal()">
-            <input id="ghr-labels" value="self-hosted,linux,colab,cpu" placeholder="Labels (comma-sep)" oninput="saveGhRunnerTemplateLocal()">
+            <input id="ghr-name" placeholder="Runner Name (optional)" oninput="onGhRunnerNameManualInput()">
+            <input id="ghr-labels" value="self-hosted,linux,colab,cpu" placeholder="Labels (comma-sep)" oninput="onGhRunnerLabelsManualInput()">
             <label style="font-size:12px;"><input type="checkbox" id="ghr-autoprov" checked> Auto-Provision Colab</label>
             <label style="font-size:12px;"><input type="checkbox" id="ghr-keepalive" checked> ♻ Keep Alive 24/7 (PAT)</label>
             <label style="font-size:12px;"><input type="checkbox" id="ghr-ephemeral"> Ephemeral (1 job)</label>

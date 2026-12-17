@@ -4,7 +4,7 @@
 //! 1. Automatically cleans expired/orphan Colab sessions and stale `offline` GitHub runners.
 //! 2. Queries GitHub Actions runners for saved targets with `keep_alive = true`.
 //! 3. Replenishes missing runner slots until `desired` count is reached, failing over across
-//!    all enabled logged-in Colab accounts when an account hits quota (HTTP 412) or cooldown.
+//!    all enabled logged-in Colab accounts when an account hits quota (HTTP 412 / HTTP 503) or cooldown.
 
 use crate::domain::{
     DomainError, SavedRunnerTarget, SavedRunnerTargetSummary, MAX_KEEP_ALIVE_INTERVAL_SECS,
@@ -153,7 +153,7 @@ impl ColabCronService {
     /// 1. Automatically cleans trash/expired Colab sessions & offline GitHub runner registrations.
     /// 2. Checks GitHub API for online workers on each due target.
     /// 3. Boots missing runners across all enabled logged-in Colab accounts (with automatic
-    ///    multi-account failover on HTTP 412 / cooldown) until the target's desired count is met.
+    ///    multi-account failover on HTTP 412 / HTTP 503 / `ToS` / cooldown) until desired count is met.
     ///
     /// # Errors
     /// Returns `DomainError::Storage` if state lock is poisoned.
@@ -591,6 +591,9 @@ impl ColabCronService {
 }
 
 fn summarize_keepalive_boot_error(raw: &str) -> String {
+    if is_colab_503_or_tos_error(raw) {
+        return "Colab backend HTTP 503 / Terms of Service check needed across accounts — placed on cooldown & will auto-retry".to_string();
+    }
     if is_account_exhausted_error(raw)
         || raw
             .to_ascii_lowercase()
@@ -615,6 +618,21 @@ fn summarize_keepalive_boot_error(raw: &str) -> String {
         .to_string()
 }
 
+pub(crate) fn is_colab_503_or_tos_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    let is_503 = lower.contains("503")
+        && (lower.contains("allocating")
+            || lower.contains("colab")
+            || lower.contains("backend")
+            || lower.contains("capacity")
+            || lower.contains("unavailable"));
+    is_503
+        || lower.contains("terms of service")
+        || lower.contains("first-time colab account")
+        || lower.contains("newly entitled")
+        || lower.contains("capacity for this runtime may be temporarily unavailable")
+}
+
 pub(crate) fn is_account_exhausted_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("allocation refused")
@@ -624,6 +642,7 @@ pub(crate) fn is_account_exhausted_error(msg: &str) -> bool {
         || lower.contains("usage limit")
         || lower.contains("capacity limit")
         || lower.contains("is disabled")
+        || is_colab_503_or_tos_error(msg)
 }
 
 pub(crate) fn is_target_slot_name(online_name: &str, base_name: &str, desired: usize) -> bool {
@@ -650,7 +669,7 @@ pub(crate) fn is_target_slot_name(online_name: &str, base_name: &str, desired: u
 
 #[cfg(test)]
 mod tests {
-    use super::is_target_slot_name;
+    use super::{is_account_exhausted_error, is_colab_503_or_tos_error, is_target_slot_name};
 
     #[test]
     fn test_is_target_slot_name_avoids_prefix_collision() {
@@ -660,5 +679,12 @@ mod tests {
         assert!(!is_target_slot_name("colab-t4-extra-1", "colab-t4", 2));
         assert!(is_target_slot_name("colab-t4", "colab-t4", 1));
         assert!(!is_target_slot_name("colab-t4", "colab-t4", 2));
+    }
+
+    #[test]
+    fn test_colab_503_and_tos_classified_as_exhausted_for_failover() {
+        let err = "colab new -s colab-rust-ci-3 failed: [colab] Backend returned HTTP 503 while allocating CPU. If this is a newly entitled or first-time Colab account, open https://colab.research.google.com/ once in a browser to accept the Colab Terms of Service.";
+        assert!(is_colab_503_or_tos_error(err));
+        assert!(is_account_exhausted_error(err));
     }
 }

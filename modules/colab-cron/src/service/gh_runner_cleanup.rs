@@ -4,7 +4,7 @@
 //! and offline named Colab sessions, and deletes stale `offline` Colab-owned GitHub Actions
 //! runner registrations while strictly protecting `online`/`busy` and non-Colab runners.
 
-use crate::domain::DomainError;
+use crate::domain::{DomainError, MAX_TARGET_RUNNERS};
 use crate::service::gh_runner_keepalive::is_target_slot_name;
 use crate::service::ColabCronService;
 use serde::Serialize;
@@ -274,5 +274,5 @@ fn is_colab_owned_runner(
         .labels
         .iter()
         .any(|l| l.eq_ignore_ascii_case("colab"));
-    has_colab_label || is_target_slot_name(&runner.name, target_base_name, 16)
+    has_colab_label || is_target_slot_name(&runner.name, target_base_name, MAX_TARGET_RUNNERS)
 }

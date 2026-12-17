@@ -349,7 +349,7 @@ fn github_runner_batch_launch_creates_unique_named_runners() -> Result<(), Box<d
             "path": "/github-runners/launch-batch",
             "body": json!({
                 "repo_full_name": "giauphan-kingking",
-                "count": 20,
+                "count": 33,
                 "registration_token": "AXXXX_BATCH_TOK_99"
             }).to_string()
         }),
