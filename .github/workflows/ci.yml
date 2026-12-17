@@ -15,6 +15,22 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  repo-guard:
+    name: Repo Architecture, Version Sync & Python Lint
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify all modules (LOC <= 800, version sync, CI & SonarCloud registration)
+        run: python3 scripts/verify_all_modules.py
+
+      - name: Install Ruff & lint Python modules and tests
+        run: |
+          python3 -m pip install --quiet --only-binary :all: ruff==0.9.10
+          python3 -m py_compile modules/facebook-suite/adapter.py modules/facebook-suite/facebook_suite/*.py modules/facebook-suite/tests/*.py scripts/verify_all_modules.py
+          python3 -m ruff check --select E,F,W,B --ignore E501 modules/facebook-suite modules/proxy-guard/tests/*.py modules/gemini-web-module/tests/*.py scripts/verify_all_modules.py
+
   rust-check:
     name: Rust (${{ matrix.module }})
     runs-on: ubuntu-24.04-arm
@@ -66,6 +82,9 @@ jobs:
       - name: Run tests
         run: cargo test --locked --all-targets --all-features
 
+      - name: Run out-of-process stdio-stream /health & MCP smoke check
+        run: python3 ../../scripts/verify_all_modules.py --smoke ${{ matrix.module }}
+
   python-check:
     name: Python (facebook-suite)
     runs-on: ubuntu-24.04-arm
@@ -80,3 +99,6 @@ jobs:
 
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -v
+
+      - name: Run out-of-process stdio-stream /health & MCP smoke check
+        run: python3 ../../scripts/verify_all_modules.py --smoke facebook-suite

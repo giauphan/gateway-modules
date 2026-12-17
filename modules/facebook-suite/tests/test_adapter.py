@@ -1,4 +1,4 @@
-"""
+r"""
 Unit tests for Meta Business Suite stdio-stream adapter routing, resilience,
 media root sandboxing, JSON-RPC 2.0 MCP envelope, and /\evil.com namespace sanitization.
 """
