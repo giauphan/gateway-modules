@@ -2,7 +2,7 @@
   "id": "mcp-connect-gemini-web",
   "name": "MCP Connect Gemini Web",
   "short_name": "Agy MCP Bridge",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "namespace": "/custom/mcp-connect-gemini-web",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -339,7 +339,7 @@
     },
     {
       "name": "agy_run_command",
-      "description": "Executes a single allowlist-approved dev command directly (no shell, no chaining/pipes) inside an allowed VPS workspace with enforced timeout (max 180s). Includes safe non-force git push/pull/checkout/worktree and gh pr create/merge.",
+      "description": "Executes a single allowlist-approved dev command directly (no shell, no chaining/pipes) inside an allowed VPS workspace with enforced timeout (max 180s). Includes safe non-force git push/pull/checkout/worktree, gh pr create/merge, and gh release view/list/create/edit (no delete).",
       "inputSchema": {
         "type": "object",
         "properties": {
