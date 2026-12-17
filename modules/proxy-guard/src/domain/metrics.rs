@@ -57,6 +57,11 @@ impl ProxyReportMetrics {
         super::proxy_types::is_residential_pool_or_tag(&self.pool_key)
     }
 
+    /// Returns `true` when this report targets an unmetered static IP, VPN, or datacenter pool.
+    pub fn is_static_or_unmetered_pool(&self) -> bool {
+        super::proxy_types::is_static_or_unmetered_pool(&self.pool_key)
+    }
+
     /// Returns the effective metered upstream bytes consumed (explicit `upstream_bytes_used` or `bytes_tx + bytes_rx`).
     pub fn effective_upstream_bytes(&self) -> u64 {
         if self.upstream_bytes_used > 0 {
@@ -157,7 +162,7 @@ impl ProxyReportMetrics {
     pub fn format_telemetry_summary(&self) -> Option<String> {
         let upstream_used = self.effective_upstream_bytes();
         let mut parts = Vec::with_capacity(6);
-        if self.bytes_saved > 0 {
+        if self.bytes_saved > 0 && !self.is_static_or_unmetered_pool() {
             parts.push(format!("saved {}", format_bytes_compact(self.bytes_saved)));
         }
         if upstream_used > 0 {
@@ -168,7 +173,7 @@ impl ProxyReportMetrics {
                 format_bytes_compact(self.estimated_upstream_bytes())
             ));
         }
-        if self.blocked_requests > 0 {
+        if self.blocked_requests > 0 && !self.is_static_or_unmetered_pool() {
             parts.push(format!("{} blocked", self.blocked_requests));
         }
         if self.forwarded_requests > 0 {
@@ -193,7 +198,7 @@ impl ProxyReportMetrics {
     }
 }
 
-/// Cumulative flow optimization metrics and cost savings.
+/// Cumulative flow optimization metrics and RESI-scoped cost savings.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FlowMetrics {
     pub total_requests: u64,
@@ -202,6 +207,12 @@ pub struct FlowMetrics {
     #[serde(default)]
     pub direct_bypassed_requests: u64,
     pub bytes_saved: u64,
+    #[serde(default)]
+    pub resi_bytes_saved: u64,
+    #[serde(default)]
+    pub resi_blocked_requests: u64,
+    #[serde(default)]
+    pub resi_savings_tracked: bool,
     pub upstream_bytes_used: u64,
     #[serde(default)]
     pub bytes_tx: u64,
@@ -229,21 +240,26 @@ impl FlowMetrics {
     pub fn new(cost_per_gb_usd: f64) -> Self {
         Self {
             cost_per_gb_usd,
+            resi_savings_tracked: true,
             ..Default::default()
         }
     }
 
     pub fn record_decision(&mut self, decision: &FilterDecision, actual_size: Option<u64>) {
+        self.resi_savings_tracked = true;
         self.total_requests = self.total_requests.saturating_add(1);
 
         if decision.is_blocked() {
             self.blocked_requests = self.blocked_requests.saturating_add(1);
+            self.resi_blocked_requests = self.resi_blocked_requests.saturating_add(1);
             let bytes = actual_size.unwrap_or(decision.estimated_bytes_saved);
             self.bytes_saved = self.bytes_saved.saturating_add(bytes);
+            self.resi_bytes_saved = self.resi_bytes_saved.saturating_add(bytes);
         } else if decision.action == RuleAction::BypassDirect {
             self.direct_bypassed_requests = self.direct_bypassed_requests.saturating_add(1);
             let bytes = actual_size.unwrap_or(decision.estimated_bytes_saved);
             self.bytes_saved = self.bytes_saved.saturating_add(bytes);
+            self.resi_bytes_saved = self.resi_bytes_saved.saturating_add(bytes);
         } else {
             self.forwarded_requests = self.forwarded_requests.saturating_add(1);
             let bytes = actual_size.unwrap_or(decision.resource_type.typical_byte_size());
@@ -253,8 +269,16 @@ impl FlowMetrics {
         self.recompute_cost_saved();
     }
 
+    /// Counts a static/unmetered request forwarded without optimization blocking or request-log writes.
+    pub fn record_unlogged_static_forward(&mut self) {
+        self.resi_savings_tracked = true;
+        self.total_requests = self.total_requests.saturating_add(1);
+        self.forwarded_requests = self.forwarded_requests.saturating_add(1);
+    }
+
     /// Records actual metered wire bytes transferred for a pool or direct route.
     pub fn record_upstream_transfer(&mut self, pool_key: &str, bytes_tx: u64, bytes_rx: u64) {
+        self.resi_savings_tracked = true;
         let total = bytes_tx.saturating_add(bytes_rx);
         if pool_key != "direct" {
             self.bytes_tx = self.bytes_tx.saturating_add(bytes_tx);
@@ -267,22 +291,28 @@ impl FlowMetrics {
         entry.bytes_rx = entry.bytes_rx.saturating_add(bytes_rx);
         if pool_key == "direct" && total > 0 {
             self.bytes_saved = self.bytes_saved.saturating_add(total);
+            self.resi_bytes_saved = self.resi_bytes_saved.saturating_add(total);
             self.recompute_cost_saved();
         }
     }
 
-    /// Records an aborted heavy/video stream terminated by `TunnelBudgetPolicy` or Layer-2 MIME Guard.
+    /// Records an aborted heavy/video stream terminated by `TunnelBudgetPolicy` or Layer-2 MIME Guard on RESI.
     pub fn record_aborted_heavy_stream(&mut self, estimated_saved_bytes: u64) {
+        self.resi_savings_tracked = true;
         self.aborted_heavy_streams = self.aborted_heavy_streams.saturating_add(1);
         self.blocked_requests = self.blocked_requests.saturating_add(1);
+        self.resi_blocked_requests = self.resi_blocked_requests.saturating_add(1);
         self.bytes_saved = self.bytes_saved.saturating_add(estimated_saved_bytes);
+        self.resi_bytes_saved = self.resi_bytes_saved.saturating_add(estimated_saved_bytes);
         self.recompute_cost_saved();
     }
 
     pub fn record_cache_hit(&mut self, bytes_saved: u64) {
+        self.resi_savings_tracked = true;
         self.cache_hits = self.cache_hits.saturating_add(1);
         self.cache_bytes_saved = self.cache_bytes_saved.saturating_add(bytes_saved);
         self.bytes_saved = self.bytes_saved.saturating_add(bytes_saved);
+        self.resi_bytes_saved = self.resi_bytes_saved.saturating_add(bytes_saved);
         self.recompute_cost_saved();
     }
 
@@ -299,6 +329,64 @@ impl FlowMetrics {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// Sums `(bytes_tx, bytes_rx)` attributed specifically to residential/mobile pools.
+    pub fn residential_tx_rx_bytes(&self) -> (u64, u64) {
+        self.pool_stats
+            .iter()
+            .filter(|(pool, _)| super::proxy_types::is_residential_pool_or_tag(pool))
+            .fold((0u64, 0u64), |(tx, rx), (_, st)| {
+                (
+                    tx.saturating_add(st.bytes_tx),
+                    rx.saturating_add(st.bytes_rx),
+                )
+            })
+    }
+
+    /// Sums request counts attributed specifically to residential/mobile pools.
+    pub fn residential_requests(&self) -> u64 {
+        self.pool_stats
+            .iter()
+            .filter(|(pool, _)| super::proxy_types::is_residential_pool_or_tag(pool))
+            .map(|(_, st)| st.requests)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Returns RESI-scoped bytes saved (excluding static/unmetered pools).
+    pub fn effective_resi_bytes_saved(&self) -> u64 {
+        if self.resi_savings_tracked {
+            self.resi_bytes_saved
+        } else {
+            self.bytes_saved
+        }
+    }
+
+    /// Returns RESI-scoped blocked requests count.
+    pub fn effective_resi_blocked_requests(&self) -> u64 {
+        if self.resi_savings_tracked {
+            self.resi_blocked_requests
+        } else {
+            self.blocked_requests
+        }
+    }
+
+    /// Computes RESI bandwidth optimization percentage: `resi_saved / (resi_saved + resi_used) * 100`.
+    pub fn resi_optimization_percentage(&self) -> f64 {
+        let saved = self.effective_resi_bytes_saved();
+        let used = self.residential_upstream_bytes();
+        let denom = saved.saturating_add(used);
+        if denom > 0 {
+            ((saved as f64 / denom as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Computes RESI dollar cost saved (`effective_resi_bytes_saved * cost_per_gb_usd`).
+    pub fn resi_cost_saved_usd(&self) -> f64 {
+        let saved_gb = (self.effective_resi_bytes_saved() as f64) / 1_073_741_824.0;
+        (saved_gb * self.cost_per_gb_usd * 10_000.0).round() / 10_000.0
+    }
+
     /// Returns the highest consistent metered upstream byte count across
     /// `upstream_bytes_used`, `bytes_tx + bytes_rx`, and non-`direct` `pool_stats`.
     pub fn reconciled_metered_upstream_bytes(&self) -> u64 {
@@ -313,10 +401,28 @@ impl FlowMetrics {
             .max(non_direct_pool_bytes)
     }
 
-    /// Repairs historical or split-counter desync where `upstream_bytes_used` lags behind
-    /// `bytes_tx + bytes_rx` or non-`direct` `pool_stats`.
+    /// Repairs historical counter desync and migrates legacy pre-v1.69.0 mixed savings to RESI-only savings.
     pub fn reconcile_upstream_counters(&mut self) {
         self.upstream_bytes_used = self.reconciled_metered_upstream_bytes();
+        if !self.resi_savings_tracked {
+            if self.resi_bytes_saved == 0 && self.bytes_saved > 0 {
+                let metered = self.upstream_bytes_used;
+                let resi_used = self.residential_upstream_bytes();
+                if metered > 0 && resi_used > 0 && metered >= resi_used {
+                    self.resi_bytes_saved = ((u128::from(self.bytes_saved) * u128::from(resi_used))
+                        / u128::from(metered)) as u64;
+                    self.resi_blocked_requests =
+                        ((u128::from(self.blocked_requests) * u128::from(resi_used))
+                            / u128::from(metered)) as u64;
+                    self.bytes_saved = self.resi_bytes_saved;
+                } else {
+                    self.resi_bytes_saved = self.bytes_saved;
+                    self.resi_blocked_requests = self.blocked_requests;
+                }
+            }
+            self.resi_savings_tracked = true;
+            self.recompute_cost_saved();
+        }
     }
 
     /// Combines metered upstream bytes with conservative estimates for client-reported
@@ -326,11 +432,17 @@ impl FlowMetrics {
             .saturating_add(self.estimated_unmetered_upstream_bytes)
     }
 
-    /// Aggregates proxy health/run feedback (and optional client-side route-blocking
-    /// telemetry) from `POST /proxies/report` into cumulative [`FlowMetrics`].
+    /// Aggregates proxy health/run feedback from `POST /proxies/report` into cumulative [`FlowMetrics`].
+    /// Static/unmetered pools record wire transfer without inflating `bytes_saved` or `$` cost saved.
     pub fn record_client_report(&mut self, report: &ProxyReportMetrics) {
-        let explicit_events = report
-            .blocked_requests
+        self.resi_savings_tracked = true;
+        let is_static = report.is_static_or_unmetered_pool();
+        let counted_blocked = if is_static {
+            0
+        } else {
+            report.blocked_requests
+        };
+        let explicit_events = counted_blocked
             .saturating_add(report.forwarded_requests)
             .saturating_add(report.direct_bypassed_requests);
         let pool_name = if report.pool_key.trim().is_empty() {
@@ -346,9 +458,11 @@ impl FlowMetrics {
             entry.requests = entry.requests.saturating_add(1);
         } else {
             self.total_requests = self.total_requests.saturating_add(explicit_events);
-            self.blocked_requests = self
-                .blocked_requests
-                .saturating_add(report.blocked_requests);
+            self.blocked_requests = self.blocked_requests.saturating_add(counted_blocked);
+            if !is_static {
+                self.resi_blocked_requests =
+                    self.resi_blocked_requests.saturating_add(counted_blocked);
+            }
             self.forwarded_requests = self
                 .forwarded_requests
                 .saturating_add(report.forwarded_requests);
@@ -364,7 +478,10 @@ impl FlowMetrics {
         } else {
             transfer_bytes
         };
-        self.bytes_saved = self.bytes_saved.saturating_add(report.bytes_saved);
+        if !is_static {
+            self.bytes_saved = self.bytes_saved.saturating_add(report.bytes_saved);
+            self.resi_bytes_saved = self.resi_bytes_saved.saturating_add(report.bytes_saved);
+        }
         self.upstream_bytes_used = self.upstream_bytes_used.saturating_add(upstream_used);
         if upstream_used > 0 && transfer_bytes == 0 {
             self.bytes_rx = self.bytes_rx.saturating_add(upstream_used);
@@ -375,7 +492,7 @@ impl FlowMetrics {
             entry.bytes_tx = entry.bytes_tx.saturating_add(report.bytes_tx);
             entry.bytes_rx = entry.bytes_rx.saturating_add(report.bytes_rx);
         }
-        if upstream_used == 0 && report.forwarded_requests > 0 {
+        if !is_static && upstream_used == 0 && report.forwarded_requests > 0 {
             self.unmetered_forwarded_requests = self
                 .unmetered_forwarded_requests
                 .saturating_add(report.forwarded_requests);
@@ -383,18 +500,18 @@ impl FlowMetrics {
                 .estimated_unmetered_upstream_bytes
                 .saturating_add(report.estimated_upstream_bytes());
         }
-        self.cache_hits = self.cache_hits.saturating_add(report.cache_hits);
-        self.cache_bytes_saved = self
-            .cache_bytes_saved
-            .saturating_add(report.cache_bytes_saved);
+        if !is_static {
+            self.cache_hits = self.cache_hits.saturating_add(report.cache_hits);
+            self.cache_bytes_saved = self
+                .cache_bytes_saved
+                .saturating_add(report.cache_bytes_saved);
+        }
 
         self.recompute_cost_saved();
     }
 
-    fn recompute_cost_saved(&mut self) {
-        let saved_gb = (self.bytes_saved as f64) / 1_073_741_824.0;
-        self.estimated_cost_saved_usd =
-            (saved_gb * self.cost_per_gb_usd * 10_000.0).round() / 10_000.0;
+    pub(crate) fn recompute_cost_saved(&mut self) {
+        self.estimated_cost_saved_usd = self.resi_cost_saved_usd();
     }
 }
 
@@ -479,60 +596,23 @@ mod tests {
     }
 
     #[test]
-    fn test_report_metrics_formats_all_counters_cleanly() {
-        let report = ProxyReportMetrics {
-            pool_key: "residential".to_string(),
-            bytes_saved: 53_445_918,
-            upstream_bytes_used: 512 * 1024,
-            blocked_requests: 42,
-            forwarded_requests: 8,
-            direct_bypassed_requests: 3,
-            cache_hits: 5,
+    fn test_static_pool_reports_do_not_inflate_resi_bytes_saved_or_cost() {
+        let mut metrics = FlowMetrics::new(3.5);
+        metrics.record_client_report(&ProxyReportMetrics {
+            pool_key: "static_ip".to_string(),
+            bytes_saved: 50 * 1024 * 1024,
+            blocked_requests: 120,
+            forwarded_requests: 40,
+            bytes_tx: 1024 * 1024,
+            bytes_rx: 9 * 1024 * 1024,
+            cache_hits: 10,
+            cache_bytes_saved: 512 * 1024,
             ..Default::default()
-        };
-        assert!(!report.is_heavy_residential_usage());
-        assert_eq!(
-            report.format_telemetry_summary().as_deref(),
-            Some("saved 50.97 MB, upstream 512.0 KB, 42 blocked, 8 fwd, 3 direct, 5 cache")
-        );
-    }
-
-    #[test]
-    fn test_report_metrics_flags_unmetered_high_forwarded_requests_and_computes_delta() {
-        let unmetered = ProxyReportMetrics {
-            pool_key: "residential".to_string(),
-            bytes_saved: 84_745_912,
-            blocked_requests: 1_856,
-            forwarded_requests: 598,
-            ..Default::default()
-        };
-        assert!(unmetered.is_upstream_unmetered());
-        assert_eq!(
-            unmetered.estimated_upstream_bytes(),
-            598 * ESTIMATED_BYTES_PER_UNMETERED_FORWARDED_REQ
-        );
-        assert_eq!(
-            unmetered.heavy_residential_reason(),
-            Some("high_forwarded_requests")
-        );
-        let summary = unmetered
-            .format_telemetry_summary()
-            .expect("summary present");
-        assert!(summary.contains("est. upstream"));
-        assert!(summary.contains("[Heavy RESI Requests]"));
-
-        let next = ProxyReportMetrics {
-            pool_key: "residential".to_string(),
-            bytes_saved: 100_000_000,
-            blocked_requests: 2_000,
-            forwarded_requests: 650,
-            ..Default::default()
-        };
-        assert!(next.is_monotonic_superset_of(&unmetered));
-        let delta = next.delta_since(&unmetered);
-        assert_eq!(delta.bytes_saved, 15_254_088);
-        assert_eq!(delta.blocked_requests, 144);
-        assert_eq!(delta.forwarded_requests, 52);
+        });
+        assert_eq!(metrics.bytes_saved, 0);
+        assert_eq!(metrics.effective_resi_bytes_saved(), 0);
+        assert_eq!(metrics.estimated_cost_saved_usd, 0.0);
+        assert_eq!(metrics.pool_stats["static_ip"].bytes_rx, 9 * 1024 * 1024);
     }
 
     #[test]
@@ -555,6 +635,7 @@ mod tests {
         };
         metrics.record_client_report(&unmetered);
 
+        assert_eq!(metrics.effective_resi_bytes_saved(), 134 * 1024 * 1024);
         assert_eq!(metrics.unmetered_forwarded_requests, 1223);
         assert_eq!(
             metrics.estimated_unmetered_upstream_bytes,

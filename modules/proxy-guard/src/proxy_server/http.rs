@@ -25,8 +25,8 @@ use super::utils::{
 use super::ProxySlotGuard;
 use crate::domain::{
     is_explicit_non_resi_pool, is_residential_pool_or_tag, is_shared_captcha_host,
-    resolve_effective_target_provider, resolve_route_pool_target, CleanProxyTier,
-    ProxyRotationStrategy, ProxySelectionQuery, RuleAction, UpstreamProxy,
+    is_static_or_unmetered_pool, resolve_effective_target_provider, resolve_route_pool_target,
+    CleanProxyTier, ProxyRotationStrategy, ProxySelectionQuery, RuleAction, UpstreamProxy,
 };
 use crate::http_cache::{is_cached_response_encoding_compatible, CacheLookup, HttpResponseCache};
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
@@ -47,10 +47,20 @@ pub fn handle_http_request(
     fallback_upstream: Option<String>,
 ) {
     let client_ip = client.peer_addr().ok().map(|a| a.ip().to_string());
-    let decision = service.evaluate_url_for_live_proxy(target, method, None, client_ip.as_deref());
+    let static_unmetered_client = service.is_static_unmetered_query(query);
+    let mut decision = service.preview_url_decision(target, method, None);
     if decision.is_blocked() {
-        send_blocked_response(client, &decision);
-        return;
+        if static_unmetered_client {
+            decision.action = RuleAction::ForwardUpstream;
+            decision.estimated_bytes_saved = 0;
+        } else {
+            service.commit_live_proxy_decision(&decision, client_ip.as_deref(), None);
+            send_blocked_response(client, &decision);
+            return;
+        }
+    } else if static_unmetered_client && decision.action == RuleAction::BypassDirect {
+        decision.action = RuleAction::ForwardUpstream;
+        decision.estimated_bytes_saved = 0;
     }
 
     // Canonicalize URL by stripping tracking query parameters BEFORE cache lookup/key hashing
@@ -79,7 +89,12 @@ pub fn handle_http_request(
                 {
                     eprintln!("[proxy-guard] HTTP cache hit write failed: {e}");
                 }
-                service.record_cache_hit(cached.raw_response.len() as u64);
+                if static_unmetered_client {
+                    service.record_unlogged_static_forward();
+                } else {
+                    service.commit_live_proxy_decision(&decision, client_ip.as_deref(), None);
+                    service.record_cache_hit(cached.raw_response.len() as u64);
+                }
                 return;
             }
             CacheLookup::Revalidate { etag, entry }
@@ -153,6 +168,7 @@ pub fn handle_http_request(
             "allow_heavy" | "allowheavy" | "allow-heavy" | "unmetered"
         )
     });
+    let mut decision_committed = false;
 
     for attempt in 0..max_attempts {
         let mut rule_forced_resi = false;
@@ -265,6 +281,26 @@ pub fn handle_http_request(
             .as_ref()
             .is_some_and(UpstreamProxy::is_residential_product)
             || is_residential_pool_or_tag(&pool_label);
+        let proxy_id_opt = proxy_opt.as_ref().map(|p| p.id.clone());
+        if !decision_committed {
+            decision_committed = true;
+            let routed_static = !routed_is_resi
+                && (static_unmetered_client
+                    || proxy_opt
+                        .as_ref()
+                        .is_some_and(UpstreamProxy::is_static_or_unmetered_product)
+                    || is_static_or_unmetered_pool(&pool_label));
+            if routed_static {
+                service.record_unlogged_static_forward();
+            } else {
+                service.commit_live_proxy_decision(
+                    &decision,
+                    client_ip.as_deref(),
+                    proxy_id_opt.clone(),
+                );
+            }
+        }
+
         let allow_heavy = base_allow_heavy
             && !(routed_is_resi && (rule_forced_resi || client_requested_non_resi));
         let is_resi_route = !allow_heavy && routed_is_resi;
@@ -282,7 +318,6 @@ pub fn handle_http_request(
                 None
             },
         );
-        let proxy_id_opt = proxy_opt.as_ref().map(|p| p.id.clone());
 
         if is_resi_route {
             if let Some(reason) = resi_quotas.check_pre_forward(
@@ -420,8 +455,6 @@ pub fn handle_http_request(
             }
         }
 
-        // Read full initial response headers (up to 16 KiB) before writing to client so
-        // HTTP 407 / 429 / 403 & Layer-2 Media Guard inspect all headers even with large CSP/Set-Cookie.
         let mut first_buf = read_initial_response_headers(&mut upstream);
         if first_buf.is_empty() {
             resi_quotas.deduct(bytes_tx);
@@ -459,8 +492,6 @@ pub fn handle_http_request(
             continue;
         }
 
-        // When the initial read stopped at the header terminator, pull one more chunk so
-        // Layer-2 magic-byte detection still runs if TCP split headers and body.
         if is_resi_route && needs_first_body_probe(&first_buf, method) {
             let mut probe_buf = [0u8; 4096];
             let probe_n = upstream.read(&mut probe_buf).unwrap_or_default();
@@ -515,14 +546,15 @@ pub fn handle_http_request(
             pipe_cap,
             is_resi_route.then_some(&resi_quotas),
         );
+        if abort_reason.is_none() && !saw_407 {
+            if let (Some(key), Some(captured)) = (cache_key, captured_opt) {
+                cache.store(&key, &canonical_target, &captured);
+            }
+        }
         service.record_upstream_transfer(&pool_label, bytes_tx, bytes_rx);
         if let Some(reason) = abort_reason {
             let saved = estimate_http_abort_saved_bytes(reason, bytes_rx);
             service.record_aborted_heavy_stream(saved);
-        } else if !saw_407 {
-            if let (Some(key), Some(captured)) = (cache_key, captured_opt) {
-                cache.store(&key, &canonical_target, &captured);
-            }
         }
         return;
     }

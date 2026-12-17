@@ -289,6 +289,7 @@ pub fn is_residential_pool_or_tag(label: &str) -> bool {
         || low.starts_with("mobile-")
         || low.ends_with("_mobile")
         || low.ends_with("-mobile")
+        || low.contains("oxylabs")
         || matches!(
             low.as_str(),
             "bifrost"
@@ -301,6 +302,30 @@ pub fn is_residential_pool_or_tag(label: &str) -> bool {
                 | "evomi"
                 | "iproyal"
         )
+}
+
+/// Returns `true` when `label` explicitly names a fixed-bandwidth / static / VPN / datacenter
+/// pool or tag where per-GB residential optimization and GB-savings logging do not apply.
+pub fn is_static_or_unmetered_pool(label: &str) -> bool {
+    let low = label.trim().to_ascii_lowercase();
+    if low.is_empty() || is_residential_pool_or_tag(&low) {
+        return false;
+    }
+    matches!(
+        low.as_str(),
+        "static_ip"
+            | "static_isp"
+            | "static"
+            | "surfshark"
+            | "vpn"
+            | "isp"
+            | "datacenter"
+            | "dc"
+            | "hosting"
+            | "cloud"
+            | "unmetered"
+    ) || low.contains("static")
+        || low.contains("surfshark")
 }
 
 pub fn is_explicit_non_resi_pool(pool: Option<&str>) -> bool {
@@ -411,6 +436,12 @@ impl super::UpstreamProxy {
         let name_low = self.name.to_ascii_lowercase();
         let host_or_name_match = host_low.contains("surfshark") || name_low.contains("surfshark");
         pool_match || tag_match || host_or_name_match
+    }
+
+    /// Returns `true` when this proxy belongs to a fixed-bandwidth static IP, VPN, or datacenter tier.
+    pub fn is_static_or_unmetered_product(&self) -> bool {
+        !self.is_residential_product()
+            && (self.is_static_ip_product() || self.is_datacenter_product())
     }
 
     #[must_use]
