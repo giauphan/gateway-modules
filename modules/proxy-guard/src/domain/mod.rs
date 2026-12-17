@@ -48,8 +48,8 @@ pub use proxy_region::{
 pub use proxy_sticky::extract_inline_session_token_from_id;
 pub use proxy_types::{
     is_explicit_non_resi_pool, is_residential_pool_or_tag, is_residential_provider_host,
-    resolve_route_pool_target, BanditArmSnapshotRecord, BanditEwmaSnapshot,
-    BanditNodeSnapshotRecord, ProxyProductTier,
+    is_static_or_unmetered_pool, resolve_route_pool_target, BanditArmSnapshotRecord,
+    BanditEwmaSnapshot, BanditNodeSnapshotRecord, ProxyProductTier,
 };
 pub use proxy_update::UpstreamProxyUpdate;
 pub use rules::{

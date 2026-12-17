@@ -119,22 +119,27 @@ pub fn render_dashboard_html_with_context(
 
     let metered_upstream_bytes = metrics.reconciled_metered_upstream_bytes();
     let resi_upstream_bytes = metrics.residential_upstream_bytes();
+    let (resi_tx_bytes, resi_rx_bytes) = metrics.residential_tx_rx_bytes();
+    let resi_reqs = metrics.residential_requests();
+    let resi_saved_bytes = metrics.effective_resi_bytes_saved();
+    let resi_blocked_reqs = metrics.effective_resi_blocked_requests();
     let est_unmetered_bytes = metrics.estimated_unmetered_upstream_bytes;
-    let effective_upstream_bytes = metrics.effective_upstream_bytes_with_estimates();
-    let mb_saved = (metrics.bytes_saved as f64) / 1_048_576.0;
-    let gb_saved = (metrics.bytes_saved as f64) / 1_073_741_824.0;
-    let gb_upstream = (metered_upstream_bytes as f64) / 1_073_741_824.0;
-    let gb_upstream_decimal = (metered_upstream_bytes as f64) / 1_000_000_000.0;
-    let total_data_bytes = metrics.bytes_saved.saturating_add(effective_upstream_bytes);
-    let gb_total = (total_data_bytes as f64) / 1_073_741_824.0;
-    let data_opt_pct = if total_data_bytes > 0 {
-        (metrics.bytes_saved as f64 / total_data_bytes as f64) * 100.0
+    let mb_saved = (resi_saved_bytes as f64) / 1_048_576.0;
+    let gb_saved = (resi_saved_bytes as f64) / 1_073_741_824.0;
+    let gb_resi_used = (resi_upstream_bytes as f64) / 1_073_741_824.0;
+    let resi_total_bytes = resi_saved_bytes.saturating_add(resi_upstream_bytes);
+    let gb_resi_total = (resi_total_bytes as f64) / 1_073_741_824.0;
+    let resi_opt_pct = metrics.resi_optimization_percentage();
+    let resi_used_pct = if resi_total_bytes > 0 {
+        (100.0 - resi_opt_pct).clamp(0.0, 100.0)
     } else {
         0.0
     };
+    let gb_upstream = (metered_upstream_bytes as f64) / 1_073_741_824.0;
+    let gb_upstream_decimal = (metered_upstream_bytes as f64) / 1_000_000_000.0;
 
     let cost_per_gb = metrics.cost_per_gb_usd;
-    let cost_saved = metrics.estimated_cost_saved_usd;
+    let cost_saved = metrics.resi_cost_saved_usd();
     let total_proxies = proxies.len();
     let quarantined_count = proxies
         .iter()
@@ -252,6 +257,8 @@ pub fn render_dashboard_html_with_context(
     }
     let cache_saved_compact = crate::domain::format_bytes_compact(metrics.cache_bytes_saved);
     let resi_compact = crate::domain::format_bytes_compact(resi_upstream_bytes);
+    let resi_tx_compact = crate::domain::format_bytes_compact(resi_tx_bytes);
+    let resi_rx_compact = crate::domain::format_bytes_compact(resi_rx_bytes);
     let non_resi_compact = crate::domain::format_bytes_compact(
         metered_upstream_bytes.saturating_sub(resi_upstream_bytes),
     );
@@ -305,6 +312,7 @@ pub fn render_dashboard_html_with_context(
     </div>
     <nav class="nav-links" aria-label="Dashboard sections">
       <a class="nav-link" href="#overview">Overview</a>
+      <a class="nav-link" href="#resi-efficiency">RESI Stats</a>
       <a class="nav-link" href="#module-proxy">Module Proxy</a>
       <a class="nav-link" href="#charts">Charts</a>
       <a class="nav-link" href="#proxies">Proxy Pool</a>
@@ -362,7 +370,7 @@ pub fn render_dashboard_html_with_context(
     <div class="card card-green">
       <div class="card-sub" style="margin-top:0;">Data Optimized (GB Saved)</div>
       <div class="metric">{gb_saved:.4} GB</div>
-      <div class="card-sub">{mb_saved:.2} MB saved ({data_opt_pct:.1}% of {gb_total:.4} GB)</div>
+      <div class="card-sub">RESI only: {mb_saved:.2} MB saved ({resi_opt_pct:.1}% of {gb_resi_total:.4} GB RESI)</div>
     </div>
     <div class="card">
       <div class="card-sub" style="margin-top:0;">Upstream Used (GB)</div>
@@ -372,19 +380,37 @@ pub fn render_dashboard_html_with_context(
     <div class="card card-green">
       <div class="card-sub" style="margin-top:0;">Cost Saved (USD)</div>
       <div class="metric">${cost_saved:.4}</div>
-      <div class="card-sub">@${cost_per_gb:.2} / GB</div>
+      <div class="card-sub">RESI only @${cost_per_gb:.2} / GB</div>
     </div>
   </section>
 
-  <div class="card" style="margin-bottom:20px;">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:12px;flex-wrap:wrap;">
-      <strong style="color:#f0f6fc;">📊 Data Optimization Efficiency</strong>
-      <span style="font-size:13px;color:var(--green);font-weight:600;">{data_opt_pct:.1}% Optimized ({gb_saved:.4} GB saved / {gb_total:.4} GB total)</span>
+  <section id="resi-efficiency" class="card" style="margin-bottom:20px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:12px;flex-wrap:wrap;">
+      <strong style="color:#f0f6fc;">📊 Data Optimization Efficiency &middot; RESI Used vs. RESI Saved</strong>
+      <span style="font-size:13px;color:var(--green);font-weight:600;">{resi_opt_pct:.1}% RESI Optimized ({gb_saved:.4} GB saved vs. {gb_resi_used:.4} GB RESI used &middot; Static logs/GB skipped)</span>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-bottom:10px;font-size:13px;">
+      <div style="padding:8px 12px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);">
+        <div class="muted" style="font-size:11px;">RESI Pool Used (Metered)</div>
+        <div style="font-size:16px;font-weight:700;color:#f0883e;">{gb_resi_used:.4} GB <span class="muted" style="font-size:12px;font-weight:400;">({resi_compact})</span></div>
+        <div class="muted" style="font-size:11px;">{resi_reqs} reqs &middot; TX {resi_tx_compact} / RX {resi_rx_compact}</div>
+      </div>
+      <div style="padding:8px 12px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);">
+        <div class="muted" style="font-size:11px;">RESI Optimized (GB Saved)</div>
+        <div style="font-size:16px;font-weight:700;color:#3fb950;">{gb_saved:.4} GB <span class="muted" style="font-size:12px;font-weight:400;">({mb_saved:.2} MB)</span></div>
+        <div class="muted" style="font-size:11px;">{resi_blocked_reqs} RESI blocked &middot; ${cost_saved:.4} saved</div>
+      </div>
+      <div style="padding:8px 12px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);">
+        <div class="muted" style="font-size:11px;">Static / Unmetered Non-RESI</div>
+        <div style="font-size:16px;font-weight:700;color:#79c0ff;">{non_resi_compact} <span class="muted" style="font-size:12px;font-weight:400;">(0 B logged)</span></div>
+        <div class="muted" style="font-size:11px;">Direct pass-through &middot; 0 fake GB savings</div>
+      </div>
     </div>
     <div class="bar-track" style="height:10px;">
-      <div class="bar-seg" style="width:{data_opt_pct:.1}%;background:linear-gradient(90deg,#238636,#3fb950);"></div>
+      <div class="bar-seg" style="width:{resi_opt_pct:.1}%;background:linear-gradient(90deg,#238636,#3fb950);" title="RESI Saved: {gb_saved:.4} GB ({resi_opt_pct:.1}%)"></div>
+      <div class="bar-seg" style="width:{resi_used_pct:.1}%;background:#f0883e;" title="RESI Used: {gb_resi_used:.4} GB ({resi_used_pct:.1}%)"></div>
     </div>
-  </div>
+  </section>
 
   {module_proxy_html}
 
@@ -451,8 +477,8 @@ pub fn render_dashboard_html_with_context(
   <section id="logs" class="card card-table">
     <div class="card-header">
       <div>
-        <h3 style="margin:0;">📋 Live Intercepted Request Logs</h3>
-        <div class="card-sub">Audit trail of intercepted requests showing real-time bandwidth reduction (last {logs_count})</div>
+        <h3 style="margin:0;">📋 Live Intercepted Request Logs (RESI &amp; Errors)</h3>
+        <div class="card-sub">RESI optimization audit trail &amp; proxy health alerts &mdash; routine static_ip traffic excluded (last {logs_count})</div>
       </div>
       <div class="row-flex">
         <input type="text" id="logSearch" oninput="filterLogs()" placeholder="Filter host / IP / action..." style="width:200px;padding:5px 8px;font-size:12px;">

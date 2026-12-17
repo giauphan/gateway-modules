@@ -3,10 +3,12 @@
 //! Clean Architecture: Interface Adapters Submodule (`handlers`).
 //! Records proxy outcomes, distinguishes HTTP 429 IP rate limits from consecutive HTTP 403
 //! fingerprint/WAF blocks (`LEAK-6`), caches verified sticky `exit_ip` values (`LEAK-4`),
-//! and deduplicates cumulative session bandwidth reports.
+//! and deduplicates cumulative session bandwidth reports (RESI-only GB savings & routine logs).
 
 use super::proxy_pool::extract_or_infer_provider_from_json;
-use crate::domain::{ProxyFeedbackSignal, ProxyReportMetrics, RequestLogEntry};
+use crate::domain::{
+    is_static_or_unmetered_pool, ProxyFeedbackSignal, ProxyReportMetrics, RequestLogEntry,
+};
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::rpc::{make_error_resp, make_json_resp};
 use crate::service::{current_utc_time_str, ProxyGuardService};
@@ -238,17 +240,24 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
                 || id.to_ascii_lowercase().contains("resi")
             {
                 "residential".to_string()
+            } else if service.is_static_proxy_id(id) {
+                "static_ip".to_string()
             } else {
                 "direct-proxy".to_string()
             }
         })
     });
+    let is_static_report =
+        is_static_or_unmetered_pool(&resolved_pool) || service.is_static_proxy_id(id);
     let report_metrics = ProxyReportMetrics {
         pool_key: resolved_pool,
-        blocked_requests: body
-            .get("blocked_requests")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
+        blocked_requests: if is_static_report {
+            0
+        } else {
+            body.get("blocked_requests")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+        },
         forwarded_requests: body
             .get("forwarded_requests")
             .and_then(|v| v.as_u64())
@@ -257,10 +266,13 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             .get("direct_bypassed_requests")
             .and_then(|v| v.as_u64())
             .unwrap_or(0),
-        bytes_saved: body
-            .get("bytes_saved")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
+        bytes_saved: if is_static_report {
+            0
+        } else {
+            body.get("bytes_saved")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+        },
         upstream_bytes_used: body
             .get("upstream_bytes_used")
             .and_then(|v| v.as_u64())
@@ -268,10 +280,13 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         bytes_tx: body.get("bytes_tx").and_then(|v| v.as_u64()).unwrap_or(0),
         bytes_rx: body.get("bytes_rx").and_then(|v| v.as_u64()).unwrap_or(0),
         cache_hits: body.get("cache_hits").and_then(|v| v.as_u64()).unwrap_or(0),
-        cache_bytes_saved: body
-            .get("cache_bytes_saved")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
+        cache_bytes_saved: if is_static_report {
+            0
+        } else {
+            body.get("cache_bytes_saved")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+        },
     };
     let explicit_cumulative = body
         .get("cumulative")
@@ -315,19 +330,25 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         None
     };
     let retry_recommended = !success && !is_auth_error && !fail_fast_recommended;
-    service.log_request(RequestLogEntry {
-        id: format!("report_{id}"),
-        timestamp: current_utc_time_str(),
-        method: "REPORT".to_string(),
-        url: format!("proxy://{id}"),
-        host: id.to_string(),
-        action: final_report_action,
-        category: "ProxyHealth".to_string(),
-        reason: final_report_reason,
-        bytes_saved: effective_report.bytes_saved,
-        client_ip,
-        upstream_proxy: Some(id.to_string()),
-    });
+    if !(is_static_report && success) {
+        service.log_request(RequestLogEntry {
+            id: format!("report_{id}"),
+            timestamp: current_utc_time_str(),
+            method: "REPORT".to_string(),
+            url: format!("proxy://{id}"),
+            host: id.to_string(),
+            action: final_report_action,
+            category: "ProxyHealth".to_string(),
+            reason: final_report_reason,
+            bytes_saved: if is_static_report {
+                0
+            } else {
+                effective_report.bytes_saved
+            },
+            client_ip,
+            upstream_proxy: Some(id.to_string()),
+        });
+    }
     make_json_resp(
         200,
         json!({
@@ -350,6 +371,8 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
             "upstream_unmetered": upstream_unmetered,
             "heavy_resi_usage": is_heavy_resi_usage,
             "heavy_resi_reason": heavy_resi_reason,
+            "resi_only_savings": true,
+            "static_savings_skipped": is_static_report,
             "delta_applied": delta_applied,
             "recommendation": recommendation,
             "metrics_recorded": true,

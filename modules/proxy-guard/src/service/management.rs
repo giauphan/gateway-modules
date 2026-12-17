@@ -4,11 +4,71 @@
 
 use super::ProxyGuardService;
 use crate::domain::{
-    DefaultRoute, FilterDecision, FlowMetrics, PatternType, RequestLogEntry, Rule, RuleAction,
-    RuleCategory,
+    is_residential_pool_or_tag, is_static_or_unmetered_pool, DefaultRoute, FilterDecision,
+    FlowMetrics, PatternType, ProxySelectionQuery, RequestLogEntry, Rule, RuleAction, RuleCategory,
 };
-use crate::ports::{MetricsPort, RuleManagementPort};
+use crate::ports::{MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use std::sync::atomic::Ordering;
+
+impl ProxyGuardService {
+    /// Returns `true` when `id` resolves to a registered static IP, VPN, or datacenter proxy.
+    pub fn is_static_proxy_id(&self, id: &str) -> bool {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self
+            .find_proxy_pool(trimmed)
+            .as_deref()
+            .is_some_and(is_static_or_unmetered_pool)
+        {
+            return true;
+        }
+        self.list_proxies()
+            .iter()
+            .any(|p| p.id == trimmed && p.is_static_or_unmetered_product())
+    }
+
+    /// Returns `true` when `query` explicitly targets an unmetered static IP, VPN, or datacenter pool.
+    pub fn is_static_unmetered_query(&self, query: &ProxySelectionQuery) -> bool {
+        if query
+            .pool
+            .as_deref()
+            .is_some_and(is_residential_pool_or_tag)
+        {
+            return false;
+        }
+        if query
+            .pool
+            .as_deref()
+            .is_some_and(is_static_or_unmetered_pool)
+        {
+            return true;
+        }
+        if query
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.eq_ignore_ascii_case("unmetered"))
+            .is_some_and(is_static_or_unmetered_pool)
+        {
+            return true;
+        }
+        query
+            .preferred_id
+            .as_deref()
+            .is_some_and(|pid| self.is_static_proxy_id(pid))
+    }
+
+    /// Counts a static/unmetered proxy request without adding `bytes_saved` or writing `request_logs`.
+    pub fn record_unlogged_static_forward(&self) {
+        if let Ok(mut metrics) = self.cached_metrics.write() {
+            metrics.record_unlogged_static_forward();
+            drop(metrics);
+            self.mark_metrics_dirty();
+        }
+    }
+}
 
 impl RuleManagementPort for ProxyGuardService {
     fn get_rules(&self) -> Vec<Rule> {
@@ -257,8 +317,7 @@ impl MetricsPort for ProxyGuardService {
         let mut metrics_lock = self.cached_metrics.write().map_err(|e| e.to_string())?;
         let mut updated = metrics_lock.clone();
         updated.cost_per_gb_usd = rate;
-        let gb_saved = updated.bytes_saved as f64 / (1024.0 * 1024.0 * 1024.0);
-        updated.estimated_cost_saved_usd = gb_saved * rate;
+        updated.recompute_cost_saved();
 
         self.metrics_repo.save_metrics(&updated)?;
 

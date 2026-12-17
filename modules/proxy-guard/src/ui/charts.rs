@@ -8,7 +8,7 @@ use crate::ui::html_escape;
 
 /// Renders the 2x2 interactive-style SVG charts grid:
 /// 1. Request Disposition Donut Chart (Blocked / Direct / Upstream / Cached)
-/// 2. Bandwidth Comparison Bar Chart (Saved vs. Upstream TX/RX + Cache Saved)
+/// 2. Bandwidth Comparison Bar Chart (RESI Saved vs. RESI Used + Upstream TX/RX + Cache Saved)
 /// 3. Per-Pool Traffic & Bandwidth Breakdown
 /// 4. Proxy Pool Health & HTTP 407 Quarantine Breakdown
 pub fn render_charts_section(
@@ -53,7 +53,6 @@ fn render_disposition_donut(metrics: &FlowMetrics) -> String {
         .saturating_add(forwarded)
         .saturating_add(cached);
 
-    // SVG donut geometry: radius = 52, circumference = 2 * pi * 52 = 326.7256
     let circumference = 326.7256_f64;
     let segments = [
         ("Blocked (0 B)", blocked, "#3fb950"),
@@ -113,27 +112,28 @@ fn render_disposition_donut(metrics: &FlowMetrics) -> String {
 }
 
 fn render_bandwidth_chart(metrics: &FlowMetrics) -> String {
-    let saved = metrics.bytes_saved;
+    let resi_saved = metrics.effective_resi_bytes_saved();
     let cache_saved = metrics.cache_bytes_saved;
     let upstream_tx = metrics.bytes_tx;
     let upstream_rx = metrics.bytes_rx;
     let upstream_total = metrics.reconciled_metered_upstream_bytes();
     let unmetered_est = metrics.estimated_unmetered_upstream_bytes;
     let resi_used = metrics.residential_upstream_bytes();
-    let max_val = saved
+    let max_val = resi_saved
         .max(upstream_total)
+        .max(resi_used)
         .max(unmetered_est)
         .max(cache_saved)
         .max(1);
 
     let mut rows = vec![
-        ("Bytes Saved (Blocked + Optimized)", saved, "#3fb950"),
+        ("RESI Bytes Saved (RESI Only)", resi_saved, "#3fb950"),
+        ("RESI Pool Used (Metered)", resi_used, "#f0883e"),
         (
             "Metered Upstream Used (:3128 + Reports)",
             upstream_total,
             "#58a6ff",
         ),
-        ("RESI Pool Used (Metered)", resi_used, "#f0883e"),
         ("Upstream TX (Sent)", upstream_tx, "#a371f7"),
         ("Upstream RX (Received)", upstream_rx, "#d29922"),
         ("HTTP Cache Saved", cache_saved, "#39c5cf"),

@@ -8,9 +8,9 @@ use super::proxy_lease::{
     parse_bool_flag, resolve_interceptor_server,
 };
 use crate::domain::{
-    is_resi_allowed_for_provider, json_requests_auto_region, parse_proxy_input_with_mode,
-    prefers_group_proxy, resolve_explicit_or_inferred_provider, ProxyProtocol,
-    ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry,
+    is_resi_allowed_for_provider, is_static_or_unmetered_pool, json_requests_auto_region,
+    parse_proxy_input_with_mode, prefers_group_proxy, resolve_explicit_or_inferred_provider,
+    ProxyProtocol, ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::proxy_server::probe::maybe_auto_probe_proxy_region;
@@ -354,51 +354,55 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 .as_deref()
                 .or(query.pool.as_deref())
                 .unwrap_or("default");
-            let req_cc = query.normalized_country();
-            let cc_label = proxy
-                .country
-                .as_deref()
-                .or(req_cc.as_deref())
-                .unwrap_or("-");
-            let reg_suffix = proxy
-                .effective_region()
-                .map(str::to_string)
-                .or_else(|| query.normalized_region())
-                .map(|r| format!(" region={r}"))
-                .unwrap_or_default();
-            let mode_label = if use_interceptor {
-                "intercept"
-            } else if auto_socks5_http_bridge {
-                "socks5-http-bridge"
-            } else {
-                "direct-proxy"
-            };
-            let client_ip = query_val
-                .get("client_ip")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            service.log_request(RequestLogEntry {
-                id: format!("lease_{}", proxy.host),
-                timestamp: current_utc_time_str(),
-                method: "LEASE".to_string(),
-                url: format!(
-                    "{}://{}:{}",
-                    proxy.protocol.scheme(),
-                    proxy.host,
-                    proxy.port
-                ),
-                host: format!("{}:{}", proxy.host, proxy.port),
-                action: format!("Leased ({applied_strategy})"),
-                category: "ProxyPool".to_string(),
-                reason: format!(
-                    "pool={pool_label} country={cc_label}{reg_suffix} mode={mode_label}"
-                ),
-                bytes_saved: 0,
-                client_ip,
-                upstream_proxy: Some(proxy.id.clone()),
-            });
+            let skip_static_lease_log =
+                proxy.is_static_or_unmetered_product() || is_static_or_unmetered_pool(pool_label);
+            if !skip_static_lease_log {
+                let req_cc = query.normalized_country();
+                let cc_label = proxy
+                    .country
+                    .as_deref()
+                    .or(req_cc.as_deref())
+                    .unwrap_or("-");
+                let reg_suffix = proxy
+                    .effective_region()
+                    .map(str::to_string)
+                    .or_else(|| query.normalized_region())
+                    .map(|r| format!(" region={r}"))
+                    .unwrap_or_default();
+                let mode_label = if use_interceptor {
+                    "intercept"
+                } else if auto_socks5_http_bridge {
+                    "socks5-http-bridge"
+                } else {
+                    "direct-proxy"
+                };
+                let client_ip = query_val
+                    .get("client_ip")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                service.log_request(RequestLogEntry {
+                    id: format!("lease_{}", proxy.host),
+                    timestamp: current_utc_time_str(),
+                    method: "LEASE".to_string(),
+                    url: format!(
+                        "{}://{}:{}",
+                        proxy.protocol.scheme(),
+                        proxy.host,
+                        proxy.port
+                    ),
+                    host: format!("{}:{}", proxy.host, proxy.port),
+                    action: format!("Leased ({applied_strategy})"),
+                    category: "ProxyPool".to_string(),
+                    reason: format!(
+                        "pool={pool_label} country={cc_label}{reg_suffix} mode={mode_label}"
+                    ),
+                    bytes_saved: 0,
+                    client_ip,
+                    upstream_proxy: Some(proxy.id.clone()),
+                });
+            }
 
             let clean_score =
                 service.compute_proxy_clean_score(&output_proxy, query.provider.as_deref());
