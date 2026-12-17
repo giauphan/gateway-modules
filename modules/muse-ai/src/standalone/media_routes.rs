@@ -12,6 +12,10 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
+/// Maximum inline payload size (16 MiB raw -> ~21.3 MiB base64, safely below Toolcase Gateway's
+/// 96 MiB `stdio-stream` stdout line ceiling) when zero-copy sendfile delegation is unavailable.
+pub const MAX_STDIO_INLINE_MEDIA_BYTES: u64 = 16 * 1024 * 1024;
+
 pub(crate) fn attach_external_full_url(
     payload: &mut Value,
     req: &Value,
@@ -107,6 +111,10 @@ fn io_err_resp(err: io::Error) -> Value {
     make_json_resp(code, json!({ "error": err.to_string() }))
 }
 
+fn caller_supports_sendfile(req: &Value) -> bool {
+    extract_header(req, "x-gateway-sendfile-capable").is_some_and(|v| v.trim() == "1")
+}
+
 fn serve_local_media_file(
     path: &Path,
     mime: &str,
@@ -120,14 +128,32 @@ fn serve_local_media_file(
     };
     let total_len = meta.len();
     let mut headers: Vec<(&str, String)> = base_headers.to_vec();
+    let sendfile_path = if caller_supports_sendfile(req) {
+        fs::canonicalize(path)
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_string))
+            .filter(|s| !s.contains(['\r', '\n', '\0']))
+    } else {
+        None
+    };
 
     if let Some(range_hdr) = extract_header(req, "range").filter(|s| !s.trim().is_empty()) {
         match parse_single_byte_range(&range_hdr, total_len) {
-            Some((start, end)) => {
+            Some((start, raw_end)) => {
+                let end = if sendfile_path.is_some() || is_head {
+                    raw_end
+                } else {
+                    raw_end.min(start.saturating_add(MAX_STDIO_INLINE_MEDIA_BYTES - 1))
+                };
                 let slice_len = end - start + 1;
                 headers.push(("content-range", format!("bytes {start}-{end}/{total_len}")));
                 headers.push(("content-length", slice_len.to_string()));
                 if is_head {
+                    return make_binary_resp(206, mime, &[], &headers);
+                }
+                if let Some(canon) = sendfile_path {
+                    headers.push(("x-gateway-sendfile", canon));
+                    headers.push(("x-gateway-sendfile-range", format!("{start}-{end}")));
                     return make_binary_resp(206, mime, &[], &headers);
                 }
                 return match read_file_slice(path, start, slice_len) {
@@ -142,10 +168,28 @@ fn serve_local_media_file(
         }
     }
 
-    headers.push(("content-length", total_len.to_string()));
     if is_head {
+        headers.push(("content-length", total_len.to_string()));
         return make_binary_resp(200, mime, &[], &headers);
     }
+
+    if let Some(canon) = sendfile_path {
+        headers.push(("content-length", total_len.to_string()));
+        headers.push(("x-gateway-sendfile", canon));
+        return make_binary_resp(200, mime, &[], &headers);
+    }
+
+    if total_len > MAX_STDIO_INLINE_MEDIA_BYTES {
+        let end = MAX_STDIO_INLINE_MEDIA_BYTES - 1;
+        headers.push(("content-range", format!("bytes 0-{end}/{total_len}")));
+        headers.push(("content-length", MAX_STDIO_INLINE_MEDIA_BYTES.to_string()));
+        return match read_file_slice(path, 0, MAX_STDIO_INLINE_MEDIA_BYTES) {
+            Ok(bytes) => make_binary_resp(206, mime, &bytes, &headers),
+            Err(e) => io_err_resp(e),
+        };
+    }
+
+    headers.push(("content-length", total_len.to_string()));
     match fs::read(path) {
         Ok(bytes) => make_binary_resp(200, mime, &bytes, &headers),
         Err(e) => io_err_resp(e),

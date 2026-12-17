@@ -1,10 +1,11 @@
-# `muse-ai` Standalone Module (v0.2.9)
+# `muse-ai` Standalone Module (v0.2.10)
 
 Native Rust standalone module for [`gateway-modules`](https://github.com/giauphan/gateway-modules) and [`toolcase-gateway`](https://github.com/giauphan/toolcase-gateway), mounted under `/custom/muse-ai`.
 
 ## Highlights
 
 - **Encrypted Noise XX CVM Transport + 10s Active WS Heartbeat + Explicit Rustls `ring` CryptoProvider**: Full WebSocket + Noise XX handshake, process-wide `rustls` `ring` `CryptoProvider` initialization (`ensure_rustls_crypto_provider`) preventing dual-feature TLS panics, chunked service frame reassembly (capped at 64 MiB), HTTP CONNECT proxy tunneling (`proxy_url`, including `proxy-guard`), and 10s default active WebSocket `Ping` keepalive frames (`GW_MUSEAI_WS_HEARTBEAT_SECS`) during 60–180s video renders so residential carrier-NAT and Static ISP proxies never drop idle sockets.
+- **Zero-Copy Large Video Sendfile Delegation & Bounded `stdio-stream` Safety**: Supports zero-copy disk-to-socket streaming (`X-Gateway-Sendfile-Capable: 1` -> `x-gateway-sendfile` / `x-gateway-sendfile-range`) for multi-hundred-megabyte stitched MP4 videos across both Toolcase Gateway `stdio-stream` and `--serve` (`local-http`), while automatically bounding legacy inline `stdio-stream` transfers to 16 MiB `206 Partial Content` windows so large 60s MP4 downloads never hit IPC frame limits (`502 Bad Gateway`).
 - **Zero-RESI Media Routing (`static_ip~~unmetered`)**: Automatically rewrites residential `proxy-guard` URLs to `static_ip~~unmetered` on video and image generation flows while using direct-first CDN downloads (`GW_MUSEAI_MEDIA_BYPASS_PROXY=true`) for external attachments and remote clips.
 - **Dedicated Video & Image Queues + Multi-Account Pool**: Separate `queue` (video) and `image_queue` (image) workers prevent 60s multi-scene video renders from blocking 2–4s image jobs; `MuseAccountPool` supports `least_loaded_round_robin`, `reply_thread_id` CVM affinity, transient scene-level retry (`MAX_SCENE_ATTEMPTS = 2`), and SQLite persistence (`mod_muse_ai__account`).
 - **Inline Screenplay Scene Isolation & `tg-bot` Ready Media Metadata**:
