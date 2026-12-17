@@ -406,7 +406,7 @@ fn run_command_tool_schema(max_timeout_sec: u64) -> Value {
     let clamped_max = max_timeout_sec.min(180);
     json!({
         "name": "agy_run_command",
-        "description": "Executes a single allowlist-approved dev command directly (no shell, no chaining/pipes) inside an allowed VPS workspace with enforced timeout (max 180s). Allowed binaries: cargo (except publish/login), rustc, rustup, rustfmt, git (status/diff/log/show/branch/rev-parse/ls-files/check-ignore/fetch/pull/non-force push/add/commit/switch/branch checkout/worktree), pytest, python3 (-m pytest/unittest/py_compile), npm, pnpm, yarn, go, gh (run/issue view|list and pr view|list|checks|create|merge|edit|comment without --admin), rg, fd, jq, ls, pwd, wc, stat, head, tail, cat, find, grep, file, sha256sum, echo, mkdir.",
+        "description": "Executes a single allowlist-approved dev command directly (no shell, no chaining/pipes) inside an allowed VPS workspace with enforced timeout (max 180s). Allowed binaries: cargo (except publish/login), rustc, rustup, rustfmt, git (status/diff/log/show/branch/rev-parse/ls-files/check-ignore/fetch/pull/non-force push/add/commit/switch/branch checkout/worktree/tag without -d), pytest, python3 (-m pytest/unittest/py_compile), npm, pnpm, yarn, go, gh (run/issue view|list, pr view|list|checks|create|merge|edit|comment without --admin, and release view|list|create|edit without delete), rg, fd, jq, ls, pwd, wc, stat, head, tail, cat, find, grep, file, sha256sum, echo, mkdir.",
         "inputSchema": {
             "type": "object",
             "properties": {

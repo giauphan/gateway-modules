@@ -175,7 +175,7 @@ fn approve_binary_and_subcommand(program: &str, args: &[String]) -> Result<(), D
         }
         "gh" => approve_gh_subcommand(args),
         other => Err(DomainError::InvalidParam(format!(
-            "Command '{other}' is not in the allowlist (allowed: cargo, rustc, rustup, rustfmt, git [safe subcommands incl. non-force push/pull/checkout/worktree], pytest, python3 [-m pytest/unittest], npm, pnpm, yarn, go, gh [run/pr/issue + pr create/merge], rg, fd, jq, ls, pwd, wc, stat, head, tail, cat, find, grep, file, sha256sum, echo, mkdir)"
+            "Command '{other}' is not in the allowlist (allowed: cargo, rustc, rustup, rustfmt, git [safe subcommands incl. non-force push/pull/checkout/worktree], pytest, python3 [-m pytest/unittest], npm, pnpm, yarn, go, gh [run/pr/issue + pr create/merge, release view/list/create/edit], rg, fd, jq, ls, pwd, wc, stat, head, tail, cat, find, grep, file, sha256sum, echo, mkdir)"
         ))),
     }
 }
@@ -342,16 +342,23 @@ fn approve_gh_subcommand(args: &[String]) -> Result<(), DomainError> {
             if matches!(
                 (a.as_str(), b.as_str()),
                 ("run" | "issue", "view" | "list")
-                    | ("pr", "view" | "list" | "checks" | "create" | "merge" | "edit" | "comment")
+                    | (
+                        "pr",
+                        "view" | "list" | "checks" | "create" | "merge" | "edit" | "comment"
+                    )
+                    | ("release", "view" | "list" | "create" | "edit")
             )
     );
     if !ok {
         return Err(DomainError::InvalidParam(
-            "gh is restricted to run/issue view|list and pr view|list|checks|create|merge|edit|comment"
+            "gh is restricted to run/issue view|list, pr view|list|checks|create|merge|edit|comment, and release view|list|create|edit (delete is disallowed)"
                 .to_string(),
         ));
     }
-    if args.get(1).is_some_and(|s| s == "merge") && args.iter().any(|a| a == "--admin") {
+    if args.first().is_some_and(|s| s == "pr")
+        && args.get(1).is_some_and(|s| s == "merge")
+        && args.iter().any(|a| a == "--admin")
+    {
         return Err(DomainError::InvalidParam(
             "gh pr merge --admin is blocked by security policy".to_string(),
         ));
