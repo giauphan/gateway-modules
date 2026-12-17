@@ -128,9 +128,8 @@ impl ColabCronService {
         if needle.is_empty() {
             return Err(DomainError::Validation("target id is required".to_string()));
         }
-        self.sync_from_storage();
         let now = self.now();
-        self.mutate_and_persist(|state| {
+        self.sync_mutate_and_persist(|state| {
             let target = state
                 .saved_runner_targets
                 .iter_mut()
@@ -173,26 +172,7 @@ impl ColabCronService {
             return Ok(skipped);
         };
 
-        self.sync_from_storage();
-        let mut due_targets = {
-            let guard = self
-                .state
-                .read()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-            guard
-                .saved_runner_targets
-                .iter()
-                .filter(|t| {
-                    t.keep_alive
-                        && (force
-                            || t.last_checked_at.is_none()
-                            || now.saturating_sub(t.last_checked_at.unwrap_or(0))
-                                >= t.check_interval_secs.max(MIN_KEEP_ALIVE_INTERVAL_SECS))
-                })
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-
+        let mut due_targets = self.collect_due_keepalive_targets(now, force)?;
         let mut report = RunnerKeepAliveReport::default();
         if due_targets.is_empty() {
             return Ok(report);
@@ -209,35 +189,20 @@ impl ColabCronService {
             )
         });
 
-        let mut clean_prefix = String::new();
-        match self.cleanup_all_colab_sessions(true) {
-            Ok(clean) => {
-                report.orphans_reclaimed = clean.orphans_reclaimed;
-                report.offline_named_reclaimed = clean.offline_named_reclaimed;
-                report.github_offline_removed = clean.github_offline_removed;
-                report.errors.extend(clean.errors);
-                let colab_cleaned = clean.orphans_reclaimed + clean.offline_named_reclaimed;
-                if colab_cleaned > 0 || clean.github_offline_removed > 0 {
-                    clean_prefix = format!(
-                        "Cleaned {colab_cleaned} Colab / {} GitHub offline; ",
-                        clean.github_offline_removed
-                    );
-                }
-            }
-            Err(e) => {
-                report.errors.push(format!("auto-cleanup: {e}"));
-            }
-        }
-
+        let clean_prefix = self.run_pre_reconcile_cleanup(&mut report);
         let account_pool = self.eligible_keepalive_accounts(now)?;
         let mut exhausted_accounts: HashSet<String> = HashSet::new();
         let mut rr_idx = 0usize;
 
         for target in due_targets {
             lease.refresh(self.now());
+            let fresh_target = self.reload_fresh_target(target);
+            if !fresh_target.keep_alive {
+                continue;
+            }
             report.checked_targets += 1;
             let (online_opt, healed_here, raw_msg) = self.reconcile_single_target(
-                &target,
+                &fresh_target,
                 &account_pool,
                 &mut exhausted_accounts,
                 &mut rr_idx,
@@ -249,17 +214,79 @@ impl ColabCronService {
                 format!("{clean_prefix}{raw_msg}")
             };
             if online_opt.is_none() {
-                report.errors.push(format!("{}: {heal_msg}", target.id));
+                report
+                    .errors
+                    .push(format!("{}: {heal_msg}", fresh_target.id));
             }
-            if let Err(e) = self.record_target_heal_status(&target.id, now, online_opt, heal_msg) {
+            if let Err(e) =
+                self.record_target_heal_status(&fresh_target.id, now, online_opt, heal_msg)
+            {
                 eprintln!(
                     "colab-cron: warning: failed to record keep-alive status for '{}': {e}",
-                    target.id
+                    fresh_target.id
                 );
             }
         }
 
         Ok(report)
+    }
+
+    fn collect_due_keepalive_targets(
+        &self,
+        now: u64,
+        force: bool,
+    ) -> Result<Vec<SavedRunnerTarget>, DomainError> {
+        self.sync_from_storage();
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        Ok(guard
+            .saved_runner_targets
+            .iter()
+            .filter(|t| {
+                t.keep_alive
+                    && (force
+                        || t.last_checked_at.is_none()
+                        || now.saturating_sub(t.last_checked_at.unwrap_or(0))
+                            >= t.check_interval_secs.max(MIN_KEEP_ALIVE_INTERVAL_SECS))
+            })
+            .cloned()
+            .collect())
+    }
+
+    fn run_pre_reconcile_cleanup(&self, report: &mut RunnerKeepAliveReport) -> String {
+        match self.cleanup_all_colab_sessions(true) {
+            Ok(clean) => {
+                report.orphans_reclaimed = clean.orphans_reclaimed;
+                report.offline_named_reclaimed = clean.offline_named_reclaimed;
+                report.github_offline_removed = clean.github_offline_removed;
+                report.errors.extend(clean.errors);
+                let colab_cleaned = clean.orphans_reclaimed + clean.offline_named_reclaimed;
+                if colab_cleaned > 0 || clean.github_offline_removed > 0 {
+                    return format!(
+                        "Cleaned {colab_cleaned} Colab / {} GitHub offline; ",
+                        clean.github_offline_removed
+                    );
+                }
+            }
+            Err(e) => report.errors.push(format!("auto-cleanup: {e}")),
+        }
+        String::new()
+    }
+
+    fn reload_fresh_target(&self, fallback: SavedRunnerTarget) -> SavedRunnerTarget {
+        self.sync_from_storage();
+        self.state
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.saved_runner_targets
+                    .iter()
+                    .find(|t| t.id == fallback.id)
+                    .cloned()
+            })
+            .unwrap_or(fallback)
     }
 
     fn eligible_keepalive_accounts(&self, now: u64) -> Result<Vec<String>, DomainError> {
@@ -566,7 +593,7 @@ impl ColabCronService {
         online_count: Option<usize>,
         message: String,
     ) -> Result<(), DomainError> {
-        self.mutate_and_persist(|state| {
+        self.sync_mutate_and_persist(|state| {
             if let Some(t) = state
                 .saved_runner_targets
                 .iter_mut()

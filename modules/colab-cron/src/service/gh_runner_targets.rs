@@ -386,7 +386,7 @@ impl ColabCronService {
             now: self.now(),
         };
 
-        let mut summary = self.mutate_and_persist(|state| {
+        let mut summary = self.sync_mutate_and_persist(|state| {
             let sum = apply_upsert_to_targets(&mut state.saved_runner_targets, norm)?;
             Ok((sum, true))
         })?;
@@ -464,8 +464,7 @@ impl ColabCronService {
         if needle.is_empty() {
             return Err(DomainError::Validation("target id is required".to_string()));
         }
-        self.sync_from_storage();
-        self.mutate_and_persist(|state| {
+        self.sync_mutate_and_persist(|state| {
             let before = state.saved_runner_targets.len();
             state
                 .saved_runner_targets
@@ -490,7 +489,7 @@ impl ColabCronService {
                 && self.now().saturating_sub(target.updated_at) >= REGISTRATION_TOKEN_FRESH_TTL_SECS
             {
                 let target_id = target.id.clone();
-                if let Err(e) = self.mutate_and_persist(|state| {
+                if let Err(e) = self.sync_mutate_and_persist(|state| {
                     if let Some(existing) = state
                         .saved_runner_targets
                         .iter_mut()
