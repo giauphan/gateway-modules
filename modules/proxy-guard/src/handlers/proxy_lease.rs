@@ -273,14 +273,19 @@ pub(crate) fn format_module_proxy_account_with_region(
             (None, false) => "clean".to_string(),
         };
     }
+    if !has_scope {
+        if let Some(pid) = preferred_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return match prov_opt {
+                Some(prov) => format!("id-{pid}~prov-{}", prov.to_ascii_lowercase()),
+                None => format!("id-{pid}"),
+            };
+        }
+    }
     if let Some(prov) = prov_opt {
         return format!("{pool_str}~{loc_str}~{sess_str}~{prov}");
     }
     if has_scope {
         return format!("{pool_str}~{loc_str}~{sess_str}");
-    }
-    if let Some(pid) = preferred_id.map(str::trim).filter(|s| !s.is_empty()) {
-        return format!("id-{pid}");
     }
     "auto".to_string()
 }
@@ -347,6 +352,17 @@ pub(crate) fn build_module_proxy_credentials(
             None,
         );
         return (account, "x");
+    }
+    if let Some(prov) = query
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (
+            format!("id-{}~prov-{}", proxy.id, prov.to_ascii_lowercase()),
+            "x",
+        );
     }
     (format!("id-{}", proxy.id), "x")
 }
@@ -570,5 +586,20 @@ mod tests {
             None,
         );
         assert_eq!(acc_bare, "~region-EU~");
+
+        let acc_id_prov = format_module_proxy_account_with_region(
+            None,
+            None,
+            None,
+            None,
+            Some("Muse"),
+            false,
+            false,
+            Some("gw-us.bifrostnetwork.cc:9521:resi"),
+        );
+        assert_eq!(
+            acc_id_prov,
+            "id-gw-us.bifrostnetwork.cc:9521:resi~prov-muse"
+        );
     }
 }

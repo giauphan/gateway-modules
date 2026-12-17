@@ -201,6 +201,30 @@ fn unescape_proxy_id(raw_id: &str) -> String {
     }
 }
 
+fn parse_id_routing(after_id: &str) -> Option<ProxyAuthRouting> {
+    let trimmed = after_id.trim();
+    let (raw_id, provider) = match trimmed.rsplit_once('~') {
+        Some((id_part, tail)) => match strip_prefix_ignore_ascii_case(tail.trim(), "prov-")
+            .or_else(|| strip_prefix_ignore_ascii_case(tail.trim(), "provider-"))
+        {
+            Some(p) if !p.trim().is_empty() => {
+                (id_part.trim(), Some(p.trim().to_ascii_lowercase()))
+            }
+            _ => (trimmed, None),
+        },
+        None => (trimmed, None),
+    };
+    let unescaped = unescape_proxy_id(raw_id);
+    if unescaped.is_empty() {
+        return None;
+    }
+    Some(ProxyAuthRouting {
+        preferred_id: Some(unescaped),
+        provider,
+        ..Default::default()
+    })
+}
+
 fn parse_clean_suffix_token(tok: &str) -> Option<CleanProxyTier> {
     match tok.trim().to_ascii_lowercase().as_str() {
         "clean_strict" | "clean-strict" | "strict_clean" | "strict-clean" | "strictclean" => {
@@ -438,12 +462,8 @@ fn parse_username_routing(username: &str) -> Option<ProxyAuthRouting> {
     }
 
     if let Some(after_id) = strip_prefix_ignore_ascii_case(username, "id-") {
-        let unescaped = unescape_proxy_id(after_id.trim());
-        if !unescaped.is_empty() {
-            return Some(ProxyAuthRouting {
-                preferred_id: Some(unescaped),
-                ..Default::default()
-            });
+        if let Some(parsed_id) = parse_id_routing(after_id) {
+            return Some(parsed_id);
         }
     }
 
@@ -649,12 +669,8 @@ fn parse_proxy_auth_routing_with_password(
     }
 
     if let Some(after_id) = strip_prefix_ignore_ascii_case(user_part, "id-") {
-        let unescaped = unescape_proxy_id(after_id.trim());
-        if !unescaped.is_empty() {
-            return Some(ProxyAuthRouting {
-                preferred_id: Some(unescaped),
-                ..Default::default()
-            });
+        if let Some(parsed_id) = parse_id_routing(after_id) {
+            return Some(parsed_id);
         }
     }
 
