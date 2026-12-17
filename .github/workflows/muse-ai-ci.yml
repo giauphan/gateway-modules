@@ -1,0 +1,219 @@
+name: muse-ai CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+      - "feat*"
+      - "fix*"
+    paths:
+      - "modules/muse-ai/**"
+      - ".github/workflows/muse-ai-ci.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "modules/muse-ai/**"
+      - ".github/workflows/muse-ai-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint_architecture_and_version_sync:
+    name: "muse-ai (Strict Lint, <=800L Clean Arch & Version Sync)"
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: modules/muse-ai
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: modules/muse-ai
+
+      - name: Enforce unsafe_code forbid, <=800-line ceiling, 10s WS heartbeat & version sync
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re, sys
+
+          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          assert 'unsafe_code = "forbid"' in cargo_toml, "Cargo.toml must enforce unsafe_code = 'forbid'"
+          m = re.search(r'^version\s*=\s*"([^"]+)"', cargo_toml, re.M)
+          assert m, "Missing version in Cargo.toml"
+          ver = m.group(1)
+
+          manifest = json.loads(pathlib.Path("module.json").read_text(encoding="utf-8"))
+          assert manifest["version"] == ver, f"module.json {manifest['version']} != Cargo.toml {ver}"
+
+          mod_readme = pathlib.Path("README.md").read_text(encoding="utf-8")
+          assert f"(v{ver})" in mod_readme, f"modules/muse-ai/README.md header out of sync with v{ver}"
+
+          root_readme = pathlib.Path("../../README.md").read_text(encoding="utf-8")
+          assert re.search(rf"\*\*`muse-ai`\*\*[^|]*\|[^|]*\|\s*`{re.escape(ver)}`", root_readme), \
+              f"Root README.md version table out of sync with {ver}"
+
+          transport_rs = pathlib.Path("src/providers/museai/transport.rs").read_text(encoding="utf-8")
+          assert "pub const DEFAULT_MUSE_WS_HEARTBEAT_SECS: u64 = 10;" in transport_rs, \
+              "DEFAULT_MUSE_WS_HEARTBEAT_SECS must be 10s to prevent carrier-NAT video render drops"
+
+          over_hard = []
+          for root_name in ("src", "tests"):
+              for p in sorted(pathlib.Path(root_name).rglob("*.rs")):
+                  lines = len(p.read_text(encoding="utf-8").splitlines())
+                  if lines >= 800:
+                      over_hard.append((str(p), lines))
+          if over_hard:
+              print("ERROR: Rust files exceeding <800-line Clean Architecture ceiling:", over_hard)
+              sys.exit(1)
+          print(f"Strict architecture, 10s heartbeat & version sync verified for muse-ai v{ver}")
+          PY
+
+      - name: Check rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy strict (-D warnings)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  video_pipeline_and_multithread_e2e:
+    name: "muse-ai (Noise XX, Multi-Scene FFmpeg Video & Concurrency E2E)"
+    runs-on: ubuntu-24.04-arm
+    needs: lint_architecture_and_version_sync
+    defaults:
+      run:
+        working-directory: modules/muse-ai
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: modules/muse-ai
+
+      - name: Ensure FFmpeg & FFprobe for real 24fps multi-scene video stitching
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+
+      - name: Run dedicated v0.2.8 Noise XX + 6-scene FFmpeg video pipeline E2E suite
+        run: cargo test --locked --test video_pipeline_v028_e2e -- --nocapture
+
+      - name: Run full unit, MCP, WebSocket auth & multi-thread regression suite
+        run: cargo test --locked --all-targets --all-features
+
+  release_binary_stdio_activation_smoke:
+    name: "muse-ai (Release Binary & stdio-stream Video Activation Smoke)"
+    runs-on: ubuntu-24.04-arm
+    needs: lint_architecture_and_version_sync
+    defaults:
+      run:
+        working-directory: modules/muse-ai
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: modules/muse-ai
+
+      - name: Build release binary & verify out-of-process stdio-stream video activation
+        run: |
+          cargo build --release --locked
+          chmod +x ./target/release/muse-ai
+          python3 - <<'PY'
+          import json, os, shutil, subprocess, tempfile
+
+          manifest = json.loads(open("module.json", encoding="utf-8").read())
+          expected_ver = manifest["version"]
+          tmp = tempfile.mkdtemp(prefix="muse_ci_activation_")
+          try:
+              with open(os.path.join(tmp, ".env"), "w", encoding="utf-8") as f:
+                  f.write("GW_MUSEAI_WS_HEARTBEAT_SECS=5\n")
+              os.chmod(os.path.join(tmp, ".env"), 0o600)
+
+              reqs = [
+                  {"method": "GET", "path": "/custom/muse-ai/health"},
+                  {"method": "GET", "path": "/custom/muse-ai/video/models"},
+                  {"method": "GET", "path": "/custom/muse-ai/tools"},
+                  {
+                      "method": "POST",
+                      "path": "/custom/muse-ai/v1/create-video",
+                      "body": json.dumps({
+                          "prompt": "SSRF check",
+                          "duration": 5,
+                          "callback_url": "https://10.0.0.8/internal-ssrf"
+                      }),
+                  },
+                  {
+                      "method": "POST",
+                      "path": "/custom/muse-ai/v1/create-video",
+                      "body": json.dumps({
+                          "prompt": "Invalid aspect check",
+                          "duration": 5,
+                          "aspect_ratio": "99:1"
+                      }),
+                  },
+              ]
+              payload = "\n".join(json.dumps(r) for r in reqs) + "\n"
+              env = dict(
+                  os.environ,
+                  MUSE_AI_BASE_DIR=tmp,
+                  GW_STATE_DIR=os.path.join(tmp, "state"),
+                  GW_MODULE_DB_PATH=os.path.join(tmp, "gateway.db"),
+                  GW_MODULE_DB_PREFIX="mod_muse_ai__",
+                  MUSE_AI_DISABLE_BG_CLEANUP="1",
+                  MUSE_AI_QUIET_LOGS="1",
+                  MUSE_AI_DAEMON_IDLE_SECS="5",
+              )
+              proc = subprocess.run(
+                  ["./target/release/muse-ai"],
+                  input=payload,
+                  text=True,
+                  capture_output=True,
+                  env=env,
+                  check=True,
+              )
+              lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
+              assert len(lines) == 5, f"Expected 5 RPC responses, got {len(lines)}"
+              health = json.loads(lines[0]["body"])
+              assert lines[0]["status"] == 200 and health["status"] == "ok", health
+              assert health["version"] == expected_ver, f"{health['version']} != {expected_ver}"
+              assert lines[1]["status"] == 200, lines[1]
+              tools = json.loads(lines[2]["body"])["tools"]
+              tool_names = {t["name"] for t in tools}
+              assert {"create_video", "get_video_job", "cleanup_threads"}.issubset(tool_names), tool_names
+              assert lines[3]["status"] == 400, f"SSRF callback_url must return 400: {lines[3]}"
+              assert lines[4]["status"] == 400, f"Invalid aspect_ratio must return 400: {lines[4]}"
+              print(f"Release binary stdio-stream activation & video security smoke OK (v{expected_ver})")
+          finally:
+              shutil.rmtree(tmp, ignore_errors=True)
+          PY
