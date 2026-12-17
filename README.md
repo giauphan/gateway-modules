@@ -8,7 +8,7 @@ This repository serves as the centralized storage and distribution catalog for m
 
 ## 1. Repository Structure
 
-All standalone feature modules reside under the [`modules/`](modules/) directory. Following the **Rust-first top-priority architecture**, primary modules are self-contained, native Rust crates with their own manifest, prebuilt binary, clean architecture source layout, and test suite (alongside legacy Python 3 stdlib adapters where applicable):
+All standalone feature modules reside under the [`modules/`](modules/) directory. Following the **Rust-first top-priority architecture**, primary modules are self-contained, native Rust crates with their own manifest, prebuilt binary, clean architecture source layout, and test suite (alongside hardened Python 3 `stdio-stream` adapters where browser JS signing or upstream web sessions apply):
 
 ```text
 gateway-modules/
@@ -39,6 +39,7 @@ gateway-modules/
     │
     ├── proxy-guard/          # Proxy Guard & Traffic Optimizer (Native Rust)
     ├── facebook-suite/       # Meta Business Suite / Creator Studio Adapter (Python 3)
+    ├── tiktok-studio/        # TikTok Creator Studio & ByteDance TOS Adapter (Python 3)
     ├── colab-cron/           # Self-Hosted Multi-Colab CI/CD & Cron Orchestrator (Native Rust)
     ├── muse-ai/              # Standalone Muse AI CVM Chat, Image & 60s Video Module (Native Rust)
     └── <future-module>/      # Future feature modules (native Rust)
@@ -57,6 +58,7 @@ gateway-modules/
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`daily-news`** | **Daily News & Content Discovery Service** | `1.22.9` | `/custom/daily-news` | `news`, `content_discovery`, `chat_completions`, `models`, `redis`, `mcp` | [`modules/daily-news`](modules/daily-news) |
 | **`facebook-suite`** | **Meta Business Suite / Facebook Creator Studio Adapter** | `1.3.3` | `/custom/facebook` | `studio`, `composer`, `upload`, `publish`, `reels`, `stories`, `auto_translate`, `mcp` | [`modules/facebook-suite`](modules/facebook-suite) |
+| **`tiktok-studio`** | **TikTok Creator Studio Adapter** | `1.1.0` | `/custom/tiktok` | `studio`, `items`, `download`, `publish`, `upload`, `chat_completions`, `models`, `mcp` | [`modules/tiktok-studio`](modules/tiktok-studio) |
 | **`proxy-guard`** | **Proxy Guard & Traffic Optimizer** | `1.68.2` | `/custom/proxy-guard` | `traffic_optimization`, `adblock`, `proxy_interception`, `analytics_filtering`, `bandwidth_saving`, `mcp` | [`modules/proxy-guard`](modules/proxy-guard) |
 | **`gemini-web-module`** | **Gemini Web Module** | `0.3.9` | `/custom/gemini-web` | `chat_completions`, `models`, `tasks`, `conversations`, `mcp` | [`modules/gemini-web-module`](modules/gemini-web-module) |
 | **`colab-cron`** | **Colab CI/CD & Cron Orchestrator** | `1.17.9` | `/custom/colab-cron` | `cron`, `cicd`, `colab_cluster`, `tasks`, `mcp`, `persistent_stdio`, `models`, `chat_completions` | [`modules/colab-cron`](modules/colab-cron) |
@@ -83,6 +85,11 @@ gateway-modules/
 - **Interactive Dashboard UI (`/custom/proxy-guard/ui`)**: Self-contained zero-CDN web dashboard featuring a `🔌 Module Proxy Connection & Tool Setup` panel (4-field copy, 1-click setup tabs for 4-Field Apps / Playwright / Puppeteer / Camoufox / Python / cURL, `🧪 Test Module Proxy`, `🔒 Set Password`, and per-row `Use Module` binding), per-row `Edit` modal (`name`, `pool`, `protocol`, `server_address`, `port`, `account`, `password`, `country`, `region`, `tags`, `enabled`, `reset_health`), **Group Proxy & Range Check** (stores `jp-tok-v150-159.prod.surfshark.com:443`, `us-nyc-v{050-059}.prod.surfshark.com`, `node[1-10].example.com`, or `150..159` as **1 Group Proxy row** with `Group · N IPs` badge and auto round-robin across concrete hosts), sticky `⚡ Actions ▾` menu, 4 inline SVG charts, one-click proxy quarantine restore, 4-field Quick Add form, and live split-routing rule controls.
 - **Non-Crashing Synthetic Mocks & Script Generators**: Injects harmless stub JavaScript for Google Analytics, GTM, Meta Pixel, and TikTok so client automation scripts never crash, and generates persistent-context Playwright, Puppeteer, and mitmproxy interceptors.
 
+### Module Highlights: `tiktok-studio`
+- **1-Click HAR Ingestion (`download-tiktok.har`)**: Automatically extracts authenticated Creator Studio session cookies and CSRF tokens (`tt-csrf-token` / `x-secsdk-csrf-token`) with atomic `0600` persistence.
+- **ByteDance TOS SigV4 Upload & Offline `_signature` / `X-Bogus` Signing**: End-to-end 1-step video upload (`ApplyUploadInner` → CRC32 binary `transfer` → `finish` → `CommitUploadInner`) plus local headless Playwright signing and automatic 15m–30d schedule storage acknowledgment (`/api/v1/post_schedule/ack/`).
+- **Watermark-Free CDN Video Resolution**: Lists creator posts with engagement metrics, scheduled status, and direct watermark-free CDN `download_url` streams.
+- **Streamable HTTP MCP (`2025-11-25` / `2025-03-26`) & Security Hardening**: Exposes `/custom/tiktok/mcp`, `/mcp/sse`, and `/health` with strict `TIKTOK_STUDIO_MEDIA_DIR` `video_path` sandboxing, SSRF/redirect defense, CRLF header validation, secret redaction, and an XSS-hardened UI at `/custom/tiktok/ui`.
 
 ### Module Highlights: `facebook-suite`
 - **1-Click HAR Ingestion**: Seamlessly extracts session cookies, CSRF tokens (`fb_dtsg`), user ID (`__user`), actor ID (`av`), and targeting parameters from `download-facebook.har`.

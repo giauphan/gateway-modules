@@ -1,0 +1,181 @@
+{
+  "id": "tiktok-studio",
+  "name": "TikTok Creator Studio Adapter",
+  "short_name": "TikTok Creator Studio",
+  "icon": "♬",
+  "source": "https://github.com/giauphan/gateway-modules/tree/main/modules/tiktok-studio",
+  "version": "1.1.0",
+  "namespace": "/custom/tiktok",
+  "entrypoint": "run.sh",
+  "protocol": "stdio-stream",
+  "capabilities": [
+    "studio",
+    "items",
+    "download",
+    "publish",
+    "upload",
+    "chat_completions",
+    "models",
+    "mcp"
+  ],
+  "tools": [
+    {
+      "name": "get_status",
+      "description": "Retrieve masked TikTok Creator Studio configuration, readiness, and session credential status.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "get_profile",
+      "description": "Fetch the authenticated TikTok Creator Studio user profile (user_id, nickname, avatar_thumb).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "list_items",
+      "description": "List TikTok Creator Studio video posts with stats, schedule status, and watermark-free download URLs.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string",
+            "description": "Pagination cursor timestamp (default '0')"
+          },
+          "count": {
+            "type": "integer",
+            "description": "Number of items to fetch (1..50, default 10)"
+          }
+        }
+      }
+    },
+    {
+      "name": "resolve_download",
+      "description": "Resolve a direct watermark-free CDN video download URL for a specific TikTok item_id.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "item_id": {
+            "type": "string",
+            "description": "TikTok video item identifier"
+          }
+        },
+        "required": ["item_id"]
+      }
+    },
+    {
+      "name": "publish_video",
+      "description": "Upload, publish, or schedule a video post on TikTok Creator Studio.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "video_id": {
+            "type": "string",
+            "description": "Pre-uploaded ByteDance TOS video ID (optional when video_path is provided)"
+          },
+          "video_path": {
+            "type": "string",
+            "description": "Sandboxed video file path under TIKTOK_STUDIO_MEDIA_DIR or module media/"
+          },
+          "text": {
+            "type": "string",
+            "description": "Video caption, hashtags, and mentions"
+          },
+          "visibility": {
+            "type": "string",
+            "enum": ["public", "only-me", "friends"],
+            "description": "Post visibility setting (scheduled posts default to 'public')"
+          },
+          "schedule_time": {
+            "type": "integer",
+            "description": "Optional Unix epoch seconds (15 minutes to 30 days in the future)"
+          },
+          "tz_name": {
+            "type": "string",
+            "description": "IANA timezone name for scheduled publication (default 'UTC')"
+          },
+          "allow_comment": {
+            "type": "boolean",
+            "description": "Allow viewer comments (default true)"
+          },
+          "allow_duet": {
+            "type": "boolean",
+            "description": "Allow Duets (default false)"
+          },
+          "allow_stitch": {
+            "type": "boolean",
+            "description": "Allow Stitches (default false)"
+          }
+        }
+      }
+    }
+  ],
+  "config_schema": {
+    "title": "TikTok Creator Studio Config & HAR Import",
+    "module_id": "tiktok-studio",
+    "namespace": "/custom/tiktok",
+    "har_endpoint": "/custom/tiktok/v1/config/har",
+    "har_hint": "Drop download-tiktok.har here or select file (.har, .json) to auto-extract Cookie and CSRF token",
+    "fields": [
+      {
+        "key": "base_url",
+        "label": "TikTok Base URL",
+        "type": "text",
+        "placeholder": "https://www.tiktok.com",
+        "description": "Primary TikTok Creator Studio upstream URL"
+      },
+      {
+        "key": "enabled",
+        "label": "Module Status",
+        "type": "boolean",
+        "default": true,
+        "description": "Enable or disable TikTok Creator Studio requests"
+      },
+      {
+        "key": "cookie",
+        "label": "Session Cookie",
+        "type": "password",
+        "secret": true,
+        "placeholder": "Leave empty to keep existing cookie",
+        "description": "TikTok Creator Studio authenticated session cookie"
+      },
+      {
+        "key": "csrf_token",
+        "label": "CSRF Token (tt-csrf-token)",
+        "type": "password",
+        "secret": true,
+        "placeholder": "Leave empty to keep existing CSRF token",
+        "description": "TikTok CSRF protection token extracted from x-tt-csrf-token or cookies"
+      }
+    ]
+  },
+  "permissions": [
+    "network"
+  ],
+  "group": {
+    "enabled": true,
+    "providers": [
+      {
+        "id": "studio",
+        "name": "TikTok Creator Studio Profile & Config",
+        "subpath": "/studio",
+        "capabilities": ["studio", "manage"]
+      },
+      {
+        "id": "items",
+        "name": "TikTok Video Items & Watermark-Free Download",
+        "subpath": "/items",
+        "capabilities": ["items", "download"]
+      },
+      {
+        "id": "publish",
+        "name": "TikTok Video Upload Auth & Publish",
+        "subpath": "/publish",
+        "capabilities": ["publish", "upload"]
+      }
+    ]
+  }
+}
