@@ -50,7 +50,7 @@ jobs:
         with:
           workspaces: modules/muse-ai
 
-      - name: Enforce unsafe_code forbid, <=800-line ceiling, 10s WS heartbeat & version sync
+      - name: Enforce unsafe_code forbid, <=800-line ceiling, 10s WS heartbeat, Rustls CryptoProvider & version sync
         run: |
           python3 - <<'PY'
           import json, pathlib, re, sys
@@ -74,6 +74,8 @@ jobs:
           transport_rs = pathlib.Path("src/providers/museai/transport.rs").read_text(encoding="utf-8")
           assert "pub const DEFAULT_MUSE_WS_HEARTBEAT_SECS: u64 = 10;" in transport_rs, \
               "DEFAULT_MUSE_WS_HEARTBEAT_SECS must be 10s to prevent carrier-NAT video render drops"
+          assert "pub fn ensure_rustls_crypto_provider()" in transport_rs, \
+              "transport.rs must install default Rustls ring CryptoProvider before TLS handshakes"
 
           over_hard = []
           for root_name in ("src", "tests"):
@@ -84,7 +86,7 @@ jobs:
           if over_hard:
               print("ERROR: Rust files exceeding <800-line Clean Architecture ceiling:", over_hard)
               sys.exit(1)
-          print(f"Strict architecture, 10s heartbeat & version sync verified for muse-ai v{ver}")
+          print(f"Strict architecture, 10s heartbeat, Rustls CryptoProvider & version sync verified for muse-ai v{ver}")
           PY
 
       - name: Check rustfmt
@@ -120,7 +122,7 @@ jobs:
           ffmpeg -version | head -n 1
           ffprobe -version | head -n 1
 
-      - name: Run dedicated v0.2.8 Noise XX + 6-scene FFmpeg video pipeline E2E suite
+      - name: Run dedicated v0.2.8+ Noise XX + 6-scene FFmpeg video pipeline E2E suite
         run: cargo test --locked --test video_pipeline_v028_e2e -- --nocapture
 
       - name: Run full unit, MCP, WebSocket auth & multi-thread regression suite
