@@ -1,15 +1,17 @@
 //! Persistent Cross-Account Video Continuity Memory (`mod_muse_ai__memory`) and
 //! Skill-guided I2V Motion Delta prompt compiler for single-clip and multi-scene renders.
 
-use super::skills::resolve_sqlite_db_and_prefix;
-use rusqlite::{params, Connection};
+use super::skills::{open_prefixed_wal_db, resolve_sqlite_db_and_prefix};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::fs;
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const MEMORY_COLS: &str = "memory_key, scope, character_bible, style_grade, camera_lens_anchor, \
+    voice_profile, prop_state_json, last_frame_path, last_scene_index, last_account_id, updated_at";
 
 thread_local! {
     static LAST_LEASED_ACCOUNT_ID: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -44,33 +46,36 @@ pub struct VideoMemoryRecord {
 }
 
 fn open_memory_db() -> io::Result<(Connection, String)> {
-    let (db_path, prefix) = resolve_sqlite_db_and_prefix();
-    if let Some(parent) = db_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let conn = Connection::open(&db_path)
-        .map_err(|e| io::Error::other(format!("memory sqlite open failed: {e}")))?;
-    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
-    let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
-    let table = format!("{prefix}memory");
-    let ddl = format!(
-        "CREATE TABLE IF NOT EXISTS \"{table}\" (
-            memory_key TEXT PRIMARY KEY NOT NULL,
-            scope TEXT NOT NULL DEFAULT 'series',
-            character_bible TEXT NOT NULL DEFAULT '',
-            style_grade TEXT NOT NULL DEFAULT '',
-            camera_lens_anchor TEXT NOT NULL DEFAULT '',
-            voice_profile TEXT NOT NULL DEFAULT '',
-            prop_state_json TEXT NOT NULL DEFAULT '{{}}',
-            last_frame_path TEXT NOT NULL DEFAULT '',
-            last_scene_index INTEGER NOT NULL DEFAULT 0,
-            last_account_id TEXT NOT NULL DEFAULT '',
-            updated_at INTEGER NOT NULL
-        )"
-    );
-    conn.execute(&ddl, [])
-        .map_err(|e| io::Error::other(format!("memory schema init failed: {e}")))?;
-    Ok((conn, table))
+    open_prefixed_wal_db(
+        "memory",
+        "memory_key TEXT PRIMARY KEY NOT NULL,
+         scope TEXT NOT NULL DEFAULT 'series',
+         character_bible TEXT NOT NULL DEFAULT '',
+         style_grade TEXT NOT NULL DEFAULT '',
+         camera_lens_anchor TEXT NOT NULL DEFAULT '',
+         voice_profile TEXT NOT NULL DEFAULT '',
+         prop_state_json TEXT NOT NULL DEFAULT '{}',
+         last_frame_path TEXT NOT NULL DEFAULT '',
+         last_scene_index INTEGER NOT NULL DEFAULT 0,
+         last_account_id TEXT NOT NULL DEFAULT '',
+         updated_at INTEGER NOT NULL",
+    )
+}
+
+fn decode_memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<VideoMemoryRecord> {
+    Ok(VideoMemoryRecord {
+        memory_key: row.get(0)?,
+        scope: row.get(1)?,
+        character_bible: row.get(2)?,
+        style_grade: row.get(3)?,
+        camera_lens_anchor: row.get(4)?,
+        voice_profile: row.get(5)?,
+        prop_state_json: row.get(6)?,
+        last_frame_path: row.get(7)?,
+        last_scene_index: row.get::<_, i64>(8)?.max(0) as usize,
+        last_account_id: row.get(9)?,
+        updated_at: row.get::<_, i64>(10)?.max(0) as u64,
+    })
 }
 
 pub fn memory_table_name() -> String {
@@ -194,38 +199,13 @@ pub fn recall_video_memory(memory_key: &str) -> io::Result<Option<VideoMemoryRec
         return Ok(None);
     };
     let (conn, table) = open_memory_db()?;
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT memory_key, scope, character_bible, style_grade, camera_lens_anchor,
-                    voice_profile, prop_state_json, last_frame_path, last_scene_index,
-                    last_account_id, updated_at
-             FROM \"{table}\" WHERE memory_key = ?1"
-        ))
-        .map_err(|e| io::Error::other(format!("prepare recall_video_memory: {e}")))?;
-
-    let mut rows = stmt
-        .query(params![clean_key])
-        .map_err(|e| io::Error::other(format!("query recall_video_memory: {e}")))?;
-    let Some(row) = rows
-        .next()
-        .map_err(|e| io::Error::other(format!("step recall_video_memory: {e}")))?
-    else {
-        return Ok(None);
-    };
-
-    Ok(Some(VideoMemoryRecord {
-        memory_key: row.get(0).unwrap_or_default(),
-        scope: row.get(1).unwrap_or_else(|_| "series".to_string()),
-        character_bible: row.get(2).unwrap_or_default(),
-        style_grade: row.get(3).unwrap_or_default(),
-        camera_lens_anchor: row.get(4).unwrap_or_default(),
-        voice_profile: row.get(5).unwrap_or_default(),
-        prop_state_json: row.get(6).unwrap_or_else(|_| "{}".to_string()),
-        last_frame_path: row.get(7).unwrap_or_default(),
-        last_scene_index: row.get::<_, i64>(8).unwrap_or(0).max(0) as usize,
-        last_account_id: row.get(9).unwrap_or_default(),
-        updated_at: row.get::<_, i64>(10).unwrap_or(0).max(0) as u64,
-    }))
+    conn.query_row(
+        &format!("SELECT {MEMORY_COLS} FROM \"{table}\" WHERE memory_key = ?1"),
+        params![clean_key],
+        decode_memory_row,
+    )
+    .optional()
+    .map_err(|e| io::Error::other(format!("query recall_video_memory: {e}")))
 }
 
 pub fn save_video_memory(record: &VideoMemoryRecord) -> io::Result<VideoMemoryRecord> {
@@ -258,11 +238,8 @@ pub fn save_video_memory(record: &VideoMemoryRecord) -> io::Result<VideoMemoryRe
 
     conn.execute(
         &format!(
-            "INSERT INTO \"{table}\" (
-                memory_key, scope, character_bible, style_grade, camera_lens_anchor,
-                voice_profile, prop_state_json, last_frame_path, last_scene_index,
-                last_account_id, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO \"{table}\" ({MEMORY_COLS})
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ON CONFLICT(memory_key) DO UPDATE SET
                 scope = excluded.scope,
                 character_bible = CASE WHEN excluded.character_bible = '' THEN character_bible ELSE excluded.character_bible END,
@@ -299,28 +276,11 @@ pub fn list_video_memories(limit: usize) -> io::Result<Vec<VideoMemoryRecord>> {
     let cap = limit.clamp(1, 200) as i64;
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT memory_key, scope, character_bible, style_grade, camera_lens_anchor,
-                    voice_profile, prop_state_json, last_frame_path, last_scene_index,
-                    last_account_id, updated_at
-             FROM \"{table}\" ORDER BY updated_at DESC LIMIT ?1"
+            "SELECT {MEMORY_COLS} FROM \"{table}\" ORDER BY updated_at DESC LIMIT ?1"
         ))
         .map_err(|e| io::Error::other(format!("prepare list_video_memories: {e}")))?;
     let rows = stmt
-        .query_map(params![cap], |row| {
-            Ok(VideoMemoryRecord {
-                memory_key: row.get(0)?,
-                scope: row.get(1)?,
-                character_bible: row.get(2)?,
-                style_grade: row.get(3)?,
-                camera_lens_anchor: row.get(4)?,
-                voice_profile: row.get(5)?,
-                prop_state_json: row.get(6)?,
-                last_frame_path: row.get(7)?,
-                last_scene_index: row.get::<_, i64>(8)?.max(0) as usize,
-                last_account_id: row.get(9)?,
-                updated_at: row.get::<_, i64>(10)?.max(0) as u64,
-            })
-        })
+        .query_map(params![cap], decode_memory_row)
         .map_err(|e| io::Error::other(format!("query list_video_memories: {e}")))?;
     let mut out = Vec::new();
     for item in rows {

@@ -5,6 +5,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -89,6 +90,10 @@ fn sanitize_sql_prefix(prefix: &str) -> String {
 }
 
 pub(crate) fn resolve_sqlite_db_and_prefix() -> (PathBuf, String) {
+    let gw_state = std::env::var("GW_STATE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
     let base_dir = std::env::var("MODULE_DATA_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -99,22 +104,42 @@ pub(crate) fn resolve_sqlite_db_and_prefix() -> (PathBuf, String) {
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from)
         })
-        .or_else(|| {
-            std::env::var("GW_STATE_DIR")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| PathBuf::from(s).join("modules/muse-ai"))
-        })
+        .or_else(|| gw_state.as_ref().map(|s| s.join("modules/muse-ai")))
         .unwrap_or_else(|| PathBuf::from(".gw_state/modules/muse-ai"));
 
     let db_path = std::env::var("GW_MODULE_DB_PATH")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
+        .or_else(|| {
+            gw_state
+                .as_ref()
+                .map(|s| s.join("gateway.db"))
+                .filter(|p| p.is_file())
+        })
         .unwrap_or_else(|| base_dir.join("data").join("muse_ai.db"));
     let prefix =
         std::env::var("GW_MODULE_DB_PREFIX").unwrap_or_else(|_| "mod_muse_ai__".to_string());
     (db_path, sanitize_sql_prefix(&prefix))
+}
+
+pub(crate) fn open_prefixed_wal_db(
+    table_suffix: &str,
+    columns_ddl: &str,
+) -> io::Result<(Connection, String)> {
+    let (db_path, prefix) = resolve_sqlite_db_and_prefix();
+    if let Some(parent) = db_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let conn = Connection::open(&db_path)
+        .map_err(|e| io::Error::other(format!("{table_suffix} sqlite open failed: {e}")))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    let table = format!("{prefix}{table_suffix}");
+    let ddl = format!("CREATE TABLE IF NOT EXISTS \"{table}\" ({columns_ddl})");
+    conn.execute(&ddl, [])
+        .map_err(|e| io::Error::other(format!("{table_suffix} schema init failed: {e}")))?;
+    Ok((conn, table))
 }
 
 fn resolve_skills_dir() -> PathBuf {
@@ -134,58 +159,57 @@ fn resolve_skills_dir() -> PathBuf {
 }
 
 fn open_skill_db() -> io::Result<(Connection, String)> {
-    let (db_path, prefix) = resolve_sqlite_db_and_prefix();
-    if let Some(parent) = db_path.parent() {
-        fs::create_dir_all(parent)?;
+    open_prefixed_wal_db(
+        "account_skill",
+        "account_id TEXT PRIMARY KEY NOT NULL,
+         skill_pack_version TEXT NOT NULL,
+         active_skills_json TEXT NOT NULL,
+         last_vm_id TEXT NOT NULL DEFAULT '',
+         bootstrapped_at INTEGER NOT NULL",
+    )
+}
+
+fn make_builtin_skill(
+    id: &str,
+    name: &str,
+    stage: &str,
+    description: &str,
+    raw_md: &str,
+) -> VideoSkill {
+    VideoSkill {
+        id: id.to_string(),
+        name: name.to_string(),
+        version: BUILTIN_SKILL_PACK_VERSION.to_string(),
+        stage: stage.to_string(),
+        builtin: true,
+        description: description.to_string(),
+        content: raw_md.trim().to_string(),
     }
-    let conn = Connection::open(&db_path)
-        .map_err(|e| io::Error::other(format!("skill sqlite open failed: {e}")))?;
-    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
-    let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
-    let table = format!("{prefix}account_skill");
-    let ddl = format!(
-        "CREATE TABLE IF NOT EXISTS \"{table}\" (
-            account_id TEXT PRIMARY KEY NOT NULL,
-            skill_pack_version TEXT NOT NULL,
-            active_skills_json TEXT NOT NULL,
-            last_vm_id TEXT NOT NULL DEFAULT '',
-            bootstrapped_at INTEGER NOT NULL
-        )"
-    );
-    conn.execute(&ddl, [])
-        .map_err(|e| io::Error::other(format!("skill schema init failed: {e}")))?;
-    Ok((conn, table))
 }
 
 pub fn builtin_video_skills() -> Vec<VideoSkill> {
     vec![
-        VideoSkill {
-            id: "director-dramaturgy".to_string(),
-            name: "Director Dramaturgy & Cinematography".to_string(),
-            version: BUILTIN_SKILL_PACK_VERSION.to_string(),
-            stage: "direction".to_string(),
-            builtin: true,
-            description: "Enforces 2-beat 10s temporal pacing, single motivated camera move, physical lens anchors, and clean subtitle-free frames.".to_string(),
-            content: DIRECTOR_DRAMATURGY_SKILL_MD.trim().to_string(),
-        },
-        VideoSkill {
-            id: "continuity-i2v-delta".to_string(),
-            name: "Multi-Scene Continuity & I2V Motion Delta".to_string(),
-            version: BUILTIN_SKILL_PACK_VERSION.to_string(),
-            stage: "continuity".to_string(),
-            builtin: true,
-            description: "Locks Character & Style Bible across scenes using I2V Motion Delta and State Monotonicity across account pool failovers.".to_string(),
-            content: CONTINUITY_I2V_DELTA_SKILL_MD.trim().to_string(),
-        },
-        VideoSkill {
-            id: "audio-dialogue-isolation".to_string(),
-            name: "Audio & Dialogue Isolation".to_string(),
-            version: BUILTIN_SKILL_PACK_VERSION.to_string(),
-            stage: "audio".to_string(),
-            builtin: true,
-            description: "Isolates per-scene dialogue under 12-16 words for lip-sync stability and enforces clean diegetic production audio.".to_string(),
-            content: AUDIO_DIALOGUE_ISOLATION_SKILL_MD.trim().to_string(),
-        },
+        make_builtin_skill(
+            "director-dramaturgy",
+            "Director Dramaturgy & Cinematography",
+            "direction",
+            "Enforces 2-beat 10s temporal pacing, single motivated camera move, physical lens anchors, and clean subtitle-free frames.",
+            DIRECTOR_DRAMATURGY_SKILL_MD,
+        ),
+        make_builtin_skill(
+            "continuity-i2v-delta",
+            "Multi-Scene Continuity & I2V Motion Delta",
+            "continuity",
+            "Locks Character & Style Bible across scenes using I2V Motion Delta and State Monotonicity across account pool failovers.",
+            CONTINUITY_I2V_DELTA_SKILL_MD,
+        ),
+        make_builtin_skill(
+            "audio-dialogue-isolation",
+            "Audio & Dialogue Isolation",
+            "audio",
+            "Isolates per-scene dialogue under 12-16 words for lip-sync stability and enforces clean diegetic production audio.",
+            AUDIO_DIALOGUE_ISOLATION_SKILL_MD,
+        ),
     ]
 }
 
@@ -225,14 +249,13 @@ pub fn list_video_skills() -> Vec<VideoSkill> {
             if !path.is_dir() {
                 continue;
             }
-            let Some(id) = path.file_name().and_then(|n| n.to_str()) else {
+            let Some(id) = path.file_name().and_then(OsStr::to_str) else {
                 continue;
             };
             if !is_safe_skill_id(id) {
                 continue;
             }
-            let md_file = path.join("SKILL.md");
-            if let Ok(raw) = fs::read_to_string(&md_file) {
+            if let Ok(raw) = fs::read_to_string(path.join("SKILL.md")) {
                 let trimmed = raw.trim().to_string();
                 if trimmed.is_empty() {
                     continue;
@@ -323,6 +346,19 @@ fn cache_key_for_db(account_id: &str) -> String {
     format!("{}::{account_id}", db_path.to_string_lossy())
 }
 
+fn decode_skill_status_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountSkillStatus> {
+    let raw_json: String = row.get(2)?;
+    let active_skills: Vec<String> = serde_json::from_str(&raw_json).unwrap_or_default();
+    Ok(AccountSkillStatus {
+        account_id: row.get(0)?,
+        skill_pack_version: row.get(1)?,
+        active_skills,
+        last_vm_id: row.get(3)?,
+        bootstrapped_at: row.get::<_, i64>(4)?.max(0) as u64,
+        newly_bootstrapped: false,
+    })
+}
+
 /// Automatically bootstraps the Video Director & Continuity skill pack on a newly added
 /// or first-leased Muse account (or when its CVM `vm_id` migrates), persisting state in SQLite.
 pub fn ensure_account_skills_bootstrapped(
@@ -355,36 +391,24 @@ pub fn ensure_account_skills_bootstrapped(
     let active_ids: Vec<String> = list_video_skills().into_iter().map(|s| s.id).collect();
     let (conn, table) = open_skill_db()?;
 
-    let existing: Option<(String, String, String, u64)> = conn
+    let existing = conn
         .query_row(
             &format!(
-                "SELECT skill_pack_version, active_skills_json, last_vm_id, bootstrapped_at
+                "SELECT account_id, skill_pack_version, active_skills_json, last_vm_id, bootstrapped_at
                  FROM \"{table}\" WHERE account_id = ?1"
             ),
             params![clean_acc],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get::<_, i64>(3)?.max(0) as u64,
-                ))
-            },
+            decode_skill_status_row,
         )
         .ok();
 
-    if let Some((ver, skills_json, prev_vm, ts)) = existing {
-        if ver == BUILTIN_SKILL_PACK_VERSION && (clean_vm.is_empty() || prev_vm == clean_vm) {
-            let parsed_skills: Vec<String> =
-                serde_json::from_str(&skills_json).unwrap_or_else(|_| active_ids.clone());
-            let status = AccountSkillStatus {
-                account_id: clean_acc.to_string(),
-                skill_pack_version: ver,
-                active_skills: parsed_skills,
-                last_vm_id: prev_vm,
-                bootstrapped_at: ts,
-                newly_bootstrapped: false,
-            };
+    if let Some(mut status) = existing {
+        if status.skill_pack_version == BUILTIN_SKILL_PACK_VERSION
+            && (clean_vm.is_empty() || status.last_vm_id == clean_vm)
+        {
+            if status.active_skills.is_empty() {
+                status.active_skills = active_ids;
+            }
             if let Ok(mut guard) = bootstrap_cache().write() {
                 guard.insert(ckey, status.clone());
             }
@@ -452,18 +476,7 @@ pub fn list_bootstrapped_accounts() -> io::Result<Vec<AccountSkillStatus>> {
         ))
         .map_err(|e| io::Error::other(format!("prepare list_bootstrapped_accounts: {e}")))?;
     let rows = stmt
-        .query_map([], |row| {
-            let raw_json: String = row.get(2)?;
-            let active_skills: Vec<String> = serde_json::from_str(&raw_json).unwrap_or_default();
-            Ok(AccountSkillStatus {
-                account_id: row.get(0)?,
-                skill_pack_version: row.get(1)?,
-                active_skills,
-                last_vm_id: row.get(3)?,
-                bootstrapped_at: row.get::<_, i64>(4)?.max(0) as u64,
-                newly_bootstrapped: false,
-            })
-        })
+        .query_map([], decode_skill_status_row)
         .map_err(|e| io::Error::other(format!("query list_bootstrapped_accounts: {e}")))?;
     let mut out = Vec::new();
     for item in rows {
