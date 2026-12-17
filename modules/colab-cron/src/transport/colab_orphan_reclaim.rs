@@ -1,8 +1,9 @@
-//! Automatic Reclaimer for Untracked (`[?]`) Orphan Google Colab Sessions on HTTP 412.
+//! Automatic Reclaimer for Untracked (`[?]`) Orphan Google Colab Sessions on HTTP 412 / 503.
 //!
-//! Parses `[?] <endpoint>` rows from `colab sessions` (never touching named runner sessions
-//! like `[colab-cpu-worker-1]`) and calls Google Colab's `/tun/m/unassign/<endpoint>`
-//! (`GET` XSRF token -> `POST` unassign) using the account's logged-in OAuth bearer token.
+//! Parses `[?] <endpoint>` rows (and idle default `[colab]` scratch sessions) from `colab sessions`
+//! (never touching named runner sessions like `[colab-cpu-worker-1]`) and calls Google Colab's
+//! `/tun/m/unassign/<endpoint>` (`GET` XSRF token -> `POST` unassign) using the account's logged-in
+//! OAuth bearer token.
 
 use crate::domain::{ColabAccount, DomainError};
 use crate::transport::colab_cli_auth::{
@@ -271,6 +272,17 @@ pub(crate) fn is_allocation_refused_error(err: &DomainError) -> bool {
         || msg.contains("precondition failed")
         || msg.contains("allocation refused")
         || msg.contains("too many")
+        || (msg.contains("503")
+            && (msg.contains("allocating") || msg.contains("temporarily unavailable")))
+}
+
+fn is_default_scratch_colab_session(name: Option<&str>, home_dir: &Path) -> bool {
+    name.is_some_and(|n| n.eq_ignore_ascii_case("colab"))
+        && !crate::transport::colab_cli_exec::is_session_recently_booted(
+            home_dir,
+            "colab",
+            SESSION_BOOT_GRACE_SECS,
+        )
 }
 
 fn run_colab_sessions_list(
@@ -298,8 +310,8 @@ fn run_colab_sessions_list(
     )))
 }
 
-/// Discovers and terminates untracked `[?]` orphan Colab sessions for `account` on HTTP 412,
-/// returning the number of freed VM slots.
+/// Discovers and terminates untracked `[?]` orphan Colab sessions (plus any idle default
+/// `[colab]` scratch session) for `account` on HTTP 412 / 503, returning freed VM count.
 #[must_use]
 pub(crate) fn reclaim_orphan_sessions(
     bin: &Path,
@@ -317,12 +329,9 @@ pub(crate) fn reclaim_orphan_sessions(
         .filter_map(|s| s.name.as_deref())
         .map(str::to_ascii_lowercase)
         .collect();
-    if local_tracked
+    let allow_unnamed_orphans = local_tracked
         .iter()
-        .any(|tracked| !live_named.contains(tracked))
-    {
-        return 0;
-    }
+        .all(|tracked| tracked == "colab" || live_named.contains(tracked));
     let Some(mut token) = read_fresh_access_token(&auth.home_dir, account) else {
         return 0;
     };
@@ -330,7 +339,14 @@ pub(crate) fn reclaim_orphan_sessions(
     let mut reclaimed = 0usize;
     let mut surviving = Vec::with_capacity(parsed.len());
     for sess in parsed {
-        if sess.name.is_some() {
+        let is_scratch_colab =
+            is_default_scratch_colab_session(sess.name.as_deref(), &auth.home_dir);
+        let can_reclaim = if sess.name.is_none() {
+            allow_unnamed_orphans
+        } else {
+            is_scratch_colab
+        };
+        if !can_reclaim {
             surviving.push(session_label(&sess));
             continue;
         }
@@ -341,7 +357,15 @@ pub(crate) fn reclaim_orphan_sessions(
             &mut refreshed_once,
             &sess.endpoint,
         ) {
-            Ok(()) => reclaimed += 1,
+            Ok(()) => {
+                reclaimed += 1;
+                if is_scratch_colab {
+                    crate::transport::colab_cli_exec::prune_session_from_config(
+                        &sessions_file,
+                        "colab",
+                    );
+                }
+            }
             Err(e) => {
                 eprintln!(
                     "colab-cron: warning: failed to reclaim orphan '{}': {e}",

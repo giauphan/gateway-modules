@@ -233,13 +233,17 @@ async function refreshAll() {
     document.getElementById('secrets-list').textContent = sRes.secrets.map(s => `${s.name} (len=${s.value_length})`).join(', ') || '(none)';
 
     LAST_ACCOUNTS = aRes.accounts || [];
+    const nowSecs = Math.floor(Date.now() / 1000);
     syncGhRunnerAccountOptions(LAST_ACCOUNTS);
     if (typeof renderSavedGhRunnerTargets === 'function') {
       renderSavedGhRunnerTargets((gtRes && gtRes.targets) || []);
     }
-    document.getElementById('accounts-tbody').innerHTML = LAST_ACCOUNTS.map(a => `
+    document.getElementById('accounts-tbody').innerHTML = LAST_ACCOUNTS.map(a => {
+      const inCooldown = a.cooldown_until && Number(a.cooldown_until) > nowSecs;
+      const cdRem = inCooldown ? Math.max(1, Math.ceil((Number(a.cooldown_until) - nowSecs) / 60)) : 0;
+      return `
       <tr>
-        <td><b>${esc(a.id)}</b>${a.has_access_token ? ' <span class="badge b-ok">Token</span>' : ''}<br><small>${esc(a.email || a.colab_profile)}</small></td>
+        <td><b>${esc(a.id)}</b>${a.has_access_token ? ' <span class="badge b-ok">Token</span>' : ''}${inCooldown ? ` <span class="badge b-warn">⏳ Cooldown ${cdRem}m</span>` : ''}<br><small>${esc(a.email || a.colab_profile)}</small></td>
         <td>${esc(a.auth_mode)} · <span class="badge b-info">${esc(a.preferred_gpu)}</span></td>
         <td>${esc(a.subscription_tier)} (${a.session_policy ? `${esc(a.session_policy.active_sessions)}/${esc(a.session_policy.max_sessions)} sess` : `${esc((a.active_runtime_names || []).length)} rt`})${a.session_policy?.high_ram ? ' · <span class="badge b-warn">High-RAM</span>' : ''}${a.session_policy?.background_execution_enabled ? ' · <span class="badge b-ok">BgExec</span>' : ''}${a.compute_units != null ? ` · <small>${esc(a.compute_units)}u</small>` : ''}${(a.active_runtime_names || []).length ? '<br><small>' + a.active_runtime_names.map(esc).join(', ') + '</small>' : ''}</td>
         <td>
@@ -251,7 +255,8 @@ async function refreshAll() {
           ${a.has_refresh_token ? `<button class="sec" onclick="refreshAccountToken('${escJs(a.id)}')">Refresh</button>` : ''}
           <button class="danger" onclick="deleteAccount('${escJs(a.id)}')">Del</button>
         </td>
-      </tr>`).join('') || '<tr><td colspan="4">No Google Colab accounts yet — paste a token or click Login with Google above.</td></tr>';
+      </tr>`;
+    }).join('') || '<tr><td colspan="4">No Google Colab accounts yet — paste a token or click Login with Google above.</td></tr>';
 
     document.getElementById('gh-links-tbody').innerHTML = gRes.github_links.map(g => `
       <tr>

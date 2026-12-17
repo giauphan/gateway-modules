@@ -4,6 +4,8 @@ pub const DASHBOARD_GH_RUNNER_JS: &str = r#"
 let LAST_GH_RUNNER_BUNDLE = null;
 let LAST_GH_RUNNER_BATCH = [];
 let LAST_SAVED_GH_TARGETS = [];
+let GHR_NAME_MANUALLY_EDITED = false;
+let GHR_LABELS_MANUALLY_EDITED = false;
 
 let ACTIVE_GH_RUNNER_TEMPLATE = '';
 const GH_RUNNER_TEMPLATES = {
@@ -12,6 +14,17 @@ const GH_RUNNER_TEMPLATES = {
   android_cpu: { label: '📱 Android (CPU)', repo: 'giauphan-kingking', gpu: 'CPU', labels: 'self-hosted,linux,colab,android', name: 'colab-android-ci' },
   gpu_t4: { label: '🎮 GPU ML (T4)', repo: '', gpu: 'T4', labels: 'self-hosted,linux,colab,gpu,t4', name: 'colab-gpu-t4' }
 };
+
+function findSavedGhTargetByRepo(repo) {
+  const needle = String(repo || '').trim().toLowerCase();
+  if (!needle) return null;
+  return LAST_SAVED_GH_TARGETS.find(x => String(x.repo_full_name || '').trim().toLowerCase() === needle) || null;
+}
+
+function targetHasLiveOrTrackedRunners(t) {
+  if (!t) return false;
+  return (Number(t.last_online_count || 0) > 0) || (Object.keys(t.slot_accounts || {}).length > 0);
+}
 
 function detectMatchingGhRunnerTemplate() {
   const gpu = ((document.getElementById('ghr-gpu') || {}).value || 'CPU').trim();
@@ -70,15 +83,41 @@ function syncGhRunnerTemplateHighlight(explicitKey) {
   previewEl.classList.add('visible');
 }
 
+function onGhRunnerNameManualInput() {
+  GHR_NAME_MANUALLY_EDITED = true;
+  saveGhRunnerTemplateLocal(true);
+}
+
+function onGhRunnerLabelsManualInput() {
+  GHR_LABELS_MANUALLY_EDITED = true;
+  saveGhRunnerTemplateLocal(true);
+}
+
+function syncFormWithExistingSavedTarget(repoVal) {
+  const existing = findSavedGhTargetByRepo(repoVal);
+  if (!existing) return;
+  if (!GHR_NAME_MANUALLY_EDITED && existing.runner_name && document.getElementById('ghr-name')) {
+    document.getElementById('ghr-name').value = existing.runner_name;
+  }
+  if (!GHR_LABELS_MANUALLY_EDITED && (existing.labels || []).length && document.getElementById('ghr-labels')) {
+    document.getElementById('ghr-labels').value = existing.labels.join(',');
+  }
+}
+
 function onGhRunnerRepoManualInput() {
   const repoEl = document.getElementById('ghr-repo');
-  if (repoEl) repoEl.dataset.fromTemplate = '0';
+  if (repoEl) {
+    repoEl.dataset.fromTemplate = '0';
+    syncFormWithExistingSavedTarget(repoEl.value);
+  }
   saveGhRunnerTemplateLocal(true);
 }
 
 function applyGhRunnerTemplate(key) {
   const t = GH_RUNNER_TEMPLATES[key];
   if (!t) return;
+  GHR_NAME_MANUALLY_EDITED = false;
+  GHR_LABELS_MANUALLY_EDITED = false;
   const repoEl = document.getElementById('ghr-repo');
   const gpuEl = document.getElementById('ghr-gpu');
   const labelsEl = document.getElementById('ghr-labels');
@@ -96,12 +135,14 @@ function applyGhRunnerTemplate(key) {
       repoEl.placeholder = 'Enter owner/repo (e.g. giauphan/gateway-modules) or Org';
     }
   }
+  const activeRepo = repoEl ? repoEl.value : '';
+  const existing = findSavedGhTargetByRepo(activeRepo);
   if (gpuEl) gpuEl.value = t.gpu;
-  if (labelsEl) labelsEl.value = t.labels;
-  if (nameEl) nameEl.value = t.name;
+  if (labelsEl) labelsEl.value = (existing && targetHasLiveOrTrackedRunners(existing) && (existing.labels || []).length) ? existing.labels.join(',') : t.labels;
+  if (nameEl) nameEl.value = (existing && targetHasLiveOrTrackedRunners(existing) && existing.runner_name) ? existing.runner_name : t.name;
   syncGhRunnerTemplateHighlight(key);
   saveGhRunnerTemplateLocal(false);
-  toast(`Selected template: ${t.label} (${t.name} · ${t.gpu})`);
+  toast(`Selected template: ${t.label} (${nameEl ? nameEl.value : t.name} · ${t.gpu})`);
 }
 
 function saveGhRunnerTemplateLocal(recomputeMatch) {
@@ -277,7 +318,7 @@ async function launchGhRunnerOnColab() {
       toast('Pick a template or enter owner/repo / org first');
       return;
     }
-    const count = Math.max(1, Math.min(16, Number((document.getElementById('ghr-count') || {}).value || 1) || 1));
+    const count = Math.max(1, Math.min(32, Number((document.getElementById('ghr-count') || {}).value || 1) || 1));
     if (count > 1) {
       payload.count = count;
       const res = await postJson('/github-runners/launch-batch', payload);
@@ -389,6 +430,11 @@ async function listGhRepoRunners() {
 
 function renderSavedGhRunnerTargets(targets) {
   LAST_SAVED_GH_TARGETS = targets || [];
+  const repoEl = document.getElementById('ghr-repo');
+  if (repoEl && repoEl.value) {
+    syncFormWithExistingSavedTarget(repoEl.value);
+    syncGhRunnerTemplateHighlight();
+  }
   const tbody = document.getElementById('ghr-saved-tbody');
   if (!tbody) return;
   tbody.innerHTML = LAST_SAVED_GH_TARGETS.map(t => {
@@ -465,16 +511,30 @@ async function saveGhRunnerTarget() {
       toast('Enter owner/repo or org first');
       return;
     }
-    payload.count = Math.max(1, Math.min(16, Number((document.getElementById('ghr-count') || {}).value || 1) || 1));
-    const kaEl = document.getElementById('ghr-keepalive');
-    if (kaEl) {
-      const existing = LAST_SAVED_GH_TARGETS.find(x => (x.repo_full_name || '').toLowerCase() === payload.repo_full_name.toLowerCase());
-      if (!existing || kaEl.checked) {
-        payload.keep_alive = Boolean(kaEl.checked);
+    payload.count = Math.max(1, Math.min(32, Number((document.getElementById('ghr-count') || {}).value || 1) || 1));
+    const existing = findSavedGhTargetByRepo(payload.repo_full_name);
+    if (existing && targetHasLiveOrTrackedRunners(existing)) {
+      if (GHR_NAME_MANUALLY_EDITED && payload.runner_name && payload.runner_name !== existing.runner_name) {
+        payload.allow_runner_rename = true;
+      } else {
+        payload.runner_name = existing.runner_name;
+        payload.allow_runner_rename = false;
+        if (document.getElementById('ghr-name')) document.getElementById('ghr-name').value = existing.runner_name;
+      }
+      if (!GHR_LABELS_MANUALLY_EDITED && (existing.labels || []).length) {
+        payload.labels = existing.labels.join(',');
+        if (document.getElementById('ghr-labels')) document.getElementById('ghr-labels').value = payload.labels;
       }
     }
+    const kaEl = document.getElementById('ghr-keepalive');
+    if (kaEl && (!existing || kaEl.checked)) {
+      payload.keep_alive = Boolean(kaEl.checked);
+    }
     const res = await postJson('/github-runners/targets/upsert', payload);
-    toast(`Saved ${res.target.repo_full_name} (x${res.target.count} ${res.target.gpu}) to DB`);
+    GHR_NAME_MANUALLY_EDITED = false;
+    GHR_LABELS_MANUALLY_EDITED = false;
+    saveGhRunnerTemplateLocal(true);
+    toast(`Saved ${res.target.repo_full_name} (x${res.target.count} ${res.target.gpu} · ${res.target.runner_name}) to DB`);
     await refreshAll();
     if (res.target && res.target.keep_alive) {
       postJson('/github-runners/targets/heal', { force: false }).then(() => refreshAll()).catch(() => {});
@@ -503,6 +563,8 @@ async function saveMultiRepoGhTargets() {
 function loadSavedGhTarget(id) {
   const t = LAST_SAVED_GH_TARGETS.find(x => x.id === id);
   if (!t) return;
+  GHR_NAME_MANUALLY_EDITED = false;
+  GHR_LABELS_MANUALLY_EDITED = false;
   const repoEl = document.getElementById('ghr-repo');
   if (repoEl) {
     repoEl.value = t.repo_full_name || '';

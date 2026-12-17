@@ -1,6 +1,6 @@
 //! Application Layer: 1-Click GitHub Actions Self-Hosted Runner (`runs-on: self-hosted`) on Google Colab.
 
-use crate::domain::{CreateTaskInput, DomainError, GpuType, SecretName};
+use crate::domain::{CreateTaskInput, DomainError, GpuType, SecretName, MAX_TARGET_RUNNERS};
 use crate::ports::{ColabRuntimeInfo, GitHubActionsRunnerInfo, GitHubRegistrationToken};
 use crate::service::gh_runner_templates::{
     build_colab_cell_snippet, build_detached_runner_python, build_runner_bash_script,
@@ -11,6 +11,8 @@ use crate::service::ColabCronService;
 use crate::transport::github_actions::validate_owner_repo;
 use serde::Serialize;
 use serde_json::{json, Value};
+
+const HEADLESS_503_COOLDOWN_SECS: u64 = 300;
 
 #[derive(Debug, Clone)]
 pub struct GitHubRunnerSpec {
@@ -297,6 +299,7 @@ impl ColabCronService {
         reg_token: &str,
     ) -> Result<(String, String), DomainError> {
         self.sync_from_storage();
+        let now = self.now();
         let (account, oauth_pair) = {
             let guard = self
                 .state
@@ -321,6 +324,7 @@ impl ColabCronService {
                     })
                     .min_by_key(|a| {
                         (
+                            a.cooldown_until.is_some_and(|u| u > now),
                             !a.effective_session_policy().can_provision_more,
                             a.active_runtime_names.len(),
                         )
@@ -366,6 +370,12 @@ impl ColabCronService {
         // Always sync back any refreshed OAuth access_token written by `colab-cli` or orphan
         // reclaimer into ClusterState/SQLite so sessions stay alive across 60-minute expiries (`BUG-5`).
         self.sync_refreshed_account_token(&account);
+        if let Err(ref err) = exec_res {
+            let err_text = err.to_string();
+            if crate::service::gh_runner_keepalive::is_colab_503_or_tos_error(&err_text) {
+                self.record_headless_503_cooldown(account.id.as_str(), HEADLESS_503_COOLDOWN_SECS);
+            }
+        }
         let exec_out = exec_res?;
         self.record_headless_session_and_slot(
             account.id.as_str(),
@@ -374,6 +384,30 @@ impl ColabCronService {
             !spec.gpu.is_cpu(),
         );
         Ok((account.id.as_str().to_string(), exec_out))
+    }
+
+    fn record_headless_503_cooldown(&self, account_id: &str, duration_secs: u64) {
+        let now = self.now();
+        let until = now.saturating_add(duration_secs);
+        if let Err(e) = self.mutate_and_persist(|state| {
+            if let Some(acct) = state
+                .colab_accounts
+                .iter_mut()
+                .find(|a| a.id.as_str() == account_id)
+            {
+                let should_update = acct.cooldown_until.is_none_or(|cur| cur < until);
+                if should_update {
+                    acct.cooldown_until = Some(until);
+                    acct.updated_at = now;
+                    return Ok(((), true));
+                }
+            }
+            Ok(((), false))
+        }) {
+            eprintln!(
+                "colab-cron: warning: failed to set HTTP 503 cooldown on '{account_id}': {e}"
+            );
+        }
     }
 
     fn record_headless_session_and_slot(
@@ -389,6 +423,9 @@ impl ColabCronService {
             for acct in &mut state.colab_accounts {
                 if acct.id.as_str() == account_id {
                     acct.record_runtime_provisioned(runner_name.to_string(), is_gpu);
+                    if acct.cooldown_until.is_some_and(|u| u <= now) {
+                        acct.cooldown_until = None;
+                    }
                     acct.updated_at = now;
                     changed = true;
                 } else if acct
@@ -457,7 +494,7 @@ impl ColabCronService {
         let mut last_res: Option<GitHubRunnerLaunchResult> = None;
         for offset in 0..len {
             let acct_id = &account_pool[(start_idx + offset) % len];
-            if exhausted.contains(acct_id) && offset + 1 < len {
+            if exhausted.contains(acct_id) {
                 continue;
             }
             let mut attempt = base_spec.clone();
@@ -481,7 +518,7 @@ impl ColabCronService {
         }
     }
 
-    /// Launches `count` (`1..=16`) uniquely named GitHub Actions self-hosted runners in one click,
+    /// Launches `count` (`1..=32`) uniquely named GitHub Actions self-hosted runners in one click,
     /// round-robining across all enabled logged-in Colab accounts when `spec.account_id` is omitted.
     ///
     /// # Errors
@@ -492,10 +529,10 @@ impl ColabCronService {
         count: usize,
         auto_provision: bool,
     ) -> Result<GitHubRunnerBatchResult, DomainError> {
-        if count == 0 || count > 16 {
-            return Err(DomainError::Validation(
-                "count must be between 1 and 16".to_string(),
-            ));
+        if count == 0 || count > MAX_TARGET_RUNNERS {
+            return Err(DomainError::Validation(format!(
+                "count must be between 1 and {MAX_TARGET_RUNNERS}"
+            )));
         }
         let repo = validate_owner_repo(&spec.repo_full_name)?;
         let reg = if let Some(raw_tok) = spec
@@ -511,6 +548,7 @@ impl ColabCronService {
         } else {
             self.create_github_runner_token(&repo, &spec.github_secret_name)?
         };
+        let now = self.now();
         let account_pool: Vec<String> = if let Some(ref explicit) = spec.account_id {
             vec![explicit.clone()]
         } else {
@@ -529,6 +567,7 @@ impl ColabCronService {
             }
             pool.sort_by_key(|a| {
                 (
+                    a.cooldown_until.is_some_and(|u| u > now),
                     !a.session_policy.can_provision_more,
                     a.session_policy.active_sessions,
                 )
