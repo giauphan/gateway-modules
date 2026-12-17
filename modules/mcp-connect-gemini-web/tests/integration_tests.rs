@@ -53,6 +53,13 @@ impl CommandRunner for MockRunner {
             (_, ["--version"]) => "agy 1.2.3".to_string(),
             (_, ["remote-control", "status"]) => "running (pid 42)".to_string(),
             ("git", ["status", "-sb"]) => "## main...origin/main".to_string(),
+            ("git", ["ls-files", "--", p]) => {
+                if p.contains("tracked.rs") {
+                    (*p).to_string()
+                } else {
+                    "(exit 0)".to_string()
+                }
+            }
             _ => "(ok)".to_string(),
         }
     }
@@ -864,8 +871,46 @@ fn agy_cleanup_removes_temp_files_atomically_installs_and_blocks_protected_paths
         b"new-binary-payload"
     );
 
-    // 3. Hard-blocks git repo roots, protected paths, and traversal
-    for blocked in ["my-repo", ".git/config", "../escape", "config.json"] {
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn agy_cleanup_blocks_tracked_files_protected_paths_and_install_targets() {
+    let root = make_temp_dir("cleanup_blocks");
+    let src_bin = root.join("new-bin");
+    let repo_dir = root.join("my-repo");
+    let _ = std::fs::write(&src_bin, b"new-binary-payload");
+    let _ = std::fs::create_dir_all(repo_dir.join(".git"));
+    let tracked_file = repo_dir.join("tracked.rs");
+    let _ = std::fs::write(&tracked_file, "fn main() {}\n");
+    let db_file = root.join("prod.sqlite3");
+    let _ = std::fs::write(&db_file, b"sqlite");
+    let env_file = root.join(".env.local");
+    let _ = std::fs::write(&env_file, "SECRET=1\n");
+
+    let runner = Arc::new(MockRunner::new(CommandOutput {
+        exit_code: 0,
+        stdout: "ok".to_string(),
+        stderr: String::new(),
+        timed_out: false,
+    }));
+    let service = BridgeService::new(
+        make_test_config(&root, false),
+        "cleanup-block-secret-0123456789".to_string(),
+        runner,
+    );
+
+    for blocked in [
+        "my-repo",
+        "my-repo/tracked.rs",
+        ".git/config",
+        "../escape",
+        "config.json",
+        "prod.sqlite3",
+        ".env.local",
+        "Cargo.toml",
+        "/tmp/not-a-safe-prefix-file",
+    ] {
         let resp = service
             .dispatch_jsonrpc(&json!({
                 "jsonrpc": "2.0",
@@ -880,6 +925,30 @@ fn agy_cleanup_removes_temp_files_atomically_installs_and_blocks_protected_paths
         assert_eq!(
             resp["error"]["code"], -32602,
             "expected blocked cleanup path: {blocked}"
+        );
+    }
+
+    // 4. Blocks atomic_install_binary into protected dotfiles or .git/hooks
+    for bad_dst in [".bashrc", "my-repo/.git/hooks/pre-commit", "config.json"] {
+        let resp = service
+            .dispatch_jsonrpc(&json!({
+                "jsonrpc": "2.0",
+                "id": 43,
+                "method": "tools/call",
+                "params": {
+                    "name": "agy_cleanup",
+                    "arguments": {
+                        "atomic_install_binary": {
+                            "src": "new-bin",
+                            "dst": bad_dst
+                        }
+                    }
+                }
+            }))
+            .unwrap_or_default();
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "expected blocked install dst: {bad_dst}"
         );
     }
 
