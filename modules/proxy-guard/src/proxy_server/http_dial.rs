@@ -113,15 +113,7 @@ pub(super) fn record_http_upstream_failure(
     reason: &str,
 ) {
     if is_permanent_tls_cert_error(reason) {
-        service.invalidate_proxy_exit_ip(proxy_id, None);
-        service.record_proxy_auth_failure_with_reason(proxy_id, Some(reason));
-        if let Some(ref prov) = query.provider {
-            service.invalidate_client_provider_lease(
-                query.client_ip.as_deref(),
-                query.session_id.as_deref(),
-                prov,
-            );
-        }
+        service.record_permanent_tls_cert_failure_by_id(proxy_id, query, reason);
         return;
     }
     if let Some(ref prov) = query.provider {
@@ -186,7 +178,12 @@ pub(super) fn dial_named_pool_upstream<'a>(
                 service.record_proxy_latency_us(&proxy.concrete_id(), rtt_us, false);
                 drop(slot_guard);
                 local_query.preferred_id = None;
-                if proxy.is_group_proxy_member() {
+                if is_permanent_tls_cert_error(&reason) {
+                    service.record_permanent_tls_cert_failure(&proxy, &local_query, &reason);
+                    if !proxy.is_group_proxy_member() {
+                        local_query.exclude_ids.push(proxy.id.clone());
+                    }
+                } else if proxy.is_group_proxy_member() {
                     service
                         .record_group_host_health(&proxy.id, &[(proxy.host.clone(), false, 300)]);
                     if let Some(ref prov) = local_query.provider {

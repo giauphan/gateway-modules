@@ -453,11 +453,8 @@ fn record_connect_failure(
             &proxy.id,
             Some("HTTP 407 Proxy Authentication Required (CONNECT)"),
         ),
-        ConnectError::TlsFailed(ref msg)
-            if !proxy.is_group_proxy_member() && is_permanent_tls_cert_error(msg) =>
-        {
-            service.invalidate_proxy_exit_ip(&proxy.id, None);
-            service.record_proxy_auth_failure_with_reason(&proxy.id, Some(msg));
+        ConnectError::TlsFailed(ref msg) if is_permanent_tls_cert_error(msg) => {
+            service.record_permanent_tls_cert_failure(proxy, query, msg);
         }
         other if proxy.is_group_proxy_member() => {
             let _ = other;

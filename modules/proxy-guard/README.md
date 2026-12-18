@@ -1,4 +1,4 @@
-# Proxy Guard & Traffic Optimizer (`v1.73.0`)
+# Proxy Guard & Traffic Optimizer (`v1.73.1`)
 
 > **Native Rust intercepting proxy, multi-tier upstream load balancer, local Mihomo/Clash Meta (Hysteria2) & Gost bridge manager, bandwidth optimizer, and isolated MCP server for Toolcase Gateway (`v0.18.1+`).**
 > Blocks high-bandwidth bloat, mocks ad/telemetry scripts, split-routes public static CDNs direct, orchestrates local Mihomo/Gost rotating bridges without hardcoding, and load-balances paid upstream HTTP/HTTPS/SOCKS5 proxy pools—cutting proxy bandwidth costs by **60% to 95%** per automation flow.
@@ -32,13 +32,13 @@ A flow that previously consumed **16 MB – 30 MB** drops to **< 1 MB – 6 MB**
 - **Non-Destructive Window Checkpoints (`POST /custom/proxy-guard/metrics/checkpoint`, `v1.70.2+`)**: Snapshots a persistent baseline in SQLite `gateway.db` / `.state` without resetting cumulative telemetry, returning live `since_checkpoint` window deltas (`resi_upstream_bytes`, `resi_bytes_saved`, `resi_data_reduction_percentage`, `resi_cost_saved_usd`) in `GET /custom/proxy-guard/metrics`, MCP `get_metrics`, and the `#resi-efficiency` **Since Last Checkpoint** dashboard bar.
 - **Unthrottled Unmetered Static/VPN Pools**: Traffic routed over flat-rate `static_ip`, `static_isp`, `vpn`, or `datacenter` pools bypasses heavy-content blocks and routine log churn so full media/CDN payloads load untouched without inflating residential USD savings, while still recording accurate per-pool `pool_stats` TX/RX bytes and surfacing genuine upstream errors (`407`, `502`, `404`).
 
-## 2. Clean Architecture & Source Layout (`v1.73.0`)
+## 2. Clean Architecture & Source Layout (`v1.73.1`)
 
 `proxy-guard` is written in **Native Rust** (`< 800` LOC per file) organized along Clean Architecture boundaries:
 
 ```text
 modules/proxy-guard/
-├── Cargo.toml                  # Crate manifest (v1.73.0)
+├── Cargo.toml                  # Crate manifest (v1.73.1)
 ├── module.json                 # Declarative gateway manifest, SQLite schema & 19 MCP tools
 ├── run.sh                      # Precompiled binary launcher for stdio-stream & daemon modes
 ├── proxy-guard                 # Prebuilt release binary
@@ -82,12 +82,12 @@ On `/mcp/proxy-guard` and `/custom/proxy-guard/mcp`, call tools by their **unpre
 | `provider_analytics` | *(none)* | `provider`, `country`, `limit` | Per-provider proxy classification (`clean_static`, `probation_static`, `quarantined_static`, `residential_fallback`) & static-vs-RESI offload metrics. |
 | `get_next_proxy` | *(none)* | `country`, `region`, `pool`, `tag`, `session_id`, `provider`, `strategy`, `dynamic_clean`, `round_robin`, `preferred_id`, `exclude_ids`, `protocol`, `mode`, `mask_credentials` | Leases the next healthy upstream proxy (or `:3128` module proxy config). |
 | `list_upstream_proxies` | *(none)* | *(none)* | Lists all registered upstream proxies with masked credentials, pool/region/country tags, and health scores. |
-| `add_upstream_proxy` | *(none)* | `url`, `proxies`, `protocol`, `server_address`, `port`, `account`, `password`, `name`, `country`, `region`, `region_only`, `auto_region`, `pool_name`, `sticky_session`, `tags` | Registers single or bulk proxies via URI, pasted `curl -x` command, or 4-field JSON. |
-| `update_upstream_proxy` | `id` | `name`, `url`, `protocol`, `server_address`, `port`, `account`, `password`, `country`, `region`, `region_only`, `pool_name`, `tags`, `sticky_session`, `enabled`, `reset_health` | Updates an existing proxy record in place. |
-| `batch_update_proxies` | *(none)* | `ids`, `updates`, `protocol`, `port`, `account`, `password`, `country`, `region`, `region_only`, `pool_name`, `tags`, `weight`, `enabled`, `reset_health` | Atomically updates shared fields across `ids` or per-record patches via `updates` array. |
+| `add_upstream_proxy` | *(none)* | `url`, `proxies`, `protocol`, `server_address`, `port`, `tls_sni`, `account`, `password`, `name`, `country`, `region`, `region_only`, `auto_region`, `pool_name`, `sticky_session`, `tags` | Registers single or bulk proxies via URI, pasted `curl -x` command, or structured JSON. |
+| `update_upstream_proxy` | `id` | `name`, `url`, `protocol`, `server_address`, `port`, `tls_sni`, `account`, `password`, `country`, `region`, `region_only`, `pool_name`, `tags`, `sticky_session`, `enabled`, `reset_health` | Updates an existing proxy record in place. |
+| `batch_update_proxies` | *(none)* | `ids`, `updates`, `protocol`, `port`, `tls_sni`, `account`, `password`, `country`, `region`, `region_only`, `pool_name`, `tags`, `weight`, `enabled`, `reset_health` | Atomically updates shared fields across `ids` or per-record patches via `updates` array. |
 | `remove_upstream_proxy` | *(none)* | `id`, `ids` | Removes a single proxy by `id` or bulk-deletes multiple proxies via `ids`. |
 | `range_check_proxies` | *(none)* | `url`, `protocol`, `server_address`, `port`, `account`, `password`, `country`, `region`, `region_only`, `pool_name`, `tags`, `add_healthy`, `round_robin`, `timeout_secs` | Expands host/IP ranges, probes exit IPs concurrently, and optionally imports healthy endpoints. |
-| `test_proxy` | *(none)* | `id`, `url`, `country`, `region`, `target_url`, `timeout_secs`, `record_health` | Executes a live SSRF-protected connectivity probe through a specific proxy ID, ad-hoc URL, or next pool candidate. |
+| `test_proxy` | *(none)* | `id`, `url`, `tls_sni`, `auto_learn_tls_sni`, `country`, `region`, `target_url`, `timeout_secs`, `record_health` | Executes a live SSRF-protected connectivity probe through a specific proxy ID, ad-hoc URL, or next pool candidate. |
 | `set_rotation_strategy` | `strategy` | *(none)* | Sets active pool strategy (`cost_bandit`, `p2c_peak_ewma`, `dynamic_clean`, `clean_strict`, `round_robin`, `sticky_session`, `lowest_failures`, `random`). |
 | `evaluate_url` | `url` | `method`, `resource_type` | Evaluates how the rules engine handles a URL (`Block`, `Mock`, `BypassDirect`, or `ForwardUpstream`). |
 | `optimize_flow` | `requests` | *(none)* | Analyzes a batch of HTTP URLs or HAR 1.2 entries and computes bandwidth & USD savings. |

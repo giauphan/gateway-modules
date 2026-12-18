@@ -1,4 +1,4 @@
-//! `ProxyPoolManagementPort` delegation for `ProxyGuardService`.
+//! `ProxyPoolManagementPort` delegation & upstream failure policies for `ProxyGuardService`.
 //!
 //! Clean Architecture: Application Layer (Submodule of `service`).
 
@@ -8,6 +8,61 @@ use crate::domain::{
 };
 use crate::ports::ProxyPoolManagementPort;
 use std::collections::BTreeMap;
+
+const GROUP_HOST_TLS_QUARANTINE_SECS: u64 = 300;
+
+impl ProxyGuardService {
+    /// Application use-case policy for deterministic X.509 / TLS SNI peer-certificate failures:
+    /// - For multi-host Group Proxies, isolates only the failing concrete host (`300s`) without
+    ///   quarantining healthy sibling IPs in the range.
+    /// - For single-host proxies, invalidates exit-IP cache, quarantines globally on the 1st failure,
+    ///   and invalidates sticky `(client_ip, session_id, provider)` leases so subsequent requests rotate.
+    pub fn record_permanent_tls_cert_failure(
+        &self,
+        proxy: &UpstreamProxy,
+        query: &ProxySelectionQuery,
+        reason: &str,
+    ) {
+        if proxy.is_group_proxy_member() {
+            self.record_group_host_health(
+                &proxy.id,
+                &[(proxy.host.clone(), false, GROUP_HOST_TLS_QUARANTINE_SECS)],
+            );
+            let concrete_id = proxy.concrete_id();
+            if let Some(ref prov) = query.provider {
+                if let Some(ref cip) = query.client_ip {
+                    self.record_proxy_client_failure(&concrete_id, cip, Some(prov), Some(reason));
+                }
+                self.record_provider_proxy_outcome(&concrete_id, prov, false);
+                self.invalidate_client_provider_lease(
+                    query.client_ip.as_deref(),
+                    query.session_id.as_deref(),
+                    prov,
+                );
+            }
+            return;
+        }
+        self.record_permanent_tls_cert_failure_by_id(&proxy.id, query, reason);
+    }
+
+    /// Applies first-failure global quarantine and sticky-lease invalidation by `proxy_id`.
+    pub fn record_permanent_tls_cert_failure_by_id(
+        &self,
+        proxy_id: &str,
+        query: &ProxySelectionQuery,
+        reason: &str,
+    ) {
+        self.invalidate_proxy_exit_ip(proxy_id, None);
+        self.record_proxy_auth_failure_with_reason(proxy_id, Some(reason));
+        if let Some(ref prov) = query.provider {
+            self.invalidate_client_provider_lease(
+                query.client_ip.as_deref(),
+                query.session_id.as_deref(),
+                prov,
+            );
+        }
+    }
+}
 
 impl ProxyPoolManagementPort for ProxyGuardService {
     fn add_proxy(&self, proxy: UpstreamProxy) -> Result<String, String> {
