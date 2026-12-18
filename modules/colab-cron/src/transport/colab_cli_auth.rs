@@ -17,7 +17,7 @@ use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const COLAB_CLI_SCOPES: &[&str] = &[
     "openid",
@@ -29,6 +29,7 @@ const COLAB_CLI_SCOPES: &[&str] = &[
 ];
 
 const NULL_KEYRING_BACKEND: &str = "keyring.backends.null.Keyring";
+const STALE_BOOT_SCRIPT_TTL_SECS: u64 = 600;
 
 #[derive(Debug, Clone)]
 pub(crate) struct AccountCliAuth {
@@ -248,6 +249,49 @@ fn resolve_oauth_client_pair(oauth_client: Option<(&str, &str)>) -> (String, Str
     }
 }
 
+fn ensure_headless_cli_settings(cfg_dir: &Path) {
+    let settings_path = cfg_dir.join("settings.json");
+    if settings_path.is_file() {
+        return;
+    }
+    let body = br#"{"enable_update_check": false}"#;
+    if let Err(e) = write_secret_file_0600(&settings_path, body) {
+        eprintln!(
+            "colab-cron: warning: write '{}' failed: {e}",
+            settings_path.display()
+        );
+    }
+}
+
+fn sweep_stale_boot_scripts(home_dir: &Path) {
+    let Ok(entries) = fs::read_dir(home_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if !name.starts_with("boot_")
+            || !Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+        {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age.as_secs() >= STALE_BOOT_SCRIPT_TTL_SECS);
+        if is_stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub(crate) fn prepare_account_cli_auth(
     base_dir: &Path,
     account: &ColabAccount,
@@ -258,6 +302,7 @@ pub(crate) fn prepare_account_cli_auth(
     fs::create_dir_all(&home_dir)
         .map_err(|e| DomainError::Storage(format!("create colab-cli home failed: {e}")))?;
     restrict_mode(&home_dir, 0o700);
+    sweep_stale_boot_scripts(&home_dir);
 
     let ram_token = account
         .access_token
@@ -280,6 +325,7 @@ pub(crate) fn prepare_account_cli_auth(
     fs::create_dir_all(&cfg_dir)
         .map_err(|e| DomainError::Storage(format!("create colab-cli config dir failed: {e}")))?;
     restrict_mode(&cfg_dir, 0o700);
+    ensure_headless_cli_settings(&cfg_dir);
 
     let token_path = cfg_dir.join("token.json");
     let seeded_marker_path = cfg_dir.join(".seeded_token");
@@ -316,8 +362,13 @@ pub(crate) fn configure_colab_command(
     auth: &AccountCliAuth,
     sessions_arg: &str,
 ) {
+    // Bound `google-colab-cli` internal 502/503/timeout retries (`1` retry with `2s` backoff instead
+    // of default `3` retries sleeping `10+20+40 = 70s`) so multi-account failover advances rapidly.
     cmd.env("HOME", &auth.home_dir)
-        .env("PYTHON_KEYRING_BACKEND", NULL_KEYRING_BACKEND);
+        .env("PYTHON_KEYRING_BACKEND", NULL_KEYRING_BACKEND)
+        .env("COLAB_CLI_ASSIGN_RETRIES", "1")
+        .env("COLAB_CLI_RETRY_BACKOFF", "2")
+        .env("COLAB_CLI_REQUEST_TIMEOUT", "20");
     if auth.use_adc {
         cmd.env("GOOGLE_APPLICATION_CREDENTIALS", &auth.token_path)
             .args(["--auth=adc", "--config", sessions_arg]);

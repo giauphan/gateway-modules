@@ -1,13 +1,17 @@
 //! Application Layer: Colab & GitHub Actions Expired/Trash Session Cleanup.
 //!
 //! Scans all enabled logged-in Colab accounts to reclaim untracked `[?]` orphan sessions
-//! and offline named Colab sessions, and deletes stale `offline` Colab-owned GitHub Actions
-//! runner registrations while strictly protecting `online`/`busy` and non-Colab runners.
+//! and offline named Colab sessions, clears stale capacity cooldowns when VMs free up, and
+//! deletes stale `offline` Colab-owned GitHub Actions runner registrations while strictly
+//! protecting `online`/`busy` and non-Colab runners.
 
 use crate::domain::{DomainError, MAX_TARGET_RUNNERS};
 use crate::service::gh_runner_keepalive::is_target_slot_name;
 use crate::service::ColabCronService;
 use serde::Serialize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const MAX_PARALLEL_CLEANUP_WORKERS: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct SessionCleanupReport {
@@ -20,7 +24,7 @@ pub struct SessionCleanupReport {
 
 impl ColabCronService {
     /// Scans all enabled logged-in Colab accounts and reclaims untracked `[?]` orphan sessions.
-    /// When `prune_offline_named` is true AND GitHub PAT queries succeed for all saved targets,
+    /// When `prune_offline_named` is true AND GitHub PAT queries succeed for saved targets,
     /// also terminates named sessions whose GitHub runner is no longer `online` (never touching
     /// active/busy online runners) and deletes stale `offline` Colab-owned GitHub runners.
     ///
@@ -73,41 +77,55 @@ impl ColabCronService {
             .map(|(cid, csec)| (cid.as_str(), csec.as_str()));
         let mut report = SessionCleanupReport::default();
         if !accounts.is_empty() {
-            // Snapshot GitHub online runners once, then scan all Colab accounts concurrently so
-            // cleanup completes in ~4s instead of N * 4s (preventing gateway worker timeouts).
+            // Snapshot GitHub online runners once, then scan Colab accounts via a bounded worker
+            // pool (`<= 4` concurrent `colab sessions` subprocesses) to avoid CPU thundering-herd.
             let (protected_online, _, can_prune_named) =
                 self.collect_github_runner_cleanup_snapshot(&targets, prune_offline_named);
-            let results: Vec<_> = std::thread::scope(|s| {
-                let handles: Vec<_> = accounts
-                    .iter()
-                    .map(|acct| {
+            let next_idx = AtomicUsize::new(0);
+            let workers = accounts.len().clamp(1, MAX_PARALLEL_CLEANUP_WORKERS);
+            let batches: Vec<Vec<_>> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
                         let protected_ref = &protected_online;
+                        let queue_ref = &next_idx;
+                        let accounts_ref = &accounts;
                         s.spawn(move || {
-                            let res = self.colab_api.cleanup_trash_sessions(
-                                acct,
-                                protected_ref,
-                                can_prune_named,
-                                oauth_ref,
-                            );
-                            (acct, res)
+                            let mut out = Vec::new();
+                            loop {
+                                let idx = queue_ref.fetch_add(1, Ordering::Relaxed);
+                                if idx >= accounts_ref.len() {
+                                    break;
+                                }
+                                let acct = &accounts_ref[idx];
+                                let res = self.colab_api.cleanup_trash_sessions(
+                                    acct,
+                                    protected_ref,
+                                    can_prune_named,
+                                    oauth_ref,
+                                );
+                                out.push((acct, res));
+                            }
+                            out
                         })
                     })
                     .collect();
                 handles.into_iter().filter_map(|h| h.join().ok()).collect()
             });
-            for (acct, res) in results {
+            for (acct, res) in batches.into_iter().flatten() {
                 report.accounts_scanned += 1;
+                let mut freed_any = false;
                 match res {
                     Ok((orphans, offline, acct_errors)) => {
                         report.orphans_reclaimed += orphans;
                         report.offline_named_reclaimed += offline;
                         report.errors.extend(acct_errors);
+                        freed_any = (orphans + offline) > 0;
                     }
                     Err(e) => report.errors.push(format!("{}: {e}", acct.id)),
                 }
                 // Persist any OAuth access_token refreshed by `colab sessions` or 401 unassign retry (`BUG-5`).
                 self.sync_refreshed_account_token(acct);
-                self.sync_account_tracked_sessions(acct);
+                self.sync_account_tracked_sessions_with_freed(acct, freed_any);
             }
         }
 
@@ -121,7 +139,6 @@ impl ColabCronService {
         prune_offline_named: bool,
         report: &mut SessionCleanupReport,
     ) -> Result<(), DomainError> {
-        // Revalidate GitHub runner statuses right before deleting offline Colab-owned registrations
         let (_, offline_gh_runners, can_delete_gh) =
             self.collect_github_runner_cleanup_snapshot(targets, prune_offline_named);
         if !can_delete_gh {
@@ -151,41 +168,65 @@ impl ColabCronService {
     }
 
     pub(crate) fn sync_account_tracked_sessions(&self, account: &crate::domain::ColabAccount) {
-        let Some(live_names) = self.colab_api.read_tracked_sessions(account) else {
+        self.sync_account_tracked_sessions_with_freed(account, false);
+    }
+
+    fn sync_account_tracked_sessions_with_freed(
+        &self,
+        account: &crate::domain::ColabAccount,
+        freed_vm_during_cleanup: bool,
+    ) {
+        let live_names_opt = self.colab_api.read_tracked_sessions(account);
+        if live_names_opt.is_none() && !freed_vm_during_cleanup {
             return;
-        };
+        }
         let now = self.now();
         let acct_id = account.id.clone();
-        let live_pairs: Vec<(String, Option<bool>)> =
-            live_names.iter().map(|n| (n.clone(), None)).collect();
         if let Err(e) = self.sync_mutate_and_persist(|state| {
             let mut changed = false;
             if let Some(acc) = state.colab_accounts.iter_mut().find(|a| a.id == acct_id) {
                 let before = acc.active_runtime_names.clone();
-                acc.resync_active_runtimes(&live_pairs);
+                if let Some(ref live_names) = live_names_opt {
+                    let live_pairs: Vec<(String, Option<bool>)> = live_names
+                        .iter()
+                        .filter(|n| !n.starts_with("orphan:"))
+                        .map(|n| (n.clone(), None))
+                        .collect();
+                    acc.resync_active_runtimes(&live_pairs);
+                }
+                let decreased = acc.active_runtime_names.len() < before.len();
+                if (freed_vm_during_cleanup || decreased) && acc.cooldown_until.is_some() {
+                    acc.cooldown_until = None;
+                    acc.updated_at = now;
+                    changed = true;
+                }
                 if acc.active_runtime_names != before {
                     acc.updated_at = now;
                     changed = true;
                 }
             }
-            let acct_id_str = acct_id.as_str();
-            for target in &mut state.saved_runner_targets {
-                let before_len = target.slot_accounts.len();
-                target.slot_accounts.retain(|slot, owner| {
-                    owner != acct_id_str || live_names.iter().any(|n| n.eq_ignore_ascii_case(slot))
-                });
-                if target.slot_accounts.len() != before_len {
-                    changed = true;
-                }
-                let desired = target.count.max(1);
-                for name in &live_names {
-                    if is_target_slot_name(name, &target.runner_name, desired)
-                        && target.slot_accounts.get(name).map(String::as_str) != Some(acct_id_str)
-                    {
-                        target
-                            .slot_accounts
-                            .insert(name.clone(), acct_id_str.to_string());
+            if let Some(ref live_names) = live_names_opt {
+                let acct_id_str = acct_id.as_str();
+                for target in &mut state.saved_runner_targets {
+                    let before_len = target.slot_accounts.len();
+                    target.slot_accounts.retain(|slot, owner| {
+                        owner != acct_id_str
+                            || live_names.iter().any(|n| n.eq_ignore_ascii_case(slot))
+                    });
+                    if target.slot_accounts.len() != before_len {
                         changed = true;
+                    }
+                    let desired = target.count.max(1);
+                    for name in live_names {
+                        if is_target_slot_name(name, &target.runner_name, desired)
+                            && target.slot_accounts.get(name).map(String::as_str)
+                                != Some(acct_id_str)
+                        {
+                            target
+                                .slot_accounts
+                                .insert(name.clone(), acct_id_str.to_string());
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -230,8 +271,6 @@ impl ColabCronService {
                     }
                 }
             } else {
-                // Protect every slot of an unreadable/token-only target without blocking
-                // named-session & offline-runner cleanup on healthy PAT-backed targets.
                 push_protected_runner_name(&mut protected_online, &t.runner_name);
                 for slot in 1..=t.count.max(1) {
                     let candidate = format!("{}-{slot}", t.runner_name);

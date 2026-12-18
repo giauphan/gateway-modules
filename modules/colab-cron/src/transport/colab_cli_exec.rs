@@ -224,6 +224,28 @@ fn record_session_boot_marker(home_dir: &Path, sess_slug: &str) {
     }
 }
 
+fn restore_or_remove_failed_boot_marker(
+    marker_path: &Path,
+    sessions_file: &Path,
+    sess_slug: &str,
+    prev_marker_raw: Option<&str>,
+) {
+    if session_exists_in_config(sessions_file, sess_slug) {
+        if let Some(prev) = prev_marker_raw {
+            let _ = fs::write(marker_path, prev);
+        }
+        return;
+    }
+    if let Err(e) = fs::remove_file(marker_path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!(
+                "colab-cron: warning: failed to remove boot marker '{}': {e}",
+                marker_path.display()
+            );
+        }
+    }
+}
+
 /// Returns true if `session_name` was booted in `home_dir` within the last `grace_secs` seconds.
 #[must_use]
 pub(crate) fn is_session_recently_booted(
@@ -341,13 +363,18 @@ fn record_live_session_added(home_dir: &Path, session_name: &str) {
 }
 
 pub(crate) fn prune_session_from_config(sessions_file: &Path, session_name: &str) {
+    let slug = sanitize_slug(session_name, "");
+    if let Some(home_dir) = sessions_file.parent() {
+        if !slug.is_empty() {
+            let _ = fs::remove_file(home_dir.join(format!(".booted_{slug}")));
+        }
+    }
     let Ok(raw) = fs::read_to_string(sessions_file) else {
         return;
     };
     let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return;
     };
-    let slug = sanitize_slug(session_name, "");
     let matches_key = |k: &str| {
         k.eq_ignore_ascii_case(session_name) || (!slug.is_empty() && k.eq_ignore_ascii_case(&slug))
     };
@@ -436,7 +463,7 @@ pub fn execute_script_via_colab_cli_with_bin(
     let boot_arg = boot_path.to_string_lossy().to_string();
 
     let marker_path = auth.home_dir.join(format!(".booted_{sess_slug}"));
-    let had_marker_prior = marker_path.is_file();
+    let prev_marker_raw = fs::read_to_string(&marker_path).ok();
     record_session_boot_marker(&auth.home_dir, &sess_slug);
 
     let result = if session_exists_in_config(&sessions_file, &sess_slug) {
@@ -463,15 +490,13 @@ pub fn execute_script_via_colab_cli_with_bin(
     if result.is_ok() {
         record_session_boot_marker(&auth.home_dir, &sess_slug);
         record_live_session_added(&auth.home_dir, session_name);
-    } else if !had_marker_prior && !session_exists_in_config(&sessions_file, &sess_slug) {
-        if let Err(e) = fs::remove_file(&marker_path) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                eprintln!(
-                    "colab-cron: warning: failed to remove boot marker '{}': {e}",
-                    marker_path.display()
-                );
-            }
-        }
+    } else {
+        restore_or_remove_failed_boot_marker(
+            &marker_path,
+            &sessions_file,
+            &sess_slug,
+            prev_marker_raw.as_deref(),
+        );
     }
 
     if let Err(e) = fs::remove_file(&boot_path) {

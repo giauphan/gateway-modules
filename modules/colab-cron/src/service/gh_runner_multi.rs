@@ -4,6 +4,7 @@ use crate::domain::DomainError;
 use crate::service::gh_runner_ops::{GitHubRunnerBatchResult, GitHubRunnerSpec};
 use crate::service::ColabCronService;
 use crate::transport::github_actions::validate_owner_repo;
+use std::collections::HashSet;
 
 const MAX_MULTI_TOTAL_RUNNERS: usize = 32;
 
@@ -174,7 +175,8 @@ fn default_slug_for_target(target: &str) -> String {
 
 impl ColabCronService {
     /// Launches multiple GitHub Actions self-hosted runners across multiple personal repos / orgs
-    /// in a single request, round-robining across all enabled logged-in Colab accounts.
+    /// in a single request, round-robining and automatically failing over across all enabled
+    /// logged-in Colab accounts when an account hits HTTP 412 / 503 / capacity limits.
     ///
     /// # Errors
     /// Returns `DomainError` if total count exceeds 32 or any entry fails validation/launch.
@@ -190,21 +192,11 @@ impl ColabCronService {
                 "total multi-repo runners must be between 1 and {MAX_MULTI_TOTAL_RUNNERS}"
             )));
         }
-        let account_pool: Vec<String> = if let Some(explicit) = base_spec
-            .account_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            vec![explicit.trim().to_string()]
-        } else {
-            self.list_colab_accounts()?
-                .into_iter()
-                .filter(|a| a.enabled)
-                .map(|a| a.id.as_str().to_string())
-                .collect()
-        };
+        let account_pool =
+            self.eligible_headless_account_pool(base_spec.account_id.as_deref(), true)?;
 
         let mut launched = Vec::with_capacity(total);
+        let mut exhausted = HashSet::new();
         let mut global_idx = 0usize;
         for entry in entries {
             let repo = validate_owner_repo(&entry.repo_full_name)?;
@@ -229,7 +221,17 @@ impl ColabCronService {
                     github_secret_name: base_spec.github_secret_name.clone(),
                     registration_token: entry.registration_token.clone(),
                 };
-                launched.push(self.launch_github_runner_on_colab(&spec, auto_provision)?);
+                let res = if auto_provision && !account_pool.is_empty() {
+                    self.launch_batch_slot_with_failover(
+                        &spec,
+                        &account_pool,
+                        &mut exhausted,
+                        global_idx,
+                    )?
+                } else {
+                    self.launch_github_runner_for_exact_account(&spec, auto_provision)?
+                };
+                launched.push(res);
                 global_idx += 1;
             }
         }

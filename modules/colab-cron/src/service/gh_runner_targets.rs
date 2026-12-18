@@ -10,7 +10,7 @@ use crate::service::gh_runner_multi::MultiRepoRunnerEntry;
 use crate::service::gh_runner_ops::{GitHubRunnerBatchResult, GitHubRunnerSpec};
 use crate::service::ColabCronService;
 use crate::transport::github_actions::validate_owner_repo;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct SaveRunnerTargetInput {
@@ -553,7 +553,8 @@ impl ColabCronService {
         self.launch_github_runner_batch(&spec, target.count.max(1), auto_provision)
     }
 
-    /// Launches ALL saved runner targets in SQLite in one click, round-robining across accounts.
+    /// Launches ALL saved runner targets in SQLite in one click, round-robining and automatically
+    /// failing over across all enabled logged-in Colab accounts.
     ///
     /// # Errors
     /// Returns `DomainError::Validation` if no saved targets exist or launch fails.
@@ -576,25 +577,24 @@ impl ColabCronService {
             ));
         }
 
-        let account_pool: Vec<String> = self
-            .list_colab_accounts()?
-            .into_iter()
-            .filter(|a| a.enabled)
-            .map(|a| a.id.as_str().to_string())
-            .collect();
-
         let total: usize = targets.iter().map(|t| t.count.max(1)).sum();
         let mut launched = Vec::with_capacity(total);
+        let mut exhausted = HashSet::new();
         let mut global_idx = 0usize;
         for target in &targets {
             let count = target.count.max(1);
             let target_token = self.resolve_saved_target_registration_token(target, None);
+            let target_pool =
+                self.eligible_headless_account_pool(target.account_id.as_deref(), true)?;
             for local_idx in 0..count {
-                let assigned_acct = target.account_id.clone().or_else(|| {
-                    account_pool
-                        .get(global_idx % account_pool.len().max(1))
-                        .cloned()
-                });
+                let start_idx = if target.account_id.is_some() {
+                    local_idx
+                } else {
+                    global_idx
+                };
+                let assigned_acct = target_pool
+                    .get(start_idx % target_pool.len().max(1))
+                    .cloned();
                 let spec = GitHubRunnerSpec {
                     repo_full_name: target.repo_full_name.clone(),
                     runner_name: format!("{}-{}", target.runner_name, local_idx + 1),
@@ -605,7 +605,17 @@ impl ColabCronService {
                     github_secret_name: target.github_secret_name.clone(),
                     registration_token: target_token.clone(),
                 };
-                launched.push(self.launch_github_runner_on_colab(&spec, auto_provision)?);
+                let res = if auto_provision && !target_pool.is_empty() {
+                    self.launch_batch_slot_with_failover(
+                        &spec,
+                        &target_pool,
+                        &mut exhausted,
+                        start_idx,
+                    )?
+                } else {
+                    self.launch_github_runner_for_exact_account(&spec, auto_provision)?
+                };
+                launched.push(res);
                 global_idx += 1;
             }
         }
