@@ -1,7 +1,7 @@
 //! Google Colab API (`colaboratory.googleapis.com/v1beta`) & `google-colab-cli` (`COLAB_PROFILE`) Adapter.
 
 use crate::domain::{ColabAccount, ColabAuthMode, DomainError, GpuType};
-use crate::ports::{ColabApiPort, ColabRuntimeInfo};
+use crate::ports::{ColabApiPort, ColabRuntimeInfo, ColabSessionPulseOutcome};
 use crate::transport::oauth::url_encode_component;
 use crate::transport::process_runner::{
     run_command_with_timeout, DEFAULT_COLAB_EXEC_TIMEOUT, DEFAULT_COLAB_NEW_TIMEOUT,
@@ -238,6 +238,23 @@ impl ColabApiPort for LiveColabApiAdapter {
         )
     }
 
+    fn execute_script_on_shared_session(
+        &self,
+        account: &ColabAccount,
+        guest_runner_name: &str,
+        gpu: &GpuType,
+        python_script: &str,
+        oauth_client: Option<(&str, &str)>,
+    ) -> Result<Option<String>, DomainError> {
+        crate::transport::colab_hosted_runners::execute_shared_runner_via_colab_cli(
+            account,
+            guest_runner_name,
+            gpu,
+            python_script,
+            oauth_client,
+        )
+    }
+
     fn cleanup_trash_sessions(
         &self,
         account: &ColabAccount,
@@ -249,6 +266,17 @@ impl ColabApiPort for LiveColabApiAdapter {
             account,
             protected_online_names,
             prune_offline_named,
+            oauth_client,
+        )
+    }
+
+    fn pulse_tracked_sessions(
+        &self,
+        account: &ColabAccount,
+        oauth_client: Option<(&str, &str)>,
+    ) -> Result<ColabSessionPulseOutcome, DomainError> {
+        crate::transport::colab_session_keepalive::pulse_account_colab_sessions(
+            account,
             oauth_client,
         )
     }

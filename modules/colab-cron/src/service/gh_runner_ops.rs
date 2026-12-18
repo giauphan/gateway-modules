@@ -157,13 +157,6 @@ impl ColabCronService {
         })
     }
 
-    /// Builds an ordered list of enabled Google Colab account IDs for headless runner allocation.
-    ///
-    /// - Places `preferred_account_id` first whenever it is fresh (not in active cooldown), while
-    ///   still appending all remaining fresh accounts so HTTP 412 / 503 / multi-runner batches
-    ///   automatically spill over onto the next account.
-    /// - Places fresh accounts ahead of cooled accounts; includes cooled accounts at the tail only
-    ///   when `include_cooled_fallback` is true.
     pub(crate) fn eligible_headless_account_pool(
         &self,
         preferred_account_id: Option<&str>,
@@ -252,9 +245,8 @@ impl ColabCronService {
     }
 
     /// 1-click launch: obtains a short-lived GitHub Actions registration token, optionally
-    /// provisions a Colab runtime on `spec.account_id` (automatically failing over to the next
-    /// eligible logged-in Colab account on HTTP 412 / 503 / cooldown), dispatches a runner boot
-    /// task if an eligible Colab pull-worker is online, and always returns the `.ipynb` bundle.
+    /// provisions a Colab runtime on `spec.account_id` (failing over across accounts and live
+    /// shared CPU VMs on HTTP 412), and always returns the `.ipynb` bundle.
     ///
     /// # Errors
     /// Returns `DomainError` if validation, PAT lookup, or GitHub registration-token API fails.
@@ -266,8 +258,6 @@ impl ColabCronService {
         self.launch_github_runner_with_failover_opt(spec, auto_provision, true)
     }
 
-    /// Internal single-account variant used by outer batch / keep-alive failover loops that manage
-    /// `exhausted_accounts` and round-robin indices directly without nested `O(N^2)` retries.
     pub(crate) fn launch_github_runner_for_exact_account(
         &self,
         spec: &GitHubRunnerSpec,
@@ -300,7 +290,6 @@ impl ColabCronService {
         effective_spec.registration_token = Some(reg.token.clone());
         let bundle = self.generate_github_runner_bundle(&effective_spec)?;
 
-        // Check if an online Colab pull-worker is already connected
         let has_online_worker = self.list_workers().is_ok_and(|ws| {
             ws.iter().any(|w| {
                 matches!(
@@ -310,9 +299,6 @@ impl ColabCronService {
             })
         });
 
-        // Only invoke legacy v1beta runtime provisioning when dispatching to an online pull-worker.
-        // Consumer Google Colab accounts boot directly via headless `google-colab-cli`; calling
-        // legacy v1beta `create_runtime` on them fails and poisons `cooldown_until` for 5 minutes.
         let mut provisioned_runtime = None;
         let mut provision_note = String::new();
         if auto_provision && has_online_worker {
@@ -476,9 +462,6 @@ impl ColabCronService {
         Ok((accounts, pair))
     }
 
-    /// Attempts to boot a headless Google Colab session (`colab new` + `colab exec`) for the
-    /// preferred account (or least-loaded account), failing over across remaining logged-in
-    /// accounts when `allow_account_failover` is true and an account hits HTTP 412 / 503 / `ToS`.
     fn try_headless_colab_runner_boot(
         &self,
         spec: &GitHubRunnerSpec,
@@ -490,7 +473,8 @@ impl ColabCronService {
             spec.account_id.as_deref(),
             allow_account_failover,
         )?;
-        let boot_py = build_detached_runner_python(&bundle.runner_script, reg_token);
+        let boot_py =
+            build_detached_runner_python(&bundle.runner_name, &bundle.runner_script, reg_token);
         let oauth_ref = oauth_pair
             .as_ref()
             .map(|(cid, csec)| (cid.as_str(), csec.as_str()));
@@ -505,8 +489,6 @@ impl ColabCronService {
                 &boot_py,
                 oauth_ref,
             );
-            // Always sync back any refreshed OAuth access_token written by `colab-cli` or orphan
-            // reclaimer into ClusterState/SQLite so sessions stay alive across 60-minute expiries (`BUG-5`).
             self.sync_refreshed_account_token(&account);
             match exec_res {
                 Ok(exec_out) => {
@@ -543,6 +525,13 @@ impl ColabCronService {
                 }
             }
         }
+        if allow_account_failover && spec.gpu.is_cpu() {
+            if let Ok(Some(shared)) =
+                self.try_shared_colab_vm_boot(spec, &bundle.runner_name, &boot_py)
+            {
+                return Ok(shared);
+            }
+        }
         Err(last_err.unwrap_or_else(|| {
             DomainError::Validation(
                 "no enabled Google Colab account with OAuth token logged in".to_string(),
@@ -574,7 +563,7 @@ impl ColabCronService {
         }
     }
 
-    fn record_headless_session_and_slot(
+    pub(crate) fn record_headless_session_and_slot(
         &self,
         account_id: &str,
         repo_full_name: &str,
@@ -628,7 +617,6 @@ impl ColabCronService {
         let expected_refresh = account.refresh_token.clone();
         if let Err(e) = self.sync_mutate_and_persist(|state| {
             if let Some(acct) = state.colab_accounts.iter_mut().find(|a| a.id == target_id) {
-                // CAS guard: only update if no concurrent re-login replaced credentials meanwhile.
                 if acct.access_token == expected_access
                     && acct.refresh_token == expected_refresh
                     && acct.access_token.as_deref() != Some(fresh_token.as_str())
@@ -677,6 +665,11 @@ impl ColabCronService {
             }
             return Ok(res);
         }
+        if base_spec.gpu.is_cpu() {
+            if let Some(shared_res) = self.try_launch_on_shared_colab_vm(base_spec)? {
+                return Ok(shared_res);
+            }
+        }
         if let Some(res) = last_res {
             return Ok(res);
         }
@@ -690,7 +683,7 @@ impl ColabCronService {
 
     /// Launches `count` (`1..=32`) uniquely named GitHub Actions self-hosted runners in one click,
     /// trying `spec.account_id` first (if provided) and automatically failing over / round-robining
-    /// across all remaining enabled logged-in Colab accounts.
+    /// across all remaining enabled logged-in Colab accounts and live shared CPU VMs.
     ///
     /// # Errors
     /// Returns `DomainError` if `count` is out of range, validation fails, or token lookup fails.

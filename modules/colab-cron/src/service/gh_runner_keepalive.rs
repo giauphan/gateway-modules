@@ -2,13 +2,19 @@
 //!
 //! Periodically cleans expired/orphan Colab sessions and stale `offline` GitHub runners, queries
 //! GitHub Actions runners for saved targets with `keep_alive = true`, and replenishes missing
-//! runner slots across all enabled logged-in Colab accounts (failing over past HTTP 412 / 503).
+//! runner slots across all enabled logged-in Colab accounts (failing over past HTTP 412 / 503 and
+//! multiplexing onto live shared CPU Colab VMs when dedicated VM quotas saturate).
 
 use crate::domain::{
     DomainError, SavedRunnerTarget, SavedRunnerTargetSummary, MAX_KEEP_ALIVE_INTERVAL_SECS,
     MIN_KEEP_ALIVE_INTERVAL_SECS, REGISTRATION_TOKEN_FRESH_TTL_SECS,
 };
+use crate::ports::GitHubActionsRunnerInfo;
 pub use crate::service::gh_runner_cleanup::SessionCleanupReport;
+pub(crate) use crate::service::gh_runner_liveness::{
+    is_account_exhausted_error, is_colab_503_or_tos_error, is_target_slot_name,
+    slot_matches_runner_name,
+};
 use crate::service::gh_runner_ops::GitHubRunnerSpec;
 use crate::service::ColabCronService;
 use serde::Serialize;
@@ -107,6 +113,73 @@ pub struct RunnerKeepAliveReport {
     pub offline_named_reclaimed: usize,
     pub github_offline_removed: usize,
     pub errors: Vec<String>,
+}
+
+fn collect_ordered_missing_slots(
+    runners: &[GitHubActionsRunnerInfo],
+    base_name: &str,
+    desired: usize,
+    matching_online: usize,
+) -> Vec<String> {
+    let online_names: Vec<&str> = runners
+        .iter()
+        .filter(|r| r.status.eq_ignore_ascii_case("online"))
+        .map(|r| r.name.as_str())
+        .collect();
+    let offline_busy_names: Vec<&str> = runners
+        .iter()
+        .filter(|r| r.status.eq_ignore_ascii_case("offline") && r.busy)
+        .map(|r| r.name.as_str())
+        .collect();
+
+    let needed = desired.saturating_sub(matching_online);
+    let mut free_missing = Vec::with_capacity(needed);
+    let mut busy_locked_missing = Vec::new();
+    for slot_num in 1..=desired {
+        if online_names
+            .iter()
+            .any(|n| slot_matches_runner_name(n, base_name, slot_num, desired))
+        {
+            continue;
+        }
+        let candidate_name = format!("{base_name}-{slot_num}");
+        if offline_busy_names
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(&candidate_name))
+        {
+            busy_locked_missing.push(candidate_name);
+        } else {
+            free_missing.push(candidate_name);
+        }
+    }
+    free_missing.extend(busy_locked_missing);
+    free_missing.truncate(needed);
+    free_missing
+}
+
+fn format_reconcile_heal_message(
+    matching_online: usize,
+    desired: usize,
+    healed: usize,
+    last_err: Option<&str>,
+) -> String {
+    let after_heal = (matching_online + healed).min(desired);
+    if let Some(err) = last_err {
+        let concise = summarize_keepalive_boot_error(err);
+        if healed > 0 {
+            format!(
+                "Healed {healed} runner(s) ({matching_online} -> {after_heal}/{desired} online/booting); last error: {concise}"
+            )
+        } else {
+            format!(
+                "Healed 0 runner(s) ({matching_online}/{desired} online); last error: {concise}"
+            )
+        }
+    } else {
+        format!(
+            "Auto-healed {healed} missing runner(s) ({matching_online} -> {after_heal}/{desired} online/booting)"
+        )
+    }
 }
 
 impl ColabCronService {
@@ -351,6 +424,40 @@ impl ColabCronService {
         out
     }
 
+    fn reconcile_cooled_target_via_shared_vms(
+        &self,
+        target: &SavedRunnerTarget,
+        missing_slots: &[String],
+        matching_online: usize,
+        desired: usize,
+    ) -> (Option<usize>, usize, String) {
+        let mut shared_healed = 0usize;
+        let mut shared_err: Option<String> = None;
+        if target.gpu.is_cpu() {
+            for candidate_name in missing_slots {
+                match self.try_launch_keepalive_slot_on_shared_vm(target, candidate_name) {
+                    Ok(()) => shared_healed += 1,
+                    Err(e) => {
+                        shared_err = Some(e);
+                        break;
+                    }
+                }
+            }
+        } else {
+            shared_err = Some(
+                "Colab VM capacity reached across accounts (HTTP 412 Allocation refused)"
+                    .to_string(),
+            );
+        }
+        let msg = format_reconcile_heal_message(
+            matching_online,
+            desired,
+            shared_healed,
+            shared_err.as_deref(),
+        );
+        (Some(matching_online), shared_healed, msg)
+    }
+
     fn reconcile_single_target(
         &self,
         target: &SavedRunnerTarget,
@@ -373,14 +480,10 @@ impl ColabCronService {
         };
 
         let desired = target.count.max(1);
-        let online_names: Vec<String> = runners
+        let matching_online = runners
             .iter()
             .filter(|r| r.status.eq_ignore_ascii_case("online"))
-            .map(|r| r.name.clone())
-            .collect();
-        let matching_online = online_names
-            .iter()
-            .filter(|n| is_target_slot_name(n, &target.runner_name, desired))
+            .filter(|r| is_target_slot_name(&r.name, &target.runner_name, desired))
             .count();
 
         if matching_online >= desired {
@@ -391,30 +494,16 @@ impl ColabCronService {
             );
         }
 
-        let mut missing_slots = Vec::with_capacity(desired.saturating_sub(matching_online));
-        for slot in 0..desired {
-            if matching_online + missing_slots.len() >= desired {
-                break;
-            }
-            let candidate_name = format!("{}-{}", target.runner_name, slot + 1);
-            let slot_already_online = online_names.iter().any(|n| {
-                n.eq_ignore_ascii_case(&candidate_name)
-                    || (desired == 1 && n.eq_ignore_ascii_case(&target.runner_name))
-            });
-            if !slot_already_online {
-                missing_slots.push(candidate_name);
-            }
-        }
-
+        let missing_slots =
+            collect_ordered_missing_slots(&runners, &target.runner_name, desired, matching_online);
         let target_pool =
             Self::build_target_account_pool(account_pool, target.account_id.as_deref());
         if target_pool.is_empty() && has_cooled_accounts {
-            return (
-                Some(matching_online),
-                0,
-                format!(
-                    "Healed 0 runner(s) ({matching_online}/{desired} online); last error: Colab VM capacity reached across accounts (HTTP 412 Allocation refused) — will auto-retry"
-                ),
+            return self.reconcile_cooled_target_via_shared_vms(
+                target,
+                &missing_slots,
+                matching_online,
+                desired,
             );
         }
 
@@ -454,16 +543,8 @@ impl ColabCronService {
             *rr_idx = local_rr;
         }
 
-        let msg = if let Some(err) = last_err {
-            let concise = summarize_keepalive_boot_error(&err);
-            format!(
-                "Healed {healed} runner(s) ({matching_online}/{desired} online); last error: {concise}"
-            )
-        } else {
-            format!(
-                "Auto-healed {healed} missing runner(s) ({matching_online}/{desired} were online)"
-            )
-        };
+        let msg =
+            format_reconcile_heal_message(matching_online, desired, healed, last_err.as_deref());
         (Some(matching_online), healed, msg)
     }
 
@@ -554,10 +635,7 @@ impl ColabCronService {
                 .map(|acct| Some(acct.clone()))
                 .collect()
         };
-        if candidates.is_empty() {
-            return Err("all enabled Colab accounts are full or in cooldown".to_string());
-        }
-        let mut last_err = String::from("no eligible Colab account available");
+        let mut last_err = String::from("all enabled Colab accounts are full or in cooldown");
         for assigned_acct in candidates {
             *rr_idx = rr_idx.wrapping_add(1);
             match self.try_launch_keepalive_slot(target, candidate_name, assigned_acct.clone()) {
@@ -571,6 +649,14 @@ impl ColabCronService {
                     last_err = msg;
                 }
             }
+        }
+        if target.gpu.is_cpu()
+            && is_account_exhausted_error(&last_err)
+            && self
+                .try_launch_keepalive_slot_on_shared_vm(target, candidate_name)
+                .is_ok()
+        {
+            return Ok(());
         }
         Err(last_err)
     }
@@ -608,6 +694,15 @@ impl ColabCronService {
                     last_err = msg;
                 }
             }
+        }
+        if target.gpu.is_cpu()
+            && (last_err.contains("all enabled Colab accounts")
+                || is_account_exhausted_error(&last_err))
+            && self
+                .try_launch_keepalive_slot_on_shared_vm(target, candidate_name)
+                .is_ok()
+        {
+            return Ok(());
         }
         Err(last_err)
     }
@@ -692,75 +787,4 @@ fn summarize_keepalive_boot_error(raw: &str) -> String {
         .unwrap_or(&cleaned)
         .trim()
         .to_string()
-}
-
-pub(crate) fn is_colab_503_or_tos_error(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    let is_503 = lower.contains("503")
-        && (lower.contains("allocating")
-            || lower.contains("colab")
-            || lower.contains("backend")
-            || lower.contains("capacity")
-            || lower.contains("unavailable"));
-    is_503
-        || lower.contains("terms of service")
-        || lower.contains("first-time colab account")
-        || lower.contains("newly entitled")
-        || lower.contains("capacity for this runtime may be temporarily unavailable")
-}
-
-pub(crate) fn is_account_exhausted_error(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("allocation refused")
-        || lower.contains("precondition failed")
-        || lower.contains("too many active sessions")
-        || lower.contains("412")
-        || lower.contains("usage limit")
-        || lower.contains("capacity limit")
-        || lower.contains("is disabled")
-        || is_colab_503_or_tos_error(msg)
-}
-
-pub(crate) fn is_target_slot_name(online_name: &str, base_name: &str, desired: usize) -> bool {
-    if desired == 1 && online_name.eq_ignore_ascii_case(base_name) {
-        return true;
-    }
-    (1..=desired).any(|slot| {
-        online_name
-            .strip_prefix(base_name)
-            .or_else(|| {
-                (online_name.len() > base_name.len()
-                    && online_name
-                        .as_bytes()
-                        .get(..base_name.len())
-                        .is_some_and(|h| h.eq_ignore_ascii_case(base_name.as_bytes()))
-                    && online_name.is_char_boundary(base_name.len()))
-                .then(|| &online_name[base_name.len()..])
-            })
-            .and_then(|rest| rest.strip_prefix('-'))
-            .and_then(|num| num.parse::<usize>().ok())
-            .is_some_and(|n| n == slot)
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{is_account_exhausted_error, is_colab_503_or_tos_error, is_target_slot_name};
-
-    #[test]
-    fn test_is_target_slot_name_avoids_prefix_collision() {
-        assert!(is_target_slot_name("colab-t4-1", "colab-t4", 2));
-        assert!(is_target_slot_name("COLAB-T4-2", "colab-t4", 2));
-        assert!(!is_target_slot_name("colab-t4-10", "colab-t4", 2));
-        assert!(!is_target_slot_name("colab-t4-extra-1", "colab-t4", 2));
-        assert!(is_target_slot_name("colab-t4", "colab-t4", 1));
-        assert!(!is_target_slot_name("colab-t4", "colab-t4", 2));
-    }
-
-    #[test]
-    fn test_colab_503_and_tos_classified_as_exhausted_for_failover() {
-        let err = "colab new -s colab-rust-ci-3 failed: [colab] Backend returned HTTP 503 while allocating CPU. If this is a newly entitled or first-time Colab account, open https://colab.research.google.com/ once in a browser to accept the Colab Terms of Service.";
-        assert!(is_colab_503_or_tos_error(err));
-        assert!(is_account_exhausted_error(err));
-    }
 }
