@@ -61,11 +61,11 @@ pub fn get_mcp_tools_list() -> Value {
         ),
         tool_spec(
             "create_video",
-            "Create or enqueue a Muse AI video generation job (single <=10s clip or multi-scene up to 60s FFmpeg-stitched video with cross-account continuity memory).",
+            "Create or enqueue a Muse AI video generation job (Muse Video 2 native single-clip up to 30s or multi-scene up to 60s FFmpeg-stitched video with cross-account continuity memory).",
             json!({
                 "prompt": { "type": "string", "description": "Video generation prompt or multi-scene screenplay" },
                 "aspect_ratio": { "type": "string", "description": "Aspect ratio (16:9, 9:16, 1:1, 4:3, 5:4)" },
-                "duration": { "type": "integer", "description": "Target duration in seconds (1..=60; >10s auto-expands into stitched multi-scene plan)" },
+                "duration": { "type": "integer", "description": "Target duration in seconds (1..=60; <=30s single-prompt renders in 1 native Muse Video 2 clip)" },
                 "negative_prompt": { "type": "string", "description": "Optional negative prompt" },
                 "image_url": { "type": "string", "description": "Optional HTTPS, data:image/*, or internal image attachment URL" },
                 "parent_id": { "type": "string", "description": "Optional parent video job ID for revision editing" },
@@ -470,7 +470,10 @@ fn execute_tool(
                 "accounts": summaries,
                 "count": summaries.len(),
                 "healthy_count": service.pool().healthy_account_count(),
+                "video_eligible_count": service.pool().video_eligible_account_count(),
                 "cooldown_count": service.pool().cooldown_count(),
+                "video_cooldown_count": service.pool().video_cooldown_count(),
+                "video_region_blocked_count": service.pool().video_region_blocked_count(),
                 "in_flight": service.pool().total_in_flight(),
             }))
         }

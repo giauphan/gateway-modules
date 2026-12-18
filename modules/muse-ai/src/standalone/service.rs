@@ -137,6 +137,12 @@ impl MuseStandaloneService {
             RotationStrategy::parse(&cfg.museai_rotation_strategy).unwrap_or_default(),
             cfg.museai_pool_wait_timeout_secs,
         );
+        if let Ok(ledger) = crate::providers::museai::accounts::MuseVideoLedger::open(
+            account_store.db_path().to_path_buf(),
+            account_store.table_prefix(),
+        ) {
+            pool.attach_ledger(Arc::new(ledger));
+        }
         let current_accounts = pool.accounts();
         let _ = account_store.save_all_accounts(&current_accounts);
         bootstrap_enabled_accounts(&current_accounts);
@@ -358,6 +364,9 @@ impl MuseStandaloneService {
             "approval_mode": cfg.muse_approval.mode.as_str(),
             "account_count": self.pool.account_count(),
             "healthy_account_count": self.pool.healthy_account_count(),
+            "video_eligible_account_count": self.pool.video_eligible_account_count(),
+            "video_cooldown_count": self.pool.video_cooldown_count(),
+            "video_region_blocked_count": self.pool.video_region_blocked_count(),
         })
     }
 

@@ -64,7 +64,7 @@ gateway-modules/
 | **`proxy-guard`** | **Proxy Guard & Traffic Optimizer** | `1.72.0` | `/custom/proxy-guard` | `traffic_optimization`, `adblock`, `proxy_interception`, `analytics_filtering`, `bandwidth_saving`, `mcp` | [`modules/proxy-guard`](modules/proxy-guard) |
 | **`gemini-web-module`** | **Gemini Web Module** | `0.3.9` | `/custom/gemini-web` | `chat_completions`, `models`, `tasks`, `conversations`, `mcp` | [`modules/gemini-web-module`](modules/gemini-web-module) |
 | **`colab-cron`** | **Colab CI/CD & Cron Orchestrator** | `1.18.4` | `/custom/colab-cron` | `cron`, `cicd`, `colab_cluster`, `tasks`, `mcp`, `persistent_stdio`, `models`, `chat_completions` | [`modules/colab-cron`](modules/colab-cron) |
-| **`muse-ai`** | **Muse AI Standalone Module** | `0.3.0` | `/custom/muse-ai` | `chat_completions`, `chat`, `models`, `image`, `video`, `skills`, `memory`, `threads`, `cron`, `mcp`, `persistent_stdio` | [`modules/muse-ai`](modules/muse-ai) |
+| **`muse-ai`** | **Muse AI Standalone Module** | `0.4.0` | `/custom/muse-ai` | `chat_completions`, `chat`, `models`, `image`, `video`, `skills`, `memory`, `threads`, `cron`, `mcp`, `persistent_stdio` | [`modules/muse-ai`](modules/muse-ai) |
 | **`mcp-connect-gemini-web`** | **MCP Connect Gemini Web** | `1.6.2` | `/custom/mcp-connect-gemini-web` | `mcp`, `streamable_http`, `agy_bridge`, `cloudflare_tunnel`, `tasks` | [`modules/mcp-connect-gemini-web`](modules/mcp-connect-gemini-web) |
 
 ### 2.1 Separate Isolated Per-Module MCP Control Planes (`toolcase-gateway v0.17.0+` / `v0.18.1+`)
@@ -75,7 +75,7 @@ Every module in this repository exposes **both** an isolated gateway MCP control
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- |
 | `colab-cron` | `1.18.4` | 37 | `POST /mcp/colab-cron` | `/mcp/colab-cron/t/<tok>` | `POST /custom/colab-cron/mcp` | `GW_MCP_KEY_COLAB_CRON` |
 | `proxy-guard` | `1.72.0` | 18 | `POST /mcp/proxy-guard` | `/mcp/proxy-guard/t/<tok>` | `POST /custom/proxy-guard/mcp` | `GW_MCP_KEY_PROXY_GUARD` |
-| `muse-ai` | `0.3.0` | 13 | `POST /mcp/muse-ai` | `/mcp/muse-ai/t/<tok>` | `POST /custom/muse-ai/mcp` | `GW_MCP_KEY_MUSE_AI` |
+| `muse-ai` | `0.4.0` | 13 | `POST /mcp/muse-ai` | `/mcp/muse-ai/t/<tok>` | `POST /custom/muse-ai/mcp` | `GW_MCP_KEY_MUSE_AI` |
 | `daily-news` | `1.22.9` | 11 | `POST /mcp/daily-news` | `/mcp/daily-news/t/<tok>` | `POST /custom/daily-news/mcp` | `GW_MCP_KEY_DAILY_NEWS` |
 | `gemini-web-module` | `0.3.9` | 11 | `POST /mcp/gemini-web-module` | `/mcp/gemini-web-module/t/<tok>` | `POST /custom/gemini-web/mcp` | `GW_MCP_KEY_GEMINI_WEB_MODULE` |
 | `mcp-connect-gemini-web` | `1.6.2` | 8 | `POST /mcp/mcp-connect-gemini-web` | `/mcp/mcp-connect-gemini-web/t/<tok>` | `POST /custom/mcp-connect-gemini-web/mcp/<secret>` | `GW_MCP_KEY_MCP_CONNECT_GEMINI_WEB` |

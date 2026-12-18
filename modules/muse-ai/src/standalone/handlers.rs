@@ -155,8 +155,14 @@ pub fn handle_request(req: &Value, service: &MuseStandaloneService) -> Value {
             }
             let body = parse_json_body_with_query(req, query).unwrap_or_else(|_| json!({}));
             let target = body.get("id").and_then(Value::as_str);
-            service.pool().clear_cooldown(target);
-            make_json_resp(200, json!({ "status": "cleared", "id": target }))
+            let scope = crate::providers::museai::accounts::CooldownResetScope::parse(
+                body.get("scope").and_then(Value::as_str),
+            );
+            service.pool().clear_cooldown_scoped(target, scope);
+            make_json_resp(
+                200,
+                json!({ "status": "cleared", "id": target, "scope": scope.as_str() }),
+            )
         }
         _ => dispatch_dynamic_route(
             &route, query, req, service, &mount, is_get, is_head, is_post, is_put, is_patch,
@@ -182,7 +188,10 @@ fn handle_health(service: &MuseStandaloneService, mount: &str) -> Value {
             "accounts": {
                 "total": service.pool().account_count(),
                 "healthy": service.pool().healthy_account_count(),
+                "video_eligible": service.pool().video_eligible_account_count(),
                 "on_cooldown": service.pool().cooldown_count(),
+                "on_video_cooldown": service.pool().video_cooldown_count(),
+                "video_region_blocked": service.pool().video_region_blocked_count(),
                 "in_flight": service.pool().total_in_flight(),
                 "capacity": service.pool().total_capacity()
             },
@@ -408,7 +417,10 @@ fn handle_accounts_collection(
                 "accounts": summaries,
                 "count": summaries.len(),
                 "healthy_count": service.pool().healthy_account_count(),
+                "video_eligible_count": service.pool().video_eligible_account_count(),
                 "cooldown_count": service.pool().cooldown_count(),
+                "video_cooldown_count": service.pool().video_cooldown_count(),
+                "video_region_blocked_count": service.pool().video_region_blocked_count(),
                 "in_flight": service.pool().total_in_flight()
             }),
         );

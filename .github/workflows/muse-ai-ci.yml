@@ -128,6 +128,9 @@ jobs:
       - name: Run v0.3.0 Skill Bootstrap & Cross-Account Video Memory failover E2E suite
         run: cargo test --locked --test skill_bootstrap_and_video_memory_v030_e2e -- --nocapture
 
+      - name: Run v0.4.0 Capability-Scoped 7-Day Video Ledger & Muse Video 2 30s E2E suite
+        run: cargo test --locked --test video_weekly_limit_and_video2_v040_e2e -- --nocapture
+
       - name: Run full unit, MCP, WebSocket auth & multi-thread regression suite
         run: cargo test --locked --all-targets --all-features
 
@@ -227,6 +230,7 @@ jobs:
               tool_names = {t["name"] for t in tools}
               assert {
                   "create_video",
+                  "create_videos_batch",
                   "get_video_job",
                   "cleanup_threads",
                   "list_video_skills",
