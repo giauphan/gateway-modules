@@ -226,6 +226,9 @@ pub struct FlowMetrics {
     pub estimated_unmetered_upstream_bytes: u64,
     #[serde(default)]
     pub pool_stats: HashMap<String, PoolTrafficStats>,
+    /// Metered RESI wire bytes attributed per destination host (bounded, see `host_stats`).
+    #[serde(default)]
+    pub resi_host_stats: HashMap<String, PoolTrafficStats>,
     #[serde(default)]
     pub cache_hits: u64,
     #[serde(default)]
@@ -280,6 +283,11 @@ impl FlowMetrics {
     pub fn record_upstream_transfer(&mut self, pool_key: &str, bytes_tx: u64, bytes_rx: u64) {
         self.resi_savings_tracked = true;
         let total = bytes_tx.saturating_add(bytes_rx);
+        // Zero-byte tunnels (SNI-guard aborts, immediate client EOF, failed handshakes) moved no
+        // metered traffic and must not inflate per-pool request counters.
+        if total == 0 {
+            return;
+        }
         if pool_key != "direct" {
             self.bytes_tx = self.bytes_tx.saturating_add(bytes_tx);
             self.bytes_rx = self.bytes_rx.saturating_add(bytes_rx);
@@ -618,6 +626,8 @@ mod tests {
     #[test]
     fn test_flow_metrics_tracks_unmetered_reports_and_residential_pool_split() {
         let mut metrics = FlowMetrics::new(3.5);
+        metrics.record_upstream_transfer("residential", 0, 0);
+        assert_eq!(metrics.residential_requests(), 0);
         metrics.record_upstream_transfer("residential", 12 * 1024 * 1024, 188 * 1024 * 1024);
         metrics.record_upstream_transfer("surfshark", 2 * 1024 * 1024, 20 * 1024 * 1024);
 

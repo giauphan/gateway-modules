@@ -101,6 +101,9 @@ pub trait MetricsPort: Send + Sync {
     /// Records actual metered wire bytes transferred for a pool (or `"direct"`).
     fn record_upstream_transfer(&self, pool_key: &str, bytes_tx: u64, bytes_rx: u64);
 
+    /// Attributes metered RESI wire bytes to a destination host for top-consumer analysis.
+    fn record_resi_host_transfer(&self, _host_port: &str, _bytes_tx: u64, _bytes_rx: u64) {}
+
     /// Records a safe HTTP response cache hit and bytes saved.
     fn record_cache_hit(&self, bytes_saved: u64);
 

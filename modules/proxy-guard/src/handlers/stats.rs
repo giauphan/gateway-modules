@@ -63,6 +63,10 @@ pub fn build_enriched_metrics_payload(service: &ProxyGuardService) -> Value {
             json!(metrics.direct_bypassed_requests),
         );
         obj.insert("resi_requests".to_string(), json!(resi_requests));
+        obj.insert(
+            "top_resi_hosts".to_string(),
+            json!(metrics.top_resi_hosts(25)),
+        );
         obj.insert("resi_bytes_tx".to_string(), json!(resi_bytes_tx));
         obj.insert("resi_bytes_rx".to_string(), json!(resi_bytes_rx));
         obj.insert(

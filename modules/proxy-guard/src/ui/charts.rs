@@ -5,6 +5,7 @@
 
 use crate::domain::{FlowMetrics, UpstreamProxy};
 use crate::ui::html_escape;
+use std::fmt::Write as _;
 
 /// Renders the 2x2 interactive-style SVG charts grid:
 /// 1. Request Disposition Donut Chart (Blocked / Direct / Upstream / Cached)
@@ -20,6 +21,7 @@ pub fn render_charts_section(
     let bandwidth_card = render_bandwidth_chart(metrics);
     let pool_card = render_pool_traffic_chart(metrics, proxies);
     let health_card = render_proxy_health_chart(proxies, now_secs);
+    let top_hosts_card = render_top_resi_hosts(metrics);
 
     format!(
         r#"<section id="charts" class="charts-grid">
@@ -27,7 +29,48 @@ pub fn render_charts_section(
   {bandwidth_card}
   {pool_card}
   {health_card}
+  {top_hosts_card}
 </section>"#
+    )
+}
+
+/// Ranks destination hosts by metered RESI bytes so operators can add targeted direct/block rules.
+fn render_top_resi_hosts(metrics: &FlowMetrics) -> String {
+    let top = metrics.top_resi_hosts(15);
+    if top.is_empty() {
+        return String::new();
+    }
+    let max_val = top.first().map_or(1, |r| r.total_bytes.max(1));
+    let mut bars = String::with_capacity(top.len() * 260);
+    for row in &top {
+        let pct = ((row.total_bytes as f64 / max_val as f64) * 100.0).clamp(0.0, 100.0);
+        let host = html_escape(row.host);
+        let formatted = format_bytes(row.total_bytes);
+        let avg = format_bytes(row.total_bytes / row.requests.max(1));
+        if let Err(e) = write!(
+            bars,
+            r#"<div>
+  <div class="bar-item-head">
+    <span>{host} <span class="muted">({} conns &middot; avg {avg})</span></span>
+    <strong>{formatted}</strong>
+  </div>
+  <div class="bar-track">
+    <div class="bar-seg" style="width:{pct:.1}%;background:#f0883e;"></div>
+  </div>
+</div>"#,
+            row.requests
+        ) {
+            eprintln!("[proxy-guard] Warning: Top RESI hosts render failed: {e}");
+        }
+    }
+    format!(
+        r#"<div class="card">
+  <div class="chart-title">
+    <span>🔥 Top RESI Hosts (Metered)</span>
+    <span class="muted">Add BypassDirect / Block rules for heavy static hosts</span>
+  </div>
+  <div class="bar-list">{bars}</div>
+</div>"#
     )
 }
 
