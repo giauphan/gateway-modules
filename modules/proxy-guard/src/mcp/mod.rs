@@ -39,6 +39,7 @@ pub fn handle_mcp_tool_request(
         "range_check_proxies" => tool_range_check_proxies(arguments, service),
         "set_rotation_strategy" => tool_set_rotation_strategy(arguments, service),
         "test_proxy" => tool_test_proxy(arguments, service),
+        "manage_local_bridge" => tool_manage_local_bridge(arguments, service),
         "chat" => tool_chat(arguments, service),
         "list_models" => {
             let resp = crate::handlers::chat::handle_models();
@@ -50,6 +51,17 @@ pub fn handle_mcp_tool_request(
             make_mcp_success(&parsed)
         }
         _ => make_mcp_error(&format!("Unknown MCP tool '{tool_name}'")),
+    }
+}
+
+fn tool_manage_local_bridge(arguments: &Value, service: &ProxyGuardService) -> Value {
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("status");
+    match crate::handlers::local_bridge::execute_local_bridge_action(action, arguments, service) {
+        Ok(data) => make_mcp_success(&data),
+        Err(err) => make_mcp_error(&err),
     }
 }
 

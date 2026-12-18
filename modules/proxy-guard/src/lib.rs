@@ -4,6 +4,7 @@
 //! - `domain`: Pure business rules, entities, and value objects.
 //! - `ports`: Inbound (driving) and Outbound (driven) port traits.
 //! - `service`: Application orchestrator use-cases.
+//! - `local_bridge`: Native Mihomo (Clash Meta / Hysteria2) & Gost local rotating bridge subsystem.
 //! - `rules_engine`: Domain pattern matching & builtin catalog.
 //! - `mock_factory`: Synthetic mock payload generation.
 //! - `script_generator`: Client automation interceptor code generation.
@@ -16,6 +17,7 @@
 pub mod domain;
 pub mod handlers;
 pub mod http_cache;
+pub mod local_bridge;
 pub mod mcp;
 pub mod mock_factory;
 pub mod ports;

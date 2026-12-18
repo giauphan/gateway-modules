@@ -3,10 +3,12 @@
 //! Clean Architecture: Presentation / Interface Adapters Layer.
 
 mod charts;
+mod local_bridge;
 mod module_proxy;
 mod options;
 mod routing;
 mod scripts;
+mod scripts_bridge;
 mod scripts_bulk;
 mod scripts_grouping;
 mod scripts_module_proxy;
@@ -200,6 +202,7 @@ pub fn render_dashboard_html_with_context(
         max_concurrent_per_proxy,
         filter_items: &pool_tag_opts.filter_items,
     });
+    let local_bridge_html = local_bridge::render_local_bridge_panel(service);
     let proxy_rows = render_proxy_rows(&proxies, now_secs);
     let (logs_count, log_rows) = render_log_rows(service);
 
@@ -333,10 +336,11 @@ pub fn render_dashboard_html_with_context(
     let storage_label = html_escape(service.storage_backend_label());
     let css = styles::DASHBOARD_CSS;
     let js = format!(
-        "{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}",
         scripts_bulk::BULK_ACTIONS_JS,
         scripts_grouping::GROUPING_JS,
         scripts_module_proxy::MODULE_PROXY_JS,
+        scripts_bridge::LOCAL_BRIDGE_JS,
         scripts::DASHBOARD_JS
     );
 
@@ -365,6 +369,7 @@ pub fn render_dashboard_html_with_context(
       <a class="nav-link" href="#proxies">Proxy Pool</a>
       <a class="nav-link" href="#routing">Split Routing</a>
       <a class="nav-link" href="#logs">Live Logs</a>
+      <a class="nav-link" href="#local-bridges">Mihomo / Gost</a>
       <a class="nav-link" href="#add-proxies">Add Proxies</a>
     </nav>
     <div class="toolbar-actions">
@@ -563,6 +568,7 @@ pub fn render_dashboard_html_with_context(
 
   <section id="add-proxies" class="form-box">
     <h3>➕ Add Multiple Upstream Proxies</h3>
+    {local_bridge_html}
     <div style="border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:14px;background:var(--surface-2);">
       <div style="font-size:13px;font-weight:600;color:var(--title);margin-bottom:8px;">Quick Add Single Proxy or Host Range (<code>Server address / Port / Account / Password</code> &middot; e.g. <code>na1.px.enzonic.com:21403</code> or <code>jp-tok-v150-159.prod.surfshark.com:443</code>)</div>
       <div class="row-flex" style="margin-bottom:8px;">

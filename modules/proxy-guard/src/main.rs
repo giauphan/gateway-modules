@@ -351,8 +351,6 @@ fn init_proxies(
                     if proxies_config_changed {
                         persist_sync_hash(&proxies_hash_path, &proxies_hash, "config proxies sync");
                     }
-                    // Domain split-routing rules (`pool` / `direct` / `reject`) & `default_route`:
-                    // Only apply when config.json routing content changed so runtime/dashboard edits survive restarts.
                     let sync_hash_path =
                         base_dir.join(".state").join("config_routing_sync_hash.txt");
                     let routing_hash =
@@ -595,7 +593,7 @@ fn start_optional_proxy_server(
     Ok(())
 }
 
-const MAX_STDIN_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STDIN_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 fn run_stdio_loop(service: &ProxyGuardService) {
     let stdin = io::stdin();
@@ -628,7 +626,7 @@ fn run_stdio_loop(service: &ProxyGuardService) {
             }
             let err_resp = make_json_resp(
                 413,
-                json!({ "error": "Request frame exceeds 4 MiB maximum size" }),
+                json!({ "error": "Request frame exceeds 16 MiB maximum size" }),
             );
             println!("{}", serde_json::to_string(&err_resp).unwrap_or_default());
             continue;
@@ -708,7 +706,8 @@ fn main() {
     let debug_log_cache = Arc::new(DebugLogFileCache::from_base_dir(&base_dir));
     let service = Arc::new(
         ProxyGuardService::new(rule_repo, metrics_repo, proxy_pool, cost_usd)
-            .with_debug_log_archive(debug_log_cache),
+            .with_debug_log_archive(debug_log_cache)
+            .with_bridge_state_dir(&base_dir),
     );
 
     let explicit_cli_port = config.proxy_port;

@@ -14,6 +14,7 @@ mod http_stream;
 pub(crate) use http_stream::is_chunked_body_complete;
 pub mod kernel_io;
 pub mod probe;
+pub mod proxy_tls_verifier;
 mod sni_peek;
 pub mod socks5;
 pub mod socks5_udp;
@@ -184,9 +185,9 @@ impl ProxyServer {
                                 && !is_client_ip_allowed(peer_addr.ip(), &allowlist)
                             {
                                 eprintln!(
-                                "[proxy-guard] Rejected connection from non-allowlisted client IP: {}",
-                                peer_addr.ip()
-                            );
+                                    "[proxy-guard] Rejected connection from non-allowlisted client IP: {}",
+                                    peer_addr.ip()
+                                );
                                 drop(client_stream);
                                 continue;
                             }
@@ -209,8 +210,8 @@ impl ProxyServer {
                             };
                             if !admitted {
                                 let _ = client_stream.write_all(
-                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 24\r\nConnection: close\r\n\r\nProxy Guard at capacity\n",
-                            );
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 24\r\nConnection: close\r\n\r\nProxy Guard at capacity\n",
+                                );
                                 continue;
                             }
 

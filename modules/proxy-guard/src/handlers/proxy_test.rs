@@ -7,8 +7,9 @@
 use super::proxy_test_batch::probe_group_proxy_hosts;
 pub use super::proxy_test_batch::{handle_test_all_proxies, ProxyGroupHostTest};
 use crate::domain::{
-    is_permanent_tls_cert_error, ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry,
-    UpstreamProxy,
+    extract_suggested_san_hostname_from_tls_error, is_permanent_tls_cert_error, ProxyProtocol,
+    ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, UpstreamProxy,
+    UpstreamProxyUpdate,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::proxy_server::probe::{
@@ -25,6 +26,7 @@ pub struct ProxyTestReport {
     pub group_size: usize,
     pub healthy_count: usize,
     pub group_results: Vec<ProxyGroupHostTest>,
+    pub learned_tls_sni: Option<String>,
 }
 
 impl ProxyTestReport {
@@ -34,7 +36,7 @@ impl ProxyTestReport {
         } else {
             "error"
         };
-        if self.group_test {
+        let mut payload = if self.group_test {
             json!({
                 "status": status,
                 "result": self.result,
@@ -48,7 +50,11 @@ impl ProxyTestReport {
                 "status": status,
                 "result": self.result
             })
+        };
+        if let (Some(ref sni), Some(obj)) = (&self.learned_tls_sni, payload.as_object_mut()) {
+            obj.insert("learned_tls_sni".to_string(), Value::String(sni.clone()));
         }
+        payload
     }
 }
 
@@ -233,6 +239,10 @@ pub fn execute_proxy_test_report(
         .get("record_health")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let auto_learn_tls_sni = super::proxy_lease::parse_bool_flag(
+        body,
+        &["auto_learn_tls_sni", "auto_fix_tls_sni", "auto_heal_sni"],
+    );
 
     let requested_id_opt = body
         .get("id")
@@ -240,7 +250,7 @@ pub fn execute_proxy_test_report(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let (health_proxy, probe_proxy, is_registered) = if let Some(raw_url) = body
+    let (mut health_proxy, mut probe_proxy, is_registered) = if let Some(raw_url) = body
         .get("url")
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -328,6 +338,7 @@ pub fn execute_proxy_test_report(
                 group_size,
                 healthy_count,
                 group_results,
+                learned_tls_sni: None,
             });
         }
         let materialized = materialize_sticky_test_target(&found, id, body);
@@ -379,8 +390,55 @@ pub fn execute_proxy_test_report(
         (selected.clone(), selected.with_concrete_lease_id(), true)
     };
 
-    let result =
+    let mut learned_tls_sni = None;
+    let mut result =
         probe_upstream_proxy(&probe_proxy, target_url, timeout_secs).map_err(|e| (400, e))?;
+    if !result.ok
+        && auto_learn_tls_sni
+        && probe_proxy.protocol == ProxyProtocol::Https
+        && probe_proxy.is_raw_ip_host()
+        && !probe_proxy.has_custom_tls_sni()
+    {
+        if let Some(suggested) = result
+            .error
+            .as_deref()
+            .and_then(extract_suggested_san_hostname_from_tls_error)
+        {
+            if is_registered {
+                if let Ok(patch) = UpstreamProxyUpdate::from_json(&json!({
+                    "id": health_proxy.id,
+                    "tls_sni": suggested,
+                    "reset_health": true
+                })) {
+                    if let Ok(updated) = service.update_proxy(patch) {
+                        health_proxy = updated.clone();
+                        probe_proxy = if let Some(id) = requested_id_opt {
+                            materialize_sticky_test_target(&updated, id, body)
+                        } else {
+                            updated.with_concrete_lease_id()
+                        };
+                        if let Ok(retried) =
+                            probe_upstream_proxy(&probe_proxy, target_url, timeout_secs)
+                        {
+                            learned_tls_sni = Some(suggested);
+                            result = retried;
+                        }
+                    }
+                }
+            } else if let Ok(updated_adhoc) = probe_proxy
+                .clone()
+                .with_tls_sni(Some(suggested.clone()), true)
+            {
+                if let Ok(retried) = probe_upstream_proxy(&updated_adhoc, target_url, timeout_secs)
+                {
+                    learned_tls_sni = Some(suggested);
+                    probe_proxy = updated_adhoc;
+                    result = retried;
+                }
+            }
+        }
+    }
+
     if is_registered && record_health {
         record_test_health_and_log(
             service,
@@ -422,6 +480,7 @@ pub fn execute_proxy_test_report(
         group_test: false,
         group_size: 1,
         group_results: Vec::new(),
+        learned_tls_sni,
     })
 }
 

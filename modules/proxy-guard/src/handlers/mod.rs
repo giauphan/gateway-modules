@@ -5,6 +5,7 @@
 pub mod chat;
 pub mod config;
 pub mod evaluate;
+pub mod local_bridge;
 pub mod provider_analytics;
 pub mod proxy_edit;
 pub mod proxy_lease;
@@ -20,6 +21,7 @@ mod tools_schema;
 pub use chat::*;
 pub use config::*;
 pub use evaluate::*;
+pub use local_bridge::*;
 pub use provider_analytics::*;
 pub use proxy_edit::*;
 pub use proxy_lease::*;
@@ -262,6 +264,36 @@ fn handle_custom_route(
     method: &str,
     service: &ProxyGuardService,
 ) -> Option<Value> {
+    if clean_path.ends_with("/bridges/status") {
+        return Some(handle_bridges_status(service));
+    }
+    if clean_path.ends_with("/bridges/mihomo/apply") {
+        let body = match extract_request_body(req) {
+            Ok(b) => b,
+            Err(e) => return Some(make_error_resp(400, &e)),
+        };
+        return Some(handle_mihomo_apply(&body, service));
+    }
+    if clean_path.ends_with("/bridges/mihomo/stop") {
+        let body = extract_body_with_query(req, query_str);
+        return Some(handle_mihomo_stop(&body, service));
+    }
+    if clean_path.ends_with("/bridges/gost/apply") {
+        let body = match extract_request_body(req) {
+            Ok(b) => b,
+            Err(e) => return Some(make_error_resp(400, &e)),
+        };
+        return Some(handle_gost_apply(&body, service));
+    }
+    if clean_path.ends_with("/bridges/gost/stop") {
+        let body = extract_body_with_query(req, query_str);
+        return Some(handle_gost_stop(&body, service));
+    }
+    if clean_path.ends_with("/bridges/test-rotation") {
+        let body = extract_body_with_query(req, query_str);
+        return Some(handle_bridge_test_rotation(&body, service));
+    }
+
     if clean_path.ends_with("/providers/analytics")
         || clean_path.ends_with("/proxies/analytics")
         || clean_path.ends_with("/analytics/providers")

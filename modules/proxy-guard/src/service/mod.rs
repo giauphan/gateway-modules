@@ -26,6 +26,7 @@ use crate::ports::{
 use crate::rules_engine::RulesEngine;
 use crate::script_generator::ScriptGenerator;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -62,6 +63,7 @@ pub struct ProxyGuardService {
     pub(super) last_logs_flush: Mutex<Instant>,
     http_cache: Arc<dyn HttpCachePort>,
     pub(super) debug_log_archive: Arc<dyn DebugLogArchivePort>,
+    pub(super) bridge_state_dir: RwLock<PathBuf>,
     pub(super) rule_edit_lock: Mutex<()>,
     pub(super) metrics_lock: Mutex<()>,
     pub(super) logs_persist_lock: Mutex<()>,
@@ -149,6 +151,7 @@ impl ProxyGuardService {
             ),
             http_cache,
             debug_log_archive: Arc::new(NoopDebugLogArchive),
+            bridge_state_dir: RwLock::new(std::env::temp_dir().join("proxy-guard-bridges")),
             rule_edit_lock: Mutex::new(()),
             metrics_lock: Mutex::new(()),
             logs_persist_lock: Mutex::new(()),
@@ -423,6 +426,22 @@ impl ProxyGuardService {
     pub fn with_debug_log_archive(mut self, archive: Arc<dyn DebugLogArchivePort>) -> Self {
         self.debug_log_archive = archive;
         self
+    }
+
+    #[must_use]
+    pub fn with_bridge_state_dir(self, dir: impl Into<PathBuf>) -> Self {
+        if let Ok(mut guard) = self.bridge_state_dir.write() {
+            *guard = dir.into();
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn bridge_state_dir(&self) -> PathBuf {
+        self.bridge_state_dir
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| std::env::temp_dir().join("proxy-guard-bridges"))
     }
 
     pub fn list_debug_log_files(&self) -> Vec<DebugLogFileInfo> {
