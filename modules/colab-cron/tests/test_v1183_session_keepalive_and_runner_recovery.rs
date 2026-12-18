@@ -537,7 +537,7 @@ fn v1183_shared_vm_multiplexes_up_to_4_cpu_runners_per_vm_and_protects_host_duri
         true,
         Some(("cid", "csec")),
     )?;
-    assert!(errors.is_empty());
+    assert_eq!(errors, Vec::<String>::new());
     assert_eq!(orphans, 0);
     assert_eq!(offline, 0);
     assert_eq!(
