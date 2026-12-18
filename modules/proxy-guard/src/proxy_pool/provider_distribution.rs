@@ -1,14 +1,5 @@
 //! Per-Provider Cleanliness Scoring, Provider-Scoped Cooldowns, Short-TTL Lease Affinity,
-//! and Anti-Collision Distribution.
-//!
-//! Clean Architecture: Application Layer Submodule (`proxy_pool`).
-//! Tracks `(proxy_id, provider)` health, cooldowns, monotonic lease sequences, and
-//! short-TTL `(effective_client_key, provider, country, pool)` affinity leases so:
-//! - Rate-limits (HTTP 429/403) reported for one `provider` (e.g. `"muse"`) only cool down
-//!   that proxy for that `provider`, leaving other providers (e.g. `"domain"`) unaffected.
-//! - Distinct `(client_ip, session_id, provider)` callers avoid colliding on the same Exit IP.
-//! - Parallel `:3128` connections from the same browser session to the same provider keep a
-//!   consistent Exit IP for a short TTL (180s) so TLS/CAPTCHA flows do not break mid-page.
+//! and Anti-Collision Distribution (`proxy_pool`).
 
 use super::identity::{now_epoch_secs, same_proxy_identity};
 use super::provider_rr::InflightReservationStore;
@@ -27,6 +18,23 @@ const PROVIDER_COOLDOWN_TTL_SECS: u64 = 60;
 const DEFAULT_LEASE_AFFINITY_TTL_SECS: u64 = 180;
 const CAPTCHA_INHERITANCE_WINDOW_SECS: u64 = 30;
 
+fn adaptive_cooldown_ttl_secs(next_failure_count: u32) -> u64 {
+    match next_failure_count {
+        0 | 1 => PROVIDER_COOLDOWN_TTL_SECS,
+        2 => 180,
+        3 => 600,
+        _ => 1_800,
+    }
+}
+
+fn historical_ewma_bps(success_count: u64, failure_count: u32) -> u32 {
+    let total = success_count.saturating_add(u64::from(failure_count).saturating_mul(3));
+    if total == 0 {
+        return 9_500;
+    }
+    u32::try_from((success_count.saturating_mul(10_000) / total).min(10_000)).unwrap_or(9_500)
+}
+
 fn norm_opt(val: Option<&str>) -> String {
     val.map(str::trim)
         .filter(|s| !s.is_empty())
@@ -41,8 +49,6 @@ fn norm_country_opt(val: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
-/// Builds a caller identity key combining `client_ip` and `session_id` so multiple
-/// local workers on `127.0.0.1` (or behind an SSH tunnel) remain isolated by `session_id`.
 pub(super) fn effective_client_key(client_ip: Option<&str>, session_id: Option<&str>) -> String {
     let cip = norm_opt(client_ip);
     let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
@@ -85,8 +91,7 @@ fn decayed_penalty(raw_penalty: u8, updated_at: u64, now: u64) -> u8 {
     if raw_penalty == 0 || now <= updated_at {
         return raw_penalty;
     }
-    let decay_steps = u8::try_from((now - updated_at) / 30).unwrap_or(u8::MAX);
-    raw_penalty.saturating_sub(decay_steps)
+    raw_penalty.saturating_sub(u8::try_from((now - updated_at) / 30).unwrap_or(u8::MAX))
 }
 
 #[derive(Clone)]
@@ -133,16 +138,14 @@ impl ProviderDistributionStore {
         holder_key: &str,
     ) {
         let prov = norm_opt(provider);
-        if prov.is_empty() {
-            return;
+        if !prov.is_empty() {
+            self.inflight
+                .reserve(proxy_id, &prov, holder_key, now_epoch_secs());
         }
-        self.inflight
-            .reserve(proxy_id, &prov, holder_key, now_epoch_secs());
     }
 
     pub(super) fn next_provider_rr_cursor(&self, provider: Option<&str>) -> usize {
-        let prov = norm_opt(provider);
-        self.inflight.next_provider_cursor(&prov)
+        self.inflight.next_provider_cursor(&norm_opt(provider))
     }
 
     pub(super) fn record_outcome(
@@ -164,19 +167,24 @@ impl ProviderDistributionStore {
             {
                 evict_provider_stats_if_full(&mut map, now);
             }
-            let entry = map.entry((pid.to_string(), prov)).or_default();
+            let entry = map.entry((pid.to_string(), prov.clone())).or_default();
             let first_obs = entry.success_count == 0 && entry.failure_count == 0;
             let cur_pen = decayed_penalty(entry.signal_penalty, entry.updated_at_epoch_secs, now);
             if success {
                 entry.success_count = entry.success_count.saturating_add(1);
-                entry.failure_count = 0;
+                entry.failure_count = entry.failure_count.saturating_sub(1);
                 entry.ewma_rate_bps = if first_obs {
                     10_000
                 } else {
                     (entry.ewma_rate_bps.saturating_mul(4) + 10_000) / 5
                 };
                 entry.signal_penalty = cur_pen.saturating_sub(4);
-                entry.cooldown_until_epoch_secs = None;
+                if entry
+                    .cooldown_until_epoch_secs
+                    .is_some_and(|exp| exp <= now)
+                {
+                    entry.cooldown_until_epoch_secs = None;
+                }
             } else {
                 entry.failure_count = entry.failure_count.saturating_add(1);
                 entry.ewma_rate_bps = if first_obs {
@@ -186,10 +194,25 @@ impl ProviderDistributionStore {
                 };
                 entry.signal_penalty = cur_pen.saturating_add(15).min(80);
                 if let Some(ttl) = cooldown_ttl_secs {
-                    entry.cooldown_until_epoch_secs = Some(now.saturating_add(ttl));
+                    let eff_ttl = if ttl == PROVIDER_COOLDOWN_TTL_SECS {
+                        adaptive_cooldown_ttl_secs(entry.failure_count)
+                    } else {
+                        ttl
+                    };
+                    let next_until = now.saturating_add(eff_ttl);
+                    entry.cooldown_until_epoch_secs = Some(
+                        entry
+                            .cooldown_until_epoch_secs
+                            .map_or(next_until, |cur| cur.max(next_until)),
+                    );
                 }
             }
             entry.updated_at_epoch_secs = now;
+        }
+        if cooldown_ttl_secs.is_some() {
+            if let Ok(mut leases) = self.active_leases.write() {
+                leases.retain(|(_, lp, _, _), v| !(*lp == prov && v.proxy_id == pid));
+            }
         }
     }
 
@@ -207,13 +230,11 @@ impl ProviderDistributionStore {
         if pid.is_empty() {
             return;
         }
-        let prov = {
-            let p = norm_opt(provider);
-            if p.is_empty() {
-                "global".to_string()
-            } else {
-                p
-            }
+        let raw_p = norm_opt(provider);
+        let prov = if raw_p.is_empty() {
+            "global".to_string()
+        } else {
+            raw_p
         };
         let now = now_epoch_secs();
         let (delta_penalty, cooldown_opt) = signal.penalty_and_cooldown();
@@ -226,15 +247,16 @@ impl ProviderDistributionStore {
             let entry = map.entry((pid.to_string(), prov.clone())).or_default();
             let cur_pen = decayed_penalty(entry.signal_penalty, entry.updated_at_epoch_secs, now);
             if delta_penalty <= 0 {
-                let recover = u8::try_from(-delta_penalty).unwrap_or(10);
-                entry.signal_penalty = cur_pen.saturating_sub(recover);
+                entry.signal_penalty =
+                    cur_pen.saturating_sub(u8::try_from(-delta_penalty).unwrap_or(10));
                 entry.success_count = entry.success_count.saturating_add(1);
                 entry.failure_count = 0;
                 entry.ewma_rate_bps = (entry.ewma_rate_bps.saturating_mul(4) + 10_000) / 5;
                 entry.cooldown_until_epoch_secs = None;
             } else {
-                let add = u8::try_from(delta_penalty).unwrap_or(50);
-                entry.signal_penalty = cur_pen.saturating_add(add).min(85);
+                entry.signal_penalty = cur_pen
+                    .saturating_add(u8::try_from(delta_penalty).unwrap_or(50))
+                    .min(85);
                 entry.failure_count = entry.failure_count.saturating_add(1);
                 entry.ewma_rate_bps = (entry.ewma_rate_bps.saturating_mul(3)) / 5;
                 if let Some(ttl) = cooldown_opt {
@@ -272,13 +294,12 @@ impl ProviderDistributionStore {
     }
 
     pub(super) fn invalidate_leases_for_proxies(&self, proxy_ids: &[String]) {
-        if proxy_ids.is_empty() {
-            return;
+        if !proxy_ids.is_empty() {
+            if let Ok(mut leases) = self.active_leases.write() {
+                leases.retain(|_, v| !proxy_ids.contains(&v.proxy_id));
+            }
+            self.inflight.invalidate_for_proxies(proxy_ids);
         }
-        if let Ok(mut leases) = self.active_leases.write() {
-            leases.retain(|_, v| !proxy_ids.contains(&v.proxy_id));
-        }
-        self.inflight.invalidate_for_proxies(proxy_ids);
     }
 
     pub(super) fn clear_cooldowns(&self) {
@@ -309,11 +330,14 @@ impl ProviderDistributionStore {
         if client_key.is_empty() || prov.is_empty() {
             return None;
         }
-        let cc = norm_country_opt(country);
-        let pool_key = norm_opt(pool);
         let now = now_epoch_secs();
         let leases = self.active_leases.read().ok()?;
-        let entry = leases.get(&(client_key.to_string(), prov, cc, pool_key))?;
+        let entry = leases.get(&(
+            client_key.to_string(),
+            prov,
+            norm_country_opt(country),
+            norm_opt(pool),
+        ))?;
         (entry.expires_at_epoch_secs > now).then(|| entry.proxy_id.clone())
     }
 
@@ -331,11 +355,14 @@ impl ProviderDistributionStore {
         if client_key.is_empty() || prov.is_empty() || pid.is_empty() {
             return;
         }
-        let cc = norm_country_opt(country);
-        let pool_key = norm_opt(pool);
         let now = now_epoch_secs();
         let ttl = ttl_secs.unwrap_or(DEFAULT_LEASE_AFFINITY_TTL_SECS).max(1);
-        let key = (client_key.to_string(), prov, cc, pool_key);
+        let key = (
+            client_key.to_string(),
+            prov,
+            norm_country_opt(country),
+            norm_opt(pool),
+        );
         if let Ok(mut leases) = self.active_leases.write() {
             if leases.len() >= MAX_ACTIVE_LEASES && !leases.contains_key(&key) {
                 leases.retain(|_, v| v.expires_at_epoch_secs > now);
@@ -364,13 +391,15 @@ impl ProviderDistributionStore {
         pool: Option<&str>,
     ) {
         let prov = norm_opt(provider);
-        if client_key.is_empty() || prov.is_empty() {
-            return;
-        }
-        let cc = norm_country_opt(country);
-        let pool_key = norm_opt(pool);
-        if let Ok(mut leases) = self.active_leases.write() {
-            leases.remove(&(client_key.to_string(), prov, cc, pool_key));
+        if !client_key.is_empty() && !prov.is_empty() {
+            if let Ok(mut leases) = self.active_leases.write() {
+                leases.remove(&(
+                    client_key.to_string(),
+                    prov,
+                    norm_country_opt(country),
+                    norm_opt(pool),
+                ));
+            }
         }
     }
 
@@ -400,8 +429,6 @@ impl ProviderDistributionStore {
         }
     }
 
-    /// Resolves the most recently active provider for `effective_client_key` within the
-    /// short CAPTCHA inheritance window (30s), so shared CAPTCHA hosts keep the same Exit IP.
     pub(super) fn resolve_recent_lease_provider(
         &self,
         client_ip: Option<&str>,
@@ -435,9 +462,7 @@ impl ProviderDistributionStore {
         if client_key.is_empty() && prov.is_empty() {
             return None;
         }
-        let Ok(mut map) = self.cursors.lock() else {
-            return None;
-        };
+        let mut map = self.cursors.lock().ok()?;
         let entry = map.get_mut_or_insert_with((client_key.to_string(), prov), || 0);
         let current = *entry;
         *entry = current.wrapping_add(1);
@@ -467,7 +492,11 @@ impl ProviderDistributionStore {
                                 now,
                             ),
                             in_cooldown: st.cooldown_until_epoch_secs.is_some_and(|exp| exp > now),
+                            cooldown_until_epoch_secs: st
+                                .cooldown_until_epoch_secs
+                                .filter(|&exp| exp > now),
                             last_leased_seq: st.last_leased_seq,
+                            lease_count: st.lease_count,
                         },
                     );
                 }
@@ -490,7 +519,11 @@ impl ProviderDistributionStore {
                                 ewma_rate_bps: st.ewma_rate_bps,
                                 signal_penalty: g_pen,
                                 in_cooldown: g_cool,
+                                cooldown_until_epoch_secs: st
+                                    .cooldown_until_epoch_secs
+                                    .filter(|&exp| exp > now),
                                 last_leased_seq: st.last_leased_seq,
+                                lease_count: st.lease_count,
                             });
                     }
                 }
@@ -532,19 +565,18 @@ impl ProviderDistributionStore {
         };
         let mut out = Vec::with_capacity(map.len());
         for ((proxy_id, provider), st) in map.iter() {
-            if provider.is_empty() {
-                continue;
+            if !provider.is_empty() {
+                out.push(ProviderHealthRecord {
+                    proxy_id: proxy_id.clone(),
+                    provider: provider.clone(),
+                    success_count: st.success_count,
+                    failure_count: st.failure_count,
+                    cooldown_until_epoch_secs: st.cooldown_until_epoch_secs,
+                    last_leased_seq: st.last_leased_seq,
+                    lease_count: st.lease_count,
+                    updated_at_epoch_secs: st.updated_at_epoch_secs,
+                });
             }
-            out.push(ProviderHealthRecord {
-                proxy_id: proxy_id.clone(),
-                provider: provider.clone(),
-                success_count: st.success_count,
-                failure_count: st.failure_count,
-                cooldown_until_epoch_secs: st.cooldown_until_epoch_secs,
-                last_leased_seq: st.last_leased_seq,
-                lease_count: st.lease_count,
-                updated_at_epoch_secs: st.updated_at_epoch_secs,
-            });
         }
         out
     }
@@ -565,6 +597,7 @@ impl ProviderDistributionStore {
                 if rec.updated_at_epoch_secs >= entry.updated_at_epoch_secs {
                     entry.success_count = rec.success_count;
                     entry.failure_count = rec.failure_count;
+                    entry.ewma_rate_bps = historical_ewma_bps(rec.success_count, rec.failure_count);
                     entry.cooldown_until_epoch_secs = rec.cooldown_until_epoch_secs;
                     entry.last_leased_seq = entry.last_leased_seq.max(rec.last_leased_seq);
                     entry.lease_count = entry.lease_count.max(rec.lease_count);
@@ -594,13 +627,15 @@ impl ProviderDistributionStore {
 }
 
 #[derive(Clone, Copy)]
-struct ProviderProxySnap {
-    success_count: u64,
-    failure_count: u32,
-    ewma_rate_bps: u32,
-    signal_penalty: u8,
-    in_cooldown: bool,
-    last_leased_seq: u64,
+pub(super) struct ProviderProxySnap {
+    pub(super) success_count: u64,
+    pub(super) failure_count: u32,
+    pub(super) ewma_rate_bps: u32,
+    pub(super) signal_penalty: u8,
+    pub(super) in_cooldown: bool,
+    pub(super) cooldown_until_epoch_secs: Option<u64>,
+    pub(super) last_leased_seq: u64,
+    pub(super) lease_count: u64,
 }
 
 #[derive(Default)]
@@ -612,7 +647,7 @@ pub(super) struct ProviderDistributionSnapshot {
 }
 
 impl ProviderDistributionSnapshot {
-    fn find(&self, proxy: &UpstreamProxy) -> Option<&ProviderProxySnap> {
+    pub(super) fn find(&self, proxy: &UpstreamProxy) -> Option<&ProviderProxySnap> {
         self.by_proxy.get(&proxy.id).or_else(|| {
             self.by_proxy
                 .iter()
@@ -629,14 +664,11 @@ impl ProviderDistributionSnapshot {
         self.find(proxy).map_or(0, |s| s.signal_penalty)
     }
 
-    /// Computes multi-signal `CleanScore` (`0..=100`) combining ASN/IP lineage (`35%`),
-    /// EWMA & provider success rate (`45%`), IP freshness/anti-collision (`20%`),
-    /// and real-time anti-bot signal penalties.
     pub(super) fn clean_score(&self, proxy: &UpstreamProxy) -> u8 {
         if self.is_in_provider_cooldown(proxy) {
             return 15;
         }
-        let asn_part = u32::from(proxy.asn_lineage_score()) * 35; // max 3500
+        let asn_part = u32::from(proxy.asn_lineage_score()) * 35;
         let ewma_bps = self.find(proxy).map_or_else(
             || self.effective_success_rate_bps(proxy),
             |s| {
@@ -648,7 +680,7 @@ impl ProviderDistributionSnapshot {
                 }
             },
         );
-        let health_part = (ewma_bps / 100) * 45; // max 4500
+        let health_part = (ewma_bps / 100) * 45;
         let fails = self.effective_failure_count(proxy);
         let freshness_part: u32 = if fails == 0 && !self.in_use_by_same_provider_other_client(proxy)
         {
@@ -668,7 +700,6 @@ impl ProviderDistributionSnapshot {
         u8::try_from((raw / 100).min(100)).unwrap_or(100)
     }
 
-    /// Evaluates whether `proxy` satisfies the requested `CleanProxyTier` SLA gate.
     pub(super) fn satisfies_clean_tier(&self, proxy: &UpstreamProxy, tier: CleanProxyTier) -> bool {
         match tier {
             CleanProxyTier::Standard | CleanProxyTier::CleanPrefer => true,
@@ -709,8 +740,6 @@ impl ProviderDistributionSnapshot {
         proxy.failure_count
     }
 
-    /// Returns provider-specific success rate in basis points (`0..=10_000`) when provider
-    /// outcomes exist, otherwise falls back to the proxy's global `success_rate_bps()`.
     pub(super) fn effective_success_rate_bps(&self, proxy: &UpstreamProxy) -> u32 {
         if self.has_provider {
             if let Some(st) = self.find(proxy) {
@@ -727,8 +756,6 @@ impl ProviderDistributionSnapshot {
         self.find(proxy).map_or(0, |s| s.failure_count)
     }
 
-    /// Returns `true` when `proxy` has active provider-scoped degradation:
-    /// cooldown, anti-bot signal penalty, or provider failures with `< 70%` EWMA success rate.
     pub(super) fn is_provider_degraded(&self, proxy: &UpstreamProxy) -> bool {
         self.is_in_provider_cooldown(proxy)
             || self.signal_penalty(proxy) > 0
@@ -737,8 +764,6 @@ impl ProviderDistributionSnapshot {
                 .is_some_and(|s| s.failure_count > 0 && s.ewma_rate_bps < 7_000)
     }
 
-    /// Computes `CleanScore` (`0..=100`) strictly from provider-scoped telemetry so a transient
-    /// global failure on another target does not penalize an otherwise clean IP on this provider.
     pub(super) fn provider_clean_score(&self, proxy: &UpstreamProxy) -> u8 {
         if self.is_in_provider_cooldown(proxy) {
             return 15;

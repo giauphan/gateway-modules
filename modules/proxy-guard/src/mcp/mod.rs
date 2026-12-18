@@ -1,7 +1,6 @@
 //! Model Context Protocol (MCP) tool execution and schema adapter.
 //!
 //! Clean Architecture: Interface Adapters (MCP).
-//! Exposes domain capabilities directly to AI agents via Toolcase Gateway.
 
 mod proxy_tools;
 
@@ -27,6 +26,7 @@ pub fn handle_mcp_tool_request(
         "optimize_flow" => tool_optimize_flow(arguments, service),
         "generate_script" => tool_generate_script(arguments, service),
         "get_metrics" => tool_get_metrics(arguments, service),
+        "provider_analytics" => tool_provider_analytics(arguments, service),
         "get_request_logs" => tool_get_request_logs(arguments, service),
         "configure_rules" => tool_configure_rules(arguments, service),
         "add_upstream_proxy" => tool_add_upstream_proxy(arguments, service),
@@ -50,6 +50,32 @@ pub fn handle_mcp_tool_request(
         }
         _ => make_mcp_error(&format!("Unknown MCP tool '{tool_name}'")),
     }
+}
+
+fn tool_provider_analytics(arguments: &Value, service: &ProxyGuardService) -> Value {
+    service.reload_live_state();
+    let provider = arguments
+        .get("provider")
+        .or_else(|| arguments.get("service"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let country = arguments
+        .get("country")
+        .or_else(|| arguments.get("countries"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = arguments
+        .get("limit")
+        .and_then(|v| {
+            v.as_u64()
+                .map(|n| n as usize)
+                .or_else(|| v.as_str().and_then(|s| s.parse::<usize>().ok()))
+        })
+        .unwrap_or(50);
+    let data = service.build_provider_analytics(provider, country, limit);
+    make_mcp_success(&data)
 }
 
 fn tool_get_metrics(arguments: &Value, service: &ProxyGuardService) -> Value {

@@ -1,7 +1,6 @@
 //! Upstream Multi-Proxy Pool HTTP / JSON-RPC Handlers.
 //!
 //! Clean Architecture: Interface Adapters.
-//! Provides endpoints to register, list, and select upstream proxies.
 
 use super::proxy_lease::{
     build_module_proxy_credentials, build_module_proxy_json, force_http_bridge_scheme,
@@ -230,6 +229,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             .map(|s| s.to_string()),
         country: query_val
             .get("country")
+            .or_else(|| query_val.get("countries"))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
         region: query_val
@@ -298,6 +298,33 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                     .unwrap_or_else(|| service.get_strategy())
                     .as_str()
             };
+            let now_ts = current_utc_time_str();
+            let classification = service.describe_lease_classification(
+                &output_proxy,
+                &query,
+                applied_strategy,
+                now_ts.clone(),
+            );
+            let selection_tier = classification
+                .get("selection_tier")
+                .and_then(Value::as_str)
+                .unwrap_or("clean_static");
+            let clean_static_available = classification
+                .get("clean_static_available")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let resi_avoided = classification
+                .get("resi_avoided")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let clean_score = classification
+                .get("clean_score")
+                .and_then(Value::as_u64)
+                .map(|n| u8::try_from(n).unwrap_or(85))
+                .unwrap_or_else(|| {
+                    service.compute_proxy_clean_score(&output_proxy, query.provider.as_deref())
+                });
+
             let listener_port = service.get_proxy_listener_port();
             let detected_ip = service.get_detected_public_ip();
             let interceptor_server =
@@ -376,6 +403,11 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 } else {
                     "direct-proxy"
                 };
+                let prov_suffix = query
+                    .provider
+                    .as_deref()
+                    .map(|p| format!(" provider={p}"))
+                    .unwrap_or_default();
                 let client_ip = query_val
                     .get("client_ip")
                     .and_then(|v| v.as_str())
@@ -384,7 +416,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                     .map(str::to_string);
                 service.log_request(RequestLogEntry {
                     id: format!("lease_{}", proxy.host),
-                    timestamp: current_utc_time_str(),
+                    timestamp: now_ts,
                     method: "LEASE".to_string(),
                     url: format!(
                         "{}://{}:{}",
@@ -396,7 +428,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                     action: format!("Leased ({applied_strategy})"),
                     category: "ProxyPool".to_string(),
                     reason: format!(
-                        "pool={pool_label} country={cc_label}{reg_suffix} mode={mode_label}"
+                        "pool={pool_label} country={cc_label}{reg_suffix} mode={mode_label}{prov_suffix} tier={selection_tier} score={clean_score}"
                     ),
                     bytes_saved: 0,
                     client_ip,
@@ -404,8 +436,6 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 });
             }
 
-            let clean_score =
-                service.compute_proxy_clean_score(&output_proxy, query.provider.as_deref());
             let inline_session = crate::domain::extract_inline_session_token_from_id(&proxy.id);
             let cached_exit_ip = if let Some(sid) = query.session_id.as_deref() {
                 service.get_cached_proxy_exit_ip(&proxy.id, Some(sid))
@@ -425,6 +455,9 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                     "strategy_applied": applied_strategy,
                     "provider_applied": query.provider,
                     "provider_inferred": provider_inferred,
+                    "selection_tier": selection_tier,
+                    "clean_static_available": clean_static_available,
+                    "resi_avoided": resi_avoided,
                     "clean_score": clean_score,
                     "clean_tier": effective_clean_tier.as_str(),
                     "exit_ip": cached_exit_ip,
@@ -610,8 +643,7 @@ fn parse_exclude_ids(val: &Value) -> Vec<String> {
     Vec::new()
 }
 
-/// POST /proxies/feedback — Records application-layer anti-bot / clean-proxy feedback signals
-/// (`clean_ok`, `http_429`, `http_403`, `captcha`, `cloudflare_challenge`, `checkpoint`, `exit_ip_rotated`).
+/// POST /proxies/feedback — Records application-layer anti-bot / clean-proxy feedback signals.
 pub fn handle_proxy_feedback(body: &Value, service: &ProxyGuardService) -> Value {
     let proxy_id = body
         .get("proxy_id")

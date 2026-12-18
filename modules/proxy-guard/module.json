@@ -2,7 +2,7 @@
   "id": "proxy-guard",
   "name": "Proxy Guard",
   "short_name": "Proxy Guard",
-  "version": "1.71.2",
+  "version": "1.72.0",
   "namespace": "/custom/proxy-guard",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -230,6 +230,27 @@
       }
     },
     {
+      "name": "provider_analytics",
+      "description": "Returns per-provider proxy classification (clean_static, probation_static, quarantined_static, residential_fallback), static-vs-RESI offload percentage, clean static inventory by country, and recent dispatch decision logs.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string",
+            "description": "Optional target provider filter (e.g. 'muse', 'metaaivm', 'asus')"
+          },
+          "country": {
+            "type": "string",
+            "description": "Optional single or comma-separated country filter (e.g. 'US,CA')"
+          },
+          "limit": {
+            "type": "number",
+            "description": "Max recent dispatch decision entries to return (default: 50, max: 200)"
+          }
+        }
+      }
+    },
+    {
       "name": "get_request_logs",
       "description": "Returns live intercepted request logs and traffic reduction statistics.",
       "inputSchema": {
@@ -337,17 +358,17 @@
     },
     {
       "name": "get_next_proxy",
-      "description": "Selects the next upstream proxy from the pool according to rotation strategy. Region-only proxies are strictly excluded whenever 'country' is specified, and included when 'country' is omitted (optionally filtered by 'region').",
+      "description": "Selects the next upstream proxy from the pool according to rotation strategy. Supports single or comma-separated country filters (e.g. 'US,CA').",
       "inputSchema": {
         "type": "object",
         "properties": {
           "strategy": { "type": "string", "description": "Optional rotation strategy override: round_robin, sticky_session (10m auto-rotate), sticky_10m, lowest_failures, random, dynamic_clean, cost_bandit, or p2c_peak_ewma" },
           "round_robin": { "type": "boolean", "description": "When true, forces strict round-robin proxy rotation on every request instead of keeping a sticky/leased/dynamic_clean proxy" },
-          "dynamic_clean": { "type": "boolean", "description": "When true, activates dynamic_clean tiered load balancing: prefers high-success-rate clean static_ip/Surfshark proxies first, then overflows to high-success-rate residential proxies with strict round-robin" },
+          "dynamic_clean": { "type": "boolean", "description": "When true, activates dynamic_clean tiered load balancing: prefers clean static_ip band with strict LRU round-robin first, then overflows to residential proxies" },
           "client_ip": { "type": "string", "description": "Optional client IP address for session-aware load balancing and audit logging" },
           "provider": { "type": "string", "description": "Optional target provider/service scope (e.g. 'muse', 'domain', 'meta') for per-(client_ip, provider) failure isolation" },
           "session_id": { "type": "string", "description": "Optional session key for sticky routing" },
-          "country": { "type": "string", "description": "Optional fixed country filter (e.g. US). When set, region-only proxies are strictly excluded." },
+          "country": { "type": "string", "description": "Optional fixed country filter or comma-separated list (e.g. 'US' or 'US,CA'). When set, region-only proxies are strictly excluded." },
           "region": { "type": "string", "description": "Optional macro-region filter (NA, EU, AS, SA, OC, AF, ME, na1, eu1) for requests without a fixed country" },
           "pool": { "type": "string", "description": "Optional named pool filter (e.g. static_ip, residential, static_isp)" },
           "tag": { "type": "string", "description": "Optional tag filter" },

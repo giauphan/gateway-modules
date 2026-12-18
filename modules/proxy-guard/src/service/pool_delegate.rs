@@ -326,4 +326,25 @@ impl ProxyPoolManagementPort for ProxyGuardService {
     fn flush_pool_state(&self) {
         self.proxy_pool.flush_pool_state();
     }
+
+    fn describe_lease_classification(
+        &self,
+        proxy: &UpstreamProxy,
+        query: &ProxySelectionQuery,
+        applied_strategy: &str,
+        timestamp_utc: String,
+    ) -> serde_json::Value {
+        self.proxy_pool
+            .describe_lease_classification(proxy, query, applied_strategy, timestamp_utc)
+    }
+
+    fn build_provider_analytics(
+        &self,
+        provider_filter: Option<&str>,
+        country_filter: Option<&str>,
+        decision_limit: usize,
+    ) -> serde_json::Value {
+        self.proxy_pool
+            .build_provider_analytics(provider_filter, country_filter, decision_limit)
+    }
 }

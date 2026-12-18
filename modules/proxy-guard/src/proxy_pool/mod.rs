@@ -1,8 +1,6 @@
 //! Multi-Proxy Pool Manager and Rotation Engine.
 //!
 //! Clean Architecture: Application Layer Orchestrator.
-//! Manages multiple upstream proxies (residential, datacenter, mobile), health status,
-//! rotation strategies (Round-Robin, Sticky Session, Lowest Failures), and automatic failover.
 
 mod bandit_ewma;
 mod client_blocks;
@@ -13,6 +11,7 @@ mod health_update;
 mod identity;
 mod lease_affinity;
 mod mutations;
+pub(crate) mod provider_analytics;
 mod provider_distribution;
 mod provider_rr;
 mod runtime_settings;
@@ -23,6 +22,7 @@ mod strategy;
 use bandit_ewma::BanditEwmaEngine;
 use client_blocks::ClientIpBlockStore;
 use exit_ip_cache::ExitIpCache;
+use provider_analytics::DispatchDecisionEntry;
 use provider_distribution::ProviderDistributionStore;
 
 use crate::domain::{
@@ -33,7 +33,8 @@ use crate::ports::{ProxyPoolManagementPort, ProxyPoolStoragePort};
 pub(crate) use identity::same_proxy_identity;
 use identity::{now_epoch_secs, AUTH_407_QUARANTINE_TTL_SECS, UNHEALTHY_FAILURE_THRESHOLD};
 use runtime_settings::normalize_allowlist;
-use std::collections::HashMap;
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use sticky::StickyAssignment;
@@ -74,6 +75,7 @@ pub struct ProxyPool {
     bandit_ewma: BanditEwmaEngine,
     exit_ip_cache: ExitIpCache,
     group_unhealthy_hosts: RwLock<HashMap<String, HashMap<String, u64>>>,
+    dispatch_decisions: RwLock<VecDeque<DispatchDecisionEntry>>,
 }
 
 impl ProxyPool {
@@ -131,10 +133,10 @@ impl ProxyPool {
             bandit_ewma,
             exit_ip_cache: ExitIpCache::new(),
             group_unhealthy_hosts: RwLock::new(HashMap::new()),
+            dispatch_decisions: RwLock::new(VecDeque::with_capacity(64)),
         }
     }
 
-    /// Convenience helper to retrieve next proxy formatted directly for Playwright/Puppeteer tools.
     pub fn get_next_playwright_config(
         &self,
         query: &ProxySelectionQuery,
@@ -521,5 +523,24 @@ impl ProxyPoolManagementPort for ProxyPool {
 
     fn flush_pool_state(&self) {
         self.flush_pending_pool_state();
+    }
+
+    fn describe_lease_classification(
+        &self,
+        proxy: &UpstreamProxy,
+        query: &ProxySelectionQuery,
+        applied_strategy: &str,
+        timestamp_utc: String,
+    ) -> Value {
+        self.describe_lease_classification_impl(proxy, query, applied_strategy, timestamp_utc)
+    }
+
+    fn build_provider_analytics(
+        &self,
+        provider_filter: Option<&str>,
+        country_filter: Option<&str>,
+        decision_limit: usize,
+    ) -> Value {
+        self.build_provider_analytics_impl(provider_filter, country_filter, decision_limit)
     }
 }

@@ -164,9 +164,7 @@ pub fn extract_region_from_auth_text(text: &str) -> Option<&'static str> {
     None
 }
 
-/// Auto-detects a canonical macro-region from a regional upstream proxy hostname
-/// (e.g. `na1.px.enzonic.com` -> `Some("NA")`, `eu1.px.enzonic.com` -> `Some("EU")`,
-/// `na[1-2].px.enzonic.com` -> `Some("NA")`, `ap1.px.example.com` -> `Some("AS")`).
+/// Auto-detects a canonical macro-region from a regional upstream proxy hostname.
 pub fn infer_provider_host_region(host: &str) -> Option<&'static str> {
     let raw_clean = host
         .trim()
@@ -262,19 +260,43 @@ pub fn country_to_region(country_iso: &str) -> Option<&'static str> {
     }
 }
 
-/// Normalizes an optional request `country` filter: returns `None` when empty or wildcard
-/// (`""`, `"*"`, `"any"`, `"all"`, `"auto"`, `"none"`, `"-"`), else canonical 2-letter ISO uppercase.
-pub fn normalize_optional_country_filter(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim();
+/// Parses an optional single or multi-country filter (`"US"`, `"US,CA"`, `"CA|US"`) into
+/// deduplicated canonical ISO uppercase codes while preserving caller priority order.
+pub fn normalize_optional_country_list(raw: Option<&str>) -> Vec<String> {
+    let Some(trimmed) = raw.map(str::trim) else {
+        return Vec::new();
+    };
     if trimmed.is_empty()
         || matches!(
             trimmed.to_ascii_lowercase().as_str(),
             "*" | "any" | "all" | "auto" | "none" | "-"
         )
     {
-        return None;
+        return Vec::new();
     }
-    Some(normalize_iso_country(trimmed))
+    let mut out = Vec::new();
+    for token in trimmed.split([',', '|']) {
+        let tok = token.trim();
+        if tok.is_empty()
+            || matches!(
+                tok.to_ascii_lowercase().as_str(),
+                "*" | "any" | "all" | "auto" | "none" | "-"
+            )
+        {
+            continue;
+        }
+        let norm = normalize_iso_country(tok);
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// Normalizes an optional request `country` filter: returns `None` when empty or wildcard
+/// (`""`, `"*"`, `"any"`, `"all"`, `"auto"`, `"none"`, `"-"`), else primary canonical ISO uppercase.
+pub fn normalize_optional_country_filter(raw: Option<&str>) -> Option<String> {
+    normalize_optional_country_list(raw).into_iter().next()
 }
 
 /// Normalizes an optional request `region` filter: returns `None` when empty or wildcard,
@@ -319,8 +341,7 @@ pub fn extract_exit_country_and_region_from_body(body: &str) -> (Option<String>,
     (None, None)
 }
 
-/// Returns `true` when a JSON add-proxy payload explicitly requested automatic region resolution
-/// (`"region": "auto"` or `"auto_region": true`).
+/// Returns `true` when a JSON add-proxy payload explicitly requested automatic region resolution.
 pub fn json_requests_auto_region(val: &Value) -> bool {
     let Some(obj) = val.as_object() else {
         return false;
@@ -336,7 +357,6 @@ pub fn json_requests_auto_region(val: &Value) -> bool {
 
 impl UpstreamProxy {
     /// Returns `true` when this proxy is region-scoped and cannot guarantee a fixed ISO country.
-    /// Region-only proxies MUST ONLY be used for requests that do NOT specify a `country` filter.
     pub fn is_region_only(&self) -> bool {
         self.region_only
             || (self.region.is_some() && self.country.is_none())

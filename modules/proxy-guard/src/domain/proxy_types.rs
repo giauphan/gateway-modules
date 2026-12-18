@@ -2,7 +2,11 @@
 //!
 //! Clean Architecture: Core Domain Layer (Submodule of `domain::proxy`).
 
-use super::proxy_region::{normalize_optional_country_filter, normalize_optional_region_filter};
+use super::proxy_parser::countries_match;
+use super::proxy_region::{
+    normalize_optional_country_filter, normalize_optional_country_list,
+    normalize_optional_region_filter,
+};
 use serde::{Deserialize, Serialize};
 
 fn default_sticky_ttl_secs() -> u64 {
@@ -215,6 +219,15 @@ pub struct ProxySelectionQuery {
 impl ProxySelectionQuery {
     pub fn normalized_country(&self) -> Option<String> {
         normalize_optional_country_filter(self.country.as_deref())
+    }
+
+    pub fn normalized_countries(&self) -> Vec<String> {
+        normalize_optional_country_list(self.country.as_deref())
+    }
+
+    pub fn matches_country_code(&self, code: &str) -> bool {
+        let list = self.normalized_countries();
+        list.is_empty() || list.iter().any(|cc| countries_match(code, cc))
     }
 
     pub fn normalized_region(&self) -> Option<String> {
@@ -527,8 +540,7 @@ impl super::UpstreamProxy {
         u32::try_from(bps.min(10_000)).unwrap_or(10_000)
     }
 
-    /// Returns `true` when retrying this gateway with a fresh session token rotates to a new exit IP
-    /// (true for rotating residential gateways like Bifrost/Oxylabs/Rayobyte and sticky-enabled gateways).
+    /// Returns `true` when retrying this gateway with a fresh session token rotates to a new exit IP.
     pub fn can_rotate_exit_session(&self) -> bool {
         self.is_residential_product() || self.sticky_session.as_ref().is_some_and(|s| s.enabled)
     }
