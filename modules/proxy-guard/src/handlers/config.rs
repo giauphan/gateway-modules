@@ -3,9 +3,9 @@
 //! Clean Architecture: Interface Adapters Layer.
 
 use crate::domain::{
-    normalize_resi_allowed_providers, parse_country_input, parse_provider_entry,
-    parse_proxy_input_with_mode, parse_proxy_line_with_mode, prefers_group_proxy, DefaultRoute,
-    ProxyRotationStrategy, RuleCategory, UpstreamProxy,
+    merge_preferred_countries_json, normalize_resi_allowed_providers, parse_country_input,
+    parse_provider_entry, parse_proxy_input_with_mode, parse_proxy_line_with_mode,
+    prefers_group_proxy, DefaultRoute, ProxyRotationStrategy, RuleCategory, UpstreamProxy,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use crate::rpc::{extract_request_body, make_error_resp, make_json_resp, make_text_resp};
@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 pub fn handle_config_route(req: &Value, method: &str, service: &ProxyGuardService) -> Value {
     match method {
         "GET" => {
+            service.reload_live_state();
             if wants_html(req) {
                 let html = crate::ui::render_dashboard_html_with_context(
                     service,
@@ -72,6 +73,8 @@ pub fn get_config_json(service: &ProxyGuardService) -> Value {
         "proxy_password_configured": service.get_proxy_auth_password().is_some(),
         "client_ip_allowlist": service.get_client_ip_allowlist(),
         "resi_allowed_providers": service.get_resi_allowed_providers(),
+        "client_preferred_countries": service.get_client_preferred_countries(),
+        "provider_preferred_countries": service.get_provider_preferred_countries(),
         "max_concurrent_per_proxy": service.get_max_concurrent_per_proxy(),
         "block_analytics": has_enabled(RuleCategory::Analytics),
         "block_ads": has_enabled(RuleCategory::Advertising),
@@ -97,6 +100,37 @@ fn apply_default_country(
         proxy.country = default_cc.map(str::to_string);
     }
     proxy
+}
+
+/// Shared applicator for `resi_allowed_providers`, `client_preferred_countries`, and
+/// `provider_preferred_countries` across `/config`, `/rules`, and MCP `configure_rules`.
+pub(crate) fn apply_provider_and_country_preferences(
+    body: &Value,
+    service: &ProxyGuardService,
+) -> Result<(), (u16, String)> {
+    if let Some(resi_val) = body.get("resi_allowed_providers") {
+        let parsed = parse_resi_allowed_providers_value(resi_val).map_err(|e| (400, e))?;
+        service
+            .set_resi_allowed_providers(parsed)
+            .map_err(|e| (500, e))?;
+    }
+    if let Some(cp_val) = body.get("client_preferred_countries") {
+        let current = service.get_client_preferred_countries();
+        let next = merge_preferred_countries_json(cp_val, &current, true)
+            .map_err(|e| (400, format!("Invalid client_preferred_countries: {e}")))?;
+        service
+            .set_client_preferred_countries(next)
+            .map_err(|e| (500, e))?;
+    }
+    if let Some(pp_val) = body.get("provider_preferred_countries") {
+        let current = service.get_provider_preferred_countries();
+        let next = merge_preferred_countries_json(pp_val, &current, false)
+            .map_err(|e| (400, format!("Invalid provider_preferred_countries: {e}")))?;
+        service
+            .set_provider_preferred_countries(next)
+            .map_err(|e| (500, e))?;
+    }
+    Ok(())
 }
 
 fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
@@ -389,15 +423,9 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
         }
     }
 
-    // 11. Optional RESI Allowed Providers (array or comma/newline-separated string; empty/null allows all)
-    if let Some(resi_val) = body.get("resi_allowed_providers") {
-        let parsed = match parse_resi_allowed_providers_value(resi_val) {
-            Ok(list) => list,
-            Err(e) => return make_error_resp(400, &e),
-        };
-        if let Err(e) = service.set_resi_allowed_providers(parsed) {
-            return make_error_resp(500, &e);
-        }
+    // 11. Optional RESI Allowed Providers & Wildcard-Country Preferred Countries (`v1.72.1`)
+    if let Err((status, msg)) = apply_provider_and_country_preferences(body, service) {
+        return make_error_resp(status, &msg);
     }
 
     // 12. Optional declarative whitelist_domains, routing_rules, and custom_blocked_domains

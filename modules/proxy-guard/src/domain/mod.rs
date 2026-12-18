@@ -7,6 +7,7 @@ mod bounded_map;
 mod host_stats;
 mod metrics;
 mod metrics_checkpoint;
+pub mod preferred_countries;
 pub mod provider;
 pub mod proxy;
 mod proxy_parser;
@@ -25,6 +26,12 @@ pub use metrics::{
     ProxyReportMetrics, RequestLogEntry,
 };
 pub use metrics_checkpoint::{MetricsCheckpoint, MetricsWindowDelta};
+pub use preferred_countries::{
+    client_ip_matches_preference_key, merge_preferred_countries_json,
+    normalize_client_preferred_countries, normalize_preferred_country_value,
+    normalize_provider_preferred_countries, resolve_wildcard_preferred_countries,
+    validate_client_preference_key,
+};
 pub use provider::{
     infer_provider_from_host, infer_provider_from_url_or_host, is_ech_outer_sni_for_named_tunnel,
     is_high_bandwidth_streaming_provider, is_proxy_allowed_for_resi_policy,

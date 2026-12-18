@@ -33,6 +33,8 @@ pub fn handle_list_proxies(service: &ProxyGuardService) -> Value {
             "status": "ok",
             "strategy": strategy,
             "resi_allowed_providers": resi_allowed_providers,
+            "client_preferred_countries": service.get_client_preferred_countries(),
+            "provider_preferred_countries": service.get_provider_preferred_countries(),
             "total_proxies": list.len(),
             "proxies": list
         }),
@@ -183,6 +185,7 @@ pub fn handle_add_proxy(body: &Value, service: &ProxyGuardService) -> Value {
 
 /// GET /proxies/next
 pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> Value {
+    service.sync_from_storage_if_due();
     let strategy_override = query_val
         .get("strategy")
         .and_then(|v| v.as_str())

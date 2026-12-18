@@ -7,6 +7,7 @@ use crate::domain::{
     ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy, UpstreamProxyUpdate,
 };
 use crate::ports::ProxyPoolManagementPort;
+use std::collections::BTreeMap;
 
 impl ProxyPoolManagementPort for ProxyGuardService {
     fn add_proxy(&self, proxy: UpstreamProxy) -> Result<String, String> {
@@ -179,6 +180,28 @@ impl ProxyPoolManagementPort for ProxyGuardService {
 
     fn set_runtime_resi_allowed_providers(&self, entries: Vec<String>) {
         self.proxy_pool.set_runtime_resi_allowed_providers(entries);
+    }
+
+    fn get_client_preferred_countries(&self) -> BTreeMap<String, String> {
+        self.proxy_pool.get_client_preferred_countries()
+    }
+
+    fn set_client_preferred_countries(
+        &self,
+        entries: BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        self.proxy_pool.set_client_preferred_countries(entries)
+    }
+
+    fn get_provider_preferred_countries(&self) -> BTreeMap<String, String> {
+        self.proxy_pool.get_provider_preferred_countries()
+    }
+
+    fn set_provider_preferred_countries(
+        &self,
+        entries: BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        self.proxy_pool.set_provider_preferred_countries(entries)
     }
 
     fn get_max_concurrent_per_proxy(&self) -> usize {

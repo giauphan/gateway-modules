@@ -112,7 +112,7 @@ pub(super) fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "proxy-guard__configure_rules",
-            "description": "Configures filtering options and manages whitelist/blacklist domains.",
+            "description": "Configures filtering options, domain split-routes, RESI provider permissions, and wildcard-country preferred country priorities.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -130,10 +130,34 @@ pub(super) fn get_mcp_tools_list() -> Value {
                         "type": "array",
                         "items": { "type": "string" }
                     },
+                    "add_direct_bypass_domains": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "add_pool_routes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "domain": { "type": "string" },
+                                "pool": { "type": "string" },
+                                "name": { "type": "string" }
+                            },
+                            "required": ["domain", "pool"]
+                        }
+                    },
                     "resi_allowed_providers": {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Fixed list of client providers allowed to use RESI (residential) proxies (empty array allows all)"
+                    },
+                    "client_preferred_countries": {
+                        "type": "object",
+                        "description": "Map of client IP or CIDR to preferred ISO country priority list when country is omitted (e.g. {\"171.243.48.66\": \"CA\"})"
+                    },
+                    "provider_preferred_countries": {
+                        "type": "object",
+                        "description": "Map of provider key to preferred ISO country priority list when country is omitted (e.g. {\"muse\": \"CA\"})"
                     }
                 }
             }

@@ -5,7 +5,8 @@
 use super::identity::{now_epoch_secs, same_proxy_identity};
 use super::ProxyPool;
 use crate::domain::{
-    countries_match, extract_country_from_username, UpstreamProxy, UpstreamProxyUpdate,
+    countries_match, extract_country_from_username, normalize_client_preferred_countries,
+    normalize_provider_preferred_countries, UpstreamProxy, UpstreamProxyUpdate,
 };
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -167,6 +168,21 @@ impl ProxyPool {
             );
             if let Ok(mut lock) = self.resi_allowed_providers.write() {
                 *lock = loaded_resi_providers;
+            }
+        }
+
+        if let Ok(loaded_client_pref) =
+            normalize_client_preferred_countries(self.storage.load_client_preferred_countries())
+        {
+            if let Ok(mut lock) = self.client_preferred_countries.write() {
+                *lock = loaded_client_pref;
+            }
+        }
+        if let Ok(loaded_prov_pref) =
+            normalize_provider_preferred_countries(self.storage.load_provider_preferred_countries())
+        {
+            if let Ok(mut lock) = self.provider_preferred_countries.write() {
+                *lock = loaded_prov_pref;
             }
         }
 

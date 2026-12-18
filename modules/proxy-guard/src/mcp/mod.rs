@@ -5,6 +5,7 @@
 mod proxy_tools;
 
 use crate::domain::{DefaultRoute, FlowRequestDto, RuleCategory};
+use crate::handlers::config::apply_provider_and_country_preferences;
 use crate::ports::{FlowOptimizerPort, MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use crate::service::ProxyGuardService;
 use proxy_tools::{
@@ -268,6 +269,7 @@ fn tool_get_request_logs(arguments: &Value, service: &ProxyGuardService) -> Valu
 }
 
 fn tool_configure_rules(arguments: &Value, service: &ProxyGuardService) -> Value {
+    service.sync_from_storage_if_due();
     let toggles = [
         ("block_analytics", RuleCategory::Analytics),
         ("block_ads", RuleCategory::Advertising),
@@ -346,19 +348,15 @@ fn tool_configure_rules(arguments: &Value, service: &ProxyGuardService) -> Value
             return make_mcp_error(&e);
         }
     }
-    if let Some(resi_val) = arguments.get("resi_allowed_providers") {
-        let parsed = match crate::handlers::config::parse_resi_allowed_providers_value(resi_val) {
-            Ok(list) => list,
-            Err(e) => return make_mcp_error(&e),
-        };
-        if let Err(e) = service.set_resi_allowed_providers(parsed) {
-            return make_mcp_error(&e);
-        }
+    if let Err((_, msg)) = apply_provider_and_country_preferences(arguments, service) {
+        return make_mcp_error(&msg);
     }
 
     make_mcp_success(&json!({
         "status": "success",
-        "message": "Rules configuration updated successfully"
+        "message": "Rules configuration updated successfully",
+        "client_preferred_countries": service.get_client_preferred_countries(),
+        "provider_preferred_countries": service.get_provider_preferred_countries(),
     }))
 }
 

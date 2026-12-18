@@ -29,6 +29,7 @@ use queries::{
 };
 use rusqlite::{Connection, TransactionBehavior};
 use serde::de::DeserializeOwned;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -572,6 +573,38 @@ impl ProxyPoolStoragePort for GatewaySqliteStorage {
     fn save_resi_allowed_providers(&self, entries: &[String]) -> Result<(), String> {
         let conn = self.lock_conn()?;
         save_setting_conn(&conn, "resi_allowed_providers", &entries)
+    }
+
+    fn load_client_preferred_countries(&self) -> BTreeMap<String, String> {
+        match self.lock_conn() {
+            Ok(conn) => load_setting_conn(&conn, "client_preferred_countries").unwrap_or_default(),
+            Err(_) => BTreeMap::new(),
+        }
+    }
+
+    fn save_client_preferred_countries(
+        &self,
+        entries: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        save_setting_conn(&conn, "client_preferred_countries", entries)
+    }
+
+    fn load_provider_preferred_countries(&self) -> BTreeMap<String, String> {
+        match self.lock_conn() {
+            Ok(conn) => {
+                load_setting_conn(&conn, "provider_preferred_countries").unwrap_or_default()
+            }
+            Err(_) => BTreeMap::new(),
+        }
+    }
+
+    fn save_provider_preferred_countries(
+        &self,
+        entries: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        save_setting_conn(&conn, "provider_preferred_countries", entries)
     }
 
     fn load_max_concurrent_per_proxy(&self) -> Option<usize> {

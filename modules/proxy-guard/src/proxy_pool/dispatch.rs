@@ -6,8 +6,8 @@ use super::client_blocks::is_proxy_blocked_for_client_ids;
 use super::identity::{now_epoch_secs, same_proxy_identity};
 use super::provider_distribution::{effective_client_key, ProviderDistributionSnapshot};
 use super::selection::{
-    filter_candidates, is_proxy_saturated, select_fallback_candidate, CandidateFilterContext,
-    FallbackContext,
+    filter_candidates, is_proxy_saturated, narrow_candidates_by_preferred_countries,
+    select_fallback_candidate, CandidateFilterContext, FallbackContext,
 };
 use super::ProxyPool;
 use crate::domain::{
@@ -168,6 +168,7 @@ impl ProxyPool {
             .provider_dist
             .snapshot_for_provider(query.provider.as_deref(), &caller_key);
         let resi_allowed_providers = self.get_resi_allowed_providers();
+        let preferred_ccs = self.resolve_preferred_countries_for_query(query);
         let req_cc = query.normalized_country();
 
         if let Some(leased_proxy) = self.try_resolve_active_lease(
@@ -180,9 +181,14 @@ impl ProxyPool {
             &blocked_for_client,
             &provider_snap,
             &resi_allowed_providers,
+            &preferred_ccs,
         ) {
             drop(guard);
-            let target_cc = leased_proxy.country.clone().or_else(|| req_cc.clone());
+            let target_cc = leased_proxy
+                .country
+                .clone()
+                .or_else(|| req_cc.clone())
+                .or_else(|| preferred_ccs.first().cloned());
             let effective_session =
                 self.resolve_effective_session_token(&leased_proxy, query, strategy);
             return if let Some(token) = effective_session {
@@ -222,7 +228,14 @@ impl ProxyPool {
             }
             preferred
         } else {
-            let candidates = filter_candidates(&guard, query, &filter_ctx);
+            let mut candidates = filter_candidates(&guard, query, &filter_ctx);
+            if !preferred_ccs.is_empty() {
+                candidates = narrow_candidates_by_preferred_countries(
+                    candidates,
+                    &preferred_ccs,
+                    &provider_snap,
+                );
+            }
             if candidates.is_empty() {
                 return None;
             }
@@ -250,7 +263,7 @@ impl ProxyPool {
                 &caller_key,
             );
         }
-        self.record_active_lease_for_proxy(&caller_key, query, &materialized);
+        self.record_active_lease_for_proxy(&caller_key, query, &materialized, &preferred_ccs);
         let pref_pinned_tok = (!query.round_robin
             && strategy != ProxyRotationStrategy::RoundRobin
             && query.session_id.is_none())
@@ -261,7 +274,11 @@ impl ProxyPool {
                 .and_then(extract_inline_session_token_from_id)
         })
         .flatten();
-        let mat_cc = materialized.country.clone().or_else(|| req_cc.clone());
+        let mat_cc = materialized
+            .country
+            .clone()
+            .or_else(|| req_cc.clone())
+            .or_else(|| preferred_ccs.first().cloned());
         if let Some(pin_tok) = pref_pinned_tok {
             return Some(materialized.with_pinned_session_token(pin_tok, mat_cc.as_deref()));
         }
@@ -293,6 +310,7 @@ impl ProxyPool {
             .snapshot_for_provider(query.provider.as_deref(), &caller_key);
 
         let resi_allowed_providers = self.get_resi_allowed_providers();
+        let preferred_ccs = self.resolve_preferred_countries_for_query(query);
         let client_cursor = self
             .provider_dist
             .next_cursor(&caller_key, query.provider.as_deref());
@@ -306,6 +324,7 @@ impl ProxyPool {
             provider_snap: &provider_snap,
             client_cursor,
             resi_allowed_providers: &resi_allowed_providers,
+            preferred_countries: &preferred_ccs,
         };
         let req_cc = query.normalized_country();
         let req_reg = query.normalized_region();
@@ -323,8 +342,12 @@ impl ProxyPool {
                     &caller_key,
                 );
             }
-            self.record_active_lease_for_proxy(&caller_key, query, &mat);
-            let mat_cc = mat.country.clone().or_else(|| req_cc.clone());
+            self.record_active_lease_for_proxy(&caller_key, query, &mat, &preferred_ccs);
+            let mat_cc = mat
+                .country
+                .clone()
+                .or_else(|| req_cc.clone())
+                .or_else(|| preferred_ccs.first().cloned());
             let effective_session = self.resolve_effective_session_token(&mat, query, strategy);
             return if let Some(token) = effective_session {
                 Some(mat.with_sticky_session_for(&token, mat_cc.as_deref()))
@@ -379,7 +402,11 @@ impl ProxyPool {
                 &caller_key,
             );
         }
-        let mat_cc = mat.country.clone().or_else(|| req_cc.clone());
+        let mat_cc = mat
+            .country
+            .clone()
+            .or_else(|| req_cc.clone())
+            .or_else(|| preferred_ccs.first().cloned());
         let effective_session = self.resolve_effective_session_token(&mat, query, strategy);
         if let Some(token) = effective_session {
             Some(mat.with_sticky_session_for(&token, mat_cc.as_deref()))

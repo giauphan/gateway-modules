@@ -13,10 +13,14 @@ use crate::domain::{
 };
 use std::collections::HashMap;
 
-fn lease_geo_scope(query: &ProxySelectionQuery) -> Option<String> {
+fn lease_geo_scope(query: &ProxySelectionQuery, preferred_countries: &[String]) -> Option<String> {
     query
         .normalized_country()
         .or_else(|| query.normalized_region().map(|r| format!("region:{r}")))
+        .or_else(|| {
+            (!preferred_countries.is_empty())
+                .then(|| format!("pref:{}", preferred_countries.join(",")))
+        })
 }
 
 impl ProxyPool {
@@ -32,6 +36,7 @@ impl ProxyPool {
         blocked_for_client: &[String],
         provider_snap: &ProviderDistributionSnapshot,
         resi_allowed_providers: &[String],
+        preferred_countries: &[String],
     ) -> Option<UpstreamProxy> {
         let strategy_supports_affinity = !matches!(
             strategy,
@@ -47,7 +52,7 @@ impl ProxyPool {
         if !should_reuse {
             return None;
         }
-        let geo_scope = lease_geo_scope(query);
+        let geo_scope = lease_geo_scope(query, preferred_countries);
         let leased_id = self.provider_dist.get_active_lease(
             caller_key,
             query.provider.as_deref(),
@@ -128,7 +133,12 @@ impl ProxyPool {
             } else {
                 base_proxy
             };
-            self.record_active_lease_for_proxy(caller_key, query, &leased_proxy);
+            self.record_active_lease_for_proxy(
+                caller_key,
+                query,
+                &leased_proxy,
+                preferred_countries,
+            );
             return Some(leased_proxy);
         }
 
@@ -146,6 +156,7 @@ impl ProxyPool {
         caller_key: &str,
         query: &ProxySelectionQuery,
         proxy: &UpstreamProxy,
+        preferred_countries: &[String],
     ) {
         if query.round_robin
             || caller_key.is_empty()
@@ -156,7 +167,7 @@ impl ProxyPool {
         {
             return;
         }
-        let geo_scope = lease_geo_scope(query);
+        let geo_scope = lease_geo_scope(query, preferred_countries);
         let ttl_secs = proxy
             .sticky_session
             .as_ref()
