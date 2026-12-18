@@ -551,6 +551,9 @@ pub fn handle_http_request(
             }
         }
         service.record_upstream_transfer(&pool_label, bytes_tx, bytes_rx);
+        if routed_is_resi {
+            service.record_resi_host_transfer(&target_host_port, bytes_tx, bytes_rx);
+        }
         if let Some(reason) = abort_reason {
             let saved = estimate_http_abort_saved_bytes(reason, bytes_rx);
             service.record_aborted_heavy_stream(saved);

@@ -453,6 +453,14 @@ impl MetricsPort for ProxyGuardService {
         }
     }
 
+    fn record_resi_host_transfer(&self, host_port: &str, bytes_tx: u64, bytes_rx: u64) {
+        if let Ok(mut metrics) = self.cached_metrics.write() {
+            metrics.record_resi_host_transfer(host_port, bytes_tx, bytes_rx);
+            drop(metrics);
+            self.mark_metrics_dirty();
+        }
+    }
+
     fn record_cache_hit(&self, bytes_saved: u64) {
         if let Ok(mut metrics) = self.cached_metrics.write() {
             metrics.record_cache_hit(bytes_saved);

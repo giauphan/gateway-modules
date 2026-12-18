@@ -123,6 +123,9 @@ pub(super) fn splice_established_tunnel(
         if let Some(ref pol) = budget_policy {
             if let Err(reason) = pol.account_tx(prefix_len, prefix_len) {
                 service.record_upstream_transfer(&tunnel.pool_label, total_tx, total_rx);
+                if tunnel.is_residential {
+                    service.record_resi_host_transfer(&tunnel.host_port, total_tx, total_rx);
+                }
                 record_tunnel_abort(
                     service,
                     &tunnel.host_port,
@@ -186,6 +189,9 @@ pub(super) fn splice_established_tunnel(
     total_tx = total_tx.saturating_add(spliced_tx);
     total_rx = total_rx.saturating_add(spliced_rx);
     service.record_upstream_transfer(&tunnel.pool_label, total_tx, total_rx);
+    if tunnel.is_residential {
+        service.record_resi_host_transfer(&tunnel.host_port, total_tx, total_rx);
+    }
     if let Some(reason) = abort_reason {
         let cap_rx = budget_policy.as_ref().map_or(0, |p| p.hard_cap_rx_bytes);
         record_tunnel_abort(
