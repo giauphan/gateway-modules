@@ -296,6 +296,25 @@ impl UpstreamProxy {
         is_ip_literal_host(&self.host)
     }
 
+    /// Returns `true` when `host` points to a local loopback interface (`127.0.0.0/8`, `::1`, `localhost`).
+    #[must_use]
+    pub fn is_loopback_host(&self) -> bool {
+        let clean = self.host.trim().trim_matches(['[', ']']);
+        clean.eq_ignore_ascii_case("localhost")
+            || clean
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+
+    /// Returns `true` when this proxy is managed by a local bridge (`bridge:mihomo` or `bridge:gost`).
+    #[must_use]
+    pub fn is_bridge_managed(&self) -> bool {
+        self.tags.iter().any(|t| {
+            let low = t.trim().to_ascii_lowercase();
+            low.starts_with("bridge:") || matches!(low.as_str(), "mihomo" | "gost")
+        })
+    }
+
     pub fn with_tls_sni(
         mut self,
         tls_sni: Option<String>,

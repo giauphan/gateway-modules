@@ -4,8 +4,8 @@
 
 use super::proxy_pool::extract_or_infer_provider_from_json;
 use crate::domain::{
-    normalize_optional_country_filter, normalize_optional_region_filter, ProxyRotationStrategy,
-    ProxySelectionQuery, UpstreamProxy,
+    extract_country_query_from_json, normalize_optional_country_list,
+    normalize_optional_region_filter, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
 };
 use crate::ports::ProxyPoolManagementPort;
 use crate::rpc::{make_error_resp, make_json_resp};
@@ -242,7 +242,8 @@ pub(crate) fn format_module_proxy_account_with_region(
     preferred_id: Option<&str>,
 ) -> String {
     let pool_str = pool.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
-    let norm_cc = normalize_optional_country_filter(country);
+    let norm_ccs = normalize_optional_country_list(country);
+    let norm_cc = (!norm_ccs.is_empty()).then(|| norm_ccs.join(","));
     let norm_reg = if norm_cc.is_none() {
         normalize_optional_region_filter(region)
     } else {
@@ -461,8 +462,9 @@ pub fn handle_get_module_proxy(query_val: &Value, service: &ProxyGuardService) -
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let country =
-        normalize_optional_country_filter(query_val.get("country").and_then(|v| v.as_str()));
+    let raw_country = extract_country_query_from_json(query_val);
+    let country_list = normalize_optional_country_list(raw_country.as_deref());
+    let country = (!country_list.is_empty()).then(|| country_list.join(","));
     let region = normalize_optional_region_filter(query_val.get("region").and_then(|v| v.as_str()));
     let session = query_val
         .get("session_id")

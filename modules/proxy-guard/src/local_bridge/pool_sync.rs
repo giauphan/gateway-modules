@@ -1,18 +1,22 @@
-//! Pool Synchronization & Multi-Sample Exit-IP Rotation Verifier for Local Bridges.
+//! Pool Synchronization, Live Exit-Country Verification & Multi-Sample Rotation Verifier
+//! for Local Bridges.
 //!
 //! Synchronizes Mihomo (`per_node`, `rotating_port`, `both`) and Gost (`:1080`) loopback bridges
-//! into `ProxyGuardService` with strict `:3128` self-loop protection and stale-bridge cleanup,
-//! and executes `N`-sample sequential exit-IP rotation probes.
+//! into `ProxyGuardService` with strict `:3128` self-loop protection, automatic `static_ip` vs
+//! `residential` (`家宽` / `RESI`) pool tiering, multi-country rotating gateway marking, and
+//! stale-bridge cleanup.
 
 use super::{
     BridgeRegisterMode, MihomoNodeInfo, PoolSyncSummary, RotationProbeSample, RotationVerifyReport,
-    DEFAULT_ROTATION_CHECK_URL, GOST_BRIDGE_TAG, MIHOMO_BRIDGE_TAG,
+    DEFAULT_GEOIP_COUNTRY_CHECK_URL, DEFAULT_ROTATION_CHECK_URL, GOST_BRIDGE_TAG,
+    MIHOMO_BRIDGE_TAG,
 };
 use crate::domain::{ProxyRotationStrategy, UpstreamProxy};
 use crate::ports::ProxyPoolManagementPort;
 use crate::proxy_server::probe::probe_upstream_proxy;
 use crate::service::ProxyGuardService;
 use std::collections::HashSet;
+use std::thread;
 
 pub fn normalize_bridge_protocol(raw: Option<&str>) -> Result<&'static str, String> {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
@@ -25,17 +29,25 @@ pub fn normalize_bridge_protocol(raw: Option<&str>) -> Result<&'static str, Stri
 }
 
 pub fn normalize_pool_name(raw: Option<&str>) -> String {
+    normalize_pool_name_with_default(raw, "static_ip")
+}
+
+pub fn normalize_resi_pool_name(raw: Option<&str>) -> String {
+    normalize_pool_name_with_default(raw, "residential")
+}
+
+fn normalize_pool_name_with_default(raw: Option<&str>, fallback: &str) -> String {
     let candidate = raw
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("static_ip");
+        .unwrap_or(fallback);
     let sanitized: String = candidate
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
         .take(48)
         .collect();
     if sanitized.is_empty() {
-        "static_ip".to_string()
+        fallback.to_string()
     } else {
         sanitized
     }
@@ -76,11 +88,62 @@ pub fn remove_managed_bridge_proxies(
         .unwrap_or(stale_ids)
 }
 
+/// Concurrently probes active Mihomo per-node listeners against a GeoIP JSON endpoint to verify
+/// actual exit ISO countries (overriding any mislabeled subscription node names).
+pub fn verify_mihomo_node_countries(
+    nodes: &mut [MihomoNodeInfo],
+    protocol: &str,
+    geoip_url: Option<&str>,
+    timeout_secs: u64,
+) -> usize {
+    let check_url = geoip_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_GEOIP_COUNTRY_CHECK_URL)
+        .to_string();
+    let clamped_timeout = timeout_secs.clamp(2, 10);
+    let mut updated = 0usize;
+
+    let targets: Vec<(usize, u16)> = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, n)| n.local_listener_port.map(|p| (idx, p)))
+        .collect();
+
+    for chunk in targets.chunks(8) {
+        let mut handles = Vec::with_capacity(chunk.len());
+        for &(idx, lport) in chunk {
+            let url = format!("{protocol}://127.0.0.1:{lport}");
+            let target = check_url.clone();
+            handles.push(thread::spawn(move || {
+                let Ok(proxy) = UpstreamProxy::parse(&url, None, None, None) else {
+                    return (idx, None);
+                };
+                let resolved_cc = probe_upstream_proxy(&proxy, &target, clamped_timeout)
+                    .ok()
+                    .filter(|r| r.ok)
+                    .and_then(|r| r.exit_country);
+                (idx, resolved_cc)
+            }));
+        }
+        for h in handles {
+            if let Ok((idx, Some(verified_cc))) = h.join() {
+                if nodes[idx].country.as_deref() != Some(verified_cc.as_str()) {
+                    nodes[idx].country = Some(verified_cc);
+                    updated += 1;
+                }
+            }
+        }
+    }
+    updated
+}
+
 pub struct MihomoPoolSyncRequest<'a> {
     pub mode: BridgeRegisterMode,
     pub mixed_port: u16,
     pub nodes: &'a [MihomoNodeInfo],
     pub pool_name: &'a str,
+    pub resi_pool_name: &'a str,
     pub protocol: &'a str,
     pub switch_to_round_robin: bool,
 }
@@ -96,13 +159,18 @@ pub fn sync_mihomo_proxies_to_pool(
         return Ok(PoolSyncSummary {
             register_mode: req.mode.as_str().to_string(),
             pool_name: req.pool_name.to_string(),
+            resi_pool_name: req.resi_pool_name.to_string(),
             protocol: req.protocol.to_string(),
+            static_nodes_synced: 0,
+            residential_nodes_synced: 0,
             added_or_updated_ids: Vec::new(),
             removed_stale_ids: Vec::new(),
         });
     }
 
     let mut desired_proxies: Vec<UpstreamProxy> = Vec::new();
+    let mut static_nodes_synced = 0usize;
+    let mut residential_nodes_synced = 0usize;
 
     if matches!(
         req.mode,
@@ -115,15 +183,29 @@ pub fn sync_mihomo_proxies_to_pool(
             ensure_not_self_loop_port(lport, listener_port)?;
             let url = format!("{}://127.0.0.1:{lport}", req.protocol);
             let name = format!("mihomo:{}", node.name);
-            let tags = vec![
-                req.pool_name.to_string(),
-                MIHOMO_BRIDGE_TAG.to_string(),
-                "mihomo".to_string(),
-                node.proxy_type.to_ascii_lowercase(),
-            ];
+            let target_pool = if node.is_residential {
+                residential_nodes_synced += 1;
+                req.resi_pool_name
+            } else {
+                static_nodes_synced += 1;
+                req.pool_name
+            };
+            let mut tags = vec![target_pool.to_string()];
+            if node.is_residential {
+                if !tags.iter().any(|t| t.eq_ignore_ascii_case("residential")) {
+                    tags.push("residential".to_string());
+                }
+                tags.push("resi".to_string());
+            }
+            tags.push(MIHOMO_BRIDGE_TAG.to_string());
+            tags.push("mihomo".to_string());
+            tags.push(node.proxy_type.to_ascii_lowercase());
+            if let Some(mult) = node.traffic_multiplier {
+                tags.push(format!("rate:{mult}x"));
+            }
             let proxy =
                 UpstreamProxy::parse(&url, Some(&name), node.country.as_deref(), Some(tags))?
-                    .with_pool_and_sticky(Some(req.pool_name.to_string()), None);
+                    .with_pool_and_sticky(Some(target_pool.to_string()), None);
             desired_proxies.push(proxy);
         }
     }
@@ -138,9 +220,12 @@ pub fn sync_mihomo_proxies_to_pool(
             MIHOMO_BRIDGE_TAG.to_string(),
             "mihomo".to_string(),
             "rotating_gateway".to_string(),
+            "multi_country".to_string(),
         ];
-        let proxy = UpstreamProxy::parse(&url, Some("mihomo:rotating-mixed"), None, Some(tags))?
-            .with_pool_and_sticky(Some(req.pool_name.to_string()), None);
+        let mut proxy =
+            UpstreamProxy::parse(&url, Some("mihomo:rotating-mixed"), None, Some(tags))?
+                .with_pool_and_sticky(Some(req.pool_name.to_string()), None);
+        proxy.region_only = true;
         desired_proxies.push(proxy);
     }
 
@@ -160,7 +245,10 @@ pub fn sync_mihomo_proxies_to_pool(
     Ok(PoolSyncSummary {
         register_mode: req.mode.as_str().to_string(),
         pool_name: req.pool_name.to_string(),
+        resi_pool_name: req.resi_pool_name.to_string(),
         protocol: req.protocol.to_string(),
+        static_nodes_synced,
+        residential_nodes_synced,
         added_or_updated_ids,
         removed_stale_ids,
     })
@@ -182,9 +270,11 @@ pub fn sync_gost_proxy_to_pool(
         GOST_BRIDGE_TAG.to_string(),
         "gost".to_string(),
         "rotating_gateway".to_string(),
+        "multi_country".to_string(),
     ];
-    let proxy = UpstreamProxy::parse(&url, Some("gost:rotating-local"), None, Some(tags))?
+    let mut proxy = UpstreamProxy::parse(&url, Some("gost:rotating-local"), None, Some(tags))?
         .with_pool_and_sticky(Some(pool_name.to_string()), None);
+    proxy.region_only = true;
     let mut keep_ids = HashSet::new();
     keep_ids.insert(proxy.id.clone());
     let removed_stale_ids = remove_managed_bridge_proxies(service, GOST_BRIDGE_TAG, &keep_ids);
@@ -198,7 +288,10 @@ pub fn sync_gost_proxy_to_pool(
     Ok(PoolSyncSummary {
         register_mode: BridgeRegisterMode::RotatingPort.as_str().to_string(),
         pool_name: pool_name.to_string(),
+        resi_pool_name: "residential".to_string(),
         protocol: protocol.to_string(),
+        static_nodes_synced: 0,
+        residential_nodes_synced: 0,
         added_or_updated_ids: vec![added_id],
         removed_stale_ids,
     })

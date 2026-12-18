@@ -8,9 +8,10 @@ use super::proxy_lease::{
     resolve_interceptor_server,
 };
 use crate::domain::{
-    is_resi_allowed_for_provider, is_static_or_unmetered_pool, json_requests_auto_region,
-    parse_proxy_input_with_mode, prefers_group_proxy, resolve_explicit_or_inferred_provider,
-    ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry,
+    extract_country_query_from_json, is_resi_allowed_for_provider, is_static_or_unmetered_pool,
+    json_requests_auto_region, parse_proxy_input_with_mode, prefers_group_proxy,
+    resolve_explicit_or_inferred_provider, ProxyRotationStrategy, ProxySelectionQuery,
+    RequestLogEntry,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::proxy_server::probe::maybe_auto_probe_proxy_region;
@@ -231,11 +232,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             .get("session_id")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
-        country: query_val
-            .get("country")
-            .or_else(|| query_val.get("countries"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
+        country: extract_country_query_from_json(query_val),
         region: query_val
             .get("region")
             .and_then(|v| v.as_str())
@@ -426,6 +423,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                     "geoip_hint": cached_exit_ip,
                     "playwright_socks5_bridged": bridge.playwright_socks5_bridged,
                     "playwright_tls_sni_bridged": bridge.playwright_tls_sni_bridged,
+                    "loopback_bridged": bridge.loopback_bridged,
                     "proxy": output_proxy,
                     "playwright_config": bridge.playwright_config,
                     "interceptor_server": interceptor_server,
@@ -545,6 +543,17 @@ pub(crate) fn parse_explicit_interceptor(val: &Value) -> Option<bool> {
     None
 }
 
+pub(crate) fn is_remote_client_ip(client_ip: Option<&str>) -> bool {
+    client_ip.is_some_and(|ip| {
+        let trimmed = ip.trim().trim_matches(['[', ']']);
+        !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("localhost")
+            && !trimmed
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|parsed| parsed.is_loopback())
+    })
+}
+
 pub(crate) fn is_interceptor_reachable(
     listener_port: u16,
     client_ip: Option<&str>,
@@ -553,13 +562,7 @@ pub(crate) fn is_interceptor_reachable(
     if listener_port == 0 {
         return false;
     }
-    let client_is_remote = client_ip.is_some_and(|ip| {
-        let trimmed = ip.trim();
-        !trimmed.is_empty()
-            && trimmed != "127.0.0.1"
-            && trimmed != "::1"
-            && !trimmed.eq_ignore_ascii_case("localhost")
-    });
+    let client_is_remote = is_remote_client_ip(client_ip);
     let bridge_is_loopback = interceptor_server.contains("://127.0.0.1")
         || interceptor_server.contains("://localhost")
         || interceptor_server.contains("://[::1]");

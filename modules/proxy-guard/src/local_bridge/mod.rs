@@ -3,9 +3,9 @@
 //! Clean Architecture: Domain + Infrastructure Bridge Layer.
 //! Enables zero-hardcode Clash/Mihomo subscription & `.zip`/`config.yaml` ingestion
 //! (automatic `load-balance` `round-robin` group conversion, duplicate-IP node deduplication,
-//! multilingual ISO country inference, and optional per-node local `listeners:` ports alongside
-//! `:7890` rotating `mixed-port`) plus `gost.yaml` (`:1080`) lifecycle management, 1-click
-//! upstream pool synchronization, and multi-sample exit-IP rotation verification.
+//! multilingual ISO country & residential `家宽`/`RESI` tier inference, and per-node local
+//! `listeners:` ports alongside `:7890` rotating `mixed-port`) plus `gost.yaml` (`:1080`)
+//! lifecycle management, 1-click upstream pool synchronization, and exit-IP rotation verification.
 
 pub mod clash_yaml;
 pub mod gost_yaml;
@@ -15,14 +15,24 @@ pub mod runtime;
 pub mod sub_fetcher;
 
 use serde::{Deserialize, Serialize};
+use std::ops::Not;
 
 pub const DEFAULT_MIHOMO_MIXED_PORT: u16 = 7890;
 pub const DEFAULT_MIHOMO_PER_NODE_BASE_PORT: u16 = 27901;
 pub const DEFAULT_GOST_PORT: u16 = 1080;
 pub const DEFAULT_CLASH_SUB_USER_AGENT: &str = "Clash/1.18.0";
 pub const DEFAULT_ROTATION_CHECK_URL: &str = "https://checkip.windscribe.com/";
+pub const DEFAULT_GEOIP_COUNTRY_CHECK_URL: &str = "https://api.country.is/";
 pub const MIHOMO_BRIDGE_TAG: &str = "bridge:mihomo";
 pub const GOST_BRIDGE_TAG: &str = "bridge:gost";
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_resi_pool_name() -> String {
+    "residential".to_string()
+}
 
 /// Controls how Mihomo nodes are registered into Proxy Guard's upstream pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +81,10 @@ pub struct MihomoNodeInfo {
     pub port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub country: Option<String>,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub is_residential: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_multiplier: Option<f32>,
     pub is_duplicate_ip: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_listener_port: Option<u16>,
@@ -82,7 +96,10 @@ pub struct MihomoOptimizeReport {
     pub mixed_port: u16,
     pub total_nodes_parsed: usize,
     pub unique_nodes_count: usize,
+    pub residential_nodes_count: usize,
     pub duplicate_nodes_removed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resi_nodes_excluded_from_rotating_group: Vec<String>,
     pub primary_group_converted: Option<String>,
     pub nodes: Vec<MihomoNodeInfo>,
 }
@@ -122,7 +139,13 @@ pub struct RotationVerifyReport {
 pub struct PoolSyncSummary {
     pub register_mode: String,
     pub pool_name: String,
+    #[serde(default = "default_resi_pool_name")]
+    pub resi_pool_name: String,
     pub protocol: String,
+    #[serde(default)]
+    pub static_nodes_synced: usize,
+    #[serde(default)]
+    pub residential_nodes_synced: usize,
     pub added_or_updated_ids: Vec<String>,
     pub removed_stale_ids: Vec<String>,
 }
@@ -141,9 +164,13 @@ pub struct PersistedBridgeSettings {
     pub mihomo_per_node_base_port: u16,
     pub mihomo_register_mode: String,
     pub mihomo_pool_name: String,
+    #[serde(default = "default_resi_pool_name")]
+    pub mihomo_resi_pool_name: String,
     pub mihomo_protocol: String,
     pub mihomo_deduplicate_by_ip: bool,
     pub mihomo_round_robin_group: bool,
+    #[serde(default = "default_true")]
+    pub mihomo_exclude_resi_from_rotating_group: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gost_work_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -166,9 +193,11 @@ impl Default for PersistedBridgeSettings {
             mihomo_per_node_base_port: DEFAULT_MIHOMO_PER_NODE_BASE_PORT,
             mihomo_register_mode: BridgeRegisterMode::PerNode.as_str().to_string(),
             mihomo_pool_name: "static_ip".to_string(),
+            mihomo_resi_pool_name: default_resi_pool_name(),
             mihomo_protocol: "socks5".to_string(),
             mihomo_deduplicate_by_ip: true,
             mihomo_round_robin_group: true,
+            mihomo_exclude_resi_from_rotating_group: true,
             gost_work_dir: None,
             gost_bin_path: None,
             gost_config_path: None,

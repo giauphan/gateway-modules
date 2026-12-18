@@ -177,6 +177,12 @@ pub(super) fn dial_named_pool_upstream<'a>(
                 let rtt_us = u64::try_from(dial_started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 service.record_proxy_latency_us(&proxy.concrete_id(), rtt_us, false);
                 drop(slot_guard);
+                if local_query.preferred_id.is_some()
+                    && local_query.country.is_none()
+                    && !proxy.is_region_only()
+                {
+                    local_query.country.clone_from(&proxy.country);
+                }
                 local_query.preferred_id = None;
                 if is_permanent_tls_cert_error(&reason) {
                     service.record_permanent_tls_cert_failure(&proxy, &local_query, &reason);

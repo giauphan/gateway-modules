@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn get_mcp_tools_list() -> Value {
-    json!([
-        {
+    Value::Array(vec![
+        json!({
             "name": "proxy-guard__evaluate_url",
             "description": "Evaluates a target URL and determines if Proxy Guard will block, mock, or forward it.",
             "inputSchema": {
@@ -19,8 +19,8 @@ pub(super) fn get_mcp_tools_list() -> Value {
                 },
                 "required": ["url"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__optimize_flow",
             "description": "Analyzes a batch flow, removes wasteful analytics/media, and calculates bandwidth savings.",
             "inputSchema": {
@@ -43,8 +43,8 @@ pub(super) fn get_mcp_tools_list() -> Value {
                 },
                 "required": ["requests"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__generate_script",
             "description": "Generates browser automation interceptor scripts (Playwright, Puppeteer, mitmproxy).",
             "inputSchema": {
@@ -58,8 +58,8 @@ pub(super) fn get_mcp_tools_list() -> Value {
                 },
                 "required": ["target"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__get_metrics",
             "description": "Returns cumulative & RESI-scoped bandwidth/cost savings, plus optional non-destructive window checkpointing and since_checkpoint delta telemetry.",
             "inputSchema": {
@@ -79,8 +79,8 @@ pub(super) fn get_mcp_tools_list() -> Value {
                     }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__provider_analytics",
             "description": "Returns per-provider proxy classification (clean_static, probation_static, quarantined_static, residential_fallback), static-vs-RESI offload percentage, clean static inventory by country, and recent dispatch decision logs.",
             "inputSchema": {
@@ -100,8 +100,8 @@ pub(super) fn get_mcp_tools_list() -> Value {
                     }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__get_request_logs",
             "description": "Returns live intercepted request logs and traffic reduction statistics.",
             "inputSchema": {
@@ -110,8 +110,8 @@ pub(super) fn get_mcp_tools_list() -> Value {
                     "limit": { "type": "number", "description": "Max number of recent logs to return (default: 50, max: 100)" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__configure_rules",
             "description": "Configures filtering options, domain split-routes, RESI provider permissions, and wildcard-country preferred country priorities.",
             "inputSchema": {
@@ -162,8 +162,8 @@ pub(super) fn get_mcp_tools_list() -> Value {
                     }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__add_upstream_proxy",
             "description": "Registers one or multiple upstream proxies (including auto-detected regional gateways such as na1/eu1 and raw-IP HTTPS proxies with explicit DNS tls_sni / ?sni= overrides) into the multi-proxy pool.",
             "inputSchema": {
@@ -183,16 +183,16 @@ pub(super) fn get_mcp_tools_list() -> Value {
                     }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__list_upstream_proxies",
             "description": "Lists all registered upstream proxies in the pool with their health and failure status.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__get_next_proxy",
             "description": "Selects the next upstream proxy from the pool according to rotation strategy. Supports single or comma-separated country filters (e.g. 'US,CA').",
             "inputSchema": {
@@ -219,8 +219,8 @@ pub(super) fn get_mcp_tools_list() -> Value {
                     "mask_credentials": { "type": "boolean", "description": "When true, masks upstream passwords in the returned proxy payload (default: false for client execution)" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__remove_upstream_proxy",
             "description": "Removes one proxy by 'id' or multiple selected proxies by 'ids' array from the multi-proxy pool.",
             "inputSchema": {
@@ -230,8 +230,8 @@ pub(super) fn get_mcp_tools_list() -> Value {
                     "ids": { "type": "array", "items": { "type": "string" }, "description": "Batch list of proxy IDs to remove at once" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__update_upstream_proxy",
             "description": "Edits an existing registered upstream proxy record (name, pool, protocol, host/server_address, port, tls_sni, account, password, country, region, region_only, tags, enabled, reset_health) while preserving health counters.",
             "inputSchema": {
@@ -256,8 +256,8 @@ pub(super) fn get_mcp_tools_list() -> Value {
                 },
                 "required": ["id"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__batch_update_proxies",
             "description": "Batch-updates shared fields (ids + fields) or per-record updates across multiple registered upstream proxy records atomically.",
             "inputSchema": {
@@ -279,8 +279,8 @@ pub(super) fn get_mcp_tools_list() -> Value {
                     "reset_health": { "type": "boolean" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__set_rotation_strategy",
             "description": "Configures proxy rotation strategy (round_robin, random, sticky_session [10m auto-rotate], lowest_failures, dynamic_clean, clean_strict, cost_bandit, p2c_peak_ewma).",
             "inputSchema": {
@@ -294,8 +294,8 @@ pub(super) fn get_mcp_tools_list() -> Value {
                 },
                 "required": ["strategy"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__test_proxy",
             "description": "Sends a live SSRF-protected test request through a specific proxy ID, ad-hoc proxy URL, or the next pool proxy (Round-Robin) to verify connectivity, HTTP status, latency, exit IP, and exit region.",
             "inputSchema": {
@@ -311,8 +311,8 @@ pub(super) fn get_mcp_tools_list() -> Value {
                     "record_health": { "type": "boolean", "description": "Record test success/failure/407/TLS quarantine to pool health and live logs (default: true)" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__range_check_proxies",
             "description": "Expands a host/IP range expression, concurrently checks reachability/exit IP, and optionally registers healthy hosts with automatic round_robin.",
             "inputSchema": {
@@ -334,8 +334,8 @@ pub(super) fn get_mcp_tools_list() -> Value {
                     "timeout_secs": { "type": "integer", "description": "Per-host timeout in seconds (1..=10, default: 5)" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__manage_local_bridge",
             "description": "Configures, optimizes, starts/stops, syncs into the upstream pool, and tests multi-IP rotation for local Mihomo (Clash Meta / Hysteria2 on 127.0.0.1:7890) and Gost (gost.yaml on 127.0.0.1:1080) bridges without hardcoding.",
             "inputSchema": {
@@ -360,7 +360,10 @@ pub(super) fn get_mcp_tools_list() -> Value {
                         "enum": ["per_node", "rotating_port", "both", "none"],
                         "description": "How Mihomo nodes sync into Proxy Guard's pool (per_node registers country-tagged ports; rotating_port registers :7890)"
                     },
-                    "pool_name": { "type": "string", "description": "Target pool name (default: static_ip)" },
+                    "pool_name": { "type": "string", "description": "Target pool name for non-residential nodes (default: static_ip)" },
+                    "resi_pool_name": { "type": "string", "description": "Target pool name for auto-detected residential (家宽/RESI) nodes (default: residential)" },
+                    "exclude_resi_from_rotating_group": { "type": "boolean", "description": "Exclude residential/high-multiplier (家宽 [3x]) nodes from the :7890 rotating load-balance group (default: true)" },
+                    "verify_node_countries": { "type": "boolean", "description": "Probe per-node local listeners against GeoIP to verify live exit countries (default: false)" },
                     "protocol": { "type": "string", "enum": ["socks5", "http"], "description": "Local bridge upstream protocol (default: socks5)" },
                     "deduplicate_by_ip": { "type": "boolean", "description": "Strip duplicate (server, port) alias nodes from proxy-groups (default: true)" },
                     "round_robin_group": { "type": "boolean", "description": "Convert primary selector group (节点选择 / PROXY) to load-balance round-robin (default: true)" },
@@ -372,8 +375,8 @@ pub(super) fn get_mcp_tools_list() -> Value {
                 },
                 "required": ["action"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__chat",
             "description": "Send a chat completion prompt, status query, or URL evaluation question to Proxy Guard.",
             "inputSchema": {
@@ -394,14 +397,14 @@ pub(super) fn get_mcp_tools_list() -> Value {
                     "prompt": { "type": "string", "description": "Optional direct question or URL to evaluate" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "proxy-guard__list_models",
             "description": "Lists OpenAI-compatible models supported by this module.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
             }
-        }
+        }),
     ])
 }

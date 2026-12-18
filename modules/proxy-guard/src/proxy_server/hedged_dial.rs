@@ -3,7 +3,8 @@
 //! Clean Architecture: Infrastructure Adapter Submodule (`proxy_server::hedged_dial`).
 //! - On 95%+ of healthy attempts where primary finishes within `hedge_delay = clamp(2.2 * PeakEWMA, 250..1500ms)`,
 //!   **zero** backup threads or extra sockets are spawned.
-//! - When primary stalls past `hedge_delay`, a single backup candidate races in parallel.
+//! - When primary stalls past `hedge_delay`, a single backup candidate races in parallel
+//!   while strictly preserving the requested/pinned ISO exit country.
 
 use super::tunnel_dial::{try_dial_connect_proxy, ConnectError};
 use super::upstream_stream::UpstreamStream;
@@ -151,6 +152,12 @@ pub(super) fn dial_primary_with_happy_eyeballs_hedge<'a>(
     }
 
     let mut hedge_query = attempt_query.clone();
+    if hedge_query.country.is_none()
+        && attempt_query.preferred_id.is_some()
+        && !primary.is_region_only()
+    {
+        hedge_query.country.clone_from(&primary.country);
+    }
     hedge_query.preferred_id = None;
     if !primary.is_group_proxy_member() {
         hedge_query.exclude_ids.push(primary.id.clone());

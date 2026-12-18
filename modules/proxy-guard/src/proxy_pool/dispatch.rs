@@ -228,7 +228,26 @@ impl ProxyPool {
             }
             preferred
         } else {
-            let mut candidates = filter_candidates(&guard, query, &filter_ctx);
+            let mut scoped_query;
+            let effective_query =
+                if query.country.is_none() && !query.round_robin && query.preferred_id.is_some() {
+                    let pref_id = query.preferred_id.as_deref().unwrap_or("");
+                    if let Some(pinned_cc) = guard
+                        .iter()
+                        .find(|p| p.id == pref_id || same_proxy_identity(p, pref_id))
+                        .filter(|p| !p.is_region_only())
+                        .and_then(|p| p.country.clone())
+                    {
+                        scoped_query = query.clone();
+                        scoped_query.country = Some(pinned_cc);
+                        &scoped_query
+                    } else {
+                        query
+                    }
+                } else {
+                    query
+                };
+            let mut candidates = filter_candidates(&guard, effective_query, &filter_ctx);
             if !preferred_ccs.is_empty() {
                 candidates = narrow_candidates_by_preferred_countries(
                     candidates,

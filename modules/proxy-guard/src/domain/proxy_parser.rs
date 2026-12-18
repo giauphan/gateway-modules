@@ -78,10 +78,23 @@ pub(crate) fn is_country_acronym(s: &str) -> bool {
 
 pub fn normalize_iso_country(code: &str) -> String {
     let upper = code.trim().to_ascii_uppercase();
-    if upper == "UK" {
-        "GB".to_string()
-    } else {
-        upper
+    match upper.as_str() {
+        "UK" | "GBR" | "GREAT BRITAIN" | "UNITED KINGDOM" | "ENGLAND" | "BRITAIN" => {
+            "GB".to_string()
+        }
+        "USA" | "UNITED STATES" | "AMERICA" | "U.S." | "U.S.A." => "US".to_string(),
+        "CAN" | "CANADA" => "CA".to_string(),
+        "JPN" | "JAPAN" => "JP".to_string(),
+        "KOR" | "KOREA" | "SOUTH KOREA" | "KRW" => "KR".to_string(),
+        "SGP" | "SINGAPORE" => "SG".to_string(),
+        "DEU" | "GER" | "GERMANY" => "DE".to_string(),
+        "FRA" | "FRANCE" => "FR".to_string(),
+        "HKG" | "HONG KONG" | "HONGKONG" => "HK".to_string(),
+        "TWN" | "TAIWAN" => "TW".to_string(),
+        "VNM" | "VIETNAM" | "VIET NAM" => "VN".to_string(),
+        "AUS" | "AUSTRALIA" => "AU".to_string(),
+        "NLD" | "NETHERLANDS" | "HOLLAND" => "NL".to_string(),
+        _ => upper,
     }
 }
 
