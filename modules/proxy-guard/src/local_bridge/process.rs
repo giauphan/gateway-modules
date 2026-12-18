@@ -386,47 +386,81 @@ pub fn spawn_and_wait_port(spec: &DaemonSpawnSpec<'_>) -> Result<u32, String> {
             spec.work_dir.display()
         )
     })?;
-    let out_file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(spec.log_file)
-        .map_err(|e| format!("Failed opening log '{}': {e}", spec.log_file.display()))?;
-    let err_file = out_file
-        .try_clone()
-        .map_err(|e| format!("Failed cloning log fd: {e}"))?;
 
-    let mut child = Command::new(spec.bin_path)
-        .args(spec.args)
-        .current_dir(spec.work_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(out_file))
-        .stderr(Stdio::from(err_file))
-        .spawn()
-        .map_err(|e| format!("Failed spawning '{}': {e}", spec.bin_path.display()))?;
+    let _ = spec.keyword;
+    let mut child_opt = None;
+    let mut last_spawn_err = String::new();
+    for attempt in 0..6 {
+        let out_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(spec.log_file)
+            .map_err(|e| format!("Failed opening log '{}': {e}", spec.log_file.display()))?;
+        let err_file = out_file
+            .try_clone()
+            .map_err(|e| format!("Failed cloning log fd: {e}"))?;
+        match Command::new(spec.bin_path)
+            .args(spec.args)
+            .current_dir(spec.work_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out_file))
+            .stderr(Stdio::from(err_file))
+            .spawn()
+        {
+            Ok(c) => {
+                child_opt = Some(c);
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < 5 => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                last_spawn_err = e.to_string();
+                break;
+            }
+        }
+    }
+    let mut child = child_opt.ok_or_else(|| {
+        format!(
+            "Failed spawning '{}': {last_spawn_err}",
+            spec.bin_path.display()
+        )
+    })?;
 
     let pid = child.id();
     let _ = fs::write(spec.pid_file, format!("{pid}\n"));
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
 
     let deadline = Instant::now() + Duration::from_millis(spec.timeout_ms.clamp(300, 15_000));
     while Instant::now() < deadline {
         if is_loopback_port_listening(spec.expect_port) {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
             return Ok(pid);
         }
-        if !is_pid_alive_matching(pid, spec.keyword) {
-            let tail = read_log_tail(spec.log_file, 15);
-            return Err(format!(
-                "Daemon '{}' (pid {pid}) exited prematurely before binding 127.0.0.1:{}. Log: {tail}",
-                spec.bin_path.display(),
-                spec.expect_port
-            ));
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let tail = read_log_tail(spec.log_file, 15);
+                return Err(format!(
+                    "Daemon '{}' (pid {pid}) exited prematurely ({status}) before binding 127.0.0.1:{}. Log: {tail}",
+                    spec.bin_path.display(),
+                    spec.expect_port
+                ));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(format!(
+                    "Failed polling daemon '{}' (pid {pid}): {e}",
+                    spec.bin_path.display()
+                ));
+            }
         }
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(50));
     }
 
+    let _ = child.kill();
+    let _ = child.wait();
     let tail = read_log_tail(spec.log_file, 15);
     Err(format!(
         "Timed out waiting for '{}' (pid {pid}) to listen on 127.0.0.1:{}. Log: {tail}",
