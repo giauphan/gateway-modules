@@ -356,6 +356,10 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 && proxy.protocol == ProxyProtocol::Socks5
                 && proxy.auth.is_some()
                 && interceptor_reachable;
+            let auto_raw_ip_https_bridge = !use_interceptor
+                && explicit_interceptor != Some(false)
+                && proxy.is_raw_ip_https_proxy()
+                && interceptor_reachable;
 
             let explicit_socks5_client = query_val
                 .get("protocol")
@@ -364,7 +368,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                     let t = p.trim();
                     t.eq_ignore_ascii_case("socks5") || t.eq_ignore_ascii_case("socks5h")
                 });
-            if use_interceptor || auto_socks5_http_bridge {
+            if use_interceptor || auto_socks5_http_bridge || auto_raw_ip_https_bridge {
                 playwright_cfg.server = if use_interceptor && explicit_socks5_client {
                     interceptor_server.clone()
                 } else {
@@ -377,6 +381,10 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 || (use_interceptor
                     && proxy.protocol == ProxyProtocol::Socks5
                     && proxy.auth.is_some()
+                    && playwright_cfg.server.starts_with("http://"));
+            let playwright_https_ip_bridged = auto_raw_ip_https_bridge
+                || (use_interceptor
+                    && proxy.is_raw_ip_https_proxy()
                     && playwright_cfg.server.starts_with("http://"));
 
             let pool_label = proxy
@@ -403,6 +411,8 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                     "intercept"
                 } else if auto_socks5_http_bridge {
                     "socks5-http-bridge"
+                } else if auto_raw_ip_https_bridge {
+                    "https-ip-http-bridge"
                 } else {
                     "direct-proxy"
                 };
@@ -466,6 +476,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                     "exit_ip": cached_exit_ip,
                     "geoip_hint": cached_exit_ip,
                     "playwright_socks5_bridged": playwright_socks5_bridged,
+                    "playwright_https_ip_bridged": playwright_https_ip_bridged,
                     "proxy": output_proxy,
                     "playwright_config": playwright_cfg,
                     "interceptor_server": interceptor_server,

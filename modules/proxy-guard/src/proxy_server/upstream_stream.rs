@@ -1,10 +1,11 @@
 //! Unified Plain-TCP and Native TLS (`rustls`) Upstream Proxy Stream.
 //!
 //! Clean Architecture: Infrastructure Adapter Layer (`proxy_server`).
-//! Enables `https://` upstream proxies (e.g. Surfshark on port 443) to work natively
-//! in both the local `:3128` HTTP/CONNECT interceptor and the live proxy probe with
-//! zero OpenSSL or external `curl` dependencies.
+//! Enables `https://` upstream proxies (e.g. Surfshark or Windscribe static-IP nodes on port 443)
+//! to work natively in both the local `:3128` HTTP/CONNECT interceptor and the live proxy probe
+//! with zero OpenSSL or external `curl` dependencies.
 
+use super::proxy_tls_verifier::{build_proxy_tls_config_with_roots, shared_proxy_tls_config};
 use crate::service::SlidingQuotaBucket;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -97,13 +98,11 @@ pub enum UpstreamStream {
 }
 
 impl UpstreamStream {
-    /// Wraps any `Read + Write` stream (plain TCP or an existing TLS proxy tunnel)
-    /// in a verified TLS 1.2/1.3 client session using Mozilla's `webpki-roots` CA bundle.
-    pub fn connect_tls_stream<S: Read + Write>(
+    fn connect_tls_stream_with_config<S: Read + Write>(
         mut stream: S,
         host: &str,
+        cfg: Arc<ClientConfig>,
     ) -> Result<StreamOwned<ClientConnection, S>, String> {
-        let cfg = shared_tls_config()?;
         let clean_host = host.trim().trim_matches(['[', ']']);
         let server_name = ServerName::try_from(clean_host.to_string())
             .map_err(|_| format!("Invalid TLS SNI hostname '{clean_host}'"))?;
@@ -118,10 +117,40 @@ impl UpstreamStream {
         Ok(StreamOwned::new(conn, stream))
     }
 
-    /// Wraps an already-connected `TcpStream` in a verified TLS 1.2/1.3 client session
-    /// using Mozilla's `webpki-roots` CA bundle and SNI for `host`.
+    /// Wraps any `Read + Write` stream (plain TCP or an existing TLS proxy tunnel)
+    /// in a strictly verified TLS 1.2/1.3 client session for destination websites.
+    pub fn connect_tls_stream<S: Read + Write>(
+        stream: S,
+        host: &str,
+    ) -> Result<StreamOwned<ClientConnection, S>, String> {
+        let cfg = shared_tls_config()?;
+        Self::connect_tls_stream_with_config(stream, host, cfg)
+    }
+
+    /// Wraps an already-connected `TcpStream` in a strictly verified TLS 1.2/1.3 client session
+    /// for destination websites using Mozilla's `webpki-roots` CA bundle and SNI for `host`.
     pub fn connect_tls(stream: TcpStream, host: &str) -> Result<Self, String> {
         Self::connect_tls_stream(stream, host).map(|tls| Self::Tls(Box::new(tls)))
+    }
+
+    /// Establishes a WebPKI-verified TLS 1.2/1.3 client session to an `https://` upstream proxy.
+    /// Enforces full Root CA chain, expiration, and signature validation while allowing raw-IP
+    /// upstream proxies (e.g. `https://198.54.131.211:443`) whose CA-signed certificate presents
+    /// valid provider DNS SANs.
+    pub fn connect_proxy_tls(stream: TcpStream, host: &str) -> Result<Self, String> {
+        let cfg = shared_proxy_tls_config()?;
+        Self::connect_tls_stream_with_config(stream, host, cfg).map(|tls| Self::Tls(Box::new(tls)))
+    }
+
+    /// Establishes an upstream-proxy TLS session against a custom `RootCertStore`
+    /// (used for deterministic loopback TLS verification tests).
+    pub fn connect_proxy_tls_with_roots(
+        stream: TcpStream,
+        host: &str,
+        roots: Arc<RootCertStore>,
+    ) -> Result<Self, String> {
+        let cfg = build_proxy_tls_config_with_roots(roots)?;
+        Self::connect_tls_stream_with_config(stream, host, cfg).map(|tls| Self::Tls(Box::new(tls)))
     }
 
     pub fn set_nodelay(&self, nodelay: bool) {

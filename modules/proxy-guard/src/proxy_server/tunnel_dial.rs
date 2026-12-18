@@ -423,7 +423,7 @@ pub(super) fn try_dial_connect_proxy(
             }
         }
         ProxyProtocol::Https => {
-            let tls_stream = UpstreamStream::connect_tls(stream, &proxy.host)
+            let tls_stream = UpstreamStream::connect_proxy_tls(stream, &proxy.host)
                 .map_err(ConnectError::TlsFailed)?;
             perform_connect_handshake(tls_stream, host_port, proxy.auth.as_ref())
         }

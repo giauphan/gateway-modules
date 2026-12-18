@@ -1,7 +1,7 @@
-# Proxy Guard & Traffic Optimizer (`v1.70.2`)
+# Proxy Guard & Traffic Optimizer (`v1.73.0`)
 
-> **Native Rust intercepting proxy, multi-tier upstream load balancer, bandwidth optimizer, and isolated MCP server for Toolcase Gateway (`v0.18.1+`).**
-> Blocks high-bandwidth bloat, mocks ad/telemetry scripts, split-routes public static CDNs direct, and load-balances paid upstream HTTP/HTTPS/SOCKS5 proxy pools—cutting proxy bandwidth costs by **60% to 95%** per automation flow.
+> **Native Rust intercepting proxy, multi-tier upstream load balancer, local Mihomo/Clash Meta (Hysteria2) & Gost bridge manager, bandwidth optimizer, and isolated MCP server for Toolcase Gateway (`v0.18.1+`).**
+> Blocks high-bandwidth bloat, mocks ad/telemetry scripts, split-routes public static CDNs direct, orchestrates local Mihomo/Gost rotating bridges without hardcoding, and load-balances paid upstream HTTP/HTTPS/SOCKS5 proxy pools—cutting proxy bandwidth costs by **60% to 95%** per automation flow.
 
 ## 1. Problem Statement: Why Does 1 Browser Flow Burn 16 MB to 30 MB?
 
@@ -20,6 +20,11 @@ Automated browser workflows (Playwright, Camoufox, Puppeteer, Selenium), scraper
 
 A flow that previously consumed **16 MB – 30 MB** drops to **< 1 MB – 6 MB**, saving **60% to 95%** of paid proxy data while improving page-load latency.
 
+### Zero-Hardcode Mihomo (Clash Meta / Hysteria2) & Gost Local Rotating Bridge (`v1.73.0+`)
+
+- **1-Click Clash Subscription & `mihomo_backup.zip` Ingestion**: Downloads Clash YAML subscriptions (`User-Agent: Clash/1.18.0`, SSRF & redirect protected) or extracts uploaded `.zip` backups (`config.yaml` + `clash-rules/*` in pure Rust, skipping untrusted binaries and blocking Zip-Slip), automatically converting `"节点选择"` / `"PROXY"` from `select` to `load-balance` (`round-robin`), stripping duplicate `(server, port)` alias nodes, enforcing loopback-only `127.0.0.1:7890` + unprivileged DNS `127.0.0.1:1053`, and inferring 2-letter ISO countries (`US`, `JP`, `SG`, `KR`, `GB`, `DE`, `FR`, `HK`, ...).
+- **Flexible Pool Registration Modes (`per_node`, `rotating_port`, `both`, `none`)**: Either injects dedicated per-node local `listeners:` (`127.0.0.1:27901..`) so country-pinned `country="US"` or `country="JP"` leases hit exact country Hysteria2 nodes, or registers the single rotating `127.0.0.1:7890` `mixed-port` (or `gost -C gost.yaml` on `127.0.0.1:1080`), with ELF CPU architecture validation (`aarch64` vs `x86_64`), `:3128` self-loop protection, and 3x sequential `checkip.windscribe.com` exit-IP rotation verification.
+
 ### RESI-Only Optimization, Checkpoints & `#resi-efficiency` Telemetry (`v1.69.0+` / `v1.70.2+`)
 
 - **Metered-Pool Scoped Blocking (`resi_only_optimization: true`)**: Bandwidth-saving blocks (`Block204`, `MockScript`, Layer-2 streaming MIME Guard, and `TunnelBudgetPolicy`), `bytes_saved` / `resi_bytes_saved` / `resi_cost_saved_usd` counters, and routine request-log writes (`LEASE`, `Report OK`, `Forwarded (Upstream)`) apply **exclusively** when traffic routes through metered residential/mobile pools (`residential`, `resi`, `mobile`, `bifrost`, `oxylabs`).
@@ -27,58 +32,39 @@ A flow that previously consumed **16 MB – 30 MB** drops to **< 1 MB – 6 MB**
 - **Non-Destructive Window Checkpoints (`POST /custom/proxy-guard/metrics/checkpoint`, `v1.70.2+`)**: Snapshots a persistent baseline in SQLite `gateway.db` / `.state` without resetting cumulative telemetry, returning live `since_checkpoint` window deltas (`resi_upstream_bytes`, `resi_bytes_saved`, `resi_data_reduction_percentage`, `resi_cost_saved_usd`) in `GET /custom/proxy-guard/metrics`, MCP `get_metrics`, and the `#resi-efficiency` **Since Last Checkpoint** dashboard bar.
 - **Unthrottled Unmetered Static/VPN Pools**: Traffic routed over flat-rate `static_ip`, `static_isp`, `vpn`, or `datacenter` pools bypasses heavy-content blocks and routine log churn so full media/CDN payloads load untouched without inflating residential USD savings, while still recording accurate per-pool `pool_stats` TX/RX bytes and surfacing genuine upstream errors (`407`, `502`, `404`).
 
-## 2. Clean Architecture & Source Layout (`v1.70.2`)
+## 2. Clean Architecture & Source Layout (`v1.73.0`)
 
-`proxy-guard` is written in **100% safe Native Rust** (zero `unsafe`, static musl binary support, `< 800` LOC per file) organized along Clean Architecture boundaries:
+`proxy-guard` is written in **Native Rust** (`< 800` LOC per file) organized along Clean Architecture boundaries:
 
 ```text
 modules/proxy-guard/
-├── Cargo.toml                  # Crate manifest (v1.70.2)
-├── module.json                 # Declarative gateway manifest, SQLite schema & 17 MCP tools
+├── Cargo.toml                  # Crate manifest (v1.73.0)
+├── module.json                 # Declarative gateway manifest, SQLite schema & 19 MCP tools
 ├── run.sh                      # Precompiled binary launcher for stdio-stream & daemon modes
-├── proxy-guard                 # Prebuilt static release binary
+├── proxy-guard                 # Prebuilt release binary
 ├── config.example.json         # Split-routing & upstream pool configuration template
 ├── src/
 │   ├── domain/                 # Pure entities, value objects, parsers & validation
-│   │   ├── proxy.rs            # UpstreamProxy entity, 407 quarantine, 429/403 cooldowns
-│   │   ├── proxy_parser.rs     # HTTP/HTTPS/SOCKS5 URI & pasted `curl -x` snippet parser
-│   │   ├── proxy_region.rs     # Auto-region detection (NA / EU / APAC) & region_only rules
-│   │   ├── proxy_sticky.rs     # Sticky session username template engine (Bifrost, Oxylabs, custom)
-│   │   ├── proxy_range.rs      # Host/IP range expander (na[1-2], v150-159, 192.0.2.150-159)
-│   │   ├── proxy_structured.rs # 4-field structured proxy builder & normalizer
-│   │   ├── proxy_update.rs     # Single & atomic batch proxy patch entities
-│   │   ├── provider.rs         # Fixed-provider RESI allowlist & provider normalization
-│   │   ├── rules.rs            # Split-routing domain rules (Reject / Direct / Pool)
-│   │   ├── metrics.rs          # Cumulative & per-pool bandwidth/cost telemetry
-│   │   └── metrics_checkpoint.rs # Non-destructive baseline checkpoints & window deltas
+│   ├── local_bridge/           # Zero-hardcode Mihomo (Clash Meta) & Gost local rotating bridges
+│   │   ├── clash_yaml.rs       # Clash YAML optimizer (round-robin, IP dedup, country inference, listeners)
+│   │   ├── gost_yaml.rs        # Gost YAML parser & loopback bind hardener
+│   │   ├── sub_fetcher.rs      # SSRF-safe Clash subscription fetcher & pure-Rust .zip extractor
+│   │   ├── process.rs          # ELF architecture validator & /proc-verified daemon lifecycle
+│   │   ├── pool_sync.rs        # Upstream pool synchronization & 3x exit-IP rotation probe
+│   │   └── runtime.rs          # High-level apply/stop/status bridge controller
 │   ├── ports.rs                # Inbound & outbound trait contracts
 │   ├── service/                # Application orchestrator, circuit breaker, quota & report dedup
 │   ├── rules_engine/           # Deterministic matcher (exact > suffix > catalog > default_route)
-│   │   └── catalog/            # Static catalogs: advertising, analytics, browser_noise, media_fonts
 │   ├── http_cache/             # Opt-in Dual-Tier bounded LRU HTTP/HTTPS cache (RFC 9110)
 │   ├── request_optimizer/      # Tracking query stripper, hop-by-hop sanitizer & compression headers
 │   ├── proxy_pool/             # Multi-tier upstream pool & 8 rotation strategies
-│   │   ├── bandit_ewma.rs      # Cost-Aware UCB Bandit (`cost_bandit`) & P2C Peak-EWMA (`p2c_peak_ewma`)
-│   │   ├── provider_rr.rs      # Provider-aware smart Round-Robin (`v1.64.0+`)
-│   │   ├── sticky.rs           # 10m TTL sticky affinity & single-gateway session rotation failover
-│   │   ├── group.rs            # Group/Range proxy materializer & per-host failure isolation
-│   │   ├── lease_affinity.rs   # Per-client/provider lease affinity & client block tracking
-│   │   └── exit_ip_cache.rs    # Cached exit-IP & geo metadata resolver
 │   ├── proxy_server/           # Dual-protocol `:3128` HTTP/CONNECT + SOCKS5/UDP listener
-│   │   ├── auth_routing.rs     # Username DSL (`<pool>~<CC>~<session>~<provider>~clean|~rr`)
-│   │   ├── hedged_dial.rs      # Happy-Eyeballs IPv4/IPv6 & backup-upstream hedged dialing
-│   │   ├── sni_peek.rs         # Multi-record Post-Quantum TLS ClientHello SNI inspection (zero MITM)
-│   │   ├── splice.rs           # Linux kernel poll / zero-copy TCP pipe splicing
-│   │   ├── splice_tls.rs       # Prewarmed upstream HTTPS proxy TLS tunnel pooling
-│   │   ├── socks5.rs           # Inbound/outbound SOCKS5 CONNECT + prewarmed pool (`RFC 1928/1929`)
-│   │   ├── socks5_udp.rs       # Full SOCKS5 `UDP ASSOCIATE` relay & codec
-│   │   └── http_media_guard.rs # Content-Type / byte-budget streaming media guard
 │   ├── script_generator/       # Playwright (TS/Py), Camoufox tiered pool, Puppeteer, mitmproxy
 │   ├── storage/                # Gateway SQLite (`mod_proxy_guard__*`) + file fallback + ZIP debug logs
 │   ├── ui/                     # Zero-CDN embedded dark-theme dashboard & inline SVG charts
 │   ├── handlers/               # HTTP REST routes, OpenAI `/v1/chat/completions`, MCP schema adapter
 │   └── mcp/                    # JSON-RPC 2.0 Streamable HTTP & MCP tool execution adapter
-└── tests/                      # 25+ integration test suites + unit tests (zero warnings)
+└── tests/                      # Automated unit & E2E integration test suites (zero warnings)
 ```
 
 Detailed companion guides in the repository root:
@@ -86,157 +72,46 @@ Detailed companion guides in the repository root:
 - `docs/PROXY_GUARD_API_PAYLOAD_REFERENCE.md` — Full JSON request/response payload schemas
 - `docs/PLAYWRIGHT_INTEGRATION.md` — Playwright & Camoufox browser recipes
 
-## 3. Deployment Modes & `:3128` Daemon Isolation
-
-### Mode A: Dedicated `:3128` HTTP / HTTPS CONNECT / SOCKS5 Proxy Daemon
-
-`proxy-guard` exposes a single dual-protocol listener on port `3128` that auto-detects **HTTP/1.1**, **HTTPS `CONNECT`**, and **inbound SOCKS5 (`CONNECT` + `UDP ASSOCIATE`, RFC 1928/1929)** on the same port, while supporting upstream `http://`, `https://` (TLS-encrypted proxy tunnels such as Enzonic / Surfshark), `socks5://`, and `socks5h://` gateways.
-
-**Listener Process Isolation (`v1.68.1+`)**:
-- When launched explicitly with `--proxy-port 3128` (for example via `proxy-guard-proxy.service` under `systemd` with `RLIMIT_NOFILE=65536`), `proxy-guard` fails fast with `exit(1)` if port `3128` is already bound so `systemd` surfaces bind conflicts immediately, and watches its own binary inode (`BinaryIdentityWatcher`) for zero-downtime hot-reload on binary upgrades.
-- Ephemeral `stdio-stream` worker processes spawned by `toolcase-gateway` for REST/MCP calls automatically skip binding `:3128`, eliminating background port-stealing races while sharing live state through SQLite (`gateway.db` `mod_proxy_guard__*` tables).
-
-```bash
-# Run dedicated intercepting proxy daemon on :3128
-./proxy-guard --proxy-port 3128 --strategy cost_bandit
-```
-
-**Inbound `:3128` Routing DSL (`Proxy-Authorization` / SOCKS5 Username & Headers)**:
-
-```bash
-# Default pool rotation (password required whenever Public Proxy Password is set)
-curl -x "http://auto:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org?format=json
-
-# Inbound SOCKS5h with country + sticky session affinity
-curl -x "socks5h://~US~worker1:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
-
-# Bare 2-letter ISO country routing (excludes region_only gateways)
-curl -x "http://us:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
-
-# Regional routing (selects NA / EU / APAC gateways when no country is required)
-curl -x "http://region-NA:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
-
-# Pool + Country + Sticky Session + Fixed RESI Provider
-curl -x "http://residential~US~museacc1~meta:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
-
-# Dynamic Clean tiering (Static IP -> top-5% Residential RR overflow)
-curl -x "http://~US~worker1~domain~clean:<PROXY_PASSWORD>@127.0.0.1:3128" https://example.com
-curl -x "http://auto:<PROXY_PASSWORD>@127.0.0.1:3128" -H "X-Proxy-Dynamic-Clean: true" https://api.ipify.org
-
-# Per-request forced Round-Robin rotation
-curl -x "http://rr-US:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
-curl -x "http://auto:<PROXY_PASSWORD>@127.0.0.1:3128" -H "X-Proxy-Round-Robin: true" https://api.ipify.org
-
-# Pin to a specific registered proxy ID (preserving RESI provider policy tag)
-curl -x "http://id-<PROXY_ID>~prov-muse:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
-```
-
-**Data-Plane Performance & Access Control Hardening**:
-- **Zero-Copy Tunneling & Prewarmed Pools (`v1.66.0`–`v1.68.0`)**: Uses Linux `poll`/`splice` zero-copy kernel pipe forwarding, prewarmed TLS & SOCKS5 upstream pools, Happy-Eyeballs hedged dialing, and multi-record Post-Quantum TLS `ClientHello` SNI inspection without MITM certificate injection.
-- **Public Proxy Password & Loopback Self-Test (`v1.67.1+`)**: Enforces `407 Proxy Authentication Required` on `:3128` when `proxy_password` / `PROXY_GUARD_PROXY_PASSWORD` is configured, while automatically resolving `<PROXY_PASSWORD>` placeholders during loopback Dashboard `Test Module Proxy` probes.
-- **Client IP Allowlist (`client_ip_allowlist` / `PROXY_GUARD_CLIENT_IP_ALLOWLIST`)**: Enforces exact IPv4/IPv6 and CIDR (`/0..=32`, `/0..=128`, including IPv4-mapped IPv6) checks immediately at TCP `accept()`.
-- **RESI Fixed-Provider Allowlist (`resi_allowed_providers` / `PROXY_GUARD_RESI_ALLOWED_PROVIDERS`)**: Restricts paid residential (`RESI`) proxies exclusively to approved provider tags (e.g., `["muse", "metaaivm", "sheerid"]`), automatically falling back to `static_ip` / `datacenter` when unapproved or omitted.
-- **Per-Proxy Concurrency Cap & Automatic Quarantine/Failover**: Enforces RAII `max_concurrent_per_proxy` slot limits, places rate-limited (`429` / `403`) proxies in a **60s cooldown**, quarantines `407` auth failures for **300s**, and rotates single-gateway residential session tokens automatically on mid-flow upstream errors (`v1.68.0`).
-
-### Mode B: Multi-Proxy Pool, 8 Rotation Strategies & Auto-Region Gateways
-
-Configure the active rotation strategy globally via Dashboard, `POST /custom/proxy-guard/proxies/strategy`, `PROXY_GUARD_ROTATION_STRATEGY`, or MCP `set_rotation_strategy`, or override per request via `X-Proxy-Strategy`:
-
-| Strategy ID | Selection Logic & Best Use Case |
-| :--- | :--- |
-| `cost_bandit` | **Cost-Aware UCB Bandit (`v1.66.0+`)**: Balances proxy $/GB cost tier (`static_ip` / `datacenter` before `residential`), EWMA latency, and empirical success rate with bounded exploration. Recommended production default. |
-| `p2c_peak_ewma` | **Power-of-Two-Choices Peak-EWMA (`v1.66.0+`)**: Samples two healthy candidates and picks the lower Peak-EWMA latency × active-inflight load score for high-concurrency bursts. |
-| `dynamic_clean` | **Tiered Cleanliness (`StaticIp` → Top-5% `Residential` RR)**: Prefers clean, non-saturated `static_ip` proxies by `success_rate_bps`; overflows to top-500-bps `residential` proxies in strict Round-Robin. |
-| `clean_strict` | **Strict Clean Tier**: Selects only proxies meeting high cleanliness / zero-cooldown thresholds without degrading to lower-reputation fallbacks. |
-| `round_robin` | **Provider-Aware Smart Round-Robin (`v1.64.0+`)**: Interleaves distinct upstream providers and subnets evenly so consecutive requests do not hit adjacent IPs on the same provider. |
-| `sticky_session` | **Sticky 10m Auto-Rotate (`600s` TTL)**: Pins a `session_id` (or country/pool slot) to one upstream IP for 10 minutes, rotating automatically upon TTL expiry or upstream failure. |
-| `lowest_failures` | Routes strictly through the healthy proxy with the lowest cumulative failure count and active load. |
-| `random` | Uniform random selection across healthy, non-quarantined candidates matching the filter. |
-
-**Auto-Region HTTPS & Regional Gateway Parsing (`v1.67.0+`)**:
-- Passing an `https://` proxy URL or pasting a full `curl -x "https://user:pass@na1.px.enzonic.com:21403" ...` command to `POST /proxies/add` or MCP `add_upstream_proxy` automatically preserves `protocol = "Https"` and detects regional gateway prefixes (`na1` → `region: "NA"`, `eu1` → `region: "EU"`, `ap1`/`sg` → `region: "APAC"`) with `region_only = true` and `country = null`.
-- **Strict No-Country Isolation**: `region_only = true` proxies are **never** returned when a caller explicitly requests an ISO country (such as `country = "US"` or `country = "FR"`), preventing multi-country regional gateways from polluting country-pinned flows. They are automatically eligible whenever `country` is omitted (or filtered explicitly via `region = "NA"` / `region = "EU"`).
-
-**Sticky Session Username Templates & Active Preview Badges (`v1.68.2+`)**:
-- Built-in presets for **Bifrost** (`-country-{country}-session-{session_id}-ttl-{ttl_secs}`), **Oxylabs** (`-cc-{country}-sessid-{session_id}-sesstime-{ttl_mins}`), **DataImpulse**, and custom templates supporting `{base_user}`, `{country}`, `{COUNTRY}`, `{session_id}`, `{ttl_secs}`, and `{ttl_mins}`.
-- The Dashboard Add/Edit forms highlight active presets with a live `✓ Active Template: <pattern> · TTL <N>s` preview pill and render `Sticky · <TTL>s` badges in the Upstream Proxy Pool table.
-
-## 4. Separate Isolated Per-Module MCP Server (`toolcase-gateway v0.17.0+` / `v0.18.1+`)
-
-`proxy-guard` runs as its own **isolated, zero-leakage MCP server** (`serverInfo.name = "toolcase-gateway/proxy-guard"`) compliant with MCP specifications **`2024-11-05`**, **`2025-03-26`**, **`2025-06-18`**, and **`2025-11-25`** (JSON-RPC 2.0 single & batch requests, notifications `202 Accepted`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`).
-
-### MCP Transport Endpoints
-
-| Transport Mode | Endpoint / Command | Tool Naming & Scope |
-| :--- | :--- | :--- |
-| **Isolated Streamable HTTP (Recommended)** | `POST /mcp/proxy-guard` (`DELETE /mcp/proxy-guard` returns `204`) | **Unprefixed** (`health` via `test_proxy`, `get_next_proxy`, etc.); zero `gateway_*` or sibling module leakage |
-| **Isolated Legacy SSE** | `GET /mcp/proxy-guard/sse` + `POST /mcp/proxy-guard/messages?sessionId=<uuid>` | **Unprefixed**; SSE `sessionId` cryptographically bound to `proxy-guard` (`403` on cross-module reuse) |
-| **Headerless Web-Client Path-Token** | `POST /mcp/proxy-guard/t/<TOKEN>` and `GET /mcp/proxy-guard/t/<TOKEN>/sse` | **Unprefixed**; ideal for web MCP clients that cannot set custom headers (`/t/[MASKED]` in logs) |
-| **Direct Standalone Module MCP** | `POST /custom/proxy-guard/mcp` (`GET /custom/proxy-guard/tools/list`) | **Unprefixed** (`serverInfo.name = "proxy-guard"`); handled directly by `proxy-guard` binary |
-| **Local IDE `stdio` CLI** | `toolcase-gateway --mcp --module proxy-guard` | **Unprefixed** over `stdin`/`stdout` |
-| **Global Gateway MCP (Multi-Module)** | `POST /mcp` and `GET /mcp/sse` | **Prefixed** (`proxy-guard__<tool_name>`) alongside other enabled gateway modules |
-
-### Complete 17-Tool MCP Catalog
+## 3. Complete 19-Tool MCP Catalog & HTTP Endpoints
 
 On `/mcp/proxy-guard` and `/custom/proxy-guard/mcp`, call tools by their **unprefixed** name below (on global `/mcp`, prefix with `proxy-guard__`):
 
 | Tool Name | Required Args | Key Optional Parameters | Description |
 | :--- | :--- | :--- | :--- |
-| `get_next_proxy` | *(none)* | `country`, `region`, `pool`, `tag`, `session_id`, `provider`, `strategy`, `dynamic_clean`, `round_robin`, `preferred_id`, `exclude_ids`, `protocol`, `mode`, `mask_credentials` | Leases the next healthy upstream proxy (or `:3128` module proxy config) with Playwright/Camoufox snippets. Excludes `region_only` gateways whenever `country` is set. |
-| `list_upstream_proxies` | *(none)* | *(none)* | Lists all registered upstream proxies with masked credentials, pool/region/country tags, active concurrency, cooldowns, and health scores. |
-| `add_upstream_proxy` | *(none)* | `url`, `proxies`, `protocol`, `server_address`, `port`, `account`, `password`, `name`, `country`, `region`, `region_only`, `auto_region`, `pool_name`, `sticky_session`, `tags` | Registers single or bulk proxies via URI, pasted `curl -x` command, or 4-field JSON, including auto-detected `https://` regional gateways (`na1`/`eu1`). |
-| `update_upstream_proxy` | `id` | `name`, `url`, `protocol`, `server_address`, `port`, `account`, `password`, `country`, `region`, `region_only`, `pool_name`, `tags`, `sticky_session`, `enabled`, `reset_health` | Updates an existing proxy record in place while preserving historical telemetry unless `reset_health: true` is passed. |
+| `manage_local_bridge` | `action` | `subscription_url`, `zip_base64`, `config_yaml`, `external_only`, `work_dir`, `bin_path`, `mixed_port`, `per_node_base_port`, `port`, `register_mode`, `pool_name`, `protocol`, `deduplicate_by_ip`, `round_robin_group`, `start_daemon`, `verify_rotation`, `samples`, `target_url`, `remove_from_pool` | Configures, starts/stops, syncs into the upstream pool, and tests 3x IP rotation for local Mihomo (`127.0.0.1:7890`) and Gost (`127.0.0.1:1080`) bridges. |
+| `provider_analytics` | *(none)* | `provider`, `country`, `limit` | Per-provider proxy classification (`clean_static`, `probation_static`, `quarantined_static`, `residential_fallback`) & static-vs-RESI offload metrics. |
+| `get_next_proxy` | *(none)* | `country`, `region`, `pool`, `tag`, `session_id`, `provider`, `strategy`, `dynamic_clean`, `round_robin`, `preferred_id`, `exclude_ids`, `protocol`, `mode`, `mask_credentials` | Leases the next healthy upstream proxy (or `:3128` module proxy config). |
+| `list_upstream_proxies` | *(none)* | *(none)* | Lists all registered upstream proxies with masked credentials, pool/region/country tags, and health scores. |
+| `add_upstream_proxy` | *(none)* | `url`, `proxies`, `protocol`, `server_address`, `port`, `account`, `password`, `name`, `country`, `region`, `region_only`, `auto_region`, `pool_name`, `sticky_session`, `tags` | Registers single or bulk proxies via URI, pasted `curl -x` command, or 4-field JSON. |
+| `update_upstream_proxy` | `id` | `name`, `url`, `protocol`, `server_address`, `port`, `account`, `password`, `country`, `region`, `region_only`, `pool_name`, `tags`, `sticky_session`, `enabled`, `reset_health` | Updates an existing proxy record in place. |
 | `batch_update_proxies` | *(none)* | `ids`, `updates`, `protocol`, `port`, `account`, `password`, `country`, `region`, `region_only`, `pool_name`, `tags`, `weight`, `enabled`, `reset_health` | Atomically updates shared fields across `ids` or per-record patches via `updates` array. |
 | `remove_upstream_proxy` | *(none)* | `id`, `ids` | Removes a single proxy by `id` or bulk-deletes multiple proxies via `ids`. |
-| `range_check_proxies` | *(none)* | `url`, `protocol`, `server_address`, `port`, `account`, `password`, `country`, `region`, `region_only`, `pool_name`, `tags`, `add_healthy`, `round_robin`, `timeout_secs` | Expands host/IP ranges (`na[1-2].px.enzonic.com:21403`, `v150-159`, `192.0.2.150-159`), probes exit IPs concurrently, and optionally imports healthy endpoints. |
-| `test_proxy` | *(none)* | `id`, `url`, `country`, `region`, `target_url`, `timeout_secs`, `record_health` | Executes a live SSRF-protected connectivity probe through a specific proxy ID, ad-hoc URL, or next pool candidate, returning HTTP status, latency, exit IP, and geo region. |
+| `range_check_proxies` | *(none)* | `url`, `protocol`, `server_address`, `port`, `account`, `password`, `country`, `region`, `region_only`, `pool_name`, `tags`, `add_healthy`, `round_robin`, `timeout_secs` | Expands host/IP ranges, probes exit IPs concurrently, and optionally imports healthy endpoints. |
+| `test_proxy` | *(none)* | `id`, `url`, `country`, `region`, `target_url`, `timeout_secs`, `record_health` | Executes a live SSRF-protected connectivity probe through a specific proxy ID, ad-hoc URL, or next pool candidate. |
 | `set_rotation_strategy` | `strategy` | *(none)* | Sets active pool strategy (`cost_bandit`, `p2c_peak_ewma`, `dynamic_clean`, `clean_strict`, `round_robin`, `sticky_session`, `lowest_failures`, `random`). |
-| `evaluate_url` | `url` | `method`, `resource_type` | Evaluates how the rules engine handles a URL (`Block`, `Mock`, `BypassDirect`, or `ForwardUpstream`) and estimates saved bytes/USD. |
-| `optimize_flow` | `requests` | *(none)* | Analyzes a batch of HTTP URLs or HAR 1.2 entries and computes total request reduction, saved MB, and USD savings. |
-| `configure_rules` | *(none)* | `block_analytics`, `block_ads`, `block_telemetry`, `block_media`, `block_fonts`, `cost_per_gb_usd`, `add_whitelist_domains`, `add_blocked_domains`, `add_direct_bypass_domains`, `add_pool_routes`, `default_route`, `cache`, `resi_allowed_providers` | Updates blocking categories, `BypassDirect` split-routing domains, named pool routes, Dual-Tier LRU cache settings, and RESI provider allowlists. |
-| `generate_script` | `target` | *(none)* | Generates ready-to-run zero-bloat interceptor code for `playwright` (`playwright_ts` / `playwright_py`), `puppeteer`, or `mitmproxy`. |
-| `get_metrics` | *(none)* | `checkpoint`, `clear_checkpoint`, `label` | Returns cumulative & RESI-scoped metrics, and optionally sets/clears a non-destructive `metrics_checkpoint` with `since_checkpoint` window delta. |
-| `get_request_logs` | *(none)* | `limit` | Returns recent intercepted request audit entries (disposition, client IP, pool/proxy used, latency, bytes saved). |
-| `chat` | *(none)* | `messages`, `prompt` | OpenAI-compatible natural-language assistant for querying pool health, savings metrics, or URL disposition. |
+| `evaluate_url` | `url` | `method`, `resource_type` | Evaluates how the rules engine handles a URL (`Block`, `Mock`, `BypassDirect`, or `ForwardUpstream`). |
+| `optimize_flow` | `requests` | *(none)* | Analyzes a batch of HTTP URLs or HAR 1.2 entries and computes bandwidth & USD savings. |
+| `configure_rules` | *(none)* | `block_analytics`, `block_ads`, `block_telemetry`, `block_media`, `block_fonts`, `cost_per_gb_usd`, `add_whitelist_domains`, `add_blocked_domains`, `add_direct_bypass_domains`, `add_pool_routes`, `default_route`, `cache`, `resi_allowed_providers`, `client_preferred_countries`, `provider_preferred_countries` | Updates blocking categories, split-routing domains, preferred countries, cache settings, and RESI allowlists. |
+| `generate_script` | `target` | *(none)* | Generates zero-bloat interceptor code for `playwright_ts`, `playwright_py`, `camoufox_tiered_py`, `puppeteer_ts`, or `mitmproxy_py`. |
+| `get_metrics` | *(none)* | `checkpoint`, `clear_checkpoint`, `label` | Returns cumulative & RESI-scoped metrics and `since_checkpoint` window delta. |
+| `get_request_logs` | *(none)* | `limit` | Returns recent intercepted request audit entries. |
+| `chat` | *(none)* | `messages`, `prompt` | OpenAI-compatible natural-language assistant for querying pool health or URL disposition. |
 | `list_models` | *(none)* | *(none)* | Lists OpenAI-compatible model identifiers exposed by `proxy-guard`. |
 
-## 5. HTTP REST API Reference (`/custom/proxy-guard/*`)
+### Local Bridge HTTP Endpoints (`/custom/proxy-guard/bridges/*`)
 
-When mounted inside `toolcase-gateway` (`http://127.0.0.1:20129/custom/proxy-guard`), the module exposes the following HTTP endpoints:
+- `GET /bridges/status` — Daemon liveness (`running`, `pid`, `port_listening`), binary ELF architecture readiness, masked subscription URL, node count, registered pool count, and log tails for Mihomo & Gost.
+- `POST /bridges/mihomo/apply` — Optimize `subscription_url` / `zip_base64` / `config_yaml`, start/restart `mihomo`, sync proxies (`per_node`, `rotating_port`, `both`, `none`), and optionally run 3x rotation check.
+- `POST /bridges/mihomo/stop` — Stop managed `mihomo` daemon and optionally remove `bridge:mihomo` proxies (`remove_from_pool`).
+- `POST /bridges/gost/apply` — Harden `gost.yaml` to loopback `127.0.0.1:<port>`, start/restart `gost -C gost.yaml`, and register in pool.
+- `POST /bridges/gost/stop` — Stop managed `gost` daemon and optionally remove `bridge:gost` proxies.
+- `POST /bridges/test-rotation` — Execute sequential multi-sample (`samples: 3`) exit-IP probes against `https://checkip.windscribe.com/` to verify IP rotation.
 
-| Method & Path | Purpose |
-| :--- | :--- |
-| `GET /health` | Liveness & crate version check (`{"status":"healthy","module":"proxy-guard","version":"1.70.2"}`) |
-| `GET /ui` | Self-contained zero-CDN Interactive Dashboard HTML |
-| `GET, POST /config` | Read or update module configuration (`proxy_password`, `client_ip_allowlist`, `max_concurrent_per_proxy`, `resi_allowed_providers`, `upstream_proxy_pool`) |
-| `GET, POST /module-proxy` | Build 4-field `:3128` client credentials (`server_address`, `port`, `account`, `password`), `socks5_proxy`, `local_url`, and `ssh_tunnel` |
-| `GET /proxies/list` | List all upstream proxies with masked credentials, `Sticky · <TTL>s` template info, region/country tags, and health counters |
-| `POST /proxies/add` | Add one or multiple upstream proxies (URI, `curl -x` snippet, or 4-field payload; auto-detects `https://` & `NA`/`EU` `region_only`) |
-| `POST /proxies/update` | Edit an existing proxy record by `id` (alias: `/proxies/edit`) |
-| `POST /proxies/batch-update` | Batch-update shared or per-ID proxy fields atomically (alias: `/proxies/update-batch`) |
-| `POST /proxies/remove` | Delete one (`id`) or multiple (`ids`) proxies (alias: `/proxies/remove-batch`) |
-| `POST /proxies/range-check` | Expand host/IP ranges, probe exit IPs concurrently, and optionally register healthy proxies |
-| `GET, POST /proxies/next` | Lease next proxy according to active/overridden strategy, country, region, session, and provider (alias: `/proxies/lease`) |
-| `POST /proxies/strategy` | Update global rotation strategy (`cost_bandit`, `p2c_peak_ewma`, `dynamic_clean`, `clean_strict`, `round_robin`, `sticky_session`, `lowest_failures`, `random`) |
-| `POST /proxies/report` | Report upstream outcome (`success`, `status_code: 429\|403\|407`, `pre_interceptor_savings`, `bytes_saved`) for circuit-breaker cooldown & RESI savings |
-| `GET, POST /proxies/test` | Run live SSRF-protected connectivity & exit-IP probe on a proxy ID, ad-hoc URL, or pool candidate |
-| `POST /proxies/test-all` | Probe all enabled proxies (or filtered country/group) concurrently |
-| `POST /proxies/restore-all` | Clear active `429`/`403` cooldowns and `407` quarantines across all proxies |
-| `POST /evaluate` | Evaluate URL disposition (`Block`, `Mock`, `BypassDirect`, `ForwardUpstream`) |
-| `POST /optimize-flow` | Batch-analyze HTTP request list or HAR 1.2 log for bandwidth & USD savings |
-| `GET, POST /rules` | Inspect or update blocking categories, split-routing domains, and Dual-Tier HTTP cache rules |
-| `POST /cache/clear` | Flush the in-memory HTTP response cache |
-| `GET /metrics` & `POST /metrics/reset` | Read (including `since_checkpoint` delta) or reset cumulative & per-pool traffic telemetry |
-| `GET, POST, DELETE /metrics/checkpoint` | Snapshot, inspect, or clear a non-destructive baseline checkpoint for RESI delta tracking |
-| `GET /logs`, `GET /logs/files`, `POST /logs/clear` | Query live audit logs, download rotated ZIP debug logs, or clear logs |
-| `GET /scripts/<target>` | Download generated interceptor script (`playwright-ts`, `playwright-py`, `puppeteer`, `mitmproxy`) |
-| `GET /v1/models` & `POST /v1/chat/completions` | OpenAI-compatible model listing and chat completion endpoints |
-
-## 6. Build, Verification & Quality Gates
+## 4. Build, Verification & Quality Gates
 
 ```bash
 cd modules/proxy-guard
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked
+cargo test --locked --all-targets --all-features
 ```

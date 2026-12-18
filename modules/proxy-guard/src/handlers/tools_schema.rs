@@ -4,6 +4,7 @@
 
 use serde_json::{json, Value};
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn get_mcp_tools_list() -> Value {
     json!([
         {
@@ -255,6 +256,29 @@ pub(super) fn get_mcp_tools_list() -> Value {
             }
         },
         {
+            "name": "proxy-guard__batch_update_proxies",
+            "description": "Batch-updates shared fields (ids + fields) or per-record updates across multiple registered upstream proxy records atomically.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ids": { "type": "array", "items": { "type": "string" }, "description": "List of registered proxy IDs to update" },
+                    "updates": { "type": "array", "items": { "type": "object" }, "description": "Optional per-record update objects" },
+                    "protocol": { "type": "string" },
+                    "port": { "type": "integer" },
+                    "password": { "type": "string" },
+                    "account": { "type": "string" },
+                    "country": { "type": "string" },
+                    "region": { "type": "string" },
+                    "region_only": { "type": "boolean" },
+                    "pool_name": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "weight": { "type": "integer" },
+                    "enabled": { "type": "boolean" },
+                    "reset_health": { "type": "boolean" }
+                }
+            }
+        },
+        {
             "name": "proxy-guard__set_rotation_strategy",
             "description": "Configures proxy rotation strategy (round_robin, random, sticky_session [10m auto-rotate], lowest_failures, dynamic_clean, clean_strict, cost_bandit, p2c_peak_ewma).",
             "inputSchema": {
@@ -306,6 +330,44 @@ pub(super) fn get_mcp_tools_list() -> Value {
                     "round_robin": { "type": "boolean", "description": "Automatically switch pool strategy to round_robin when adding (default: true)" },
                     "timeout_secs": { "type": "integer", "description": "Per-host timeout in seconds (1..=10, default: 5)" }
                 }
+            }
+        },
+        {
+            "name": "proxy-guard__manage_local_bridge",
+            "description": "Configures, optimizes, starts/stops, syncs into the upstream pool, and tests multi-IP rotation for local Mihomo (Clash Meta / Hysteria2 on 127.0.0.1:7890) and Gost (gost.yaml on 127.0.0.1:1080) bridges without hardcoding.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "apply_mihomo", "stop_mihomo", "apply_gost", "stop_gost", "test_rotation"],
+                        "description": "Bridge action to execute"
+                    },
+                    "subscription_url": { "type": "string", "description": "Clash/Mihomo subscription URL (fetched with User-Agent: Clash/1.18.0)" },
+                    "config_yaml": { "type": "string", "description": "Inline Mihomo config.yaml or Gost gost.yaml content" },
+                    "zip_base64": { "type": "string", "description": "Base64-encoded Mihomo backup .zip containing config.yaml and clash-rules/*" },
+                    "external_only": { "type": "boolean", "description": "When true, attaches to an already-running local bridge port without modifying config or spawning a daemon" },
+                    "work_dir": { "type": "string", "description": "Optional bridge working directory (e.g. ~/mihomo)" },
+                    "bin_path": { "type": "string", "description": "Optional path to mihomo or gost binary" },
+                    "mixed_port": { "type": "integer", "description": "Mihomo rotating mixed-port on 127.0.0.1 (default: 7890)" },
+                    "per_node_base_port": { "type": "integer", "description": "Base loopback port for per-node country-tagged listeners (default: 27901)" },
+                    "port": { "type": "integer", "description": "Gost listener port (default: 1080) or target test port" },
+                    "register_mode": {
+                        "type": "string",
+                        "enum": ["per_node", "rotating_port", "both", "none"],
+                        "description": "How Mihomo nodes sync into Proxy Guard's pool (per_node registers country-tagged ports; rotating_port registers :7890)"
+                    },
+                    "pool_name": { "type": "string", "description": "Target pool name (default: static_ip)" },
+                    "protocol": { "type": "string", "enum": ["socks5", "http"], "description": "Local bridge upstream protocol (default: socks5)" },
+                    "deduplicate_by_ip": { "type": "boolean", "description": "Strip duplicate (server, port) alias nodes from proxy-groups (default: true)" },
+                    "round_robin_group": { "type": "boolean", "description": "Convert primary selector group (节点选择 / PROXY) to load-balance round-robin (default: true)" },
+                    "start_daemon": { "type": "boolean", "description": "Start or restart the local bridge daemon (default: true unless external_only)" },
+                    "verify_rotation": { "type": "boolean", "description": "Run sequential multi-sample exit-IP rotation probes after applying" },
+                    "samples": { "type": "integer", "description": "Number of sequential rotation probes for test_rotation (1..=10, default: 3)" },
+                    "target_url": { "type": "string", "description": "Public IP echo URL for rotation checks (default: https://checkip.windscribe.com/)" },
+                    "remove_from_pool": { "type": "boolean", "description": "Remove managed bridge proxies from pool when stopping" }
+                },
+                "required": ["action"]
             }
         },
         {

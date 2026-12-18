@@ -228,7 +228,7 @@ fn try_dial_proxy(proxy: &UpstreamProxy, target_host_port: &str) -> Result<Upstr
                 .map(UpstreamStream::Plain)
                 .ok_or_else(|| "Upstream SOCKS5 handshake failed".to_string())
         }
-        ProxyProtocol::Https => UpstreamStream::connect_tls(stream, &proxy.host),
+        ProxyProtocol::Https => UpstreamStream::connect_proxy_tls(stream, &proxy.host),
         ProxyProtocol::Http => Ok(UpstreamStream::Plain(stream)),
     };
     if res.is_ok() {

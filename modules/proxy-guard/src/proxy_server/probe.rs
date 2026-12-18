@@ -292,7 +292,7 @@ fn connect_upstream_proxy_stream(
 ) -> Result<UpstreamStream, String> {
     let tcp = connect_proxy_with_timeout(proxy, timeout)?;
     if use_tls {
-        UpstreamStream::connect_tls(tcp, &proxy.host)
+        UpstreamStream::connect_proxy_tls(tcp, &proxy.host)
     } else {
         Ok(UpstreamStream::Plain(tcp))
     }

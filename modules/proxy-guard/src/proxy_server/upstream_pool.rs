@@ -145,7 +145,7 @@ fn dial_raw_peer(key: &UpstreamPeerKey, raw_host: &str) -> Result<UpstreamStream
     let _ = tcp.set_nodelay(true);
     match key.protocol {
         ProxyProtocol::Http => Ok(UpstreamStream::Plain(tcp)),
-        ProxyProtocol::Https => UpstreamStream::connect_tls(tcp, raw_host),
+        ProxyProtocol::Https => UpstreamStream::connect_proxy_tls(tcp, raw_host),
         ProxyProtocol::Socks5 => {
             prewarm_socks5_greeting(tcp, key.socks5_requires_auth).map(UpstreamStream::Plain)
         }

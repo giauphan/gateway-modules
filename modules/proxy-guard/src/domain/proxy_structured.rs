@@ -2,8 +2,26 @@
 //!
 //! Clean Architecture: Core Domain Layer (Submodule of `domain`).
 
+use super::proxy::{ProxyProtocol, UpstreamProxy};
 use super::proxy_parser::{is_bracketed_ipv6_prefix, strip_cli_proxy_prefix};
 use super::proxy_region::strip_trailing_region_annotation;
+use std::net::IpAddr;
+
+impl UpstreamProxy {
+    /// Returns `true` when this upstream proxy uses `https://` with a raw IPv4/IPv6 literal host.
+    /// Browsers (Chromium/Playwright/Firefox/Camoufox) and strict `curl -x https://IP:443` reject
+    /// raw-IP HTTPS proxies whose TLS certificate SANs only list provider DNS hostnames
+    /// (e.g. Windscribe static-IP nodes), whereas Proxy Guard's local `:3128` HTTP bridge dials
+    /// them with full WebPKI Root-CA + DNS-SAN verification.
+    #[must_use]
+    pub fn is_raw_ip_https_proxy(&self) -> bool {
+        if self.protocol != ProxyProtocol::Https {
+            return false;
+        }
+        let clean = self.host.trim().trim_matches(['[', ']']);
+        clean.parse::<IpAddr>().is_ok()
+    }
+}
 
 pub(crate) fn parse_structured_port(val: &serde_json::Value) -> Result<Option<u16>, String> {
     if val.is_null() {
