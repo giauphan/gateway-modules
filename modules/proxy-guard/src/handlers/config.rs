@@ -102,6 +102,37 @@ fn apply_default_country(
     proxy
 }
 
+/// Shared applicator for `resi_allowed_providers`, `client_preferred_countries`, and
+/// `provider_preferred_countries` across `/config`, `/rules`, and MCP `configure_rules`.
+pub(crate) fn apply_provider_and_country_preferences(
+    body: &Value,
+    service: &ProxyGuardService,
+) -> Result<(), (u16, String)> {
+    if let Some(resi_val) = body.get("resi_allowed_providers") {
+        let parsed = parse_resi_allowed_providers_value(resi_val).map_err(|e| (400, e))?;
+        service
+            .set_resi_allowed_providers(parsed)
+            .map_err(|e| (500, e))?;
+    }
+    if let Some(cp_val) = body.get("client_preferred_countries") {
+        let current = service.get_client_preferred_countries();
+        let next = merge_preferred_countries_json(cp_val, &current, true)
+            .map_err(|e| (400, format!("Invalid client_preferred_countries: {e}")))?;
+        service
+            .set_client_preferred_countries(next)
+            .map_err(|e| (500, e))?;
+    }
+    if let Some(pp_val) = body.get("provider_preferred_countries") {
+        let current = service.get_provider_preferred_countries();
+        let next = merge_preferred_countries_json(pp_val, &current, false)
+            .map_err(|e| (400, format!("Invalid provider_preferred_countries: {e}")))?;
+        service
+            .set_provider_preferred_countries(next)
+            .map_err(|e| (500, e))?;
+    }
+    Ok(())
+}
+
 fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
     let parsed_country = body
         .get("default_country")
@@ -393,38 +424,8 @@ fn update_config(body: &Value, service: &ProxyGuardService) -> Value {
     }
 
     // 11. Optional RESI Allowed Providers & Wildcard-Country Preferred Countries (`v1.72.1`)
-    if let Some(resi_val) = body.get("resi_allowed_providers") {
-        let parsed = match parse_resi_allowed_providers_value(resi_val) {
-            Ok(list) => list,
-            Err(e) => return make_error_resp(400, &e),
-        };
-        if let Err(e) = service.set_resi_allowed_providers(parsed) {
-            return make_error_resp(500, &e);
-        }
-    }
-    if let Some(cp_val) = body.get("client_preferred_countries") {
-        let current = service.get_client_preferred_countries();
-        let next = match merge_preferred_countries_json(cp_val, &current, true) {
-            Ok(map) => map,
-            Err(e) => {
-                return make_error_resp(400, &format!("Invalid client_preferred_countries: {e}"))
-            }
-        };
-        if let Err(e) = service.set_client_preferred_countries(next) {
-            return make_error_resp(500, &e);
-        }
-    }
-    if let Some(pp_val) = body.get("provider_preferred_countries") {
-        let current = service.get_provider_preferred_countries();
-        let next = match merge_preferred_countries_json(pp_val, &current, false) {
-            Ok(map) => map,
-            Err(e) => {
-                return make_error_resp(400, &format!("Invalid provider_preferred_countries: {e}"))
-            }
-        };
-        if let Err(e) = service.set_provider_preferred_countries(next) {
-            return make_error_resp(500, &e);
-        }
+    if let Err((status, msg)) = apply_provider_and_country_preferences(body, service) {
+        return make_error_resp(status, &msg);
     }
 
     // 12. Optional declarative whitelist_domains, routing_rules, and custom_blocked_domains

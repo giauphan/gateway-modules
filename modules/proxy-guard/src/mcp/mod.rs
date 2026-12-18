@@ -4,7 +4,8 @@
 
 mod proxy_tools;
 
-use crate::domain::{merge_preferred_countries_json, DefaultRoute, FlowRequestDto, RuleCategory};
+use crate::domain::{DefaultRoute, FlowRequestDto, RuleCategory};
+use crate::handlers::config::apply_provider_and_country_preferences;
 use crate::ports::{FlowOptimizerPort, MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use crate::service::ProxyGuardService;
 use proxy_tools::{
@@ -347,34 +348,8 @@ fn tool_configure_rules(arguments: &Value, service: &ProxyGuardService) -> Value
             return make_mcp_error(&e);
         }
     }
-    if let Some(resi_val) = arguments.get("resi_allowed_providers") {
-        let parsed = match crate::handlers::config::parse_resi_allowed_providers_value(resi_val) {
-            Ok(list) => list,
-            Err(e) => return make_mcp_error(&e),
-        };
-        if let Err(e) = service.set_resi_allowed_providers(parsed) {
-            return make_mcp_error(&e);
-        }
-    }
-    if let Some(cp_val) = arguments.get("client_preferred_countries") {
-        let current = service.get_client_preferred_countries();
-        let next = match merge_preferred_countries_json(cp_val, &current, true) {
-            Ok(map) => map,
-            Err(e) => return make_mcp_error(&format!("Invalid client_preferred_countries: {e}")),
-        };
-        if let Err(e) = service.set_client_preferred_countries(next) {
-            return make_mcp_error(&e);
-        }
-    }
-    if let Some(pp_val) = arguments.get("provider_preferred_countries") {
-        let current = service.get_provider_preferred_countries();
-        let next = match merge_preferred_countries_json(pp_val, &current, false) {
-            Ok(map) => map,
-            Err(e) => return make_mcp_error(&format!("Invalid provider_preferred_countries: {e}")),
-        };
-        if let Err(e) = service.set_provider_preferred_countries(next) {
-            return make_mcp_error(&e);
-        }
+    if let Err((_, msg)) = apply_provider_and_country_preferences(arguments, service) {
+        return make_mcp_error(&msg);
     }
 
     make_mcp_success(&json!({
