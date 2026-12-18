@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-guard"
-version = "1.70.1"
+version = "1.70.2"
 dependencies = [
  "flate2",
  "libc",

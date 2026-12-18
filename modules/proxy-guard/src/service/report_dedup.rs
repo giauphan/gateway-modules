@@ -44,6 +44,13 @@ pub(crate) fn is_via_interceptor_report(body: &Value) -> bool {
         })
 }
 
+/// Returns `true` when client-side route interception / local CDN splice (`pre_interceptor_savings`)
+/// suppressed traffic *before* `:3128`, so `bytes_saved`, `blocked_requests`, and
+/// `direct_bypassed_requests` must be credited while `:3128`-metered wire counters are stripped.
+pub(crate) fn has_pre_interceptor_savings(body: &Value) -> bool {
+    body.get("pre_interceptor_savings").and_then(Value::as_bool) == Some(true)
+}
+
 impl ProxyGuardService {
     pub(super) fn clear_report_dedup_state(&self) {
         if let Ok(mut map) = self.session_report_watermarks.lock() {
@@ -58,8 +65,13 @@ impl ProxyGuardService {
     }
 
     /// Resolves effective report metrics for `POST /proxies/report`:
-    /// suppresses client-side synthetic counters when `via_interceptor` is set (already metered on `:3128`),
-    /// otherwise deduplicates cumulative or replayed reports across session/family watermarks.
+    /// - When `via_interceptor` is set without `pre_interceptor_savings`, suppresses all client
+    ///   counters (already metered on `:3128`).
+    /// - When `pre_interceptor_savings` is set alongside `via_interceptor` / `mode="intercept"`,
+    ///   strips `forwarded_requests` and wire byte counters (`bytes_tx`, `bytes_rx`,
+    ///   `upstream_bytes_used`) while preserving and deduplicating pre-`:3128` client savings.
+    /// - Otherwise deduplicates cumulative or replayed reports across session/family watermarks.
+    ///
     /// Returns `(effective_report, delta_applied, skip_metrics_record)`.
     pub fn prepare_report_metrics(
         &self,
@@ -67,14 +79,24 @@ impl ProxyGuardService {
         proxy_id: &str,
         session_id: Option<&str>,
         explicit_cumulative: bool,
-        report: ProxyReportMetrics,
+        mut report: ProxyReportMetrics,
     ) -> (ProxyReportMetrics, bool, bool) {
-        if is_via_interceptor_report(body) {
+        let pre_interceptor = has_pre_interceptor_savings(body);
+        if is_via_interceptor_report(body) && !pre_interceptor {
             let zeroed = ProxyReportMetrics {
                 pool_key: report.pool_key,
                 ..Default::default()
             };
             return (zeroed, false, true);
+        }
+        if pre_interceptor {
+            report.forwarded_requests = 0;
+            report.upstream_bytes_used = 0;
+            report.bytes_tx = 0;
+            report.bytes_rx = 0;
+            if !report.has_any_counters() {
+                return (report, false, true);
+            }
         }
         let (effective, delta_applied) = self.normalize_report_metrics_for_lease(
             proxy_id,
@@ -82,7 +104,7 @@ impl ProxyGuardService {
             explicit_cumulative,
             report,
         );
-        let skip_record = delta_applied && !effective.has_any_counters();
+        let skip_record = (delta_applied || pre_interceptor) && !effective.has_any_counters();
         (effective, delta_applied, skip_record)
     }
 

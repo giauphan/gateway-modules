@@ -5,8 +5,9 @@
 
 use crate::domain::{
     BanditEwmaSnapshot, DefaultRoute, FilterDecision, FlowMetrics, FlowOptimizationResult,
-    FlowRequestDto, ProviderHealthRecord, ProxyReportMetrics, ProxyRotationStrategy,
-    ProxySelectionQuery, RequestLogEntry, Rule, RuleCategory, UpstreamProxy, UpstreamProxyUpdate,
+    FlowRequestDto, MetricsCheckpoint, ProviderHealthRecord, ProxyReportMetrics,
+    ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, Rule, RuleCategory, UpstreamProxy,
+    UpstreamProxyUpdate,
 };
 use crate::http_cache::{CacheLookup, CachedHttpResponse, HttpCacheConfig};
 
@@ -191,6 +192,19 @@ pub trait MetricsStoragePort: Send + Sync {
     /// Returns `None` for in-memory adapters or when no persisted file exists yet.
     fn reload_request_logs_from_disk(&self) -> Option<Vec<RequestLogEntry>> {
         None
+    }
+
+    /// Loads the persisted non-destructive baseline metrics checkpoint, if set.
+    fn load_metrics_checkpoint(&self) -> Option<MetricsCheckpoint> {
+        None
+    }
+
+    /// Persists or clears (`None`) the non-destructive baseline metrics checkpoint.
+    fn save_metrics_checkpoint(
+        &self,
+        _checkpoint: Option<&MetricsCheckpoint>,
+    ) -> Result<(), String> {
+        Ok(())
     }
 
     /// Human-readable storage backend label shown in UI diagnostics.

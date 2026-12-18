@@ -333,6 +333,36 @@ async function restoreAllProxies() {
   }
 }
 
+async function setMetricsCheckpoint() {
+  const label = prompt('Optional label for non-destructive RESI delta checkpoint:', 'window-check');
+  if (label === null) return;
+  try {
+    const data = await postJson('/metrics/checkpoint', label.trim() ? { label: label.trim() } : {});
+    if (data.status === 'ok') {
+      showToast('Baseline checkpoint saved', false);
+      setTimeout(() => location.reload(), 350);
+    } else {
+      showToast('Checkpoint failed: ' + (data.error || JSON.stringify(data)), true);
+    }
+  } catch (err) {
+    showToast('Request failed: ' + err, true);
+  }
+}
+
+async function clearMetricsCheckpoint() {
+  try {
+    const data = await postJson('/metrics/checkpoint', { clear: true });
+    if (data.status === 'ok') {
+      showToast('Metrics checkpoint cleared', false);
+      setTimeout(() => location.reload(), 350);
+    } else {
+      showToast('Clear failed: ' + (data.error || JSON.stringify(data)), true);
+    }
+  } catch (err) {
+    showToast('Request failed: ' + err, true);
+  }
+}
+
 async function resetMetrics() {
   if (!confirm('Reset all cumulative bandwidth & request metrics to zero?')) return;
   try {

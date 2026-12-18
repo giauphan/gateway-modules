@@ -375,6 +375,7 @@ impl MetricsPort for ProxyGuardService {
                 let rate = self.cost_per_gb_usd.read().map(|r| *r).unwrap_or(3.5);
                 let blank = FlowMetrics::new(rate);
                 if self.metrics_repo.save_metrics(&blank).is_ok() {
+                    self.reanchor_checkpoint_on_reset(&blank);
                     *metrics_lock = blank;
                     self.dirty_metrics_count.store(0, Ordering::Relaxed);
                 }

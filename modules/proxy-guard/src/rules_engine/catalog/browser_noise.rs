@@ -1,7 +1,7 @@
 //! Built-in rules for Browser Background Noise, Component Updaters, and Telemetry.
 //!
 //! Intercepts Google Chrome Widevine/component delivery (gvt1.com), Firefox OpenH264 codec,
-//! browser update checks, and client-side feature flag/fraud telemetry.
+//! WebExtension adblock filter-list updaters, browser update checks, and feature-flag telemetry.
 //! Clean Architecture: Domain Layer (Static Catalog).
 
 use crate::domain::Rule;
@@ -30,6 +30,15 @@ pub fn browser_noise_rules() -> Vec<Rule> {
         catalog_rule!("firefox-location-mls", "Mozilla Location Service Probe", Telemetry, DomainSuffix, "location.services.mozilla.com", Block204, 82, "Blocks Firefox MLS geolocation background probes over paid RESI proxies"),
         catalog_rule!("firefox-normandy-cdn", "Mozilla Normandy Experiment Shield CDN", Telemetry, DomainSuffix, "normandy.cdn.mozilla.net", Block204, 82, "Blocks Firefox Normandy study/experiment bundle fetches over paid RESI proxies"),
         catalog_rule!("firefox-addons-services", "Mozilla Add-ons Background Metadata Sync", Telemetry, DomainSuffix, "services.addons.mozilla.org", Block204, 82, "Blocks Firefox background add-on metadata sync over paid RESI proxies"),
+        // ── Bundled WebExtension Filter-List Updaters (Camoufox uBlock / EasyList) ──
+        catalog_rule!("ext-adblockplus-easylist", "Adblock Plus / EasyList Filter Downloads", Telemetry, DomainSuffix, "adblockplus.org", Block204, 84, "Blocks Camoufox bundled uBlock/Adblock background EasyList filter downloads (15-25MB/profile) over RESI while keeping pre-bundled offline rules active"),
+        catalog_rule!("ext-easylist-to", "EasyList Official Filter Mirrors", Telemetry, DomainSuffix, "easylist.to", Block204, 84, "Blocks background EasyList/EasyPrivacy subscription downloads over paid RESI proxies"),
+        catalog_rule!("ext-ublockorigin-gh", "uBlock Origin GitHub Asset Lists", Telemetry, DomainSuffix, "ublockorigin.github.io", Block204, 84, "Blocks uBlock Origin background filter asset refreshes over paid RESI proxies"),
+        catalog_rule!("ext-ublockorigin-pages", "uBlock Origin Cloudflare Pages Mirrors", Telemetry, DomainSuffix, "ublockorigin.pages.dev", Block204, 84, "Blocks uBlock Origin background mirror refreshes over paid RESI proxies"),
+        catalog_rule!("ext-ublockorigin-org", "uBlock Origin Filter Update Mirrors", Telemetry, DomainSuffix, "ublockorigin.org", Block204, 84, "Blocks uBlock Origin background filter list updates over paid RESI proxies"),
+        catalog_rule!("ext-pgl-yoyo", "Peter Lowe AdServer Filter List", Telemetry, DomainSuffix, "pgl.yoyo.org", Block204, 84, "Blocks uBlock background pgl.yoyo.org filter list updates over paid RESI proxies"),
+        catalog_rule!("ext-fanboy-lists", "Fanboy Annoyance Filter Lists", Telemetry, DomainSuffix, "fanboy.co.nz", Block204, 84, "Blocks background Fanboy filter list updates over paid RESI proxies"),
+        catalog_rule!("ext-filterlists-com", "FilterLists Directory Updates", Telemetry, DomainSuffix, "filterlists.com", Block204, 84, "Blocks background filterlist directory downloads over paid RESI proxies"),
         catalog_rule!("google-safebrowsing", "Google SafeBrowsing List Sync", Telemetry, DomainSuffix, "safebrowsing.googleapis.com", Block204, 82, "Blocks browser background SafeBrowsing list downloads over paid proxies"),
         catalog_rule!("chrome-optimization-guide", "Chrome Optimization Guide Models", Telemetry, DomainSuffix, "optimizationguide-pa.googleapis.com", Block204, 82, "Blocks Chrome background optimization guide model downloads"),
         catalog_rule!("chrome-content-autofill", "Chrome Content Autofill Service", Telemetry, DomainSuffix, "content-autofill.googleapis.com", Block204, 82, "Blocks Chrome background autofill schema downloads"),

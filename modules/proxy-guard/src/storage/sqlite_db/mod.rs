@@ -10,8 +10,8 @@ mod queries;
 
 use super::config_sync::{apply_config_json, compute_salted_config_hash, resolve_config_file};
 use crate::domain::{
-    BanditEwmaSnapshot, DefaultRoute, FlowMetrics, ProviderHealthRecord, ProxyRotationStrategy,
-    RequestLogEntry, Rule, UpstreamProxy,
+    BanditEwmaSnapshot, DefaultRoute, FlowMetrics, MetricsCheckpoint, ProviderHealthRecord,
+    ProxyRotationStrategy, RequestLogEntry, Rule, UpstreamProxy,
 };
 use crate::http_cache::HttpCacheConfig;
 use crate::ports::{MetricsStoragePort, ProxyPoolStoragePort, RuleRepositoryPort};
@@ -419,6 +419,21 @@ impl MetricsStoragePort for GatewaySqliteStorage {
     fn reload_request_logs_from_disk(&self) -> Option<Vec<RequestLogEntry>> {
         let conn = self.lock_conn().ok()?;
         load_logs_conn(&conn)
+    }
+
+    fn load_metrics_checkpoint(&self) -> Option<MetricsCheckpoint> {
+        let conn = self.lock_conn().ok()?;
+        load_setting_conn::<Option<MetricsCheckpoint>>(&conn, "metrics_checkpoint")
+            .flatten()
+            .or_else(|| load_setting_conn::<MetricsCheckpoint>(&conn, "metrics_checkpoint"))
+    }
+
+    fn save_metrics_checkpoint(
+        &self,
+        checkpoint: Option<&MetricsCheckpoint>,
+    ) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        save_setting_conn(&conn, "metrics_checkpoint", &checkpoint)
     }
 
     fn storage_backend_label(&self) -> &'static str {

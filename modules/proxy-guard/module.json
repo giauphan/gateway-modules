@@ -2,7 +2,7 @@
   "id": "proxy-guard",
   "name": "Proxy Guard",
   "short_name": "Proxy Guard",
-  "version": "1.70.1",
+  "version": "1.70.2",
   "namespace": "/custom/proxy-guard",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -210,10 +210,23 @@
     },
     {
       "name": "get_metrics",
-      "description": "Returns cumulative statistics on total requests processed, blocked requests, forwarded requests, bytes saved, and proxy cost saved in USD.",
+      "description": "Returns cumulative & RESI-scoped statistics on requests, bytes saved, and proxy cost saved in USD, plus optional non-destructive window checkpointing and since_checkpoint delta telemetry.",
       "inputSchema": {
         "type": "object",
-        "properties": {}
+        "properties": {
+          "checkpoint": {
+            "type": "boolean",
+            "description": "When true, snapshots a new non-destructive baseline checkpoint without resetting cumulative counters"
+          },
+          "clear_checkpoint": {
+            "type": "boolean",
+            "description": "When true, clears the active baseline checkpoint"
+          },
+          "label": {
+            "type": "string",
+            "description": "Optional label attached when checkpoint=true (e.g. 'post-deploy-v1.70.2')"
+          }
+        }
       }
     },
     {

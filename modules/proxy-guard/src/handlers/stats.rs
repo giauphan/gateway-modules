@@ -1,13 +1,15 @@
-//! Traffic Statistics & Savings HTTP/JSON-RPC Handlers.
+//! Traffic Statistics, Window Checkpoints & Savings HTTP/JSON-RPC Handlers.
 //!
 //! Clean Architecture: Interface Adapters.
 
 use crate::ports::MetricsPort;
-use crate::rpc::make_json_resp;
+use crate::rpc::{make_error_resp, make_json_resp};
 use crate::service::ProxyGuardService;
 use serde_json::{json, Value};
 
-pub fn handle_get_metrics(service: &ProxyGuardService) -> Value {
+/// Builds the enriched JSON telemetry payload shared by `GET /metrics` and MCP `get_metrics`,
+/// attaching any active non-destructive `metrics_checkpoint` and `since_checkpoint` delta.
+pub fn build_enriched_metrics_payload(service: &ProxyGuardService) -> Value {
     service.reload_live_state();
     let metrics = service.get_metrics();
     let metered_upstream_bytes = metrics.reconciled_metered_upstream_bytes();
@@ -42,6 +44,7 @@ pub fn handle_get_metrics(service: &ProxyGuardService) -> Value {
     } else {
         0.0
     };
+    let cp_pair = service.compute_checkpoint_delta_for(&metrics);
     let mut val = json!(metrics);
     if let Some(obj) = val.as_object_mut() {
         obj.insert(
@@ -97,8 +100,102 @@ pub fn handle_get_metrics(service: &ProxyGuardService) -> Value {
             "data_reduction_percentage".to_string(),
             json!(data_reduction_percentage),
         );
+        match cp_pair {
+            Some((cp, delta)) => {
+                obj.insert("metrics_checkpoint".to_string(), json!(cp));
+                obj.insert("since_checkpoint".to_string(), json!(delta));
+            }
+            None => {
+                obj.insert("metrics_checkpoint".to_string(), Value::Null);
+                obj.insert("since_checkpoint".to_string(), Value::Null);
+            }
+        }
     }
-    make_json_resp(200, val)
+    val
+}
+
+pub fn handle_get_metrics(service: &ProxyGuardService) -> Value {
+    make_json_resp(200, build_enriched_metrics_payload(service))
+}
+
+/// `GET | POST | DELETE /custom/proxy-guard/metrics/checkpoint`
+/// Non-destructively snapshots, inspects, or clears a baseline checkpoint so callers can
+/// track RESI Used vs. RESI Saved deltas across `activate-queue` / `reload-expired` windows.
+pub fn handle_metrics_checkpoint(method: &str, body: &Value, service: &ProxyGuardService) -> Value {
+    if method == "GET" {
+        service.reload_live_state();
+        let metrics = service.get_metrics();
+        return match service.compute_checkpoint_delta_for(&metrics) {
+            Some((cp, delta)) => make_json_resp(
+                200,
+                json!({
+                    "status": "ok",
+                    "active": true,
+                    "checkpoint": cp,
+                    "since_checkpoint": delta
+                }),
+            ),
+            None => make_json_resp(
+                200,
+                json!({
+                    "status": "ok",
+                    "active": false,
+                    "checkpoint": Value::Null,
+                    "since_checkpoint": Value::Null
+                }),
+            ),
+        };
+    }
+
+    let clear_requested = method == "DELETE"
+        || body
+            .get("clear")
+            .and_then(|v| {
+                v.as_bool().or_else(|| {
+                    v.as_str()
+                        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+                })
+            })
+            .unwrap_or(false);
+    if clear_requested {
+        return match service.clear_metrics_checkpoint() {
+            Ok(()) => make_json_resp(
+                200,
+                json!({
+                    "status": "ok",
+                    "active": false,
+                    "message": "Metrics checkpoint cleared",
+                    "checkpoint": Value::Null,
+                    "since_checkpoint": Value::Null
+                }),
+            ),
+            Err(e) => make_error_resp(500, &format!("Failed to clear metrics checkpoint: {e}")),
+        };
+    }
+
+    let label = body
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    match service.set_metrics_checkpoint(label) {
+        Ok(cp) => {
+            let current = service.get_metrics();
+            let delta = cp.compute_delta(&current, cp.created_at_epoch_secs);
+            make_json_resp(
+                200,
+                json!({
+                    "status": "ok",
+                    "active": true,
+                    "message": "Metrics baseline checkpoint saved",
+                    "checkpoint": cp,
+                    "since_checkpoint": delta
+                }),
+            )
+        }
+        Err(e) => make_error_resp(500, &format!("Failed to save metrics checkpoint: {e}")),
+    }
 }
 
 pub fn handle_reset_metrics(service: &ProxyGuardService) -> Value {

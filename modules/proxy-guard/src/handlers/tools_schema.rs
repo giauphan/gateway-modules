@@ -60,10 +60,23 @@ pub(super) fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "proxy-guard__get_metrics",
-            "description": "Returns cumulative statistics on bandwidth and dollar savings.",
+            "description": "Returns cumulative & RESI-scoped bandwidth/cost savings, plus optional non-destructive window checkpointing and since_checkpoint delta telemetry.",
             "inputSchema": {
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "checkpoint": {
+                        "type": "boolean",
+                        "description": "When true, snapshots a new non-destructive baseline checkpoint without resetting cumulative counters"
+                    },
+                    "clear_checkpoint": {
+                        "type": "boolean",
+                        "description": "When true, clears the active baseline checkpoint"
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Optional label attached when checkpoint=true (e.g. 'post-deploy-v1.70.2')"
+                    }
+                }
             }
         },
         {

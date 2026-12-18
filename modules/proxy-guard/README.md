@@ -1,4 +1,4 @@
-# Proxy Guard & Traffic Optimizer (`v1.70.0`)
+# Proxy Guard & Traffic Optimizer (`v1.70.2`)
 
 > **Native Rust intercepting proxy, multi-tier upstream load balancer, bandwidth optimizer, and isolated MCP server for Toolcase Gateway (`v0.18.1+`).**
 > Blocks high-bandwidth bloat, mocks ad/telemetry scripts, split-routes public static CDNs direct, and load-balances paid upstream HTTP/HTTPS/SOCKS5 proxy pools—cutting proxy bandwidth costs by **60% to 95%** per automation flow.
@@ -9,7 +9,7 @@ Automated browser workflows (Playwright, Camoufox, Puppeteer, Selenium), scraper
 
 | Traffic Component | Typical Size | Critical for Flow? | Action by Proxy Guard |
 | :--- | :--- | :--- | :--- |
-| **Browser Background Bloat** (`edgedl.me.gvt1.com` Widevine, `openh264`, auto-update) | **9 MB – 20 MB** | No | **Blocked (`204 No Content`)** |
+| **Browser & Extension Bloat** (`gvt1.com` Widevine, `openh264`, `adblockplus.org` / `easylist.to` / `ublockorigin.*` filter downloads) | **9 MB – 25 MB** | No | **Blocked (`204 No Content`)** |
 | **Heavy Video & Media** (`.mp4`, `.webm`, hero streams, HTTP media guard) | **5 MB – 25 MB** | No | **Blocked (`204 No Content`)** |
 | **Analytics & Tag Managers** (GTM, GA4, Meta Pixel) | **500 KB – 1.5 MB** | No | **Mocked (Harmless Stub JS)** |
 | **Session Recording** (Hotjar, Microsoft Clarity, FullStory) | **1 MB – 3 MB** | No | **Blocked (`204` / Dropped WS)** |
@@ -20,19 +20,20 @@ Automated browser workflows (Playwright, Camoufox, Puppeteer, Selenium), scraper
 
 A flow that previously consumed **16 MB – 30 MB** drops to **< 1 MB – 6 MB**, saving **60% to 95%** of paid proxy data while improving page-load latency.
 
-### RESI-Only Optimization & `#resi-efficiency` Telemetry (`v1.69.0+`)
+### RESI-Only Optimization, Checkpoints & `#resi-efficiency` Telemetry (`v1.69.0+` / `v1.70.2+`)
 
 - **Metered-Pool Scoped Blocking (`resi_only_optimization: true`)**: Bandwidth-saving blocks (`Block204`, `MockScript`, Layer-2 streaming MIME Guard, and `TunnelBudgetPolicy`), `bytes_saved` / `resi_bytes_saved` / `resi_cost_saved_usd` counters, and routine request-log writes (`LEASE`, `Report OK`, `Forwarded (Upstream)`) apply **exclusively** when traffic routes through metered residential/mobile pools (`residential`, `resi`, `mobile`, `bifrost`, `oxylabs`).
+- **Pre-`:3128` Client Savings Deduplication (`pre_interceptor_savings: true`, `v1.70.2+`)**: Browser clients running local Playwright `RouteOptimizer` bundle caches or `BypassDirect` CDN splices in front of `:3128` report pre-`:3128` `bytes_saved`, `blocked_requests`, and `direct_bypassed_requests` on both successful and failed RESI runs while stripping `:3128`-metered wire counters (`forwarded_requests`, `bytes_tx`, `bytes_rx`) so wire bytes are never double-counted.
+- **Non-Destructive Window Checkpoints (`POST /custom/proxy-guard/metrics/checkpoint`, `v1.70.2+`)**: Snapshots a persistent baseline in SQLite `gateway.db` / `.state` without resetting cumulative telemetry, returning live `since_checkpoint` window deltas (`resi_upstream_bytes`, `resi_bytes_saved`, `resi_data_reduction_percentage`, `resi_cost_saved_usd`) in `GET /custom/proxy-guard/metrics`, MCP `get_metrics`, and the `#resi-efficiency` **Since Last Checkpoint** dashboard bar.
 - **Unthrottled Unmetered Static/VPN Pools**: Traffic routed over flat-rate `static_ip`, `static_isp`, `vpn`, or `datacenter` pools bypasses heavy-content blocks and routine log churn so full media/CDN payloads load untouched without inflating residential USD savings, while still recording accurate per-pool `pool_stats` TX/RX bytes and surfacing genuine upstream errors (`407`, `502`, `404`).
-- **Dedicated RESI Metrics & UI Panel**: `GET /custom/proxy-guard/metrics` exposes `resi_only_optimization: true`, `resi_bytes_saved`, `gb_resi_saved`, `resi_upstream_bytes`, `gb_resi_upstream_used`, `resi_data_reduction_percentage`, and `resi_cost_saved_usd`, rendered live in the `#resi-efficiency` (**RESI Used vs. RESI Saved**) dashboard panel.
 
-## 2. Clean Architecture & Source Layout (`v1.70.0`)
+## 2. Clean Architecture & Source Layout (`v1.70.2`)
 
 `proxy-guard` is written in **100% safe Native Rust** (zero `unsafe`, static musl binary support, `< 800` LOC per file) organized along Clean Architecture boundaries:
 
 ```text
 modules/proxy-guard/
-├── Cargo.toml                  # Crate manifest (v1.70.0)
+├── Cargo.toml                  # Crate manifest (v1.70.2)
 ├── module.json                 # Declarative gateway manifest, SQLite schema & 17 MCP tools
 ├── run.sh                      # Precompiled binary launcher for stdio-stream & daemon modes
 ├── proxy-guard                 # Prebuilt static release binary
@@ -48,7 +49,8 @@ modules/proxy-guard/
 │   │   ├── proxy_update.rs     # Single & atomic batch proxy patch entities
 │   │   ├── provider.rs         # Fixed-provider RESI allowlist & provider normalization
 │   │   ├── rules.rs            # Split-routing domain rules (Reject / Direct / Pool)
-│   │   └── metrics.rs          # Cumulative & per-pool bandwidth/cost telemetry
+│   │   ├── metrics.rs          # Cumulative & per-pool bandwidth/cost telemetry
+│   │   └── metrics_checkpoint.rs # Non-destructive baseline checkpoints & window deltas
 │   ├── ports.rs                # Inbound & outbound trait contracts
 │   ├── service/                # Application orchestrator, circuit breaker, quota & report dedup
 │   ├── rules_engine/           # Deterministic matcher (exact > suffix > catalog > default_route)
@@ -76,7 +78,7 @@ modules/proxy-guard/
 │   ├── ui/                     # Zero-CDN embedded dark-theme dashboard & inline SVG charts
 │   ├── handlers/               # HTTP REST routes, OpenAI `/v1/chat/completions`, MCP schema adapter
 │   └── mcp/                    # JSON-RPC 2.0 Streamable HTTP & MCP tool execution adapter
-└── tests/                      # 22 integration test suites + unit tests (zero warnings)
+└── tests/                      # 25+ integration test suites + unit tests (zero warnings)
 ```
 
 Detailed companion guides in the repository root:
@@ -125,15 +127,15 @@ curl -x "http://auto:<PROXY_PASSWORD>@127.0.0.1:3128" -H "X-Proxy-Dynamic-Clean:
 curl -x "http://rr-US:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
 curl -x "http://auto:<PROXY_PASSWORD>@127.0.0.1:3128" -H "X-Proxy-Round-Robin: true" https://api.ipify.org
 
-# Pin to a specific registered proxy ID
-curl -x "http://id-<PROXY_ID>:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
+# Pin to a specific registered proxy ID (preserving RESI provider policy tag)
+curl -x "http://id-<PROXY_ID>~prov-muse:<PROXY_PASSWORD>@127.0.0.1:3128" https://api.ipify.org
 ```
 
 **Data-Plane Performance & Access Control Hardening**:
 - **Zero-Copy Tunneling & Prewarmed Pools (`v1.66.0`–`v1.68.0`)**: Uses Linux `poll`/`splice` zero-copy kernel pipe forwarding, prewarmed TLS & SOCKS5 upstream pools, Happy-Eyeballs hedged dialing, and multi-record Post-Quantum TLS `ClientHello` SNI inspection without MITM certificate injection.
 - **Public Proxy Password & Loopback Self-Test (`v1.67.1+`)**: Enforces `407 Proxy Authentication Required` on `:3128` when `proxy_password` / `PROXY_GUARD_PROXY_PASSWORD` is configured, while automatically resolving `<PROXY_PASSWORD>` placeholders during loopback Dashboard `Test Module Proxy` probes.
 - **Client IP Allowlist (`client_ip_allowlist` / `PROXY_GUARD_CLIENT_IP_ALLOWLIST`)**: Enforces exact IPv4/IPv6 and CIDR (`/0..=32`, `/0..=128`, including IPv4-mapped IPv6) checks immediately at TCP `accept()`.
-- **RESI Fixed-Provider Allowlist (`resi_allowed_providers` / `PROXY_GUARD_RESI_ALLOWED_PROVIDERS`)**: Restricts paid residential (`RESI`) proxies exclusively to approved provider tags (e.g., `["meta", "domain"]`), automatically falling back to `static_ip` / `datacenter` when unapproved or omitted.
+- **RESI Fixed-Provider Allowlist (`resi_allowed_providers` / `PROXY_GUARD_RESI_ALLOWED_PROVIDERS`)**: Restricts paid residential (`RESI`) proxies exclusively to approved provider tags (e.g., `["muse", "metaaivm", "sheerid"]`), automatically falling back to `static_ip` / `datacenter` when unapproved or omitted.
 - **Per-Proxy Concurrency Cap & Automatic Quarantine/Failover**: Enforces RAII `max_concurrent_per_proxy` slot limits, places rate-limited (`429` / `403`) proxies in a **60s cooldown**, quarantines `407` auth failures for **300s**, and rotates single-gateway residential session tokens automatically on mid-flow upstream errors (`v1.68.0`).
 
 ### Mode B: Multi-Proxy Pool, 8 Rotation Strategies & Auto-Region Gateways
@@ -174,97 +176,6 @@ Configure the active rotation strategy globally via Dashboard, `POST /custom/pro
 | **Local IDE `stdio` CLI** | `toolcase-gateway --mcp --module proxy-guard` | **Unprefixed** over `stdin`/`stdout` |
 | **Global Gateway MCP (Multi-Module)** | `POST /mcp` and `GET /mcp/sse` | **Prefixed** (`proxy-guard__<tool_name>`) alongside other enabled gateway modules |
 
-### Authentication & Defense-in-Depth MCP Security (`v0.18.1+`)
-
-1. **Least-Privilege Per-Module Tokens (`GW_MCP_MODULE_KEYS` / `GW_MCP_KEY_PROXY_GUARD`)**:
-   - Configure a token scoped exclusively to `proxy-guard` in `toolcase-gateway/.env`:
-     ```ini
-     GW_API_KEY=tc_global_admin_secret
-     GW_MCP_KEY_PROXY_GUARD=pg_mcp_least_privilege_secret
-     # Or comma-separated for multiple modules:
-     # GW_MCP_MODULE_KEYS=proxy-guard:pg_mcp_least_privilege_secret,muse-ai:muse_secret
-     GW_TRUST_LOOPBACK=true
-     GW_MCP_ALLOWED_ORIGINS=https://gateway.genrostore.com
-     ```
-   - Verified in fixed-iteration constant time (`constant_time_eq`). Presenting `GW_MCP_KEY_PROXY_GUARD` on global `/mcp`, `/api/v1/*`, or any sibling module (`/mcp/muse-ai`) fails closed with **`HTTP 403 Forbidden`**.
-2. **Direct Loopback vs. External Reverse-Proxy Guard (`GW_TRUST_LOOPBACK=true`)**:
-   - Direct local processes on `127.0.0.1` / `::1` without reverse-proxy headers (`Cf-Connecting-Ip`, `Cf-Ray`, `X-Forwarded-For`, `Forwarded`) can call `/mcp/proxy-guard` and `/custom/proxy-guard/*` without bearer headers when `GW_TRUST_LOOPBACK=true`, whereas all Cloudflare Tunnel / external requests strictly require `Authorization: Bearer <TOKEN>`, `X-API-Key: <TOKEN>`, or `/mcp/proxy-guard/t/<TOKEN>`.
-3. **DNS-Rebinding `Origin` Guard & Input Validation**:
-   - Non-loopback browser `Origin` headers not listed in `GW_MCP_ALLOWED_ORIGINS` are rejected with `HTTP 403 Forbidden`.
-   - Unsupported `MCP-Protocol-Version` headers return `HTTP 400 Bad Request`.
-   - All `tools/call` arguments enforce JSON Schema required/type checks, recursive NUL-byte (`\0`) rejection (`-32602`), and SSRF validation on outbound probe URLs.
-
-### IDE & Agent Configuration Examples
-
-**Claude Desktop / Cursor / Windsurf (Remote Streamable HTTP with Scoped Token)**:
-
-```json
-{
-  "mcpServers": {
-    "proxy-guard": {
-      "type": "streamable-http",
-      "url": "https://gateway.genrostore.com/mcp/proxy-guard",
-      "headers": {
-        "Authorization": "Bearer pg_mcp_least_privilege_secret"
-      }
-    }
-  }
-}
-```
-
-**Headerless Web MCP Connector (Path-Token URL)**:
-
-```text
-https://gateway.genrostore.com/mcp/proxy-guard/t/pg_mcp_least_privilege_secret
-```
-
-**Local CLI `stdio` Mode**:
-
-```json
-{
-  "mcpServers": {
-    "proxy-guard": {
-      "command": "/home/ubuntu/toolcase-gateway/target/release/toolcase-gateway",
-      "args": ["--mcp", "--module", "proxy-guard"]
-    }
-  }
-}
-```
-
-**cURL Streamable HTTP Verification (`2025-11-25`)**:
-
-```bash
-# 1. Initialize isolated proxy-guard MCP session
-curl -sS -X POST http://127.0.0.1:20129/mcp/proxy-guard \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer pg_mcp_least_privilege_secret" \
-  -d '{
-    "jsonrpc": "2.0",
-    "id": 1,
-    "method": "initialize",
-    "params": {
-      "protocolVersion": "2025-11-25",
-      "capabilities": {},
-      "clientInfo": { "name": "mcp-verify", "version": "1.0.0" }
-    }
-  }'
-
-# 2. Call unprefixed get_next_proxy tool
-curl -sS -X POST http://127.0.0.1:20129/mcp/proxy-guard \
-  -H "Content-Type: application/json" \
-  -H "MCP-Protocol-Version: 2025-11-25" \
-  -H "Authorization: Bearer pg_mcp_least_privilege_secret" \
-  -d '{
-    "jsonrpc": "2.0",
-    "id": 2,
-    "method": "tools/call",
-    "params": {
-      "name": "get_next_proxy",
-      "arguments": { "country": "US", "dynamic_clean": true, "mask_credentials": true }
-    }
-  }'
-```
-
 ### Complete 17-Tool MCP Catalog
 
 On `/mcp/proxy-guard` and `/custom/proxy-guard/mcp`, call tools by their **unprefixed** name below (on global `/mcp`, prefix with `proxy-guard__`):
@@ -284,7 +195,7 @@ On `/mcp/proxy-guard` and `/custom/proxy-guard/mcp`, call tools by their **unpre
 | `optimize_flow` | `requests` | *(none)* | Analyzes a batch of HTTP URLs or HAR 1.2 entries and computes total request reduction, saved MB, and USD savings. |
 | `configure_rules` | *(none)* | `block_analytics`, `block_ads`, `block_telemetry`, `block_media`, `block_fonts`, `cost_per_gb_usd`, `add_whitelist_domains`, `add_blocked_domains`, `add_direct_bypass_domains`, `add_pool_routes`, `default_route`, `cache`, `resi_allowed_providers` | Updates blocking categories, `BypassDirect` split-routing domains, named pool routes, Dual-Tier LRU cache settings, and RESI provider allowlists. |
 | `generate_script` | `target` | *(none)* | Generates ready-to-run zero-bloat interceptor code for `playwright` (`playwright_ts` / `playwright_py`), `puppeteer`, or `mitmproxy`. |
-| `get_metrics` | *(none)* | *(none)* | Returns cumulative and per-pool request counts, blocked/cached ratios, upstream TX/RX bytes, saved bytes, and USD saved. |
+| `get_metrics` | *(none)* | `checkpoint`, `clear_checkpoint`, `label` | Returns cumulative & RESI-scoped metrics, and optionally sets/clears a non-destructive `metrics_checkpoint` with `since_checkpoint` window delta. |
 | `get_request_logs` | *(none)* | `limit` | Returns recent intercepted request audit entries (disposition, client IP, pool/proxy used, latency, bytes saved). |
 | `chat` | *(none)* | `messages`, `prompt` | OpenAI-compatible natural-language assistant for querying pool health, savings metrics, or URL disposition. |
 | `list_models` | *(none)* | *(none)* | Lists OpenAI-compatible model identifiers exposed by `proxy-guard`. |
@@ -295,7 +206,7 @@ When mounted inside `toolcase-gateway` (`http://127.0.0.1:20129/custom/proxy-gua
 
 | Method & Path | Purpose |
 | :--- | :--- |
-| `GET /health` | Liveness & crate version check (`{"status":"healthy","module":"proxy-guard","version":"1.70.0"}`) |
+| `GET /health` | Liveness & crate version check (`{"status":"healthy","module":"proxy-guard","version":"1.70.2"}`) |
 | `GET /ui` | Self-contained zero-CDN Interactive Dashboard HTML |
 | `GET, POST /config` | Read or update module configuration (`proxy_password`, `client_ip_allowlist`, `max_concurrent_per_proxy`, `resi_allowed_providers`, `upstream_proxy_pool`) |
 | `GET, POST /module-proxy` | Build 4-field `:3128` client credentials (`server_address`, `port`, `account`, `password`), `socks5_proxy`, `local_url`, and `ssh_tunnel` |
@@ -307,7 +218,7 @@ When mounted inside `toolcase-gateway` (`http://127.0.0.1:20129/custom/proxy-gua
 | `POST /proxies/range-check` | Expand host/IP ranges, probe exit IPs concurrently, and optionally register healthy proxies |
 | `GET, POST /proxies/next` | Lease next proxy according to active/overridden strategy, country, region, session, and provider (alias: `/proxies/lease`) |
 | `POST /proxies/strategy` | Update global rotation strategy (`cost_bandit`, `p2c_peak_ewma`, `dynamic_clean`, `clean_strict`, `round_robin`, `sticky_session`, `lowest_failures`, `random`) |
-| `POST /proxies/report` | Report upstream outcome (`success`, `status_code: 429\|403\|407`, `latency_ms`) for circuit-breaker cooldown & bandit scoring (alias: `/proxies/feedback`) |
+| `POST /proxies/report` | Report upstream outcome (`success`, `status_code: 429\|403\|407`, `pre_interceptor_savings`, `bytes_saved`) for circuit-breaker cooldown & RESI savings |
 | `GET, POST /proxies/test` | Run live SSRF-protected connectivity & exit-IP probe on a proxy ID, ad-hoc URL, or pool candidate |
 | `POST /proxies/test-all` | Probe all enabled proxies (or filtered country/group) concurrently |
 | `POST /proxies/restore-all` | Clear active `429`/`403` cooldowns and `407` quarantines across all proxies |
@@ -315,25 +226,17 @@ When mounted inside `toolcase-gateway` (`http://127.0.0.1:20129/custom/proxy-gua
 | `POST /optimize-flow` | Batch-analyze HTTP request list or HAR 1.2 log for bandwidth & USD savings |
 | `GET, POST /rules` | Inspect or update blocking categories, split-routing domains, and Dual-Tier HTTP cache rules |
 | `POST /cache/clear` | Flush the in-memory HTTP response cache |
-| `GET /metrics` & `POST /metrics/reset` | Read or reset cumulative & per-pool traffic telemetry |
+| `GET /metrics` & `POST /metrics/reset` | Read (including `since_checkpoint` delta) or reset cumulative & per-pool traffic telemetry |
+| `GET, POST, DELETE /metrics/checkpoint` | Snapshot, inspect, or clear a non-destructive baseline checkpoint for RESI delta tracking |
 | `GET /logs`, `GET /logs/files`, `POST /logs/clear` | Query live audit logs, download rotated ZIP debug logs, or clear logs |
 | `GET /scripts/<target>` | Download generated interceptor script (`playwright-ts`, `playwright-py`, `puppeteer`, `mitmproxy`) |
 | `GET /v1/models` & `POST /v1/chat/completions` | OpenAI-compatible model listing and chat completion endpoints |
 
-## 6. Interactive Dashboard UI (`/custom/proxy-guard/ui`)
-
-- **Module Proxy Connection & Tool Setup Card**: Protocol toggle (`http` / `socks5`), **Dynamic Clean** & **Round-Robin** switches, copyable 4-field credentials, `Set Password` / `Client IP Allowlist` / `Max Concurrent` controls, target switcher (`Direct Origin`, `127.0.0.1`, `Copy SSH Tunnel`), loopback-aware `Test Module Proxy` button (`v1.67.1+`), and 1-click code tabs (`4-Field Apps`, `Playwright TS`, `Playwright Py`, `Puppeteer`, `Camoufox`, `requests / httpx`, `cURL & Env`).
-- **Country & Regional Grouping**: Collapsible country and regional headers (`US`, `JP`, `NA (Region)`, `EU (Region)`), per-group **Select All**, **Test Group** parallel probing, and 1-click **"Use in Module Proxy"** pinning.
-- **Sticky Template Active Preview (`v1.68.2+`) & Range Import**: Quick-Add and Edit modals highlight active sticky presets (`✓ Active Template: <pattern> · TTL <N>s`), render `Sticky · <TTL>s` and `Group · N IPs` badges in the pool table, and support bulk edit/delete.
-- **Real-Time SVG Telemetry**: Request Disposition Donut, Bandwidth Saved vs. Upstream TX/RX, Per-Pool Traffic Attribution, and Pool Health status with live cooldown countdowns and 1-click **Restore**.
-
-## 7. Build, Verification & Quality Gates
+## 6. Build, Verification & Quality Gates
 
 ```bash
 cd modules/proxy-guard
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked
 ```
-
-All 22 integration test suites and unit tests pass with zero warnings, zero `unsafe` blocks, and full SonarCloud quality-gate compliance.
