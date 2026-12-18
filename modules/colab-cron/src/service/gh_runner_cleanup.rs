@@ -1,18 +1,24 @@
 //! Application Layer: Colab & GitHub Actions Expired/Trash Session Cleanup.
 //!
-//! Scans all enabled logged-in Colab accounts to reclaim untracked `[?]` orphan sessions
-//! and offline named Colab sessions, clears stale capacity cooldowns when VMs free up, and
-//! deletes stale `offline` Colab-owned GitHub Actions runner registrations while strictly
-//! protecting `online`/`busy` and non-Colab runners.
+//! Scans all enabled logged-in Colab accounts natively in Rust (`v1.18.4+`, zero Python
+//! subprocesses) to reclaim untracked `[?]` orphan sessions and offline named Colab sessions,
+//! clears stale capacity cooldowns when VMs free up, and deletes stale `offline` Colab-owned
+//! GitHub Actions runner registrations while strictly protecting `online`/`busy` and non-Colab
+//! runners.
 
 use crate::domain::{DomainError, MAX_TARGET_RUNNERS};
 use crate::service::gh_runner_keepalive::is_target_slot_name;
 use crate::service::gh_runner_liveness::strip_recovery_slot_suffix;
 use crate::service::ColabCronService;
 use serde::Serialize;
+use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MAX_PARALLEL_CLEANUP_WORKERS: usize = 4;
+pub(crate) const FULL_CLEANUP_SWEEP_INTERVAL_SECS: u64 = 900;
+const FULL_CLEANUP_STAMP_FILE: &str = "colab-cron-full-cleanup.stamp";
+
+type OfflineGitHubRunnerEntry = (String, String, u64);
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct SessionCleanupReport {
@@ -24,6 +30,26 @@ pub struct SessionCleanupReport {
 }
 
 impl ColabCronService {
+    pub(crate) fn record_full_cleanup_stamp(&self, now: u64) {
+        self.last_full_cleanup_at.store(now, Ordering::SeqCst);
+        if let Some(dir) = self.storage.lock_dir() {
+            if fs::create_dir_all(&dir).is_ok() {
+                let _ = fs::write(dir.join(FULL_CLEANUP_STAMP_FILE), format!("{now}\n"));
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_periodic_full_cleanup_due(&self, now: u64) -> bool {
+        let last_ts = self
+            .storage
+            .lock_dir()
+            .and_then(|dir| fs::read_to_string(dir.join(FULL_CLEANUP_STAMP_FILE)).ok())
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .unwrap_or_else(|| self.last_full_cleanup_at.load(Ordering::SeqCst));
+        last_ts == 0 || now.saturating_sub(last_ts) >= FULL_CLEANUP_SWEEP_INTERVAL_SECS
+    }
+
     /// Scans all enabled logged-in Colab accounts and reclaims untracked `[?]` orphan sessions.
     /// When `prune_offline_named` is true AND GitHub PAT queries succeed for saved targets,
     /// also terminates named sessions whose GitHub runner is no longer `online` (never touching
@@ -77,11 +103,12 @@ impl ColabCronService {
             .as_ref()
             .map(|(cid, csec)| (cid.as_str(), csec.as_str()));
         let mut report = SessionCleanupReport::default();
+
+        // Snapshot GitHub online + offline Colab-owned runners in a single deduplicated pass.
+        let (protected_online, offline_gh_runners, can_prune_named) =
+            self.collect_github_runner_cleanup_snapshot(&targets, prune_offline_named);
+
         if !accounts.is_empty() {
-            // Snapshot GitHub online runners once, then scan Colab accounts via a bounded worker
-            // pool (`<= 4` concurrent `colab sessions` subprocesses) to avoid CPU thundering-herd.
-            let (protected_online, _, can_prune_named) =
-                self.collect_github_runner_cleanup_snapshot(&targets, prune_offline_named);
             let next_idx = AtomicUsize::new(0);
             let workers = accounts.len().clamp(1, MAX_PARALLEL_CLEANUP_WORKERS);
             let batches: Vec<Vec<_>> = std::thread::scope(|s| {
@@ -124,25 +151,27 @@ impl ColabCronService {
                     }
                     Err(e) => report.errors.push(format!("{}: {e}", acct.id)),
                 }
-                // Persist any OAuth access_token refreshed by `colab sessions` or 401 unassign retry (`BUG-5`).
                 self.sync_refreshed_account_token(acct);
                 self.sync_account_tracked_sessions_with_freed(acct, freed_any);
             }
         }
 
-        self.delete_offline_colab_github_runners(&targets, prune_offline_named, &mut report)?;
+        self.delete_offline_colab_github_runners(
+            &offline_gh_runners,
+            can_prune_named,
+            &mut report,
+        )?;
+        self.record_full_cleanup_stamp(self.now());
         Ok(report)
     }
 
     fn delete_offline_colab_github_runners(
         &self,
-        targets: &[crate::domain::SavedRunnerTarget],
-        prune_offline_named: bool,
+        offline_gh_runners: &[OfflineGitHubRunnerEntry],
+        can_delete_gh: bool,
         report: &mut SessionCleanupReport,
     ) -> Result<(), DomainError> {
-        let (_, offline_gh_runners, can_delete_gh) =
-            self.collect_github_runner_cleanup_snapshot(targets, prune_offline_named);
-        if !can_delete_gh {
+        if !can_delete_gh || offline_gh_runners.is_empty() {
             return Ok(());
         }
         let secrets = {
@@ -153,10 +182,10 @@ impl ColabCronService {
             guard.secrets_map()
         };
         for (repo, secret_name, runner_id) in offline_gh_runners {
-            if let Some(pat) = secrets.get(&secret_name) {
+            if let Some(pat) = secrets.get(secret_name) {
                 match self
                     .github_actions
-                    .delete_repo_runner(&repo, runner_id, pat)
+                    .delete_repo_runner(repo, *runner_id, pat)
                 {
                     Ok(()) => report.github_offline_removed += 1,
                     Err(e) => report
@@ -244,17 +273,27 @@ impl ColabCronService {
         &self,
         targets: &[crate::domain::SavedRunnerTarget],
         prune_offline_named: bool,
-    ) -> (Vec<String>, Vec<(String, String, u64)>, bool) {
+    ) -> (Vec<String>, Vec<OfflineGitHubRunnerEntry>, bool) {
         let mut protected_online: Vec<String> = Vec::new();
-        let mut offline_gh_runners: Vec<(String, String, u64)> = Vec::new();
+        let mut offline_gh_runners: Vec<OfflineGitHubRunnerEntry> = Vec::new();
         if !prune_offline_named || targets.is_empty() {
             return (protected_online, offline_gh_runners, false);
         }
         let mut any_target_readable = false;
+        let mut seen_repos = std::collections::HashMap::new();
         for t in targets {
-            if let Ok(runners) =
-                self.list_github_repo_runners(&t.repo_full_name, &t.github_secret_name)
-            {
+            let repo_key = (
+                t.repo_full_name.to_ascii_lowercase(),
+                t.github_secret_name.clone(),
+            );
+            let res = seen_repos
+                .entry(repo_key)
+                .or_insert_with(|| {
+                    self.list_github_repo_runners(&t.repo_full_name, &t.github_secret_name)
+                        .map_err(|e| e.to_string())
+                })
+                .clone();
+            if let Ok(runners) = res {
                 any_target_readable = true;
                 for r in runners {
                     if r.status.eq_ignore_ascii_case("online") {
@@ -264,11 +303,10 @@ impl ColabCronService {
                         && r.id > 0
                         && is_colab_owned_runner(&r, &t.runner_name)
                     {
-                        offline_gh_runners.push((
-                            t.repo_full_name.clone(),
-                            t.github_secret_name.clone(),
-                            r.id,
-                        ));
+                        let entry = (t.repo_full_name.clone(), t.github_secret_name.clone(), r.id);
+                        if !offline_gh_runners.contains(&entry) {
+                            offline_gh_runners.push(entry);
+                        }
                     }
                 }
             } else {
@@ -313,7 +351,8 @@ fn sanitize_runner_session_slug(raw: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-fn is_colab_owned_runner(
+#[must_use]
+pub(crate) fn is_colab_owned_runner(
     runner: &crate::ports::GitHubActionsRunnerInfo,
     target_base_name: &str,
 ) -> bool {

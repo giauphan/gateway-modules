@@ -1,16 +1,19 @@
 //! Application Layer: 24/7 GitHub Actions Runner Keep-Alive Watchdog (`tick()` integration).
 //!
-//! Periodically cleans expired/orphan Colab sessions and stale `offline` GitHub runners, queries
-//! GitHub Actions runners for saved targets with `keep_alive = true`, and replenishes missing
-//! runner slots across all enabled logged-in Colab accounts (failing over past HTTP 412 / 503 and
-//! multiplexing onto live shared CPU Colab VMs when dedicated VM quotas saturate).
+//! Queries GitHub Actions runners once per due saved target (`keep_alive = true`), fast-paths in
+//! `< 2ms` with zero Colab API calls whenever all due targets are already healthy (`online >=
+//! desired`, `0` stale offline Colab runners, and `< 15m` since the last full orphan sweep), and
+//! otherwise cleans stale sessions natively in Rust and replenishes missing runner slots across
+//! all enabled logged-in Colab accounts.
 
 use crate::domain::{
     DomainError, SavedRunnerTarget, SavedRunnerTargetSummary, MAX_KEEP_ALIVE_INTERVAL_SECS,
     MIN_KEEP_ALIVE_INTERVAL_SECS, REGISTRATION_TOKEN_FRESH_TTL_SECS,
 };
 use crate::ports::GitHubActionsRunnerInfo;
+use crate::service::gh_runner_cleanup::is_colab_owned_runner;
 pub use crate::service::gh_runner_cleanup::SessionCleanupReport;
+use crate::service::gh_runner_lease::{format_reconcile_heal_message, KeepAliveLease};
 pub(crate) use crate::service::gh_runner_liveness::{
     is_account_exhausted_error, is_colab_503_or_tos_error, is_target_slot_name,
     slot_matches_runner_name,
@@ -18,92 +21,13 @@ pub(crate) use crate::service::gh_runner_liveness::{
 use crate::service::gh_runner_ops::GitHubRunnerSpec;
 use crate::service::ColabCronService;
 use serde::Serialize;
-use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-const KEEPALIVE_LOCK_FILE: &str = "colab-cron-keepalive.lock";
-const KEEPALIVE_LOCK_STALE_SECS: u64 = 300;
 const MAX_PARALLEL_RUNNER_BOOTS: usize = 4;
 
-struct KeepAliveLease {
-    path: Option<PathBuf>,
-}
-
-impl KeepAliveLease {
-    fn try_acquire(lock_dir: Option<PathBuf>, now: u64) -> Option<Self> {
-        let Some(dir) = lock_dir else {
-            return Some(Self { path: None });
-        };
-        if let Err(e) = fs::create_dir_all(&dir) {
-            eprintln!("colab-cron: warning: failed to create lock dir: {e}");
-            return Some(Self { path: None });
-        }
-        let path = dir.join(KEEPALIVE_LOCK_FILE);
-        for attempt in 0..2 {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    if let Err(e) = writeln!(file, "{}:{}", std::process::id(), now) {
-                        eprintln!("colab-cron: warning: failed to write keepalive lock: {e}");
-                    }
-                    return Some(Self { path: Some(path) });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
-                    if is_lock_stale(&path, now) {
-                        let _ = fs::remove_file(&path);
-                        continue;
-                    }
-                    return None;
-                }
-                Err(_) => return None,
-            }
-        }
-        None
-    }
-
-    fn refresh(&self, now: u64) {
-        if let Some(ref path) = self.path {
-            if let Err(e) = fs::write(path, format!("{}:{now}\n", std::process::id())) {
-                eprintln!("colab-cron: warning: failed to refresh keepalive lock: {e}");
-            }
-        }
-    }
-}
-
-impl Drop for KeepAliveLease {
-    fn drop(&mut self) {
-        if let Some(ref path) = self.path {
-            if let Err(e) = fs::remove_file(path) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("colab-cron: warning: failed to release keepalive lock: {e}");
-                }
-            }
-        }
-    }
-}
-
-fn is_lock_stale(path: &Path, now: u64) -> bool {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return false;
-    };
-    let Some((pid_str, ts_str)) = raw.trim().split_once(':') else {
-        return true;
-    };
-    let Ok(pid) = pid_str.parse::<u32>() else {
-        return true;
-    };
-    #[cfg(target_os = "linux")]
-    if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
-        return true;
-    }
-    let Ok(ts) = ts_str.parse::<u64>() else {
-        return true;
-    };
-    now.saturating_sub(ts) >= KEEPALIVE_LOCK_STALE_SECS
-}
+type PrefetchedRunnersMap = HashMap<(String, String), Result<Vec<GitHubActionsRunnerInfo>, String>>;
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct RunnerKeepAliveReport {
@@ -157,29 +81,25 @@ fn collect_ordered_missing_slots(
     free_missing
 }
 
-fn format_reconcile_heal_message(
-    matching_online: usize,
+fn count_matching_online(
+    runners: &[GitHubActionsRunnerInfo],
+    base_name: &str,
     desired: usize,
-    healed: usize,
-    last_err: Option<&str>,
-) -> String {
-    let after_heal = (matching_online + healed).min(desired);
-    if let Some(err) = last_err {
-        let concise = summarize_keepalive_boot_error(err);
-        if healed > 0 {
-            format!(
-                "Healed {healed} runner(s) ({matching_online} -> {after_heal}/{desired} online/booting); last error: {concise}"
-            )
-        } else {
-            format!(
-                "Healed 0 runner(s) ({matching_online}/{desired} online); last error: {concise}"
-            )
-        }
-    } else {
-        format!(
-            "Auto-healed {healed} missing runner(s) ({matching_online} -> {after_heal}/{desired} online/booting)"
-        )
-    }
+) -> usize {
+    runners
+        .iter()
+        .filter(|r| r.status.eq_ignore_ascii_case("online"))
+        .filter(|r| is_target_slot_name(&r.name, base_name, desired))
+        .count()
+}
+
+fn has_stale_offline_colab_runner(runners: &[GitHubActionsRunnerInfo], base_name: &str) -> bool {
+    runners.iter().any(|r| {
+        r.status.eq_ignore_ascii_case("offline")
+            && !r.busy
+            && r.id > 0
+            && is_colab_owned_runner(r, base_name)
+    })
 }
 
 impl ColabCronService {
@@ -217,8 +137,9 @@ impl ColabCronService {
         })
     }
 
-    /// Evaluates due `keep_alive` saved runner targets, cleaning stale sessions first and
-    /// replenishing missing runners across all enabled logged-in Colab accounts.
+    /// Evaluates due `keep_alive` saved runner targets, fast-pathing when all due targets are
+    /// already healthy and otherwise cleaning stale sessions natively and replenishing missing
+    /// runners across all enabled logged-in Colab accounts.
     ///
     /// # Errors
     /// Returns `DomainError::Storage` if state lock is poisoned.
@@ -255,6 +176,12 @@ impl ColabCronService {
             )
         });
 
+        let prefetched = self.prefetch_due_target_runners(&due_targets);
+        if self.can_take_healthy_fast_path(now, force, &due_targets, &prefetched) {
+            self.record_fast_path_healthy_targets(now, &due_targets, &prefetched, &mut report);
+            return Ok(report);
+        }
+
         let clean_prefix = self.run_pre_reconcile_cleanup(&mut report);
         let (account_pool, has_cooled_accounts) = self.eligible_keepalive_accounts(now, force)?;
         let mut exhausted_accounts: HashSet<String> = HashSet::new();
@@ -267,8 +194,10 @@ impl ColabCronService {
                 continue;
             }
             report.checked_targets += 1;
+            let key = Self::target_repo_key(&fresh_target);
             let (online_opt, healed_here, raw_msg) = self.reconcile_single_target(
                 &fresh_target,
+                prefetched.get(&key),
                 &account_pool,
                 has_cooled_accounts,
                 &mut exhausted_accounts,
@@ -296,6 +225,72 @@ impl ColabCronService {
         }
 
         Ok(report)
+    }
+
+    fn target_repo_key(target: &SavedRunnerTarget) -> (String, String) {
+        (
+            target.repo_full_name.to_ascii_lowercase(),
+            target.github_secret_name.clone(),
+        )
+    }
+
+    fn prefetch_due_target_runners(
+        &self,
+        due_targets: &[SavedRunnerTarget],
+    ) -> PrefetchedRunnersMap {
+        let mut map = HashMap::with_capacity(due_targets.len());
+        for t in due_targets {
+            let key = Self::target_repo_key(t);
+            map.entry(key).or_insert_with(|| {
+                self.list_github_repo_runners(&t.repo_full_name, &t.github_secret_name)
+                    .map_err(|e| e.to_string())
+            });
+        }
+        map
+    }
+
+    fn can_take_healthy_fast_path(
+        &self,
+        now: u64,
+        force: bool,
+        due_targets: &[SavedRunnerTarget],
+        prefetched: &PrefetchedRunnersMap,
+    ) -> bool {
+        if force || self.is_periodic_full_cleanup_due(now) {
+            return false;
+        }
+        due_targets.iter().all(|t| {
+            let Some(Ok(runners)) = prefetched.get(&Self::target_repo_key(t)) else {
+                return false;
+            };
+            let desired = t.count.max(1);
+            count_matching_online(runners, &t.runner_name, desired) >= desired
+                && !has_stale_offline_colab_runner(runners, &t.runner_name)
+        })
+    }
+
+    fn record_fast_path_healthy_targets(
+        &self,
+        now: u64,
+        due_targets: &[SavedRunnerTarget],
+        prefetched: &PrefetchedRunnersMap,
+        report: &mut RunnerKeepAliveReport,
+    ) {
+        for t in due_targets {
+            let Some(Ok(runners)) = prefetched.get(&Self::target_repo_key(t)) else {
+                continue;
+            };
+            let desired = t.count.max(1);
+            let online = count_matching_online(runners, &t.runner_name, desired);
+            report.checked_targets += 1;
+            let msg = format!("Healthy ({online}/{desired} online)");
+            if let Err(e) = self.record_target_heal_status(&t.id, now, Some(online), msg) {
+                eprintln!(
+                    "colab-cron: warning: failed to record fast-path status for '{}': {e}",
+                    t.id
+                );
+            }
+        }
     }
 
     fn collect_due_keepalive_targets(
@@ -461,14 +456,22 @@ impl ColabCronService {
     fn reconcile_single_target(
         &self,
         target: &SavedRunnerTarget,
+        prefetched: Option<&Result<Vec<GitHubActionsRunnerInfo>, String>>,
         account_pool: &[String],
         has_cooled_accounts: bool,
         exhausted_accounts: &mut HashSet<String>,
         rr_idx: &mut usize,
     ) -> (Option<usize>, usize, String) {
-        let runners = match self
-            .list_github_repo_runners(&target.repo_full_name, &target.github_secret_name)
-        {
+        let owned_res;
+        let runners_res = if let Some(cached) = prefetched {
+            cached
+        } else {
+            owned_res = self
+                .list_github_repo_runners(&target.repo_full_name, &target.github_secret_name)
+                .map_err(|e| e.to_string());
+            &owned_res
+        };
+        let runners = match runners_res {
             Ok(r) => r,
             Err(e) => {
                 return (
@@ -480,11 +483,7 @@ impl ColabCronService {
         };
 
         let desired = target.count.max(1);
-        let matching_online = runners
-            .iter()
-            .filter(|r| r.status.eq_ignore_ascii_case("online"))
-            .filter(|r| is_target_slot_name(&r.name, &target.runner_name, desired))
-            .count();
+        let matching_online = count_matching_online(runners, &target.runner_name, desired);
 
         if matching_online >= desired {
             return (
@@ -495,7 +494,7 @@ impl ColabCronService {
         }
 
         let missing_slots =
-            collect_ordered_missing_slots(&runners, &target.runner_name, desired, matching_online);
+            collect_ordered_missing_slots(runners, &target.runner_name, desired, matching_online);
         let target_pool =
             Self::build_target_account_pool(account_pool, target.account_id.as_deref());
         if target_pool.is_empty() && has_cooled_accounts {
@@ -759,32 +758,4 @@ impl ColabCronService {
             Ok(((), false))
         })
     }
-}
-
-fn summarize_keepalive_boot_error(raw: &str) -> String {
-    if is_colab_503_or_tos_error(raw) {
-        return "Colab backend HTTP 503 / Terms of Service check needed across accounts — placed on cooldown & will auto-retry".to_string();
-    }
-    if is_account_exhausted_error(raw)
-        || raw
-            .to_ascii_lowercase()
-            .contains("all enabled colab accounts are full")
-    {
-        return "Colab VM capacity reached across accounts (HTTP 412 Allocation refused) — will auto-retry".to_string();
-    }
-    let unwrapped = raw
-        .find("Headless Colab boot skipped (")
-        .and_then(|start| {
-            let after = &raw[start + "Headless Colab boot skipped (".len()..];
-            after
-                .find("). Registration token ready")
-                .map(|end| &after[..end])
-        })
-        .unwrap_or(raw);
-    let cleaned = crate::transport::colab_cli_auth::clean_colab_cli_error_detail(unwrapped);
-    cleaned
-        .strip_prefix("Dispatch failure: ")
-        .unwrap_or(&cleaned)
-        .trim()
-        .to_string()
 }

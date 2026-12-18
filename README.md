@@ -63,7 +63,7 @@ gateway-modules/
 | **`tiktok-studio`** | **TikTok Creator Studio Adapter** | `1.1.0` | `/custom/tiktok` | `studio`, `items`, `download`, `publish`, `upload`, `chat_completions`, `models`, `mcp` | [`modules/tiktok-studio`](modules/tiktok-studio) |
 | **`proxy-guard`** | **Proxy Guard & Traffic Optimizer** | `1.72.0` | `/custom/proxy-guard` | `traffic_optimization`, `adblock`, `proxy_interception`, `analytics_filtering`, `bandwidth_saving`, `mcp` | [`modules/proxy-guard`](modules/proxy-guard) |
 | **`gemini-web-module`** | **Gemini Web Module** | `0.3.9` | `/custom/gemini-web` | `chat_completions`, `models`, `tasks`, `conversations`, `mcp` | [`modules/gemini-web-module`](modules/gemini-web-module) |
-| **`colab-cron`** | **Colab CI/CD & Cron Orchestrator** | `1.18.3` | `/custom/colab-cron` | `cron`, `cicd`, `colab_cluster`, `tasks`, `mcp`, `persistent_stdio`, `models`, `chat_completions` | [`modules/colab-cron`](modules/colab-cron) |
+| **`colab-cron`** | **Colab CI/CD & Cron Orchestrator** | `1.18.4` | `/custom/colab-cron` | `cron`, `cicd`, `colab_cluster`, `tasks`, `mcp`, `persistent_stdio`, `models`, `chat_completions` | [`modules/colab-cron`](modules/colab-cron) |
 | **`muse-ai`** | **Muse AI Standalone Module** | `0.3.0` | `/custom/muse-ai` | `chat_completions`, `chat`, `models`, `image`, `video`, `skills`, `memory`, `threads`, `cron`, `mcp`, `persistent_stdio` | [`modules/muse-ai`](modules/muse-ai) |
 | **`mcp-connect-gemini-web`** | **MCP Connect Gemini Web** | `1.6.2` | `/custom/mcp-connect-gemini-web` | `mcp`, `streamable_http`, `agy_bridge`, `cloudflare_tunnel`, `tasks` | [`modules/mcp-connect-gemini-web`](modules/mcp-connect-gemini-web) |
 
@@ -73,7 +73,7 @@ Every module in this repository exposes **both** an isolated gateway MCP control
 
 | Module ID | Version | Tools | Isolated Gateway MCP | Headerless Path-Token MCP | Direct Standalone MCP | Scoped Env Key |
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- |
-| `colab-cron` | `1.18.3` | 37 | `POST /mcp/colab-cron` | `/mcp/colab-cron/t/<tok>` | `POST /custom/colab-cron/mcp` | `GW_MCP_KEY_COLAB_CRON` |
+| `colab-cron` | `1.18.4` | 37 | `POST /mcp/colab-cron` | `/mcp/colab-cron/t/<tok>` | `POST /custom/colab-cron/mcp` | `GW_MCP_KEY_COLAB_CRON` |
 | `proxy-guard` | `1.72.0` | 18 | `POST /mcp/proxy-guard` | `/mcp/proxy-guard/t/<tok>` | `POST /custom/proxy-guard/mcp` | `GW_MCP_KEY_PROXY_GUARD` |
 | `muse-ai` | `0.3.0` | 13 | `POST /mcp/muse-ai` | `/mcp/muse-ai/t/<tok>` | `POST /custom/muse-ai/mcp` | `GW_MCP_KEY_MUSE_AI` |
 | `daily-news` | `1.22.9` | 11 | `POST /mcp/daily-news` | `/mcp/daily-news/t/<tok>` | `POST /custom/daily-news/mcp` | `GW_MCP_KEY_DAILY_NEWS` |
@@ -94,7 +94,7 @@ Every module in this repository exposes **both** an isolated gateway MCP control
 
 ### Module Highlights: `colab-cron`
 - **Native Rust Cronjob & CI/CD Engine**: Full 5/6-field cron & `@every`/`@daily` UTC scheduler with overlap policies (`skip_if_running`, `allow`, `cancel_previous`, `queue`), acyclic DAG dependency resolution, and Cartesian matrix builds.
-- **Multi-Google Colab Fleet, Native Tunnel Keep-Alive & Auto-Failover (`v1.18.3`)**: Orchestrates up to 32 parallel GitHub Actions self-hosted runners per saved target across multiple Google Colab accounts with 60s native Rust `/tun/m/<endpoint>/keep-alive/?authuser=0` + runtime-proxy heartbeats and in-VM Jupyter kernel liveness pulses (preventing ~11m disconnected-client VM teardown), universal preferred-account spillover (`launch`, `launch-batch`, `launch-multi`, `launch-all`, and 24/7 `keep_alive`), clean `.runner` reuse & `-r<digits>` busy-slot fallback, and automatic HTTP `412` / `503` cooldown clearing on VM reclamation.
+- **Multi-Google Colab Fleet, Zero-Python Watchdog, Native Tunnel Keep-Alive & Auto-Failover (`v1.18.4`)**: Orchestrates up to 32 parallel GitHub Actions self-hosted runners per saved target across multiple Google Colab accounts with Zero-Python native Rust `/tun/m/assignments` orphan/session cleanup, `< 2ms` Healthy Watchdog Fast-Path (`0` steady-state Colab HTTP calls when all targets are healthy), 4x live-VM CPU runner multiplexing, 60s native Rust `/tun/m/<endpoint>/keep-alive/?authuser=0` + runtime-proxy heartbeats and in-VM Jupyter kernel liveness pulses, universal preferred-account spillover, clean `.runner` reuse & `-r<digits>` busy-slot fallback, and automatic HTTP `412` / `503` cooldown clearing on VM reclamation.
 - **1-Click `.ipynb` & Bootstrap Generator**: Generates ready-to-import Google Colab notebooks and 1-line Python workers with hardware auto-probing, Google Drive cache integration, and secret masking.
 - **Security & Persistence**: SQLite WAL + atomic JSON storage, zero-copy `Cow` secret redaction in logs, constant-time GitHub HMAC-SHA256 webhook verification, SSRF blocking, and an interactive zero-CDN web dashboard at `/custom/colab-cron/ui`.
 

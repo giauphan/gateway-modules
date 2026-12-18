@@ -4,6 +4,7 @@ pub mod auth_config_ops;
 pub mod colab_account_ops;
 pub mod gh_runner_cleanup;
 pub mod gh_runner_keepalive;
+pub mod gh_runner_lease;
 pub mod gh_runner_liveness;
 pub mod gh_runner_multi;
 pub mod gh_runner_ops;
@@ -133,6 +134,7 @@ pub struct ColabCronService {
     pub(crate) github_actions: Arc<dyn GitHubActionsPort>,
     pub(crate) clock: Arc<dyn ClockPort>,
     pub(crate) last_session_pulse_at: AtomicU64,
+    pub(crate) last_full_cleanup_at: AtomicU64,
 }
 
 impl ColabCronService {
@@ -157,6 +159,7 @@ impl ColabCronService {
             github_actions: Arc::new(NoopGitHubActionsAdapter),
             clock,
             last_session_pulse_at: AtomicU64::new(0),
+            last_full_cleanup_at: AtomicU64::new(0),
         })
     }
 

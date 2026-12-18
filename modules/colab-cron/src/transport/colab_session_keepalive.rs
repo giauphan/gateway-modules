@@ -1,4 +1,4 @@
-//! Native Rust Google Colab Tunnel & Runtime-Proxy Session Keep-Alive (`v1.18.3+`).
+//! Native Rust Google Colab Tunnel & Runtime-Proxy Session Keep-Alive (`v1.18.4+`).
 //!
 //! When `colab exec` detaches `Runner.Listener` and disconnects its WebSocket, Google Colab's
 //! tunnel backend (`/tun/m/...`) reclaims VMs on accounts without Pro+ Background Execution after
@@ -7,9 +7,10 @@
 //! 2. `GET <proxy_url>/api/kernels` with a fresh `X-Colab-Runtime-Proxy-Token`.
 //!
 //! This adapter executes both heartbeats natively in Rust (`ureq`, zero Python subprocesses),
-//! refreshes runtime-proxy tokens via `/tun/m/assignments?authuser=0`, refreshes expired OAuth
-//! `access_token`s on HTTP `401`, and immediately prunes locally tracked sessions whose assignment
-//! vanished server-side on Google Colab.
+//! refreshes runtime-proxy tokens via `/tun/m/assignments?authuser=0` (also shared with the
+//! `v1.18.4` Zero-Python orphan/session cleanup engine), refreshes expired OAuth `access_token`s
+//! on HTTP `401`, and immediately prunes locally tracked sessions whose assignment vanished
+//! server-side on Google Colab.
 
 use crate::domain::{ColabAccount, DomainError};
 use crate::ports::ColabSessionPulseOutcome;
@@ -30,20 +31,20 @@ use std::path::Path;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
-struct LocalTrackedSession {
-    name: String,
-    endpoint: String,
-    proxy_url: Option<String>,
-    proxy_token: Option<String>,
+pub(crate) struct LocalTrackedSession {
+    pub(crate) name: String,
+    pub(crate) endpoint: String,
+    pub(crate) proxy_url: Option<String>,
+    pub(crate) proxy_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
-struct RemoteProxyInfo {
-    url: Option<String>,
-    token: Option<String>,
+pub(crate) struct RemoteProxyInfo {
+    pub(crate) url: Option<String>,
+    pub(crate) token: Option<String>,
 }
 
-fn build_keepalive_agent() -> ureq::Agent {
+pub(crate) fn build_keepalive_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
         .timeout_connect(Some(Duration::from_secs(4)))
@@ -51,7 +52,7 @@ fn build_keepalive_agent() -> ureq::Agent {
         .into()
 }
 
-fn is_safe_endpoint_id(ep: &str) -> bool {
+pub(crate) fn is_safe_endpoint_id(ep: &str) -> bool {
     !ep.is_empty()
         && ep.len() <= 128
         && ep
@@ -59,7 +60,7 @@ fn is_safe_endpoint_id(ep: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn read_local_tracked_sessions(sessions_file: &Path) -> Vec<LocalTrackedSession> {
+pub(crate) fn read_local_tracked_sessions(sessions_file: &Path) -> Vec<LocalTrackedSession> {
     let Ok(raw) = fs::read_to_string(sessions_file) else {
         return Vec::new();
     };
@@ -102,6 +103,7 @@ fn read_local_tracked_sessions(sessions_file: &Path) -> Vec<LocalTrackedSession>
             proxy_token,
         });
     }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
@@ -167,7 +169,7 @@ fn fetch_colab_assignments_once(
     Ok(by_endpoint)
 }
 
-fn fetch_assignments_with_refresh(
+pub(crate) fn fetch_assignments_with_refresh(
     agent: &ureq::Agent,
     colab_domain: &str,
     home_dir: &Path,
