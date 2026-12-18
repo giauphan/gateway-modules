@@ -14,6 +14,9 @@ pub(crate) use crate::transport::colab_cli_auth::{
     configure_colab_command, default_colab_cli_base_dir, ensure_default_colab_cli_base_dir,
     prepare_account_cli_auth, write_secret_file_0600, AccountCliAuth,
 };
+use crate::transport::colab_hosted_runners::{
+    load_hosted_runners_map, prune_host_or_guest_from_hosted_map, save_hosted_runners_map,
+};
 use crate::transport::colab_orphan_reclaim::{
     is_allocation_refused_error, reclaim_orphan_sessions,
 };
@@ -99,7 +102,7 @@ fn gpu_to_colab_new_flag(gpu: &GpuType) -> Option<&'static str> {
     }
 }
 
-fn session_exists_in_config(sessions_file: &Path, sess_slug: &str) -> bool {
+pub(crate) fn session_exists_in_config(sessions_file: &Path, sess_slug: &str) -> bool {
     let Ok(raw) = fs::read_to_string(sessions_file) else {
         return false;
     };
@@ -175,7 +178,7 @@ fn run_colab_new(
     Ok(())
 }
 
-fn run_colab_exec(
+pub(crate) fn run_colab_exec(
     bin: &Path,
     auth: &AccountCliAuth,
     sessions_arg: &str,
@@ -211,7 +214,7 @@ fn run_colab_exec(
     })
 }
 
-fn record_session_boot_marker(home_dir: &Path, sess_slug: &str) {
+pub(crate) fn record_session_boot_marker(home_dir: &Path, sess_slug: &str) {
     let marker = home_dir.join(format!(".booted_{sess_slug}"));
     let now_secs = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -345,16 +348,27 @@ fn read_sessions_config_keys(sessions_file: &Path) -> Option<Vec<String>> {
     Some(keys)
 }
 
-fn record_live_session_added(home_dir: &Path, session_name: &str) {
+fn record_live_session_added(home_dir: &Path, host_slug: &str, session_name: &str) {
     let trimmed = session_name.trim();
     if trimmed.is_empty() {
         return;
+    }
+    let sessions_file = home_dir.join("sessions.json");
+    if let Some(live_hosts) = read_sessions_config_keys(&sessions_file) {
+        let mut hosted_map = load_hosted_runners_map(home_dir, &live_hosts);
+        let entry = hosted_map
+            .entry(host_slug.to_string())
+            .or_insert_with(|| vec![trimmed.to_string()]);
+        if !entry.iter().any(|r| r.eq_ignore_ascii_case(trimmed)) {
+            entry.push(trimmed.to_string());
+        }
+        save_hosted_runners_map(home_dir, &hosted_map);
     }
     let path = home_dir.join(LIVE_SESSIONS_FILE);
     let mut names = fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-        .or_else(|| read_sessions_config_keys(&home_dir.join("sessions.json")))
+        .or_else(|| read_sessions_config_keys(&sessions_file))
         .unwrap_or_default();
     if !names.iter().any(|n| n.eq_ignore_ascii_case(trimmed)) {
         names.push(trimmed.to_string());
@@ -367,6 +381,10 @@ pub(crate) fn prune_session_from_config(sessions_file: &Path, session_name: &str
     if let Some(home_dir) = sessions_file.parent() {
         if !slug.is_empty() {
             let _ = fs::remove_file(home_dir.join(format!(".booted_{slug}")));
+        }
+        prune_host_or_guest_from_hosted_map(home_dir, session_name);
+        if !slug.is_empty() && !slug.eq_ignore_ascii_case(session_name) {
+            prune_host_or_guest_from_hosted_map(home_dir, &slug);
         }
     }
     let Ok(raw) = fs::read_to_string(sessions_file) else {
@@ -469,7 +487,12 @@ pub fn execute_script_via_colab_cli_with_bin(
     let result = if session_exists_in_config(&sessions_file, &sess_slug) {
         match run_colab_exec(bin, &auth, &sessions_arg, &sess_slug, &boot_arg) {
             Ok(out) => Ok(format!("reused:{out}")),
-            Err(err) if matches!(&err, DomainError::Dispatch(msg) if msg.contains("timed out after ")) => {
+            Err(err)
+                if matches!(
+                    &err,
+                    DomainError::Dispatch(msg) if msg.contains("timed out after ")
+                ) =>
+            {
                 Err(err)
             }
             Err(_stale_err) => run_colab_new_with_orphan_reclaim(
@@ -489,7 +512,7 @@ pub fn execute_script_via_colab_cli_with_bin(
 
     if result.is_ok() {
         record_session_boot_marker(&auth.home_dir, &sess_slug);
-        record_live_session_added(&auth.home_dir, session_name);
+        record_live_session_added(&auth.home_dir, &sess_slug, session_name);
     } else {
         restore_or_remove_failed_boot_marker(
             &marker_path,

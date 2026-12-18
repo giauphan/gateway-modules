@@ -7,6 +7,7 @@
 
 use crate::domain::{DomainError, MAX_TARGET_RUNNERS};
 use crate::service::gh_runner_keepalive::is_target_slot_name;
+use crate::service::gh_runner_liveness::strip_recovery_slot_suffix;
 use crate::service::ColabCronService;
 use serde::Serialize;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -171,7 +172,7 @@ impl ColabCronService {
         self.sync_account_tracked_sessions_with_freed(account, false);
     }
 
-    fn sync_account_tracked_sessions_with_freed(
+    pub(crate) fn sync_account_tracked_sessions_with_freed(
         &self,
         account: &crate::domain::ColabAccount,
         freed_vm_during_cleanup: bool,
@@ -287,6 +288,13 @@ fn push_protected_runner_name(out: &mut Vec<String>, name: &str) {
     out.push(name.to_string());
     if !slug.is_empty() {
         out.push(slug);
+    }
+    if let Some(base_slot) = strip_recovery_slot_suffix(name) {
+        out.push(base_slot.to_string());
+        let base_slug = sanitize_runner_session_slug(base_slot);
+        if !base_slug.is_empty() {
+            out.push(base_slug);
+        }
     }
 }
 
