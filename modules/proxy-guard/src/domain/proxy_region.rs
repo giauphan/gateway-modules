@@ -3,10 +3,10 @@
 //! Clean Architecture: Core Domain Layer (Submodule of `domain`).
 //! Pure deterministic functions with zero transport, framework, or database dependencies.
 //!
-//! Regional proxies (e.g. `na1.px.enzonic.com`, `eu1.px.enzonic.com`) route traffic within a
-//! macro-region (`NA`, `EU`, `AS`, `SA`, `OC`, `AF`, `ME`) without being able to pin a specific
-//! ISO 3166-1 alpha-2 country. Therefore, region-only proxies MUST ONLY serve requests that do
-//! NOT select a fixed `country`.
+//! Regional proxies (e.g. `na1.px.enzonic.com`, `eu1.px.enzonic.com`) and multi-country
+//! local rotating bridge gateways (`mihomo:rotating-mixed` on `:7890`, `gost:rotating-local` on `:1080`)
+//! cannot pin a specific ISO 3166-1 alpha-2 country. Therefore, they MUST ONLY serve requests
+//! that do NOT select a fixed `country`.
 
 use super::proxy::UpstreamProxy;
 use super::proxy_parser::{infer_provider_host_country, normalize_iso_country};
@@ -128,8 +128,7 @@ pub fn is_unambiguous_region_token(raw: &str) -> bool {
     )
 }
 
-/// Strips an optional trailing `<= <region>` annotation from a pasted proxy/curl line
-/// (e.g. `curl ... -x "https://u:p@na1.px.enzonic.com:21403" https://ifconfig.me <= na1`).
+/// Strips an optional trailing `<= <region>` annotation from a pasted proxy/curl line.
 pub fn strip_trailing_region_annotation(raw: &str) -> (&str, Option<&'static str>) {
     let trimmed = raw.trim();
     if let Some((left, right)) = trimmed.rsplit_once("<=") {
@@ -260,7 +259,42 @@ pub fn country_to_region(country_iso: &str) -> Option<&'static str> {
     }
 }
 
-/// Parses an optional single or multi-country filter (`"US"`, `"US,CA"`, `"CA|US"`) into
+/// Extracts an optional `country` filter string from HTTP query / JSON / MCP payloads,
+/// accepting `"country"`, `"countries"` (string or string array), `"country_code"`, `"cc"`, or `"iso"`.
+#[must_use]
+pub fn extract_country_query_from_json(val: &Value) -> Option<String> {
+    for key in [
+        "country",
+        "countries",
+        "country_code",
+        "countryCode",
+        "cc",
+        "iso",
+    ] {
+        let Some(field) = val.get(key) else {
+            continue;
+        };
+        if let Some(s) = field.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        } else if let Some(arr) = field.as_array() {
+            let items: Vec<&str> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !items.is_empty() {
+                return Some(items.join(","));
+            }
+        }
+    }
+    None
+}
+
+/// Parses an optional single or multi-country filter (`"US"`, `"US,CA"`, `"CA|US"`, `"Japan"`) into
 /// deduplicated canonical ISO uppercase codes while preserving caller priority order.
 pub fn normalize_optional_country_list(raw: Option<&str>) -> Vec<String> {
     let Some(trimmed) = raw.map(str::trim) else {
@@ -356,10 +390,26 @@ pub fn json_requests_auto_region(val: &Value) -> bool {
 }
 
 impl UpstreamProxy {
-    /// Returns `true` when this proxy is region-scoped and cannot guarantee a fixed ISO country.
+    /// Returns `true` when this proxy is a multi-country rotating bridge port
+    /// (e.g. `mihomo:rotating-mixed` `:7890` or `gost:rotating-local` `:1080`) that rotates across
+    /// multiple exit countries and therefore cannot pin a single country.
+    #[must_use]
+    pub fn is_multi_country_rotating(&self) -> bool {
+        self.country.is_none()
+            && self.tags.iter().any(|t| {
+                matches!(
+                    t.trim().to_ascii_lowercase().as_str(),
+                    "rotating_gateway" | "multi_country" | "multi-country"
+                )
+            })
+    }
+
+    /// Returns `true` when this proxy is region-scoped or multi-country rotating and cannot
+    /// guarantee a fixed ISO country.
     pub fn is_region_only(&self) -> bool {
         self.region_only
             || (self.region.is_some() && self.country.is_none())
+            || self.is_multi_country_rotating()
             || self.tags.iter().any(|t| {
                 matches!(
                     t.trim().to_ascii_lowercase().as_str(),

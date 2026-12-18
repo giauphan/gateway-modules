@@ -1,5 +1,5 @@
-//! Pure Mihomo / Clash Meta YAML Parser, Country Detector, Duplicate-IP Deduplicator,
-//! and Per-Node Local Listener Generator.
+//! Pure Mihomo / Clash Meta YAML Parser, Country & Residential (`家宽`/`RESI`) Detector,
+//! Duplicate-IP Deduplicator, and Per-Node Local Listener Generator.
 //!
 //! Zero external YAML crate dependency, zero hardcoded node names. Supports quoted block YAML
 //! (`"name": "..."`), unquoted block YAML (`name: ...`), and single-line flow maps
@@ -16,6 +16,7 @@ pub struct MihomoYamlOptions {
     pub mixed_port: u16,
     pub deduplicate_by_ip: bool,
     pub round_robin_group: bool,
+    pub exclude_resi_from_rotating_group: bool,
     pub target_group_name: Option<String>,
     pub per_node_base_port: Option<u16>,
     pub reserved_ports: HashSet<u16>,
@@ -27,6 +28,7 @@ impl Default for MihomoYamlOptions {
             mixed_port: DEFAULT_MIHOMO_MIXED_PORT,
             deduplicate_by_ip: true,
             round_robin_group: true,
+            exclude_resi_from_rotating_group: true,
             target_group_name: None,
             per_node_base_port: None,
             reserved_ports: HashSet::new(),
@@ -98,6 +100,62 @@ fn split_flow_map_entries(inner: &str) -> Vec<(String, String)> {
         }
     }
     entries
+}
+
+/// Detects residential / home-broadband (`家宽`, `家庭宽带`, `住宅`, `RESI`, `Residential`)
+/// nodes from multilingual Clash/Mihomo node labels without hardcoding provider node IDs.
+#[must_use]
+pub fn infer_residential_from_node_label(name: &str) -> bool {
+    const RESI_SUBSTRINGS: &[&str] = &[
+        "家宽",
+        "家庭宽带",
+        "家寬",
+        "家庭寬頻",
+        "住宅",
+        "商宽家宽",
+        "residential",
+        "home broadband",
+        "home-broadband",
+        "home_broadband",
+        "homebroadband",
+        "home-isp",
+        "home_isp",
+    ];
+    let lower = name.to_lowercase();
+    if RESI_SUBSTRINGS.iter().any(|kw| lower.contains(kw)) {
+        return true;
+    }
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok.to_ascii_lowercase().as_str(), "resi" | "residential"))
+}
+
+/// Parses an optional subscription traffic multiplier tag such as `[3x]`, `[1.5x]`, `(2x)`, or `倍率3`
+/// from a Clash/Mihomo node name.
+#[must_use]
+pub fn parse_traffic_multiplier_from_node_label(name: &str) -> Option<f32> {
+    let lower = name.to_lowercase();
+    for seg in lower.split([
+        '[', ']', '(', ')', '【', '】', '|', ' ', '\t', '-', '_', '/',
+    ]) {
+        let s = seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let num_part = s
+            .strip_suffix('x')
+            .or_else(|| s.strip_suffix('×'))
+            .or_else(|| s.strip_prefix('x'))
+            .or_else(|| s.strip_prefix('×'))
+            .or_else(|| s.strip_prefix("倍率"));
+        if let Some(raw_num) = num_part {
+            if let Ok(val) = raw_num.trim().parse::<f32>() {
+                if val.is_finite() && (0.01..=100.0).contains(&val) {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Infers a 2-letter ISO country code from a Clash/Mihomo node name or hostname without hardcoding
@@ -224,7 +282,6 @@ pub fn infer_country_from_node_label(name: &str, server: &str) -> Option<String>
         }
     }
 
-    // Check explicit prefix/bracket ISO tokens like `[US]`, `(JP)`, or `US-01`
     for tok in name.split(|c: char| !c.is_ascii_alphabetic()) {
         let up = tok.to_ascii_uppercase();
         if matches!(
@@ -282,12 +339,16 @@ fn finalize_proxy_map(
     let ep_key = (server.to_ascii_lowercase(), port);
     let is_duplicate_ip = !seen_endpoints.insert(ep_key);
     let country = infer_country_from_node_label(name, server);
+    let is_residential = infer_residential_from_node_label(name);
+    let traffic_multiplier = parse_traffic_multiplier_from_node_label(name);
     out.push(MihomoNodeInfo {
         name: name.to_string(),
         proxy_type,
         server: server.to_string(),
         port,
         country,
+        is_residential,
+        traffic_multiplier,
         is_duplicate_ip,
         local_listener_port: None,
     });
@@ -404,7 +465,6 @@ pub fn optimize_mihomo_yaml(
     let mut duplicate_nodes_removed: Vec<String> = duplicate_names.iter().cloned().collect();
     duplicate_nodes_removed.sort();
 
-    // Assign dedicated per-node local ports if requested.
     if let Some(base_port) = opts.per_node_base_port {
         let mut candidate_port = base_port;
         for node in &mut nodes {
@@ -424,20 +484,34 @@ pub fn optimize_mihomo_yaml(
         }
     }
 
-    let unique_nodes_count = nodes
+    let unique_nodes: Vec<&MihomoNodeInfo> = nodes
         .iter()
         .filter(|n| !(opts.deduplicate_by_ip && n.is_duplicate_ip))
-        .count();
+        .collect();
+    let unique_nodes_count = unique_nodes.len();
+    let residential_nodes_count = unique_nodes.iter().filter(|n| n.is_residential).count();
+    let has_non_resi_unique = unique_nodes_count > residential_nodes_count;
+    let resi_names_for_rot_exclusion: HashSet<String> =
+        if opts.exclude_resi_from_rotating_group && has_non_resi_unique {
+            unique_nodes
+                .iter()
+                .filter(|n| n.is_residential)
+                .map(|n| n.name.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
 
-    // Rewrite top-level settings, privileged DNS :53, duplicate group entries, and primary group type.
     let mut out_lines: Vec<String> = Vec::new();
     let mut saw_mixed_port = false;
     let mut saw_allow_lan = false;
     let mut saw_bind_addr = false;
     let mut section = "";
     let mut current_group_name: Option<String> = None;
+    let mut in_primary_rotating_group = false;
     let mut primary_group_converted: Option<String> = None;
     let mut converted_any_group = false;
+    let mut resi_excluded_vec: Vec<String> = Vec::new();
 
     for raw_line in cleaned.lines() {
         let trimmed = raw_line.trim();
@@ -452,6 +526,7 @@ pub fn optimize_mihomo_yaml(
                     _ => "other",
                 };
                 current_group_name = None;
+                in_primary_rotating_group = false;
                 match k.as_str() {
                     "mixed-port" => {
                         saw_mixed_port = true;
@@ -488,11 +563,14 @@ pub fn optimize_mihomo_yaml(
                 let after = trimmed.strip_prefix('-').unwrap_or("").trim();
                 if after.is_empty() {
                     current_group_name = None;
+                    in_primary_rotating_group = false;
                     out_lines.push(raw_line.to_string());
                     continue;
                 }
                 if let Some((k, v)) = parse_yaml_kv(after) {
                     if k == "name" {
+                        in_primary_rotating_group = opts.round_robin_group
+                            && is_primary_group_match(&v, opts.target_group_name.as_deref());
                         current_group_name = Some(v);
                     }
                     out_lines.push(raw_line.to_string());
@@ -502,41 +580,53 @@ pub fn optimize_mihomo_yaml(
                 if opts.deduplicate_by_ip && duplicate_names.contains(&member) {
                     continue;
                 }
+                if in_primary_rotating_group && resi_names_for_rot_exclusion.contains(&member) {
+                    if !resi_excluded_vec.contains(&member) {
+                        resi_excluded_vec.push(member);
+                    }
+                    continue;
+                }
                 out_lines.push(raw_line.to_string());
                 continue;
             }
             if let Some((k, v)) = parse_yaml_kv(trimmed) {
                 if k == "name" {
+                    in_primary_rotating_group = opts.round_robin_group
+                        && is_primary_group_match(&v, opts.target_group_name.as_deref());
                     current_group_name = Some(v);
                     out_lines.push(raw_line.to_string());
                     continue;
                 }
                 if k == "type"
-                    && v == "select"
+                    && matches!(v.as_str(), "select" | "load-balance")
                     && opts.round_robin_group
                     && !converted_any_group
                     && current_group_name.as_deref().is_some_and(|g| {
                         is_primary_group_match(g, opts.target_group_name.as_deref())
                     })
                 {
-                    let pad = " ".repeat(indent);
-                    let quoted_key = trimmed.starts_with('"');
-                    if quoted_key {
-                        out_lines.push(format!("{pad}\"type\": \"load-balance\""));
-                        out_lines.push(format!("{pad}\"strategy\": \"round-robin\""));
-                        out_lines.push(format!(
-                            "{pad}\"url\": \"https://www.gstatic.com/generate_204\""
-                        ));
-                        out_lines.push(format!("{pad}\"interval\": 300"));
-                    } else {
-                        out_lines.push(format!("{pad}type: load-balance"));
-                        out_lines.push(format!("{pad}strategy: round-robin"));
-                        out_lines.push(format!("{pad}url: https://www.gstatic.com/generate_204"));
-                        out_lines.push(format!("{pad}interval: 300"));
-                    }
                     converted_any_group = true;
+                    in_primary_rotating_group = true;
                     primary_group_converted.clone_from(&current_group_name);
-                    continue;
+                    if v == "select" {
+                        let pad = " ".repeat(indent);
+                        let quoted_key = trimmed.starts_with('"');
+                        if quoted_key {
+                            out_lines.push(format!("{pad}\"type\": \"load-balance\""));
+                            out_lines.push(format!("{pad}\"strategy\": \"round-robin\""));
+                            out_lines.push(format!(
+                                "{pad}\"url\": \"https://www.gstatic.com/generate_204\""
+                            ));
+                            out_lines.push(format!("{pad}\"interval\": 300"));
+                        } else {
+                            out_lines.push(format!("{pad}type: load-balance"));
+                            out_lines.push(format!("{pad}strategy: round-robin"));
+                            out_lines
+                                .push(format!("{pad}url: https://www.gstatic.com/generate_204"));
+                            out_lines.push(format!("{pad}interval: 300"));
+                        }
+                        continue;
+                    }
                 }
             }
         }
@@ -587,7 +677,9 @@ pub fn optimize_mihomo_yaml(
         mixed_port: opts.mixed_port,
         total_nodes_parsed,
         unique_nodes_count,
+        residential_nodes_count,
         duplicate_nodes_removed,
+        resi_nodes_excluded_from_rotating_group: resi_excluded_vec,
         primary_group_converted,
         nodes,
     })

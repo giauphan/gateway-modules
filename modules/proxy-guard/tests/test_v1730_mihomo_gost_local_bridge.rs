@@ -211,6 +211,7 @@ fn test_v1730_zero_hardcode_clash_yaml_optimizer_round_robin_dedup_and_country_i
         mixed_port: 7890,
         deduplicate_by_ip: true,
         round_robin_group: true,
+        exclude_resi_from_rotating_group: true,
         target_group_name: None,
         per_node_base_port: Some(27901),
         reserved_ports: reserved,

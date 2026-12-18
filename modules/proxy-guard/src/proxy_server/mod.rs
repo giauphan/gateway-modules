@@ -5,6 +5,7 @@
 //! Implements multi-proxy upstream pool selection, failover retry, and request optimization.
 
 pub mod auth_routing;
+mod auth_routing_helpers;
 pub mod hedged_dial;
 pub mod http;
 mod http_dial;

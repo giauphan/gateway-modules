@@ -54,9 +54,9 @@ pub use proxy_range::{
     MAX_PROXY_RANGE_EXPANSION,
 };
 pub use proxy_region::{
-    country_to_region, extract_exit_country_and_region_from_body, infer_provider_host_region,
-    is_auto_region_token, is_unambiguous_region_token, json_requests_auto_region,
-    normalize_optional_country_filter, normalize_optional_country_list,
+    country_to_region, extract_country_query_from_json, extract_exit_country_and_region_from_body,
+    infer_provider_host_region, is_auto_region_token, is_unambiguous_region_token,
+    json_requests_auto_region, normalize_optional_country_filter, normalize_optional_country_list,
     normalize_optional_region_filter, normalize_region_code, regions_match,
     strip_trailing_region_annotation, CANONICAL_REGIONS,
 };

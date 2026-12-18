@@ -50,6 +50,8 @@ pub(super) fn render_proxy_rows(proxies: &[UpstreamProxy], now_secs: u64) -> Str
                 html_escape(effective_reg),
                 html_escape(effective_reg)
             )
+        } else if p.is_multi_country_rotating() {
+            "<span class='badge info' title='Multi-country rotating bridge: rotates across multiple countries and never serves fixed-country queries'>🔄 Multi-Country</span>".to_string()
         } else if is_region_only {
             "<span class='badge info' title='Region-only proxy: only serves requests without a fixed country filter'>🌐 Region-Only</span>".to_string()
         } else {

@@ -5,8 +5,8 @@
 use super::proxy::{ProxyAuth, UpstreamProxy};
 use super::proxy_parser::{
     extract_country_from_username, has_malformed_auth_username, is_rayobyte_password_routed_host,
-    replace_country_in_username, replace_existing_country_marker, strip_dynamic_username_suffix,
-    url_encode_userinfo,
+    normalize_iso_country, replace_country_in_username, replace_existing_country_marker,
+    strip_dynamic_username_suffix, url_encode_userinfo,
 };
 use sha2::{Digest, Sha256};
 
@@ -163,14 +163,14 @@ impl UpstreamProxy {
     }
 
     pub fn adapt_country(&self, target_country: &str) -> Option<Self> {
-        if self.is_region_only() {
+        if self.is_region_only() || self.is_static_ip_product() || self.is_bridge_managed() {
             return None;
         }
         let a = self.auth.as_ref()?;
         if has_malformed_auth_username(&a.username) {
             return None;
         }
-        let target_upper = target_country.trim().to_ascii_uppercase();
+        let target_upper = normalize_iso_country(target_country);
         if target_upper.len() != 2 || !target_upper.chars().all(|c| c.is_ascii_alphabetic()) {
             return None;
         }
@@ -187,12 +187,12 @@ impl UpstreamProxy {
             && (has_inline_password_country || is_rayobyte_password_routed_host(&self.host));
 
         let (replaced_username, replaced_password) = if rayobyte_password_mode {
-            let pw = replace_existing_country_marker(&a.password, target_country)
+            let pw = replace_existing_country_marker(&a.password, &target_upper)
                 .or_else(|| Some(format!("{}-country-{target_upper}", a.password)));
             (None, pw)
         } else if !has_country_template || has_inline_username_country {
             (
-                replace_country_in_username(&a.username, target_country),
+                replace_country_in_username(&a.username, &target_upper),
                 None,
             )
         } else {

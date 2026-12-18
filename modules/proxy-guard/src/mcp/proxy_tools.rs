@@ -4,8 +4,9 @@
 
 use super::{make_mcp_error, make_mcp_success};
 use crate::domain::{
-    is_resi_allowed_for_provider, json_requests_auto_region, parse_proxy_input_with_mode,
-    prefers_group_proxy, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxyUpdate,
+    extract_country_query_from_json, is_resi_allowed_for_provider, json_requests_auto_region,
+    parse_proxy_input_with_mode, prefers_group_proxy, ProxyRotationStrategy, ProxySelectionQuery,
+    UpstreamProxyUpdate,
 };
 use crate::handlers::proxy_bridge::ProxyBridgeResolution;
 use crate::handlers::proxy_lease::{
@@ -183,7 +184,7 @@ fn build_mcp_selection_query(
 
     ProxySelectionQuery {
         session_id: opt_str_field(arguments, &["session_id"]),
-        country: opt_str_field(arguments, &["country", "countries"]),
+        country: extract_country_query_from_json(arguments),
         region: opt_str_field(arguments, &["region"]),
         tag: opt_str_field(arguments, &["tag"]),
         pool: opt_str_field(arguments, &["pool", "pool_name"]),
@@ -298,6 +299,7 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
         "strategy_applied": applied_strategy,
         "playwright_socks5_bridged": bridge.playwright_socks5_bridged,
         "playwright_tls_sni_bridged": bridge.playwright_tls_sni_bridged,
+        "loopback_bridged": bridge.loopback_bridged,
         "proxy": output_proxy,
         "playwright_config": bridge.playwright_config,
         "interceptor_server": interceptor_server,

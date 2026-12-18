@@ -6,8 +6,9 @@ use super::clash_yaml::{optimize_mihomo_yaml, parse_mihomo_proxies, MihomoYamlOp
 use super::gost_yaml::parse_and_harden_gost_yaml;
 use super::pool_sync::{
     ensure_not_self_loop_port, normalize_bridge_protocol, normalize_pool_name,
-    remove_managed_bridge_proxies, sync_gost_proxy_to_pool, sync_mihomo_proxies_to_pool,
-    verify_port_rotation, MihomoPoolSyncRequest,
+    normalize_resi_pool_name, remove_managed_bridge_proxies, sync_gost_proxy_to_pool,
+    sync_mihomo_proxies_to_pool, verify_mihomo_node_countries, verify_port_rotation,
+    MihomoPoolSyncRequest,
 };
 use super::process::{
     is_loopback_port_listening, is_pid_alive_matching, load_persisted_settings, read_log_tail,
@@ -133,6 +134,11 @@ pub fn apply_mihomo_bridge(service: &ProxyGuardService, body: &Value) -> Result<
             .and_then(Value::as_str)
             .or(Some(&settings.mihomo_pool_name)),
     );
+    let resi_pool_name = normalize_resi_pool_name(
+        body.get("resi_pool_name")
+            .and_then(Value::as_str)
+            .or(Some(&settings.mihomo_resi_pool_name)),
+    );
     let protocol = normalize_bridge_protocol(
         body.get("protocol")
             .and_then(Value::as_str)
@@ -146,6 +152,10 @@ pub fn apply_mihomo_bridge(service: &ProxyGuardService, body: &Value) -> Result<
         .get("round_robin_group")
         .and_then(Value::as_bool)
         .unwrap_or(settings.mihomo_round_robin_group);
+    let exclude_resi_from_rotating_group = body
+        .get("exclude_resi_from_rotating_group")
+        .and_then(Value::as_bool)
+        .unwrap_or(settings.mihomo_exclude_resi_from_rotating_group);
     let switch_to_round_robin = body
         .get("switch_to_round_robin")
         .and_then(Value::as_bool)
@@ -159,7 +169,7 @@ pub fn apply_mihomo_bridge(service: &ProxyGuardService, body: &Value) -> Result<
     })?;
     let config_path = work_dir.join("config.yaml");
 
-    let optimize_report = if external_only {
+    let mut optimize_report = if external_only {
         None
     } else {
         let raw_yaml = load_mihomo_raw_yaml(body, &work_dir, &config_path, &mut settings)?;
@@ -172,6 +182,7 @@ pub fn apply_mihomo_bridge(service: &ProxyGuardService, body: &Value) -> Result<
             mixed_port,
             deduplicate_by_ip,
             round_robin_group,
+            exclude_resi_from_rotating_group,
             target_group_name: body
                 .get("target_group_name")
                 .and_then(Value::as_str)
@@ -219,6 +230,25 @@ pub fn apply_mihomo_bridge(service: &ProxyGuardService, body: &Value) -> Result<
         None
     };
 
+    let verified_country_updates = if body
+        .get("verify_node_countries")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        optimize_report.as_mut().map_or(0, |rep| {
+            verify_mihomo_node_countries(
+                &mut rep.nodes,
+                protocol,
+                body.get("verify_country_url").and_then(Value::as_str),
+                body.get("verify_country_timeout_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(4),
+            )
+        })
+    } else {
+        0
+    };
+
     let empty_nodes = Vec::new();
     let pool_sync = sync_mihomo_proxies_to_pool(
         service,
@@ -229,6 +259,7 @@ pub fn apply_mihomo_bridge(service: &ProxyGuardService, body: &Value) -> Result<
                 .as_ref()
                 .map_or(empty_nodes.as_slice(), |r| r.nodes.as_slice()),
             pool_name: &pool_name,
+            resi_pool_name: &resi_pool_name,
             protocol,
             switch_to_round_robin,
         },
@@ -240,9 +271,11 @@ pub fn apply_mihomo_bridge(service: &ProxyGuardService, body: &Value) -> Result<
     settings.mihomo_per_node_base_port = per_node_base_port;
     settings.mihomo_register_mode = register_mode.as_str().to_string();
     settings.mihomo_pool_name = pool_name;
+    settings.mihomo_resi_pool_name = resi_pool_name;
     settings.mihomo_protocol = protocol.to_string();
     settings.mihomo_deduplicate_by_ip = deduplicate_by_ip;
     settings.mihomo_round_robin_group = round_robin_group;
+    settings.mihomo_exclude_resi_from_rotating_group = exclude_resi_from_rotating_group;
     if let Some(ua) = body
         .get("user_agent")
         .and_then(Value::as_str)
@@ -282,10 +315,13 @@ pub fn apply_mihomo_bridge(service: &ProxyGuardService, body: &Value) -> Result<
         "daemon_started": start_daemon,
         "daemon_pid": daemon_pid,
         "port_listening": is_loopback_port_listening(mixed_port),
+        "verified_country_updates": verified_country_updates,
         "yaml_optimization": optimize_report.as_ref().map(|r| json!({
             "total_nodes_parsed": r.total_nodes_parsed,
             "unique_nodes_count": r.unique_nodes_count,
+            "residential_nodes_count": r.residential_nodes_count,
             "duplicate_nodes_removed": r.duplicate_nodes_removed,
+            "resi_nodes_excluded_from_rotating_group": r.resi_nodes_excluded_from_rotating_group,
             "primary_group_converted": r.primary_group_converted,
             "nodes": r.nodes,
         })),
@@ -573,6 +609,10 @@ pub fn get_bridges_status(service: &ProxyGuardService) -> Value {
         .map(|y| parse_mihomo_proxies(&y))
         .unwrap_or_default();
     let unique_mihomo_nodes = mihomo_nodes.iter().filter(|n| !n.is_duplicate_ip).count();
+    let resi_mihomo_nodes = mihomo_nodes
+        .iter()
+        .filter(|n| !n.is_duplicate_ip && n.is_residential)
+        .count();
 
     let (_, gost_bin, gost_cfg) = resolve_gost_paths(service, &settings, None, None, None)
         .unwrap_or_else(|_| {
@@ -597,6 +637,10 @@ pub fn get_bridges_status(service: &ProxyGuardService) -> Value {
         .iter()
         .filter(|p| p.tags.iter().any(|t| t == MIHOMO_BRIDGE_TAG))
         .count();
+    let mihomo_resi_pool_count = proxies
+        .iter()
+        .filter(|p| p.tags.iter().any(|t| t == MIHOMO_BRIDGE_TAG) && p.is_residential_product())
+        .count();
     let gost_pool_count = proxies
         .iter()
         .filter(|p| p.tags.iter().any(|t| t == GOST_BRIDGE_TAG))
@@ -613,9 +657,11 @@ pub fn get_bridges_status(service: &ProxyGuardService) -> Value {
             "per_node_base_port": settings.mihomo_per_node_base_port,
             "register_mode": settings.mihomo_register_mode,
             "pool_name": settings.mihomo_pool_name,
+            "resi_pool_name": settings.mihomo_resi_pool_name,
             "protocol": settings.mihomo_protocol,
             "deduplicate_by_ip": settings.mihomo_deduplicate_by_ip,
             "round_robin_group": settings.mihomo_round_robin_group,
+            "exclude_resi_from_rotating_group": settings.mihomo_exclude_resi_from_rotating_group,
             "subscription_url_masked": settings.mihomo_subscription_url.as_deref().map(mask_subscription_url),
             "has_saved_subscription": settings.mihomo_subscription_url.is_some(),
             "work_dir": mihomo_dir,
@@ -625,7 +671,9 @@ pub fn get_bridges_status(service: &ProxyGuardService) -> Value {
             "config_exists": mihomo_cfg.is_file(),
             "total_nodes_in_config": mihomo_nodes.len(),
             "unique_nodes_in_config": unique_mihomo_nodes,
+            "residential_nodes_in_config": resi_mihomo_nodes,
             "registered_in_pool_count": mihomo_pool_count,
+            "registered_residential_in_pool_count": mihomo_resi_pool_count,
             "log_tail": read_log_tail(&state_dir.join("mihomo.log"), 15),
         },
         "gost": {

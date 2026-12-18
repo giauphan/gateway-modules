@@ -592,6 +592,12 @@ fn dial_named_pool_connect_tunnel<'a>(
                     let is_group_host_failure =
                         primary.is_group_proxy_member() && primary_err != ConnectError::Auth407;
                     record_connect_failure(service, &primary, primary_err, &attempt_query);
+                    if attempt_query.preferred_id.is_some()
+                        && attempt_query.country.is_none()
+                        && !primary.is_region_only()
+                    {
+                        attempt_query.country.clone_from(&primary.country);
+                    }
                     attempt_query.preferred_id = None;
                     if !is_group_host_failure {
                         attempt_query.exclude_ids.push(primary.id.clone());
@@ -640,6 +646,12 @@ fn dial_named_pool_connect_tunnel<'a>(
                 let is_group_host_failure =
                     current.is_group_proxy_member() && err != ConnectError::Auth407;
                 record_connect_failure(service, &current, err, &attempt_query);
+                if attempt_query.preferred_id.is_some()
+                    && attempt_query.country.is_none()
+                    && !current.is_region_only()
+                {
+                    attempt_query.country.clone_from(&current.country);
+                }
                 attempt_query.preferred_id = None;
                 if !is_group_host_failure {
                     attempt_query.exclude_ids.push(current.id.clone());
