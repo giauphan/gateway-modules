@@ -31,6 +31,76 @@ pub(super) struct CandidateFilterContext<'a> {
     pub resi_allowed_providers: &'a [String],
 }
 
+/// Narrows an already-filtered wildcard-country candidate list to the first configured
+/// preferred country (`client_preferred_countries` / `provider_preferred_countries`) that
+/// has usable healthy candidates, falling back gracefully to `candidates` if none are healthy.
+pub(super) fn narrow_candidates_by_preferred_countries<'a>(
+    candidates: Vec<Cow<'a, UpstreamProxy>>,
+    preferred_countries: &[String],
+    provider_snap: &ProviderDistributionSnapshot,
+) -> Vec<Cow<'a, UpstreamProxy>> {
+    if candidates.is_empty() || preferred_countries.is_empty() {
+        return candidates;
+    }
+    let is_usable = |p: &UpstreamProxy| {
+        p.failure_count < UNHEALTHY_FAILURE_THRESHOLD
+            && !is_candidate_provider_degraded(provider_snap, p)
+    };
+    let any_usable_in_pool = candidates.iter().any(|p| is_usable(p.as_ref()));
+    let all_residential = candidates.iter().all(|p| p.is_residential_product());
+
+    for pref_cc in preferred_countries {
+        let mut native_matches: Vec<Cow<'a, UpstreamProxy>> = candidates
+            .iter()
+            .filter(|p| {
+                !p.is_region_only()
+                    && p.country
+                        .as_deref()
+                        .is_some_and(|pc| countries_match(pc, pref_cc))
+            })
+            .map(|p| {
+                let username_mismatch = p
+                    .auth
+                    .as_ref()
+                    .and_then(|a| extract_country_from_username(&a.username))
+                    .is_some_and(|u_cc| !countries_match(&u_cc, pref_cc));
+                if username_mismatch {
+                    if let Some(adapted) = p.adapt_country(pref_cc) {
+                        return Cow::Owned(adapted);
+                    }
+                }
+                p.clone()
+            })
+            .collect();
+        if !native_matches.is_empty() {
+            let has_non_resi = native_matches.iter().any(|p| !p.is_residential_product());
+            if has_non_resi && !all_residential {
+                let static_only: Vec<Cow<'a, UpstreamProxy>> = native_matches
+                    .iter()
+                    .filter(|p| !p.is_residential_product())
+                    .cloned()
+                    .collect();
+                if static_only.iter().any(|p| is_usable(p.as_ref())) || !any_usable_in_pool {
+                    native_matches = static_only;
+                }
+            }
+            if native_matches.iter().any(|p| is_usable(p.as_ref())) || !any_usable_in_pool {
+                return native_matches;
+            }
+        } else if all_residential {
+            let adapted: Vec<Cow<'a, UpstreamProxy>> = candidates
+                .iter()
+                .filter_map(|p| p.adapt_country(pref_cc).map(Cow::Owned))
+                .collect();
+            if !adapted.is_empty() {
+                return adapted;
+            }
+        }
+    }
+
+    candidates
+}
+
 pub(super) fn filter_candidates<'a>(
     all_proxies: &'a [UpstreamProxy],
     query: &ProxySelectionQuery,
@@ -351,6 +421,7 @@ pub(super) struct FallbackContext<'a> {
     pub provider_snap: &'a ProviderDistributionSnapshot,
     pub client_cursor: Option<usize>,
     pub resi_allowed_providers: &'a [String],
+    pub preferred_countries: &'a [String],
 }
 
 pub(super) fn select_dynamic_clean_candidate(
@@ -567,6 +638,25 @@ pub(super) fn select_fallback_candidate(
             return adapted.into_iter().min_by_key(|p| p.failure_count);
         }
         return None;
+    }
+
+    if !ctx.preferred_countries.is_empty() {
+        for pref_cc in ctx.preferred_countries {
+            let pref_exact: Vec<&UpstreamProxy> = fallback_candidates
+                .iter()
+                .copied()
+                .filter(|p| {
+                    !p.is_region_only()
+                        && p.country
+                            .as_deref()
+                            .is_some_and(|pc| countries_match(pc, pref_cc))
+                })
+                .collect();
+            if !pref_exact.is_empty() {
+                fallback_candidates = pref_exact;
+                break;
+            }
+        }
     }
 
     if use_dynamic_clean {

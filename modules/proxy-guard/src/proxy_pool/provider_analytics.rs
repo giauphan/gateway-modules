@@ -98,6 +98,12 @@ impl ProxyPool {
         let (product_tier, selection_tier, clean_score) =
             classify_proxy_tier_for_provider(proxy, &snap);
         let req_ccs = query.normalized_countries();
+        let pref_ccs = self.resolve_preferred_countries_for_query(query);
+        let eval_ccs = if req_ccs.is_empty() {
+            &pref_ccs
+        } else {
+            &req_ccs
+        };
         let clean_static_available = self
             .proxies
             .read()
@@ -108,17 +114,19 @@ impl ProxyPool {
                             && !p.is_auth_quarantined(now_secs)
                             && !p.is_in_cooldown(now_secs)
                             && p.product_tier() == ProxyProductTier::StaticIp
-                            && proxy_matches_country_list(p, &req_ccs)
+                            && proxy_matches_country_list(p, eval_ccs)
                             && classify_proxy_tier_for_provider(p, &snap).1 == "clean_static"
                     })
                     .count()
             })
             .unwrap_or(0);
         let resi_avoided = product_tier == "static_ip";
-        let req_cc_label = if req_ccs.is_empty() {
-            "*".to_string()
-        } else {
+        let req_cc_label = if !req_ccs.is_empty() {
             req_ccs.join(",")
+        } else if !pref_ccs.is_empty() {
+            format!("*->{}", pref_ccs.join(","))
+        } else {
+            "*".to_string()
         };
         let reason = if resi_avoided {
             format!(
@@ -181,6 +189,8 @@ impl ProxyPool {
             .collect();
         let records = self.provider_dist.export_health_records();
         let resi_allowed_list = self.get_resi_allowed_providers();
+        let client_pref_map = self.get_client_preferred_countries();
+        let provider_pref_map = self.get_provider_preferred_countries();
 
         let mut providers_set: BTreeSet<String> = BTreeSet::new();
         if let Some(ref pf) = norm_prov_filter {
@@ -336,6 +346,7 @@ impl ProxyPool {
                 json!({
                     "provider": prov,
                     "resi_allowed": resi_allowed,
+                    "preferred_countries": provider_pref_map.get(prov),
                     "total_leases": total_leases,
                     "static_leases": static_leases,
                     "residential_leases": residential_leases,
@@ -391,6 +402,8 @@ impl ProxyPool {
             "status": "ok",
             "strategy": self.get_strategy(),
             "resi_allowed_providers": resi_allowed_list,
+            "client_preferred_countries": client_pref_map,
+            "provider_preferred_countries": provider_pref_map,
             "country_filter": if target_ccs.is_empty() { Value::Null } else { json!(target_ccs) },
             "enabled_proxies_evaluated": enabled_proxies.len(),
             "total_proxies_registered": proxies.len(),

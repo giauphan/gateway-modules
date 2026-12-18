@@ -23,7 +23,7 @@ use crate::ports::{MetricsStoragePort, ProxyPoolStoragePort, RuleRepositoryPort}
 use crate::rules_engine::RulesEngine;
 use io::atomic_write_file_opts;
 use serde::de::DeserializeOwned;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -161,80 +161,76 @@ impl FileStorageAdapter {
         adapter
     }
 
+    fn state_file(&self, name: &str) -> PathBuf {
+        self.base_dir.join(".state").join(name)
+    }
+
     fn rules_file(&self) -> PathBuf {
-        self.base_dir.join(".state").join("rules.json")
+        self.state_file("rules.json")
     }
 
     fn tombstoned_rules_file(&self) -> PathBuf {
-        self.base_dir
-            .join(".state")
-            .join("tombstoned_builtin_rules.json")
+        self.state_file("tombstoned_builtin_rules.json")
     }
 
     fn whitelist_file(&self) -> PathBuf {
-        self.base_dir.join(".state").join("whitelist.json")
+        self.state_file("whitelist.json")
     }
 
     fn default_route_file(&self) -> PathBuf {
-        self.base_dir.join(".state").join("default_route.json")
+        self.state_file("default_route.json")
     }
 
     fn cache_config_file(&self) -> PathBuf {
-        self.base_dir.join(".state").join("http_cache.json")
+        self.state_file("http_cache.json")
     }
 
     fn metrics_file(&self) -> PathBuf {
-        self.base_dir.join(".state").join("metrics.json")
+        self.state_file("metrics.json")
     }
 
     fn metrics_checkpoint_file(&self) -> PathBuf {
-        self.base_dir.join(".state").join("metrics_checkpoint.json")
+        self.state_file("metrics_checkpoint.json")
     }
 
     fn request_logs_file(&self) -> PathBuf {
-        self.base_dir.join(".state").join("request_logs.json")
+        self.state_file("request_logs.json")
     }
 
     fn proxies_file(&self) -> PathBuf {
-        self.base_dir.join(".state").join("proxies.json")
+        self.state_file("proxies.json")
     }
 
     fn rr_counter_file(&self) -> PathBuf {
-        self.base_dir.join(".state").join("rr_counter.txt")
+        self.state_file("rr_counter.txt")
     }
 
     fn strategy_file(&self) -> PathBuf {
-        self.base_dir.join(".state").join("rotation_strategy.txt")
+        self.state_file("rotation_strategy.txt")
     }
 
     fn proxy_listener_port_file(&self) -> PathBuf {
-        self.base_dir.join(".state").join("proxy_listener_port.txt")
+        self.state_file("proxy_listener_port.txt")
     }
 
     fn proxy_auth_password_file(&self) -> PathBuf {
-        self.base_dir.join(".state").join("proxy_auth_password.txt")
+        self.state_file("proxy_auth_password.txt")
     }
 
     fn health_reset_seq_file(&self) -> PathBuf {
-        self.base_dir.join(".state").join("health_reset_seq.txt")
+        self.state_file("health_reset_seq.txt")
     }
 
     fn client_ip_allowlist_file(&self) -> PathBuf {
-        self.base_dir
-            .join(".state")
-            .join("client_ip_allowlist.json")
+        self.state_file("client_ip_allowlist.json")
     }
 
     fn resi_allowed_providers_file(&self) -> PathBuf {
-        self.base_dir
-            .join(".state")
-            .join("resi_allowed_providers.json")
+        self.state_file("resi_allowed_providers.json")
     }
 
     fn max_concurrent_per_proxy_file(&self) -> PathBuf {
-        self.base_dir
-            .join(".state")
-            .join("max_concurrent_per_proxy.json")
+        self.state_file("max_concurrent_per_proxy.json")
     }
 
     pub fn config_file(&self) -> PathBuf {
@@ -258,10 +254,7 @@ impl FileStorageAdapter {
         } else {
             HashSet::new()
         };
-        let retired_marker = self
-            .base_dir
-            .join(".state")
-            .join("retired_conflict_rules_v1_61.done");
+        let retired_marker = self.state_file("retired_conflict_rules_v1_61.done");
         let run_retired_migration = !retired_marker.is_file() && tombstones_ok;
         let mut retired_changed = false;
         let mut rules_loaded_from_disk = false;
@@ -698,6 +691,44 @@ impl ProxyPoolStoragePort for FileStorageAdapter {
     fn save_resi_allowed_providers(&self, entries: &[String]) -> Result<(), String> {
         let json = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
         atomic_write_file_opts(&self.resi_allowed_providers_file(), &json, true)
+    }
+
+    fn load_client_preferred_countries(&self) -> BTreeMap<String, String> {
+        fs::read_to_string(self.state_file("client_preferred_countries.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_client_preferred_countries(
+        &self,
+        entries: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
+        atomic_write_file_opts(
+            &self.state_file("client_preferred_countries.json"),
+            &json,
+            true,
+        )
+    }
+
+    fn load_provider_preferred_countries(&self) -> BTreeMap<String, String> {
+        fs::read_to_string(self.state_file("provider_preferred_countries.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_provider_preferred_countries(
+        &self,
+        entries: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
+        atomic_write_file_opts(
+            &self.state_file("provider_preferred_countries.json"),
+            &json,
+            true,
+        )
     }
 
     fn load_max_concurrent_per_proxy(&self) -> Option<usize> {

@@ -4,7 +4,7 @@
 
 mod proxy_tools;
 
-use crate::domain::{DefaultRoute, FlowRequestDto, RuleCategory};
+use crate::domain::{merge_preferred_countries_json, DefaultRoute, FlowRequestDto, RuleCategory};
 use crate::ports::{FlowOptimizerPort, MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use crate::service::ProxyGuardService;
 use proxy_tools::{
@@ -268,6 +268,7 @@ fn tool_get_request_logs(arguments: &Value, service: &ProxyGuardService) -> Valu
 }
 
 fn tool_configure_rules(arguments: &Value, service: &ProxyGuardService) -> Value {
+    service.sync_from_storage_if_due();
     let toggles = [
         ("block_analytics", RuleCategory::Analytics),
         ("block_ads", RuleCategory::Advertising),
@@ -355,10 +356,32 @@ fn tool_configure_rules(arguments: &Value, service: &ProxyGuardService) -> Value
             return make_mcp_error(&e);
         }
     }
+    if let Some(cp_val) = arguments.get("client_preferred_countries") {
+        let current = service.get_client_preferred_countries();
+        let next = match merge_preferred_countries_json(cp_val, &current, true) {
+            Ok(map) => map,
+            Err(e) => return make_mcp_error(&format!("Invalid client_preferred_countries: {e}")),
+        };
+        if let Err(e) = service.set_client_preferred_countries(next) {
+            return make_mcp_error(&e);
+        }
+    }
+    if let Some(pp_val) = arguments.get("provider_preferred_countries") {
+        let current = service.get_provider_preferred_countries();
+        let next = match merge_preferred_countries_json(pp_val, &current, false) {
+            Ok(map) => map,
+            Err(e) => return make_mcp_error(&format!("Invalid provider_preferred_countries: {e}")),
+        };
+        if let Err(e) = service.set_provider_preferred_countries(next) {
+            return make_mcp_error(&e);
+        }
+    }
 
     make_mcp_success(&json!({
         "status": "success",
-        "message": "Rules configuration updated successfully"
+        "message": "Rules configuration updated successfully",
+        "client_preferred_countries": service.get_client_preferred_countries(),
+        "provider_preferred_countries": service.get_provider_preferred_countries(),
     }))
 }
 

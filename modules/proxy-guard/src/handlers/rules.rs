@@ -2,13 +2,14 @@
 //!
 //! Clean Architecture: Interface Adapters.
 
-use crate::domain::{DefaultRoute, RuleCategory};
-use crate::ports::{FlowOptimizerPort, MetricsPort, RuleManagementPort};
+use crate::domain::{merge_preferred_countries_json, DefaultRoute, RuleCategory};
+use crate::ports::{FlowOptimizerPort, MetricsPort, ProxyPoolManagementPort, RuleManagementPort};
 use crate::rpc::{make_error_resp, make_json_resp, make_text_resp};
 use crate::service::ProxyGuardService;
 use serde_json::{json, Value};
 
 pub fn handle_get_rules(service: &ProxyGuardService) -> Value {
+    service.reload_live_state();
     let rules = service.get_rules();
     let whitelist = service.get_whitelist();
     let default_route = service.get_default_route();
@@ -19,12 +20,16 @@ pub fn handle_get_rules(service: &ProxyGuardService) -> Value {
             "rules": rules,
             "whitelist": whitelist,
             "default_route": default_route,
-            "cache": cache
+            "cache": cache,
+            "resi_allowed_providers": service.get_resi_allowed_providers(),
+            "client_preferred_countries": service.get_client_preferred_countries(),
+            "provider_preferred_countries": service.get_provider_preferred_countries(),
         }),
     )
 }
 
 pub fn handle_update_rules(body: &Value, service: &ProxyGuardService) -> Value {
+    service.sync_from_storage_if_due();
     if let Some(b) = body.get("block_analytics").and_then(|v| v.as_bool()) {
         if let Err(e) = service.toggle_category(RuleCategory::Analytics, b) {
             return make_error_resp(500, &e);
@@ -107,6 +112,39 @@ pub fn handle_update_rules(body: &Value, service: &ProxyGuardService) -> Value {
             return make_error_resp(400, &e);
         }
     }
+    if let Some(resi_val) = body.get("resi_allowed_providers") {
+        let parsed = match super::config::parse_resi_allowed_providers_value(resi_val) {
+            Ok(list) => list,
+            Err(e) => return make_error_resp(400, &e),
+        };
+        if let Err(e) = service.set_resi_allowed_providers(parsed) {
+            return make_error_resp(500, &e);
+        }
+    }
+    if let Some(cp_val) = body.get("client_preferred_countries") {
+        let current = service.get_client_preferred_countries();
+        let next = match merge_preferred_countries_json(cp_val, &current, true) {
+            Ok(map) => map,
+            Err(e) => {
+                return make_error_resp(400, &format!("Invalid client_preferred_countries: {e}"))
+            }
+        };
+        if let Err(e) = service.set_client_preferred_countries(next) {
+            return make_error_resp(500, &e);
+        }
+    }
+    if let Some(pp_val) = body.get("provider_preferred_countries") {
+        let current = service.get_provider_preferred_countries();
+        let next = match merge_preferred_countries_json(pp_val, &current, false) {
+            Ok(map) => map,
+            Err(e) => {
+                return make_error_resp(400, &format!("Invalid provider_preferred_countries: {e}"))
+            }
+        };
+        if let Err(e) = service.set_provider_preferred_countries(next) {
+            return make_error_resp(500, &e);
+        }
+    }
     if let Some(arr) = body.get("remove_rule_ids").and_then(|v| v.as_array()) {
         for id in arr.iter().filter_map(|v| v.as_str()) {
             if let Err(e) = service.remove_rule(id) {
@@ -136,7 +174,15 @@ pub fn handle_update_rules(body: &Value, service: &ProxyGuardService) -> Value {
         }
     }
 
-    make_json_resp(200, json!({ "status": "ok", "message": "Rules updated" }))
+    make_json_resp(
+        200,
+        json!({
+            "status": "ok",
+            "message": "Rules updated",
+            "client_preferred_countries": service.get_client_preferred_countries(),
+            "provider_preferred_countries": service.get_provider_preferred_countries(),
+        }),
+    )
 }
 
 pub fn handle_clear_cache(service: &ProxyGuardService) -> Value {

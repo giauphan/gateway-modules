@@ -4,8 +4,12 @@
 
 use super::identity::{now_epoch_secs, RATE_LIMIT_COOLDOWN_TTL_SECS};
 use super::{ProxyPool, DAEMON_HEALTH_PERSIST_BATCH};
-use crate::domain::{normalize_resi_allowed_providers, ProxyRotationStrategy};
-use std::collections::HashMap;
+use crate::domain::{
+    normalize_client_preferred_countries, normalize_provider_preferred_countries,
+    normalize_resi_allowed_providers, resolve_wildcard_preferred_countries, ProxyRotationStrategy,
+    ProxySelectionQuery,
+};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 
 pub(super) fn normalize_allowlist(entries: Vec<String>) -> Vec<String> {
@@ -20,6 +24,53 @@ pub(super) fn normalize_allowlist(entries: Vec<String>) -> Vec<String> {
 }
 
 impl ProxyPool {
+    pub(super) fn resolve_preferred_countries_for_query(
+        &self,
+        query: &ProxySelectionQuery,
+    ) -> Vec<String> {
+        let client_guard = self.client_preferred_countries.read().ok();
+        let provider_guard = self.provider_preferred_countries.read().ok();
+        let empty = BTreeMap::new();
+        let cmap = client_guard.as_deref().unwrap_or(&empty);
+        let pmap = provider_guard.as_deref().unwrap_or(&empty);
+        resolve_wildcard_preferred_countries(query, cmap, pmap)
+    }
+
+    pub(super) fn set_client_preferred_countries_impl(
+        &self,
+        entries: BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let normalized = normalize_client_preferred_countries(entries)?;
+        self.storage.save_client_preferred_countries(&normalized)?;
+        if let Ok(mut guard) = self.client_preferred_countries.write() {
+            *guard = normalized;
+        }
+        if let Ok(mut sessions) = self.sticky_sessions.write() {
+            sessions.clear();
+        }
+        self.last_pool_sync_secs
+            .store(now_epoch_secs(), Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(super) fn set_provider_preferred_countries_impl(
+        &self,
+        entries: BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let normalized = normalize_provider_preferred_countries(entries)?;
+        self.storage
+            .save_provider_preferred_countries(&normalized)?;
+        if let Ok(mut guard) = self.provider_preferred_countries.write() {
+            *guard = normalized;
+        }
+        if let Ok(mut sessions) = self.sticky_sessions.write() {
+            sessions.clear();
+        }
+        self.last_pool_sync_secs
+            .store(now_epoch_secs(), Ordering::Relaxed);
+        Ok(())
+    }
+
     pub(super) fn active_slots_snapshot(
         &self,
         max_concurrent: usize,

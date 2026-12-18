@@ -2,7 +2,7 @@
   "id": "proxy-guard",
   "name": "Proxy Guard",
   "short_name": "Proxy Guard",
-  "version": "1.72.0",
+  "version": "1.72.1",
   "namespace": "/custom/proxy-guard",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -265,7 +265,7 @@
     },
     {
       "name": "configure_rules",
-      "description": "Configures filtering options, toggles categories (analytics, ads, media, fonts, telemetry), and manages whitelist/blacklist domains.",
+      "description": "Configures filtering options, toggles categories (analytics, ads, media, fonts, telemetry), manages whitelist/blacklist/split-route domains, and configures wildcard-country preferred country priorities.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -313,6 +313,14 @@
             "type": "array",
             "description": "Fixed list of client providers allowed to use RESI (residential) proxies (empty array allows all)",
             "items": { "type": "string" }
+          },
+          "client_preferred_countries": {
+            "type": "object",
+            "description": "Map of client IP or CIDR to preferred ISO country priority list when country is omitted (e.g. {\"171.243.48.66\": \"CA\"})"
+          },
+          "provider_preferred_countries": {
+            "type": "object",
+            "description": "Map of provider key to preferred ISO country priority list when country is omitted (e.g. {\"muse\": \"CA\"})"
           }
         }
       }

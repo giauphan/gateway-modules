@@ -10,6 +10,7 @@ use crate::domain::{
     UpstreamProxyUpdate,
 };
 use crate::http_cache::{CacheLookup, CachedHttpResponse, HttpCacheConfig};
+use std::collections::BTreeMap;
 
 /// Inbound Port: Application operations for analyzing and optimizing traffic flows.
 pub trait FlowOptimizerPort: Send + Sync {
@@ -289,6 +290,28 @@ pub trait ProxyPoolManagementPort: Send + Sync {
 
     fn set_runtime_resi_allowed_providers(&self, _entries: Vec<String>) {}
 
+    fn get_client_preferred_countries(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
+    fn set_client_preferred_countries(
+        &self,
+        _entries: BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn get_provider_preferred_countries(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
+    fn set_provider_preferred_countries(
+        &self,
+        _entries: BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     fn get_max_concurrent_per_proxy(&self) -> usize {
         0
     }
@@ -509,6 +532,28 @@ pub trait ProxyPoolStoragePort: Send + Sync {
     }
 
     fn save_resi_allowed_providers(&self, _entries: &[String]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn load_client_preferred_countries(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
+    fn save_client_preferred_countries(
+        &self,
+        _entries: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn load_provider_preferred_countries(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
+    fn save_provider_preferred_countries(
+        &self,
+        _entries: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
         Ok(())
     }
 

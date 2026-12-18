@@ -150,6 +150,7 @@ pub(super) fn tool_range_check_proxies(arguments: &Value, service: &ProxyGuardSe
 }
 
 pub(super) fn tool_list_upstream_proxies(service: &ProxyGuardService) -> Value {
+    service.reload_live_state();
     let list: Vec<_> = service
         .list_proxies()
         .into_iter()
@@ -161,12 +162,15 @@ pub(super) fn tool_list_upstream_proxies(service: &ProxyGuardService) -> Value {
         "status": "success",
         "strategy": strategy,
         "resi_allowed_providers": resi_allowed_providers,
+        "client_preferred_countries": service.get_client_preferred_countries(),
+        "provider_preferred_countries": service.get_provider_preferred_countries(),
         "total_proxies": list.len(),
         "proxies": list
     }))
 }
 
 pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService) -> Value {
+    service.sync_from_storage_if_due();
     let strategy_override = arguments
         .get("strategy")
         .and_then(|v| v.as_str())

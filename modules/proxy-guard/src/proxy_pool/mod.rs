@@ -26,6 +26,7 @@ use provider_analytics::DispatchDecisionEntry;
 use provider_distribution::ProviderDistributionStore;
 
 use crate::domain::{
+    normalize_client_preferred_countries, normalize_provider_preferred_countries,
     normalize_resi_allowed_providers, PlaywrightProxyConfig, ProxyFeedbackSignal,
     ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy, UpstreamProxyUpdate,
 };
@@ -34,7 +35,7 @@ pub(crate) use identity::same_proxy_identity;
 use identity::{now_epoch_secs, AUTH_407_QUARANTINE_TTL_SECS, UNHEALTHY_FAILURE_THRESHOLD};
 use runtime_settings::normalize_allowlist;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use sticky::StickyAssignment;
@@ -70,6 +71,8 @@ pub struct ProxyPool {
     allowlist_env_override: AtomicBool,
     resi_allowed_providers: RwLock<Vec<String>>,
     resi_providers_env_override: AtomicBool,
+    client_preferred_countries: RwLock<BTreeMap<String, String>>,
+    provider_preferred_countries: RwLock<BTreeMap<String, String>>,
     client_ip_blocks: ClientIpBlockStore,
     provider_dist: ProviderDistributionStore,
     bandit_ewma: BanditEwmaEngine,
@@ -92,6 +95,12 @@ impl ProxyPool {
         let initial_allowlist = normalize_allowlist(storage.load_client_ip_allowlist());
         let initial_resi_providers =
             normalize_resi_allowed_providers(storage.load_resi_allowed_providers());
+        let initial_client_pref =
+            normalize_client_preferred_countries(storage.load_client_preferred_countries())
+                .unwrap_or_default();
+        let initial_provider_pref =
+            normalize_provider_preferred_countries(storage.load_provider_preferred_countries())
+                .unwrap_or_default();
         let initial_max_concurrent = storage.load_max_concurrent_per_proxy().unwrap_or(0);
         let provider_dist = ProviderDistributionStore::new();
         provider_dist.merge_health_records(&storage.load_provider_health());
@@ -128,6 +137,8 @@ impl ProxyPool {
             allowlist_env_override: AtomicBool::new(false),
             resi_allowed_providers: RwLock::new(initial_resi_providers),
             resi_providers_env_override: AtomicBool::new(false),
+            client_preferred_countries: RwLock::new(initial_client_pref),
+            provider_preferred_countries: RwLock::new(initial_provider_pref),
             client_ip_blocks: ClientIpBlockStore::new(),
             provider_dist,
             bandit_ewma,
@@ -383,6 +394,34 @@ impl ProxyPoolManagementPort for ProxyPool {
 
     fn set_runtime_resi_allowed_providers(&self, entries: Vec<String>) {
         self.set_runtime_resi_allowed_providers_impl(entries);
+    }
+
+    fn get_client_preferred_countries(&self) -> BTreeMap<String, String> {
+        self.client_preferred_countries
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_client_preferred_countries(
+        &self,
+        entries: BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        self.set_client_preferred_countries_impl(entries)
+    }
+
+    fn get_provider_preferred_countries(&self) -> BTreeMap<String, String> {
+        self.provider_preferred_countries
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_provider_preferred_countries(
+        &self,
+        entries: BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        self.set_provider_preferred_countries_impl(entries)
     }
 
     fn get_max_concurrent_per_proxy(&self) -> usize {
