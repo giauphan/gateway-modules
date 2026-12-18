@@ -229,6 +229,8 @@ fn build_clip_request_payload(
     let mut request_val = serde_json::json!({
         "model": "muse",
         "job_id": clip_job_id,
+        "duration": scene.duration,
+        "scene_index": scene.index,
         "messages": [{"role": "user", "content": full_prompt}]
     });
     if !attachments.is_empty() {
