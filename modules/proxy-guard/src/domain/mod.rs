@@ -5,6 +5,7 @@
 
 mod bounded_map;
 mod metrics;
+mod metrics_checkpoint;
 pub mod provider;
 pub mod proxy;
 mod proxy_parser;
@@ -21,6 +22,7 @@ pub use metrics::{
     format_bytes_compact, FlowMetrics, FlowOptimizationResult, PoolTrafficStats,
     ProxyReportMetrics, RequestLogEntry,
 };
+pub use metrics_checkpoint::{MetricsCheckpoint, MetricsWindowDelta};
 pub use provider::{
     infer_provider_from_host, infer_provider_from_url_or_host, is_ech_outer_sni_for_named_tunnel,
     is_high_bandwidth_streaming_provider, is_proxy_allowed_for_resi_policy,
@@ -46,10 +48,11 @@ pub use proxy_region::{
     regions_match, strip_trailing_region_annotation, CANONICAL_REGIONS,
 };
 pub use proxy_sticky::extract_inline_session_token_from_id;
+pub use proxy_types::BanditEwmaSnapshot;
 pub use proxy_types::{
     is_explicit_non_resi_pool, is_residential_pool_or_tag, is_residential_provider_host,
     is_static_or_unmetered_pool, resolve_route_pool_target, BanditArmSnapshotRecord,
-    BanditEwmaSnapshot, BanditNodeSnapshotRecord, ProxyProductTier,
+    BanditNodeSnapshotRecord, ProxyProductTier,
 };
 pub use proxy_update::UpstreamProxyUpdate;
 pub use rules::{

@@ -1,13 +1,65 @@
-//! Metrics & request log persistence flushing for `ProxyGuardService`.
+//! Metrics, checkpointing & request log persistence flushing for `ProxyGuardService`.
 //!
 //! Clean Architecture: Application Layer (Submodule of `service`).
 
-use super::ProxyGuardService;
-use crate::domain::RequestLogEntry;
+use super::{current_epoch_secs, current_utc_time_str, ProxyGuardService};
+use crate::domain::{FlowMetrics, MetricsCheckpoint, MetricsWindowDelta, RequestLogEntry};
+use crate::ports::MetricsPort;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 impl ProxyGuardService {
+    /// Returns the persisted non-destructive baseline checkpoint, if active.
+    pub fn get_metrics_checkpoint(&self) -> Option<MetricsCheckpoint> {
+        self.metrics_repo.load_metrics_checkpoint()
+    }
+
+    /// Snapshots and persists a non-destructive baseline checkpoint from live metrics.
+    pub fn set_metrics_checkpoint(
+        &self,
+        label: Option<String>,
+    ) -> Result<MetricsCheckpoint, String> {
+        let _ = self.flush_dirty_state();
+        self.reload_live_state();
+        let metrics = self.get_metrics();
+        let cp = MetricsCheckpoint::from_metrics(
+            &metrics,
+            label,
+            current_epoch_secs(),
+            current_utc_time_str(),
+        );
+        self.metrics_repo.save_metrics_checkpoint(Some(&cp))?;
+        Ok(cp)
+    }
+
+    /// Clears any active baseline metrics checkpoint without modifying cumulative metrics.
+    pub fn clear_metrics_checkpoint(&self) -> Result<(), String> {
+        self.metrics_repo.save_metrics_checkpoint(None)
+    }
+
+    /// Re-anchors an existing checkpoint to `blank` when cumulative metrics are reset.
+    pub(super) fn reanchor_checkpoint_on_reset(&self, blank: &FlowMetrics) {
+        if let Some(prev) = self.metrics_repo.load_metrics_checkpoint() {
+            let anchored = MetricsCheckpoint::from_metrics(
+                blank,
+                prev.label,
+                current_epoch_secs(),
+                current_utc_time_str(),
+            );
+            let _ = self.metrics_repo.save_metrics_checkpoint(Some(&anchored));
+        }
+    }
+
+    /// Computes `(checkpoint, window_delta)` against `current` when a checkpoint is persisted.
+    pub fn compute_checkpoint_delta_for(
+        &self,
+        current: &FlowMetrics,
+    ) -> Option<(MetricsCheckpoint, MetricsWindowDelta)> {
+        let cp = self.metrics_repo.load_metrics_checkpoint()?;
+        let delta = cp.compute_delta(current, current_epoch_secs());
+        Some((cp, delta))
+    }
+
     /// Flushes pending in-memory metrics or logs only when mutations actually occurred,
     /// avoiding overwriting newer sibling-process state during read-only invocations.
     pub fn flush_dirty_state(&self) -> Result<(), String> {

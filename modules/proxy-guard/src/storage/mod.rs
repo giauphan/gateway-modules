@@ -15,7 +15,8 @@ pub use debug_log_cache::{
 pub use sqlite_db::{resolve_gateway_db_path, GatewaySqliteStorage};
 
 use crate::domain::{
-    DefaultRoute, FlowMetrics, ProxyRotationStrategy, RequestLogEntry, Rule, UpstreamProxy,
+    DefaultRoute, FlowMetrics, MetricsCheckpoint, ProxyRotationStrategy, RequestLogEntry, Rule,
+    UpstreamProxy,
 };
 use crate::http_cache::HttpCacheConfig;
 use crate::ports::{MetricsStoragePort, ProxyPoolStoragePort, RuleRepositoryPort};
@@ -184,6 +185,10 @@ impl FileStorageAdapter {
 
     fn metrics_file(&self) -> PathBuf {
         self.base_dir.join(".state").join("metrics.json")
+    }
+
+    fn metrics_checkpoint_file(&self) -> PathBuf {
+        self.base_dir.join(".state").join("metrics_checkpoint.json")
     }
 
     fn request_logs_file(&self) -> PathBuf {
@@ -561,6 +566,32 @@ impl MetricsStoragePort for FileStorageAdapter {
             *lock = loaded.clone();
         }
         Some(loaded)
+    }
+
+    fn load_metrics_checkpoint(&self) -> Option<MetricsCheckpoint> {
+        let data = fs::read_to_string(self.metrics_checkpoint_file()).ok()?;
+        serde_json::from_str::<Option<MetricsCheckpoint>>(&data)
+            .ok()
+            .flatten()
+            .or_else(|| serde_json::from_str::<MetricsCheckpoint>(&data).ok())
+    }
+
+    fn save_metrics_checkpoint(
+        &self,
+        checkpoint: Option<&MetricsCheckpoint>,
+    ) -> Result<(), String> {
+        let path = self.metrics_checkpoint_file();
+        match checkpoint {
+            Some(cp) => {
+                let json = serde_json::to_string_pretty(cp).map_err(|e| e.to_string())?;
+                atomic_write_file_opts(&path, &json, true)
+            }
+            None => match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("Failed to remove checkpoint file {path:?}: {e}")),
+            },
+        }
     }
 }
 

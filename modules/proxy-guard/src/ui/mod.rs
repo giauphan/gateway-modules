@@ -65,6 +65,7 @@ pub fn render_dashboard_html_with_host(
     render_dashboard_html_with_context(service, request_host, false)
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn render_dashboard_html_with_context(
     service: &ProxyGuardService,
     request_host: Option<&str>,
@@ -73,6 +74,31 @@ pub fn render_dashboard_html_with_context(
     service.reload_live_state();
     let now_secs = current_epoch_secs();
     let metrics = service.get_metrics();
+    let checkpoint_html = if let Some((cp, delta)) = service.compute_checkpoint_delta_for(&metrics)
+    {
+        let lbl = cp
+            .label
+            .as_deref()
+            .map(|s| format!(" ({})", html_escape(s)))
+            .unwrap_or_default();
+        let since_utc = html_escape(&cp.created_at_utc);
+        let mins = delta.elapsed_secs / 60;
+        let used_compact = crate::domain::format_bytes_compact(delta.resi_upstream_bytes);
+        let saved_compact = crate::domain::format_bytes_compact(delta.resi_bytes_saved);
+        format!(
+            r#"<div id="checkpoint-delta-bar" style="margin-top:10px;padding:8px 12px;border:1px solid var(--border);border-radius:6px;background:rgba(56,139,253,0.08);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;">
+      <span>📍 <strong>Since Last Checkpoint{lbl}</strong> <span class="muted">({since_utc} UTC &middot; {mins}m elapsed)</span>: RESI Used <strong style="color:#f0883e;">{used_compact}</strong> ({} reqs) &middot; RESI Saved <strong style="color:#3fb950;">{saved_compact}</strong> ({} blocked, {} direct) &middot; <strong>{:.1}%</strong> window reduction &middot; <strong style="color:#3fb950;">${:.4}</strong> saved</span>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="clearMetricsCheckpoint()" style="padding:2px 8px;font-size:11px;">✕ Clear</button>
+    </div>"#,
+            delta.resi_requests,
+            delta.resi_blocked_requests,
+            delta.resi_direct_bypassed_requests,
+            delta.resi_data_reduction_percentage,
+            delta.resi_cost_saved_usd,
+        )
+    } else {
+        String::new()
+    };
     let proxies = service.list_proxies();
     let strategy = service.get_strategy();
     let default_route = service.get_default_route();
@@ -344,6 +370,7 @@ pub fn render_dashboard_html_with_context(
           <div class="menu-divider"></div>
           <div class="menu-section">Dashboard &amp; Data</div>
           <button class="menu-item" onclick="toggleAutoRefresh()"><span>Auto-Refresh</span><span id="autoRefreshState" class="muted">OFF</span></button>
+          <button class="menu-item" onclick="setMetricsCheckpoint()"><span>Set Delta Checkpoint</span><span>📍</span></button>
           <button class="menu-item" onclick="exportMetricsJson()"><span>Export Metrics JSON</span><span>↓</span></button>
           <div class="menu-divider"></div>
           <button class="menu-item danger" onclick="resetMetrics()"><span>Reset Cumulative Metrics</span><span>↺</span></button>
@@ -392,7 +419,10 @@ pub fn render_dashboard_html_with_context(
   <section id="resi-efficiency" class="card" style="margin-bottom:20px;">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:12px;flex-wrap:wrap;">
       <strong style="color:#f0f6fc;">📊 Data Optimization Efficiency &middot; RESI Used vs. RESI Saved</strong>
-      <span style="font-size:13px;color:var(--green);font-weight:600;">{resi_opt_pct:.1}% RESI Optimized ({gb_saved:.4} GB saved vs. {gb_resi_used:.4} GB RESI used &middot; Static logs/GB skipped)</span>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <span style="font-size:13px;color:var(--green);font-weight:600;">{resi_opt_pct:.1}% RESI Optimized ({gb_saved:.4} GB saved vs. {gb_resi_used:.4} GB RESI used &middot; Static logs/GB skipped)</span>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="setMetricsCheckpoint()" title="Save non-destructive baseline checkpoint to measure future RESI delta">📍 Checkpoint</button>
+      </div>
     </div>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-bottom:10px;font-size:13px;">
       <div style="padding:8px 12px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);">
@@ -415,6 +445,7 @@ pub fn render_dashboard_html_with_context(
       <div class="bar-seg" style="width:{resi_opt_pct:.1}%;background:linear-gradient(90deg,#238636,#3fb950);" title="RESI Saved: {gb_saved:.4} GB ({resi_opt_pct:.1}%)"></div>
       <div class="bar-seg" style="width:{resi_used_pct:.1}%;background:#f0883e;" title="RESI Used: {gb_resi_used:.4} GB ({resi_used_pct:.1}%)"></div>
     </div>
+    {checkpoint_html}
   </section>
 
   {module_proxy_html}

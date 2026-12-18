@@ -26,7 +26,7 @@ pub fn handle_mcp_tool_request(
         "evaluate_url" => tool_evaluate_url(arguments, service),
         "optimize_flow" => tool_optimize_flow(arguments, service),
         "generate_script" => tool_generate_script(arguments, service),
-        "get_metrics" => make_mcp_success(&json!({ "metrics": service.get_metrics() })),
+        "get_metrics" => tool_get_metrics(arguments, service),
         "get_request_logs" => tool_get_request_logs(arguments, service),
         "configure_rules" => tool_configure_rules(arguments, service),
         "add_upstream_proxy" => tool_add_upstream_proxy(arguments, service),
@@ -50,6 +50,45 @@ pub fn handle_mcp_tool_request(
         }
         _ => make_mcp_error(&format!("Unknown MCP tool '{tool_name}'")),
     }
+}
+
+fn tool_get_metrics(arguments: &Value, service: &ProxyGuardService) -> Value {
+    if arguments
+        .get("clear_checkpoint")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        if let Err(e) = service.clear_metrics_checkpoint() {
+            return make_mcp_error(&format!("Failed to clear metrics checkpoint: {e}"));
+        }
+    } else if arguments
+        .get("checkpoint")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let label = arguments
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Err(e) = service.set_metrics_checkpoint(label) {
+            return make_mcp_error(&format!("Failed to set metrics checkpoint: {e}"));
+        }
+    }
+
+    let enriched = crate::handlers::stats::build_enriched_metrics_payload(service);
+    let checkpoint = enriched
+        .get("metrics_checkpoint")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let since_checkpoint = enriched
+        .get("since_checkpoint")
+        .cloned()
+        .unwrap_or(Value::Null);
+    make_mcp_success(&json!({
+        "metrics": enriched,
+        "metrics_checkpoint": checkpoint,
+        "since_checkpoint": since_checkpoint
+    }))
 }
 
 fn tool_evaluate_url(arguments: &Value, service: &ProxyGuardService) -> Value {

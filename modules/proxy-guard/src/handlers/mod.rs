@@ -296,6 +296,11 @@ fn handle_custom_route(
         return Some(handle_clear_cache(service));
     }
 
+    if clean_path.ends_with("/metrics/checkpoint") {
+        let body = extract_body_with_query(req, query_str);
+        return Some(handle_metrics_checkpoint(method, &body, service));
+    }
+
     if clean_path.ends_with("/metrics/reset") {
         return Some(handle_reset_metrics(service));
     }
