@@ -155,7 +155,12 @@ fn main() {
     let bind_addr = format!("{}:{}", config.host, config.port);
     let enable_cloudflare = cli_cloudflare || config.cloudflare_auto_start;
     let runner = Arc::new(SystemCommandRunner::new());
-    let service = Arc::new(BridgeService::new(config, secret, runner));
+    let service = Arc::new(BridgeService::with_base_dir(
+        config,
+        secret,
+        runner,
+        base_dir.clone(),
+    ));
 
     if serve_mode {
         if enable_cloudflare {

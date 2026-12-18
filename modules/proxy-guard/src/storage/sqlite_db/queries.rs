@@ -3,6 +3,9 @@
 //!
 //! Clean Architecture: Infrastructure / Persistence Layer (`storage::sqlite_db`).
 
+use super::dispatch_decisions::{
+    dispatch_decisions_schema_json, ensure_dispatch_decisions_table, TBL_DISPATCH_DECISIONS,
+};
 use crate::domain::{DefaultRoute, FlowMetrics, RequestLogEntry, Rule, RuleAction, UpstreamProxy};
 use crate::http_cache::HttpCacheConfig;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -72,7 +75,7 @@ fn ensure_logs_client_ip_column(conn: &Connection) -> Result<bool, String> {
 }
 
 pub(super) fn init_gateway_tables(conn: &Connection) -> Result<(), String> {
-    let tables_exist = [
+    let core_tables_exist = [
         TBL_METRICS,
         TBL_LOGS,
         TBL_PROXIES,
@@ -90,8 +93,9 @@ pub(super) fn init_gateway_tables(conn: &Connection) -> Result<(), String> {
         .unwrap_or(0)
             == 1
     });
-    if tables_exist {
-        let migrated = ensure_logs_client_ip_column(conn)?;
+    if core_tables_exist {
+        let migrated_logs = ensure_logs_client_ip_column(conn)?;
+        let migrated_decisions = ensure_dispatch_decisions_table(conn)?;
         let reg_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM module_tables WHERE module_id = ?1",
@@ -99,12 +103,10 @@ pub(super) fn init_gateway_tables(conn: &Connection) -> Result<(), String> {
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        if reg_count == 6 && !migrated {
+        if reg_count == 7 && !migrated_logs && !migrated_decisions {
             return Ok(());
         }
-        if migrated {
-            return register_schema_metadata(conn);
-        }
+        return register_schema_metadata(conn);
     }
 
     conn.execute_batch(&format!(
@@ -181,6 +183,7 @@ pub(super) fn init_gateway_tables(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("Failed to initialize proxy-guard tables in gateway.db: {e}"))?;
 
     let _ = ensure_logs_client_ip_column(conn)?;
+    let _ = ensure_dispatch_decisions_table(conn)?;
     register_schema_metadata(conn)
 }
 
@@ -268,6 +271,11 @@ fn register_schema_metadata(conn: &Connection) -> Result<(), String> {
                 {"name": "lease_count", "type": "INTEGER", "primary_key": false, "not_null": true},
                 {"name": "updated_at", "type": "INTEGER", "primary_key": false, "not_null": true}
             ]),
+        ),
+        (
+            "dispatch_decisions",
+            TBL_DISPATCH_DECISIONS,
+            dispatch_decisions_schema_json(),
         ),
     ];
 
@@ -362,7 +370,6 @@ pub(super) fn save_logs_conn(
             ))
             .map_err(|e| e.to_string())?;
         for (idx, entry) in logs.iter().enumerate() {
-            // Ensure unique row keys even if two requests in separate processes shared `req_N`.
             let unique_id = format!("{}:{idx}", entry.id);
             let saved = i64::try_from(entry.bytes_saved).unwrap_or(i64::MAX);
             stmt.execute(params![

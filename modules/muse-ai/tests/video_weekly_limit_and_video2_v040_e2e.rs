@@ -3,24 +3,28 @@
 //! 2. Durable SQLite rolling 168h video clip ledger & smart `oldest_clip_at + 7d` unlock.
 //! 3. HTTP `412` token quota failover & 30-account (>16) lowest-`clips_7d` selection.
 //! 4. Muse Video 2 single-clip `15s`–`30s` planning & duration prompt injection.
-//! 5. Post-probe automatic I2V continuation fallback when an account returns a 10s clip for 20s/30s.
+//! 5. Post-probe automatic I2V continuation fallback when an account returns a short clip for 20s/30s.
 //! 6. Standalone `/v1/accounts`, `/v1/accounts/cooldown/reset` (`scope`), and MCP `list_accounts` telemetry.
+//! 7. Oversized `> 45 MiB` MP4 automatic `4.5 Mbps` H.264 `+faststart` Telegram-safe normalization.
 
 use muse_ai::config::Config;
 use muse_ai::museai::accounts::{
     CooldownResetScope, MuseAccount, MuseAccountPool, MuseVideoLedger, PoolCapability,
-    ROLLING_VIDEO_WINDOW_SECS,
+    DEFAULT_7D_FALLBACK_COOLDOWN_SECS, MIN_7D_ROLLING_COOLDOWN_SECS, ROLLING_VIDEO_WINDOW_SECS,
 };
 use muse_ai::museai::chat::{
     classify_muse_limit_text, is_muse_video_region_unsupported_text, ArtifactWait, MuseLimitKind,
 };
 use muse_ai::museai::video::{
-    build_video_prompt, create_video_with_completion, parse_multi_scene_plan,
-    probe_video_duration_secs, video_media_path,
+    build_video_prompt, create_video_with_completion, ensure_video_aspect_ratio,
+    parse_multi_scene_plan, probe_video_duration_secs, video_media_path,
+    TELEGRAM_SAFE_VIDEO_MAX_BYTES,
 };
 use muse_ai::standalone::handlers::handle_request;
 use muse_ai::standalone::service::MuseStandaloneService;
 use serde_json::{json, Value};
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -87,6 +91,54 @@ fn write_synthetic_mp4(dest: &Path, color: &str, duration_secs: &str) {
     );
 }
 
+fn append_iso_bmff_free_box(mp4_path: &Path, box_size_bytes: u32) {
+    assert!(
+        box_size_bytes >= 8,
+        "ISO-BMFF box requires >= 8-byte header"
+    );
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mp4_path)
+        .expect("open mp4 for free box padding");
+    let orig_len = file.seek(SeekFrom::End(0)).expect("seek end");
+    file.write_all(&box_size_bytes.to_be_bytes())
+        .expect("write box size");
+    file.write_all(b"free").expect("write free fourcc");
+    file.set_len(orig_len + u64::from(box_size_bytes))
+        .expect("extend sparse free box");
+    file.flush().expect("flush padded mp4");
+}
+
+fn top_level_mp4_atoms(mp4_path: &Path) -> Vec<String> {
+    let mut file = std::fs::File::open(mp4_path).expect("open mp4 atoms");
+    let total_len = file.metadata().expect("mp4 metadata").len();
+    let mut pos = 0_u64;
+    let mut atoms = Vec::new();
+    while pos + 8 <= total_len {
+        file.seek(SeekFrom::Start(pos)).expect("seek atom");
+        let mut hdr = [0_u8; 8];
+        file.read_exact(&mut hdr).expect("read atom header");
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let fourcc = String::from_utf8_lossy(&hdr[4..8]).to_string();
+        let box_len = if size32 == 1 {
+            let mut ext = [0_u8; 8];
+            file.read_exact(&mut ext).expect("read 64-bit atom size");
+            u64::from_be_bytes(ext)
+        } else if size32 == 0 {
+            total_len - pos
+        } else {
+            u64::from(size32)
+        };
+        atoms.push(fourcc);
+        if box_len < 8 {
+            break;
+        }
+        pos = pos.saturating_add(box_len);
+    }
+    atoms
+}
+
 #[test]
 fn verbatim_7d_video_caps_and_region_blocks_preserve_chat_and_image_eligibility() {
     let msg_weekly =
@@ -125,9 +177,8 @@ fn verbatim_7d_video_caps_and_region_blocks_preserve_chat_and_image_eligibility(
     assert_eq!(pool.healthy_account_count(), 2);
     assert_eq!(pool.video_eligible_account_count(), 2);
 
-    // Mark acc-a with 7-day video limit -> Video routes exclusively to acc-b, while Chat & Image still lease acc-a!
     let cd_secs = pool.mark_video_7d_limit_reached("acc-a", msg_weekly);
-    assert!(cd_secs >= 21_600);
+    assert!(cd_secs >= MIN_7D_ROLLING_COOLDOWN_SECS);
     assert_eq!(pool.healthy_account_count(), 2);
     assert_eq!(pool.video_eligible_account_count(), 1);
     assert_eq!(pool.video_cooldown_count(), 1);
@@ -172,7 +223,6 @@ fn sqlite_rolling_7d_ledger_persists_clip_counts_and_cooldowns_across_pool_resta
     let two_days_ago = now - 2 * 86_400;
     let expired_ten_days_ago = now - 10 * 86_400;
 
-    // Expired clip (>7d ago) must not count toward 7-day rolling window
     ledger
         .record_clip("acc-1", "job-old", 1, 10, expired_ten_days_ago)
         .unwrap();
@@ -198,7 +248,6 @@ fn sqlite_rolling_7d_ledger_persists_clip_counts_and_cooldowns_across_pool_resta
     );
     pool1.attach_ledger(Arc::clone(&ledger));
 
-    // Smart 7-day cooldown unlocks when the oldest clip (4 days ago) ages past 7 days (~3 days remaining)
     let cd = pool1.mark_video_7d_limit_reached(
         "acc-1",
         "Your video limit for the last 7 days has been reached. Please try again later.",
@@ -213,7 +262,6 @@ fn sqlite_rolling_7d_ledger_persists_clip_counts_and_cooldowns_across_pool_resta
         "video generation is not available for the country/region this account is in",
     );
 
-    // Simulate PM2 / daemon restart by creating a brand-new pool attached to the same SQLite DB
     let ledger_reopened = Arc::new(MuseVideoLedger::open(db_path, "mod_muse_ai__").unwrap());
     let pool2 = MuseAccountPool::new(
         vec![sample_account("acc-1", 1), sample_account("acc-2", 2)],
@@ -240,7 +288,6 @@ fn sqlite_rolling_7d_ledger_persists_clip_counts_and_cooldowns_across_pool_resta
     assert!(s2.video_region_blocked);
     assert!(!s2.video_eligible);
 
-    // Resetting only Video cooldown leaves Region block intact until Region/All reset
     pool2.clear_cooldown_scoped(Some("acc-2"), CooldownResetScope::Video);
     assert_eq!(pool2.video_region_blocked_count(), 1);
     pool2.clear_cooldown_scoped(Some("acc-2"), CooldownResetScope::Region);
@@ -257,7 +304,6 @@ fn thirty_account_pool_prioritizes_lowest_7d_clips_and_reaches_past_16_account_c
         .collect();
     let pool = MuseAccountPool::new(accounts, 2, 120, 300);
 
-    // Cool down first 20 accounts on video; give acc-21..29 5 clips and acc-30 only 1 clip
     for i in 1..=20 {
         pool.mark_video_cooldown_for(&format!("acc-{i:02}"), 7200, "7-day video limit");
     }
@@ -280,13 +326,11 @@ fn thirty_account_pool_prioritizes_lowest_7d_clips_and_reaches_past_16_account_c
 
 #[test]
 fn muse_video_2_single_clip_30s_planning_and_post_probe_i2v_continuation_fallback() {
-    // 1. <=10s keeps legacy prompt format; 15s and 30s inject target duration for Muse Video 2
     let p10 = build_video_prompt("muse-video", "bamboo stream", "9:16", 10);
     assert!(p10.starts_with("Create a video with vertical portrait aspect ratio 9:16"));
     let p30 = build_video_prompt("muse-video", "bamboo stream", "9:16", 30);
     assert!(p30.starts_with("Create a 30-second video with vertical portrait aspect ratio 9:16"));
 
-    // 2. Plain 15s and 30s single prompts render as 1 native single clip (Ok(None)), saving 2-3x clip quota
     for secs in [15_u64, 30_u64] {
         let body = json!({ "prompt": "Serene bamboo forest stream", "duration": secs });
         let plan = parse_multi_scene_plan(&body, "Serene bamboo forest stream", secs, &[]).unwrap();
@@ -296,8 +340,6 @@ fn muse_video_2_single_clip_30s_planning_and_post_probe_i2v_continuation_fallbac
         );
     }
 
-    // 3. Post-probe auto-continuation: if an account without Video 2 returns a 10s MP4 for a 20s request,
-    // pipeline automatically extracts the final frame, generates a 10s I2V continuation clip, and stitches ~20s!
     let state_dir =
         std::env::temp_dir().join(format!("muse_v040_fallback_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&state_dir).unwrap();
@@ -322,7 +364,6 @@ fn muse_video_2_single_clip_30s_planning_and_post_probe_i2v_continuation_fallbac
             let target_job = parsed["job_id"].as_str().unwrap();
             let clip_dest = video_media_path(target_job);
             if turn == 0 {
-                // Simulate non-Video-2 account returning only 2.0s (well below requested 20s)
                 write_synthetic_mp4(&clip_dest, "navy", "2");
             } else {
                 assert!(
@@ -343,7 +384,6 @@ fn muse_video_2_single_clip_30s_planning_and_post_probe_i2v_continuation_fallbac
         .expect("20s single-clip with short initial output must auto-extend and stitch");
 
     assert_eq!(result["status"], "completed");
-    // Initial 2s clip leaves 18s deficit -> split into 10s + 8s = 2 continuation turns (3 total calls)
     assert_eq!(turns.load(Ordering::SeqCst), 3);
     let final_path = video_media_path(&job_id);
     let stitched_dur = probe_video_duration_secs(&final_path).expect("probe stitched fallback mp4");
@@ -383,6 +423,16 @@ fn standalone_accounts_and_mcp_expose_video_quota_telemetry_and_scoped_reset() {
     assert_eq!(body["video_cooldown_count"], 1);
     assert_eq!(body["video_region_blocked_count"], 1);
 
+    let bad_scope = handle_request(
+        &json!({
+            "method": "POST",
+            "path": "/custom/muse-ai/v1/accounts/cooldown/reset",
+            "body": json!({ "scope": "invalid_scope" }).to_string()
+        }),
+        &svc,
+    );
+    assert_eq!(bad_scope["status"], 400);
+
     let reset_region = handle_request(
         &json!({
             "method": "POST",
@@ -413,6 +463,120 @@ fn standalone_accounts_and_mcp_expose_video_quota_telemetry_and_scoped_reset() {
     let mcp_data: Value = serde_json::from_str(mcp_text).unwrap();
     assert_eq!(mcp_data["video_eligible_count"], 1);
     assert_eq!(mcp_data["video_region_blocked_count"], 0);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn oversized_45mib_mp4_auto_transcodes_to_telegram_safe_h264_faststart() {
+    let dir = std::env::temp_dir().join(format!("muse_v040_tg45m_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let small_mp4 = dir.join("small.mp4");
+    write_synthetic_mp4(&small_mp4, "darkgreen", "2");
+    let small_before = std::fs::metadata(&small_mp4).unwrap().len();
+    assert!(small_before < TELEGRAM_SAFE_VIDEO_MAX_BYTES);
+    ensure_video_aspect_ratio(&small_mp4, "9:16").expect("small mp4 fast-path");
+    assert_eq!(std::fs::metadata(&small_mp4).unwrap().len(), small_before);
+
+    let large_mp4 = dir.join("large_video2_30s.mp4");
+    write_synthetic_mp4(&large_mp4, "darkslateblue", "2");
+    append_iso_bmff_free_box(&large_mp4, 46 * 1024 * 1024);
+    let large_before = std::fs::metadata(&large_mp4).unwrap().len();
+    assert!(
+        large_before > TELEGRAM_SAFE_VIDEO_MAX_BYTES,
+        "input must exceed 45 MiB ceiling, got {large_before}"
+    );
+
+    ensure_video_aspect_ratio(&large_mp4, "9:16").expect("normalize >45 MiB mp4");
+    let large_after = std::fs::metadata(&large_mp4).unwrap().len();
+    assert!(large_after <= TELEGRAM_SAFE_VIDEO_MAX_BYTES);
+    assert!(
+        large_after < 2 * 1024 * 1024,
+        "normalized MP4 must shrink safely below Telegram 45 MiB ceiling, got {large_after}"
+    );
+    let dur = probe_video_duration_secs(&large_mp4).expect("probe normalized mp4");
+    assert!(
+        dur >= 1.8,
+        "normalized MP4 duration must remain intact, got {dur}"
+    );
+
+    let atoms = top_level_mp4_atoms(&large_mp4);
+    let moov_idx = atoms.iter().position(|a| a == "moov").expect("moov atom");
+    let mdat_idx = atoms.iter().position(|a| a == "mdat").expect("mdat atom");
+    assert!(
+        moov_idx < mdat_idx,
+        "+faststart must place moov before mdat for inline streaming, got {atoms:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn ledger_min_6h_floor_fallback_12h_and_http_412_global_cooldown_isolation() {
+    let dir = std::env::temp_dir().join(format!("muse_v040_clamps_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ledger =
+        Arc::new(MuseVideoLedger::open(dir.join("clamps.db"), "mod_muse_ai__").expect("ledger"));
+    let now = now_epoch();
+
+    ledger
+        .record_clip(
+            "acc-floor",
+            "j-nearly-expired",
+            1,
+            30,
+            now - (ROLLING_VIDEO_WINDOW_SECS - 3_600),
+        )
+        .unwrap();
+
+    let pool = MuseAccountPool::new(
+        vec![
+            sample_account("acc-floor", 1),
+            sample_account("acc-empty", 2),
+            sample_account("acc-412", 3),
+        ],
+        2,
+        120,
+        300,
+    );
+    pool.attach_ledger(ledger);
+
+    assert_eq!(
+        pool.mark_video_7d_limit_reached("acc-floor", "weekly video generation limit"),
+        MIN_7D_ROLLING_COOLDOWN_SECS
+    );
+    assert_eq!(
+        pool.mark_video_7d_limit_reached("acc-empty", "weekly video generation limit"),
+        DEFAULT_7D_FALLBACK_COOLDOWN_SECS
+    );
+
+    assert_eq!(
+        classify_muse_limit_text("Muse chat returned HTTP 412", ArtifactWait::None),
+        Some(MuseLimitKind::GlobalTokenOrRateLimit)
+    );
+    pool.mark_cooldown_for("acc-412", 10_800, "Muse chat returned HTTP 412");
+    for cap in [
+        PoolCapability::Chat,
+        PoolCapability::Image,
+        PoolCapability::Video,
+    ] {
+        assert!(
+            pool.acquire_with_wait_for_capability(
+                &["acc-floor", "acc-empty"],
+                None,
+                cap,
+                Duration::from_millis(40)
+            )
+            .is_err(),
+            "HTTP 412 global cooldown must block {cap:?} on acc-412"
+        );
+    }
+
+    pool.clear_cooldown_scoped(None, CooldownResetScope::Global);
+    assert_eq!(pool.cooldown_count(), 0);
+    assert_eq!(pool.video_cooldown_count(), 2);
+    assert_eq!(pool.video_eligible_account_count(), 1);
 
     let _ = std::fs::remove_dir_all(dir);
 }

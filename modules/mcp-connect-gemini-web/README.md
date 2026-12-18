@@ -1,4 +1,4 @@
-# MCP Connect Gemini Web (`mcp-connect-gemini-web` `v1.6.2`)
+# MCP Connect Gemini Web (`mcp-connect-gemini-web` `v1.6.3`)
 
 Native Rust **MCP Streamable HTTP** (`2025-03-26` → `2025-11-25`) bridge wrapping **Antigravity CLI (`agy -p`)** for **Google Gemini Web Connected Apps** (`https://gemini.google.com/devmode`) and **Toolcase Gateway**.
 
@@ -18,8 +18,8 @@ Built as a zero-Python, Clean Architecture Rust replacement for [`giauphan-kingk
   - `agy_cloudflare_tunnel`: inspects, starts, or stops the built-in local `cloudflared` HTTPS tunnel (Quick `*.trycloudflare.com` or Named Tunnel).
   - `agy_write_files`: writes up to 100 files (UTF-8 or base64) directly into a workspace inside `AGY_ALLOWED_ROOT` in a single MCP call (with `create_workdir`, `dry_run`, `executable`, traversal & protected-dir blocking).
   - `agy_run_command`: executes a single allowlist-approved dev command directly (no shell, no `;`/`|`/`&&`, max 180s timeout) in an allowed workspace (`cargo`, `git` safe subcommands incl. non-force `push`/`pull`/`checkout`/`worktree`/`tag`, `pytest`, `python3 -m pytest/unittest`, `npm`/`pnpm`/`yarn`, `go`, `gh` PR workflow without `--admin` plus `gh release view/list/create/edit` without `delete`, and standard inspection tools).
-  - `agy_ssh_exec`: executes commands over non-interactive SSH (`BatchMode=yes`) on allowlisted host aliases configured via `AGY_SSH_ALLOWED_HOSTS` / `ssh_allowed_hosts` (blocks `sudo`, `rm -rf /`, force-push, and credential paths).
-  - `agy_cleanup`: safely removes temp/release files inside `ALLOWED_ROOT` or `/tmp`, prunes stale git worktrees, runs `cargo clean`, atomically installs binaries without `Text file busy` (`ETXTBSY`), and optionally triggers a graceful bridge reload.
+  - `agy_ssh_exec`: executes commands and optional guarded `scp` file staging (`upload_src` + `upload_dst`) over non-interactive SSH (`BatchMode=yes`) on allowlisted host aliases configured via `AGY_SSH_ALLOWED_HOSTS` / `ssh_allowed_hosts` (blocks `sudo`, `rm -rf /`, force-push, symlinks, and credential paths).
+  - `agy_cleanup`: safely removes temp/release files inside `ALLOWED_ROOT` or `/tmp`, prunes stale git worktrees, runs `cargo clean`, atomically installs binaries without `Text file busy` (`ETXTBSY`), and live-reloads `config.json` (`ssh_allowed_hosts`) in-memory with zero downtime for standalone `nohup` `--serve` daemons (`AGY_SUPERVISED_DAEMON=1` triggers supervised process exit).
 - **Built-In Local Cloudflare Tunnel (`cloudflared`)**:
   - Run `./mcp-connect-gemini-web --serve --cloudflare` (or click **Start Cloudflare Tunnel** in `/custom/mcp-connect-gemini-web/ui` or call `POST /cloudflare/start`) to automatically start the local HTTP server + `cloudflared` and get a ready-to-paste `https://<...>.trycloudflare.com/mcp/<SECRET>` URL for Gemini Web!
 - **Security Hardening**:
@@ -97,13 +97,14 @@ systemctl --user enable --now agy-mcp-bridge.service
 | `AGY_CLOUDFLARE_ENABLED` | `0` | Set to `1` to auto-start `cloudflared` in `--serve` mode |
 | `AGY_CF_TUNNEL_TOKEN` | *(empty)* | Optional Cloudflare Named Tunnel token (empty = Quick Tunnel) |
 | `AGY_CF_PUBLIC_HOSTNAME` | *(empty)* | Optional custom HTTPS hostname for Named Tunnel URL display |
-| `AGY_SSH_ALLOWED_HOSTS` | *(empty)* | Comma-separated SSH host aliases from `~/.ssh/config` allowed for `agy_ssh_exec` |
+| `AGY_SSH_ALLOWED_HOSTS` | *(empty)* | Comma-separated SSH host aliases from `~/.ssh/config` allowed for `agy_ssh_exec` (unioned with `config.json`) |
+| `AGY_SUPERVISED_DAEMON` | `0` | Set to `1` under `systemd` so `reload_bridge=true` triggers graceful process restart instead of in-memory reload |
 
 ---
 
 ## Separate Isolated Per-Module MCP Server (`toolcase-gateway v0.17.0+` / `v0.18.1+`)
 
-`mcp-connect-gemini-web` (`v1.6.2`) exposes its own **isolated, zero-leakage MCP control plane** (`serverInfo.name = "toolcase-gateway/mcp-connect-gemini-web"`) compliant with MCP specifications **`2024-11-05`**, **`2025-03-26`**, **`2025-06-18`**, and **`2025-11-25`** (JSON-RPC 2.0 single & batch requests, `202 Accepted` notifications, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`).
+`mcp-connect-gemini-web` (`v1.6.3`) exposes its own **isolated, zero-leakage MCP control plane** (`serverInfo.name = "toolcase-gateway/mcp-connect-gemini-web"`) compliant with MCP specifications **`2024-11-05`**, **`2025-03-26`**, **`2025-06-18`**, and **`2025-11-25`** (JSON-RPC 2.0 single & batch requests, `202 Accepted` notifications, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`).
 
 | Transport Mode | Endpoint / Command | Tool Naming & Isolation |
 | :--- | :--- | :--- |
@@ -144,5 +145,5 @@ systemctl --user enable --now agy-mcp-bridge.service
 | `agy_cloudflare_tunnel` | *(none)* | `action`, `tunnel_token`, `public_hostname` | Manages the local Cloudflare Tunnel (cloudflared) exposing this MCP bridge over HTTPS for Gemini Web Connected Apps. |
 | `agy_write_files` | `files` | `workdir`, `create_workdir`, `dry_run` | Writes one or more files (up to 100 per call, UTF-8 text or base64) directly into a workspace inside ALLOWED_ROOT, creating subdirectories automatically. Ideal for pushing a generated codebase folder from Gemini Web before building/testing with agy_run_task. |
 | `agy_run_command` | `command` | `workdir`, `timeout_sec` | Executes a single allowlist-approved dev command directly (no shell, no chaining/pipes) inside an allowed VPS workspace with enforced timeout (max 180s). Includes safe non-force git push/pull/checkout/worktree, gh pr create/merge, and gh release view/list/create/edit (no delete). |
-| `agy_ssh_exec` | `host`, `command` | `timeout_sec` | Executes a command over non-interactive SSH (BatchMode=yes) on an allowlisted remote host alias configured in ~/.ssh/config. Blocks destructive commands and credential paths. |
-| `agy_cleanup` | *(none)* | `workdir`, `dry_run`, `remove_paths`, `clean_tmp_artifacts`, `prune_worktrees`, `cargo_clean`, `atomic_install_binary`, `reload_bridge` | Safely cleans up temporary/release files inside ALLOWED_ROOT or /tmp, prunes stale git worktrees, runs cargo clean, atomically installs compiled binaries without 'Text file busy' (ETXTBSY), and optionally triggers a graceful bridge reload. |
+| `agy_ssh_exec` | `host` | `command`, `upload_src`, `upload_dst`, `timeout_sec` | Stages regular files inside `ALLOWED_ROOT` via `scp` (`upload_src` + `upload_dst`) and/or executes a command over non-interactive SSH (`BatchMode=yes`) on an allowlisted remote host alias configured in `~/.ssh/config`. |
+| `agy_cleanup` | *(none)* | `workdir`, `dry_run`, `remove_paths`, `clean_tmp_artifacts`, `prune_worktrees`, `cargo_clean`, `atomic_install_binary`, `reload_bridge` | Safely cleans up temporary/release files inside ALLOWED_ROOT or /tmp, prunes stale git worktrees, runs cargo clean, atomically installs compiled binaries without 'Text file busy' (ETXTBSY), and live-reloads `config.json` with zero downtime. |

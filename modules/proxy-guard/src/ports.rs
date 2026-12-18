@@ -4,10 +4,10 @@
 //! Ensures high-level business logic is decoupled from transport, frameworks, and storage.
 
 use crate::domain::{
-    BanditEwmaSnapshot, DefaultRoute, FilterDecision, FlowMetrics, FlowOptimizationResult,
-    FlowRequestDto, MetricsCheckpoint, ProviderHealthRecord, ProxyReportMetrics,
-    ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, Rule, RuleCategory, UpstreamProxy,
-    UpstreamProxyUpdate,
+    BanditEwmaSnapshot, DefaultRoute, DispatchDecisionEntry, FilterDecision, FlowMetrics,
+    FlowOptimizationResult, FlowRequestDto, MetricsCheckpoint, ProviderHealthRecord,
+    ProxyReportMetrics, ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, Rule,
+    RuleCategory, UpstreamProxy, UpstreamProxyUpdate,
 };
 use crate::http_cache::{CacheLookup, CachedHttpResponse, HttpCacheConfig};
 use std::collections::BTreeMap;
@@ -583,6 +583,18 @@ pub trait ProxyPoolStoragePort: Send + Sync {
 
     fn save_bandit_ewma_snapshot(&self, _snapshot: &BanditEwmaSnapshot) -> Result<(), String> {
         Ok(())
+    }
+
+    fn append_dispatch_decision(&self, _entry: &DispatchDecisionEntry) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn load_dispatch_decisions(
+        &self,
+        _provider: Option<&str>,
+        _limit: usize,
+    ) -> Vec<DispatchDecisionEntry> {
+        Vec::new()
     }
 }
 

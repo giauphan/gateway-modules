@@ -153,11 +153,21 @@ pub fn handle_request(req: &Value, service: &MuseStandaloneService) -> Value {
             if !is_post {
                 return make_method_not_allowed_resp("POST");
             }
-            let body = parse_json_body_with_query(req, query).unwrap_or_else(|_| json!({}));
+            let body = match parse_json_body_with_query(req, query) {
+                Ok(b) => b,
+                Err(e) => return make_json_resp(400, json!({ "error": e })),
+            };
             let target = body.get("id").and_then(Value::as_str);
-            let scope = crate::providers::museai::accounts::CooldownResetScope::parse(
+            let Some(scope) = crate::providers::museai::accounts::CooldownResetScope::parse_checked(
                 body.get("scope").and_then(Value::as_str),
-            );
+            ) else {
+                return make_json_resp(
+                    400,
+                    json!({
+                        "error": "Invalid cooldown reset scope (expected all, video, global, or region)"
+                    }),
+                );
+            };
             service.pool().clear_cooldown_scoped(target, scope);
             make_json_resp(
                 200,
@@ -478,7 +488,6 @@ fn dispatch_dynamic_route(
     is_patch: bool,
     is_delete: bool,
 ) -> Value {
-    // 1. /accounts/{id}[/toggle|/bootstrap-skills]
     if let Some(rest) = route
         .strip_prefix("/accounts/")
         .or_else(|| route.strip_prefix("/v1/accounts/"))
@@ -488,7 +497,6 @@ fn dispatch_dynamic_route(
         );
     }
 
-    // 2. /memories/{key} & /v1/memories/{key}
     if let Some(rest) = route
         .strip_prefix("/v1/memories/")
         .or_else(|| route.strip_prefix("/memories/"))
@@ -496,7 +504,6 @@ fn dispatch_dynamic_route(
         return handle_memory_item(rest, req, query, is_get, is_put, is_patch, is_delete);
     }
 
-    // 3. /v1/threads/{id}
     if let Some(tid) = route
         .strip_prefix("/v1/threads/")
         .or_else(|| route.strip_prefix("/threads/"))
@@ -525,7 +532,6 @@ fn dispatch_dynamic_route(
         };
     }
 
-    // 4. /v1/images/{id}[/content]
     if let Some(rest) = route
         .strip_prefix("/v1/images/")
         .or_else(|| route.strip_prefix("/image/v1/images/"))
@@ -533,7 +539,6 @@ fn dispatch_dynamic_route(
         return handle_image_item(rest, query, req, mount, is_get, is_head);
     }
 
-    // 5. /v1/videos/{id}[/content|/download|/prompt]
     if let Some(rest) = route
         .strip_prefix("/v1/videos/")
         .or_else(|| route.strip_prefix("/video/v1/videos/"))

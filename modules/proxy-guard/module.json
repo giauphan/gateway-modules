@@ -231,7 +231,7 @@
     },
     {
       "name": "provider_analytics",
-      "description": "Returns per-provider proxy classification (clean_static, probation_static, quarantined_static, residential_fallback), static-vs-RESI offload percentage, clean static inventory by country, and recent dispatch decision logs.",
+      "description": "Returns per-provider proxy classification (clean_static, probation_static, quarantined_static, residential_fallback), static-vs-RESI offload percentage, clean static inventory by country, and SQLite-persisted recent dispatch decision logs.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -648,6 +648,29 @@
           { "name": "last_leased_seq", "type": "INTEGER", "not_null": true },
           { "name": "lease_count", "type": "INTEGER", "not_null": true },
           { "name": "updated_at", "type": "INTEGER", "not_null": true }
+        ]
+      },
+      {
+        "name": "dispatch_decisions",
+        "columns": [
+          { "name": "id", "type": "INTEGER", "primary_key": true, "not_null": true },
+          { "name": "timestamp_utc", "type": "TEXT", "not_null": true },
+          { "name": "provider", "type": "TEXT", "not_null": true },
+          { "name": "client_ip", "type": "TEXT" },
+          { "name": "session_id", "type": "TEXT" },
+          { "name": "requested_country", "type": "TEXT", "not_null": true },
+          { "name": "strategy", "type": "TEXT", "not_null": true },
+          { "name": "selected_proxy_id", "type": "TEXT", "not_null": true },
+          { "name": "selected_host", "type": "TEXT", "not_null": true },
+          { "name": "selected_country", "type": "TEXT" },
+          { "name": "product_tier", "type": "TEXT", "not_null": true },
+          { "name": "selection_tier", "type": "TEXT", "not_null": true },
+          { "name": "clean_score", "type": "INTEGER", "not_null": true },
+          { "name": "clean_static_available", "type": "INTEGER", "not_null": true },
+          { "name": "resi_avoided", "type": "INTEGER", "not_null": true },
+          { "name": "reason", "type": "TEXT", "not_null": true },
+          { "name": "decision_json", "type": "TEXT", "not_null": true },
+          { "name": "created_at", "type": "INTEGER", "not_null": true }
         ]
       }
     ]

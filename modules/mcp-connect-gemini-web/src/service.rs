@@ -1,20 +1,24 @@
 //! Application Layer: `BridgeService` orchestrating MCP JSON-RPC 2.0 dispatch
 //! and Antigravity CLI (`agy`) tool invocations.
 
-use crate::cleanup::execute_cleanup;
+use crate::cleanup::{execute_cleanup, CleanupActionEntry};
 use crate::cmd_guard::{
-    parse_and_approve_command, validate_ssh_exec, DEFAULT_CMD_TIMEOUT_SEC, DEFAULT_SSH_TIMEOUT_SEC,
+    parse_and_approve_command, validate_remote_command, validate_ssh_host,
+    validate_ssh_upload_pair, DEFAULT_CMD_TIMEOUT_SEC, DEFAULT_SSH_TIMEOUT_SEC,
     MAX_CMD_TIMEOUT_SEC, MAX_SSH_TIMEOUT_SEC, MIN_CMD_TIMEOUT_SEC,
 };
 use crate::domain::{
     is_mcp_request_authorized, mask_secret_preview, negotiate_protocol_version, tools_schema,
-    truncate_text, BridgeConfig, DomainError, ReasoningEffort, SafeSlug, MAX_TOP_DIRS,
-    SERVER_INSTRUCTIONS, SERVICE_NAME,
+    BridgeConfig, DomainError, MAX_TOP_DIRS, SERVER_INSTRUCTIONS, SERVICE_NAME,
 };
 use crate::files::execute_write_files;
 use crate::ports::CommandRunner;
+use crate::secret::load_bridge_config;
+pub use crate::service_formatters::jsonrpc_error;
+use crate::service_formatters::{build_agy_args, format_agy_output, format_command_tool_result};
 use crate::tunnel::{CloudflareTunnelManager, TunnelStatus};
 use serde_json::{json, Map, Value};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -25,17 +29,38 @@ pub struct BridgeService<R: CommandRunner> {
     runner: Arc<R>,
     tunnel: CloudflareTunnelManager,
     http_listener_started: AtomicBool,
+    base_dir: Option<PathBuf>,
 }
 
 impl<R: CommandRunner> BridgeService<R> {
     #[must_use]
     pub fn new(config: BridgeConfig, secret: String, runner: Arc<R>) -> Self {
+        Self::with_optional_base_dir(config, secret, runner, None)
+    }
+
+    #[must_use]
+    pub fn with_base_dir(
+        config: BridgeConfig,
+        secret: String,
+        runner: Arc<R>,
+        base_dir: PathBuf,
+    ) -> Self {
+        Self::with_optional_base_dir(config, secret, runner, Some(base_dir))
+    }
+
+    fn with_optional_base_dir(
+        config: BridgeConfig,
+        secret: String,
+        runner: Arc<R>,
+        base_dir: Option<PathBuf>,
+    ) -> Self {
         Self {
             config: RwLock::new(config),
             secret: RwLock::new(secret),
             runner,
             tunnel: CloudflareTunnelManager::new(),
             http_listener_started: AtomicBool::new(false),
+            base_dir,
         }
     }
 
@@ -241,7 +266,7 @@ impl<R: CommandRunner> BridgeService<R> {
         }
     }
 
-    /// Executes one of the 3 Antigravity bridge tools and returns an MCP `CallToolResult`.
+    /// Executes one of the Antigravity bridge tools and returns an MCP `CallToolResult`.
     ///
     /// # Errors
     /// Returns [`DomainError`] for unknown tools, invalid arguments, or subprocess spawn failures.
@@ -280,12 +305,36 @@ impl<R: CommandRunner> BridgeService<R> {
             ));
         }
 
-        let report = execute_cleanup(&cfg, self.runner.as_ref(), arguments)?;
+        let mut report = execute_cleanup(&cfg, self.runner.as_ref(), arguments)?;
         if report.reload_scheduled {
-            std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                std::process::exit(0);
-            });
+            if let Some(ref dir) = self.base_dir {
+                let mut reloaded = load_bridge_config(dir);
+                reloaded.host.clone_from(&cfg.host);
+                reloaded.port = cfg.port;
+                let hosts_joined = reloaded.ssh_allowed_hosts.join(", ");
+                let new_sec = reloaded.mcp_secret.clone();
+                self.update_runtime_config(reloaded, new_sec);
+                report.actions.push(CleanupActionEntry {
+                    action: "live_config_reload".to_string(),
+                    target: dir.display().to_string(),
+                    status: format!("reloaded_in_memory (ssh_allowed_hosts: [{hosts_joined}])"),
+                    bytes_freed: 0,
+                });
+            }
+            let supervised = std::env::var("AGY_SUPERVISED_DAEMON")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if supervised {
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    std::process::exit(0);
+                });
+            } else {
+                for entry in &mut report.actions {
+                    if entry.action == "reload_bridge" {
+                        entry.status = "reloaded_in_memory_zero_downtime".to_string();
+                    }
+                }
+            }
         }
         let pretty = serde_json::to_string_pretty(&report).unwrap_or_default();
         Ok(json!({
@@ -297,11 +346,31 @@ impl<R: CommandRunner> BridgeService<R> {
     fn execute_ssh_exec_tool(&self, arguments: &Map<String, Value>) -> Result<Value, DomainError> {
         let cfg = self.config_snapshot();
         let raw_host = arguments.get("host").and_then(Value::as_str).unwrap_or("");
+        let host = validate_ssh_host(raw_host, &cfg.ssh_allowed_hosts)?;
+
+        let upload_pair = validate_ssh_upload_pair(
+            arguments.get("upload_src").and_then(Value::as_str),
+            arguments.get("upload_dst").and_then(Value::as_str),
+            &cfg.default_workdir,
+            &cfg.allowed_root,
+        )?;
+
         let raw_cmd = arguments
             .get("command")
             .and_then(Value::as_str)
-            .unwrap_or("");
-        let (host, command) = validate_ssh_exec(raw_host, raw_cmd, &cfg.ssh_allowed_hosts)?;
+            .unwrap_or("")
+            .trim();
+        if raw_cmd.is_empty() && upload_pair.is_none() {
+            return Err(DomainError::InvalidParam(
+                "'command' must be a non-empty string when 'upload_src'/'upload_dst' are not provided"
+                    .to_string(),
+            ));
+        }
+        let validated_cmd = if raw_cmd.is_empty() {
+            None
+        } else {
+            Some(validate_remote_command(raw_cmd)?)
+        };
 
         let max_t = cfg
             .max_timeout_sec
@@ -312,6 +381,43 @@ impl<R: CommandRunner> BridgeService<R> {
             .unwrap_or(DEFAULT_SSH_TIMEOUT_SEC)
             .clamp(MIN_CMD_TIMEOUT_SEC, max_t);
 
+        if let Some((ref src_file, ref dst_remote)) = upload_pair {
+            let scp_args = vec![
+                "-o".to_string(),
+                "BatchMode=yes".to_string(),
+                "-o".to_string(),
+                "ConnectTimeout=15".to_string(),
+                "-q".to_string(),
+                "--".to_string(),
+                src_file.display().to_string(),
+                format!("{host}:{dst_remote}"),
+            ];
+            let scp_out =
+                self.runner
+                    .run_allowed_cmd("scp", &scp_args, &cfg.default_workdir, timeout_sec)?;
+            if scp_out.timed_out || scp_out.exit_code != 0 {
+                return Ok(format_command_tool_result(
+                    &format!("scp_upload: {host}:{dst_remote}"),
+                    &format!("SCP upload to '{host}:{dst_remote}' timed out after {timeout_sec}s."),
+                    &scp_out,
+                    cfg.max_output_chars,
+                ));
+            }
+            if validated_cmd.is_none() {
+                return Ok(json!({
+                    "isError": false,
+                    "content": [{
+                        "type": "text",
+                        "text": format!(
+                            "[scp_upload: {host}:{dst_remote} | exit_code: 0]\n\nUploaded {} -> {host}:{dst_remote}",
+                            src_file.display()
+                        )
+                    }]
+                }));
+            }
+        }
+
+        let command = validated_cmd.unwrap_or_default();
         let ssh_args = vec![
             "-o".to_string(),
             "BatchMode=yes".to_string(),
@@ -508,201 +614,4 @@ Git status ({}):\n{}",
 
         Ok(format_agy_output(&workdir, &output, cfg.max_output_chars))
     }
-}
-
-fn build_agy_args(
-    prompt: &str,
-    timeout_sec: u64,
-    readonly_plan: bool,
-    arguments: &Map<String, Value>,
-    cfg: &BridgeConfig,
-) -> Result<Vec<String>, DomainError> {
-    let mut cmd_args: Vec<String> = Vec::with_capacity(14);
-    cmd_args.push("-p".to_string());
-    cmd_args.push(prompt.to_string());
-    cmd_args.push("--output-format".to_string());
-    cmd_args.push("json".to_string());
-    cmd_args.push("--print-timeout".to_string());
-    cmd_args.push(format!("{timeout_sec}s"));
-
-    if readonly_plan {
-        cmd_args.push("--mode".to_string());
-        cmd_args.push("plan".to_string());
-    }
-
-    if let Some(conv_raw) = arguments
-        .get("conversation_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        let slug = SafeSlug::parse(conv_raw, "conversation_id")?;
-        cmd_args.push("--conversation".to_string());
-        cmd_args.push(slug.as_str().to_string());
-    }
-
-    if let Some(model_raw) = arguments
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        let slug = SafeSlug::parse(model_raw, "model slug")?;
-        cmd_args.push("--model".to_string());
-        cmd_args.push(slug.as_str().to_string());
-    }
-
-    if let Some(effort_raw) = arguments
-        .get("effort")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        let effort = ReasoningEffort::parse(effort_raw)?;
-        cmd_args.push("--effort".to_string());
-        cmd_args.push(effort.as_str().to_string());
-    }
-
-    let auto_approve = arguments
-        .get("auto_approve")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !readonly_plan && auto_approve && cfg.allow_skip_permissions {
-        cmd_args.push("--dangerously-skip-permissions".to_string());
-    }
-
-    Ok(cmd_args)
-}
-
-fn format_agy_output(
-    workdir: &std::path::Path,
-    output: &crate::domain::CommandOutput,
-    max_output_chars: usize,
-) -> Value {
-    let stdout = output.stdout.trim();
-    let stderr = output.stderr.trim();
-
-    if let Some(parsed_obj) = parse_last_json_object(stdout) {
-        let status = parsed_obj
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("UNKNOWN");
-        let conv_id = parsed_obj
-            .get("conversation_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let duration = parsed_obj.get("duration_seconds").and_then(|v| {
-            if v.is_null() {
-                None
-            } else {
-                Some(v.to_string())
-            }
-        });
-        let response_body = parsed_obj
-            .get("response")
-            .or_else(|| parsed_obj.get("error"))
-            .map_or_else(String::new, |v| match v {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            });
-
-        let mut header_parts = Vec::with_capacity(4);
-        header_parts.push(format!("workdir: {}", workdir.display()));
-        header_parts.push(format!("status: {status}"));
-        if !conv_id.is_empty() {
-            header_parts.push(format!("conversation_id: {conv_id}"));
-        }
-        if let Some(dur) = duration {
-            header_parts.push(format!("duration_s: {dur}"));
-        }
-
-        let mut formatted = format!(
-            "[{}]\n\n{}",
-            header_parts.join(" | "),
-            truncate_text(response_body.trim(), max_output_chars)
-        );
-        if !stderr.is_empty() && status != "SUCCESS" {
-            formatted.push_str("\n\n[stderr]\n");
-            formatted.push_str(&truncate_text(stderr, 3000));
-        }
-
-        return json!({
-            "isError": status != "SUCCESS" || output.exit_code != 0,
-            "content": [{ "type": "text", "text": formatted }]
-        });
-    }
-
-    let combined = match (stdout.is_empty(), stderr.is_empty()) {
-        (true, true) => "(empty output)".to_string(),
-        (false, true) => stdout.to_string(),
-        (true, false) => stderr.to_string(),
-        (false, false) => format!("{stdout}\n\n{stderr}"),
-    };
-    let truncated = truncate_text(&combined, max_output_chars);
-
-    json!({
-        "isError": output.exit_code != 0,
-        "content": [{
-            "type": "text",
-            "text": format!(
-                "[workdir: {} | exit_code: {}]\n\n{}",
-                workdir.display(),
-                output.exit_code,
-                truncated
-            )
-        }]
-    })
-}
-
-fn format_command_tool_result(
-    scope_label: &str,
-    timeout_message: &str,
-    output: &crate::domain::CommandOutput,
-    max_output_chars: usize,
-) -> Value {
-    if output.timed_out {
-        return json!({
-            "isError": true,
-            "content": [{ "type": "text", "text": timeout_message }]
-        });
-    }
-
-    let stdout = output.stdout.trim();
-    let stderr = output.stderr.trim();
-    let body = match (stdout.is_empty(), stderr.is_empty()) {
-        (true, true) => "(no output)".to_string(),
-        (false, true) => stdout.to_string(),
-        (true, false) => format!("[stderr]\n{stderr}"),
-        (false, false) => format!("{stdout}\n\n[stderr]\n{stderr}"),
-    };
-    let truncated = truncate_text(&body, max_output_chars);
-
-    json!({
-        "isError": output.exit_code != 0,
-        "content": [{
-            "type": "text",
-            "text": format!("[{scope_label} | exit_code: {}]\n\n{truncated}", output.exit_code)
-        }]
-    })
-}
-
-fn parse_last_json_object(stdout: &str) -> Option<Map<String, Value>> {
-    for line in stdout.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('{') && trimmed.ends_with('}') {
-            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
-                return Some(map);
-            }
-        }
-    }
-    None
-}
-
-#[must_use]
-pub fn jsonrpc_error(id: &Value, code: i64, message: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": {
-            "code": code,
-            "message": message
-        }
-    })
 }

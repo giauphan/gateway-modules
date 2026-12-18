@@ -45,18 +45,23 @@ pub enum CooldownResetScope {
 }
 
 impl CooldownResetScope {
-    pub fn parse(raw: Option<&str>) -> Self {
+    pub fn parse_checked(raw: Option<&str>) -> Option<Self> {
         match raw
             .map(str::trim)
             .unwrap_or("all")
             .to_ascii_lowercase()
             .as_str()
         {
-            "video" | "video_only" => Self::Video,
-            "global" | "token" | "account" => Self::Global,
-            "region" | "video_region" => Self::Region,
-            _ => Self::All,
+            "" | "all" => Some(Self::All),
+            "video" | "video_only" => Some(Self::Video),
+            "global" | "token" | "account" => Some(Self::Global),
+            "region" | "video_region" => Some(Self::Region),
+            _ => None,
         }
+    }
+
+    pub fn parse(raw: Option<&str>) -> Self {
+        Self::parse_checked(raw).unwrap_or(Self::All)
     }
 
     pub fn as_str(self) -> &'static str {

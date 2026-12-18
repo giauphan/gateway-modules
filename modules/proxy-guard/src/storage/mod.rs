@@ -5,6 +5,7 @@
 
 pub(crate) mod config_sync;
 pub mod debug_log_cache;
+mod file_proxy_pool;
 mod io;
 pub mod sqlite_db;
 mod zip_writer;
@@ -15,19 +16,18 @@ pub use debug_log_cache::{
 pub use sqlite_db::{resolve_gateway_db_path, GatewaySqliteStorage};
 
 use crate::domain::{
-    DefaultRoute, FlowMetrics, MetricsCheckpoint, ProxyRotationStrategy, RequestLogEntry, Rule,
-    UpstreamProxy,
+    DefaultRoute, FlowMetrics, MetricsCheckpoint, RequestLogEntry, Rule, UpstreamProxy,
 };
 use crate::http_cache::HttpCacheConfig;
-use crate::ports::{MetricsStoragePort, ProxyPoolStoragePort, RuleRepositoryPort};
+use crate::ports::{MetricsStoragePort, RuleRepositoryPort};
 use crate::rules_engine::RulesEngine;
 use io::atomic_write_file_opts;
 use serde::de::DeserializeOwned;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 pub struct FileStorageAdapter {
     base_dir: PathBuf,
@@ -38,7 +38,8 @@ pub struct FileStorageAdapter {
     cache_config_cache: RwLock<HttpCacheConfig>,
     metrics_cache: RwLock<FlowMetrics>,
     request_logs_cache: RwLock<Vec<RequestLogEntry>>,
-    proxies_cache: RwLock<Vec<UpstreamProxy>>,
+    pub(super) proxies_cache: RwLock<Vec<UpstreamProxy>>,
+    pub(super) dispatch_decisions_lock: Mutex<()>,
     rules_corrupted: AtomicBool,
     tombstoned_rules_corrupted: AtomicBool,
     whitelist_corrupted: AtomicBool,
@@ -46,7 +47,7 @@ pub struct FileStorageAdapter {
     cache_config_corrupted: AtomicBool,
     metrics_corrupted: AtomicBool,
     request_logs_corrupted: AtomicBool,
-    proxies_corrupted: AtomicBool,
+    pub(super) proxies_corrupted: AtomicBool,
 }
 
 /// Legacy built-in rules retired in v1.61.0 due to Zero-MITM HTTPS CONNECT conflicts (`BUG-1`).
@@ -93,7 +94,7 @@ pub(crate) fn merge_builtin_rules_with_tombstones(
     }
 }
 
-fn normalize_legacy_proxy_ids(loaded: &mut [UpstreamProxy]) {
+pub(super) fn normalize_legacy_proxy_ids(loaded: &mut [UpstreamProxy]) {
     for p in loaded {
         if let Some(ref a) = p.auth {
             let expected_id = format!("{}:{}:{}", p.host, p.port, a.username);
@@ -147,6 +148,7 @@ impl FileStorageAdapter {
             metrics_cache: RwLock::new(FlowMetrics::new(3.5)),
             request_logs_cache: RwLock::new(Vec::new()),
             proxies_cache: RwLock::new(Vec::new()),
+            dispatch_decisions_lock: Mutex::new(()),
             rules_corrupted: AtomicBool::new(false),
             tombstoned_rules_corrupted: AtomicBool::new(false),
             whitelist_corrupted: AtomicBool::new(false),
@@ -161,7 +163,7 @@ impl FileStorageAdapter {
         adapter
     }
 
-    fn state_file(&self, name: &str) -> PathBuf {
+    pub(super) fn state_file(&self, name: &str) -> PathBuf {
         self.base_dir.join(".state").join(name)
     }
 
@@ -197,40 +199,8 @@ impl FileStorageAdapter {
         self.state_file("request_logs.json")
     }
 
-    fn proxies_file(&self) -> PathBuf {
+    pub(super) fn proxies_file(&self) -> PathBuf {
         self.state_file("proxies.json")
-    }
-
-    fn rr_counter_file(&self) -> PathBuf {
-        self.state_file("rr_counter.txt")
-    }
-
-    fn strategy_file(&self) -> PathBuf {
-        self.state_file("rotation_strategy.txt")
-    }
-
-    fn proxy_listener_port_file(&self) -> PathBuf {
-        self.state_file("proxy_listener_port.txt")
-    }
-
-    fn proxy_auth_password_file(&self) -> PathBuf {
-        self.state_file("proxy_auth_password.txt")
-    }
-
-    fn health_reset_seq_file(&self) -> PathBuf {
-        self.state_file("health_reset_seq.txt")
-    }
-
-    fn client_ip_allowlist_file(&self) -> PathBuf {
-        self.state_file("client_ip_allowlist.json")
-    }
-
-    fn resi_allowed_providers_file(&self) -> PathBuf {
-        self.state_file("resi_allowed_providers.json")
-    }
-
-    fn max_concurrent_per_proxy_file(&self) -> PathBuf {
-        self.state_file("max_concurrent_per_proxy.json")
     }
 
     pub fn config_file(&self) -> PathBuf {
@@ -585,187 +555,5 @@ impl MetricsStoragePort for FileStorageAdapter {
                 Err(e) => Err(format!("Failed to remove checkpoint file {path:?}: {e}")),
             },
         }
-    }
-}
-
-impl ProxyPoolStoragePort for FileStorageAdapter {
-    fn load_proxies(&self) -> Vec<UpstreamProxy> {
-        if let Ok(data) = fs::read_to_string(self.proxies_file()) {
-            if let Ok(mut loaded) = serde_json::from_str::<Vec<UpstreamProxy>>(&data) {
-                normalize_legacy_proxy_ids(&mut loaded);
-                if let Ok(mut lock) = self.proxies_cache.write() {
-                    *lock = loaded.clone();
-                }
-                return loaded;
-            }
-        }
-        self.proxies_cache
-            .read()
-            .map(|p| p.clone())
-            .unwrap_or_default()
-    }
-
-    fn save_proxies(&self, proxies: &[UpstreamProxy]) -> Result<(), String> {
-        self.write_proxies_internal(proxies, true)
-    }
-
-    fn save_proxy_health(&self, proxies: &[UpstreamProxy]) -> Result<(), String> {
-        self.write_proxies_internal(proxies, false)
-    }
-
-    fn load_rr_counter(&self) -> usize {
-        fs::read_to_string(self.rr_counter_file())
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(0)
-    }
-
-    fn save_rr_counter(&self, counter: usize) -> Result<(), String> {
-        atomic_write_file_opts(&self.rr_counter_file(), &counter.to_string(), false)
-    }
-
-    fn load_strategy(&self) -> Option<ProxyRotationStrategy> {
-        fs::read_to_string(self.strategy_file())
-            .ok()
-            .and_then(|s| ProxyRotationStrategy::parse(&s))
-    }
-
-    fn save_strategy(&self, strategy: ProxyRotationStrategy) -> Result<(), String> {
-        atomic_write_file_opts(&self.strategy_file(), strategy.as_str(), true)
-    }
-
-    fn load_proxy_listener_port(&self) -> Option<u16> {
-        fs::read_to_string(self.proxy_listener_port_file())
-            .ok()
-            .and_then(|s| s.trim().parse::<u16>().ok())
-    }
-
-    fn save_proxy_listener_port(&self, port: u16) -> Result<(), String> {
-        atomic_write_file_opts(&self.proxy_listener_port_file(), &port.to_string(), true)
-    }
-
-    fn load_proxy_auth_password(&self) -> Option<String> {
-        fs::read_to_string(self.proxy_auth_password_file())
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    }
-
-    fn save_proxy_auth_password(&self, password: Option<&str>) -> Result<(), String> {
-        let normalized = password.map(str::trim).unwrap_or("");
-        atomic_write_file_opts(&self.proxy_auth_password_file(), normalized, true)
-    }
-
-    fn load_health_reset_seq(&self) -> u64 {
-        fs::read_to_string(self.health_reset_seq_file())
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-    }
-
-    fn bump_health_reset_seq(&self) -> Result<u64, String> {
-        let next = self.load_health_reset_seq().saturating_add(1);
-        atomic_write_file_opts(&self.health_reset_seq_file(), &next.to_string(), true)?;
-        Ok(next)
-    }
-
-    fn load_client_ip_allowlist(&self) -> Vec<String> {
-        fs::read_to_string(self.client_ip_allowlist_file())
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-            .unwrap_or_default()
-    }
-
-    fn save_client_ip_allowlist(&self, entries: &[String]) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
-        atomic_write_file_opts(&self.client_ip_allowlist_file(), &json, true)
-    }
-
-    fn load_resi_allowed_providers(&self) -> Vec<String> {
-        fs::read_to_string(self.resi_allowed_providers_file())
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-            .unwrap_or_default()
-    }
-
-    fn save_resi_allowed_providers(&self, entries: &[String]) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
-        atomic_write_file_opts(&self.resi_allowed_providers_file(), &json, true)
-    }
-
-    fn load_client_preferred_countries(&self) -> BTreeMap<String, String> {
-        fs::read_to_string(self.state_file("client_preferred_countries.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
-            .unwrap_or_default()
-    }
-
-    fn save_client_preferred_countries(
-        &self,
-        entries: &BTreeMap<String, String>,
-    ) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
-        atomic_write_file_opts(
-            &self.state_file("client_preferred_countries.json"),
-            &json,
-            true,
-        )
-    }
-
-    fn load_provider_preferred_countries(&self) -> BTreeMap<String, String> {
-        fs::read_to_string(self.state_file("provider_preferred_countries.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
-            .unwrap_or_default()
-    }
-
-    fn save_provider_preferred_countries(
-        &self,
-        entries: &BTreeMap<String, String>,
-    ) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
-        atomic_write_file_opts(
-            &self.state_file("provider_preferred_countries.json"),
-            &json,
-            true,
-        )
-    }
-
-    fn load_max_concurrent_per_proxy(&self) -> Option<usize> {
-        fs::read_to_string(self.max_concurrent_per_proxy_file())
-            .ok()
-            .and_then(|s| {
-                serde_json::from_str::<usize>(&s)
-                    .ok()
-                    .or_else(|| s.trim().parse::<usize>().ok())
-            })
-    }
-
-    fn save_max_concurrent_per_proxy(&self, limit: usize) -> Result<(), String> {
-        let json = serde_json::to_string(&limit).map_err(|e| e.to_string())?;
-        atomic_write_file_opts(&self.max_concurrent_per_proxy_file(), &json, true)
-    }
-}
-
-impl FileStorageAdapter {
-    fn write_proxies_internal(
-        &self,
-        proxies: &[UpstreamProxy],
-        sync_to_disk: bool,
-    ) -> Result<(), String> {
-        if self.proxies_corrupted.load(Ordering::SeqCst) {
-            return Err(format!(
-                "Cannot overwrite unreadable/corrupted proxies file {:?}; manual recovery required",
-                self.proxies_file()
-            ));
-        }
-        let json = serde_json::to_string(proxies).map_err(|e| e.to_string())?;
-        atomic_write_file_opts(&self.proxies_file(), &json, sync_to_disk)?;
-        let mut lock = self
-            .proxies_cache
-            .write()
-            .map_err(|e| format!("Lock acquisition error: {e}"))?;
-        *lock = proxies.to_vec();
-        Ok(())
     }
 }
