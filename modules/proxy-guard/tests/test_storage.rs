@@ -355,7 +355,7 @@ fn test_gateway_sqlite_storage_registers_tables_and_persists_service_data() {
             |r| r.get(0),
         )
         .expect("query module_tables");
-    assert_eq!(reg_count, 6);
+    assert_eq!(reg_count, 7);
 
     let db_total: i64 = raw_conn
         .query_row(

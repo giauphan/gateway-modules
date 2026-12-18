@@ -1,45 +1,21 @@
-//! Per-Provider Proxy Classification Analytics & Dispatch Decision Ring Buffer.
+//! Per-Provider Proxy Classification Analytics & SQLite-Persisted Dispatch Decisions.
 //!
 //! Clean Architecture: Application Layer Submodule (`proxy_pool`).
 //! Classifies upstream proxies per `(provider, country)` into actionable tiers
 //! (`clean_static`, `probation_static`, `quarantined_static`, `residential_fallback`,
-//! `datacenter_other`), tracks static-vs-RESI offload ratios, and logs recent lease decisions.
+//! `datacenter_other`), tracks static-vs-RESI offload ratios, and persists recent lease decisions.
 
 use super::identity::{now_epoch_secs, same_proxy_identity};
 use super::provider_distribution::ProviderDistributionSnapshot;
 use super::ProxyPool;
 use crate::domain::{
     countries_match, is_resi_allowed_for_provider, normalize_optional_country_list,
-    ProxyProductTier, ProxySelectionQuery, UpstreamProxy,
+    DispatchDecisionEntry, ProxyProductTier, ProxySelectionQuery, UpstreamProxy,
+    MAX_DISPATCH_DECISIONS,
 };
 use crate::ports::ProxyPoolManagementPort;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-
-pub(super) const MAX_DISPATCH_DECISIONS: usize = 200;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DispatchDecisionEntry {
-    pub timestamp_utc: String,
-    pub provider: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_ip: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    pub requested_country: String,
-    pub strategy: String,
-    pub selected_proxy_id: String,
-    pub selected_host: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub selected_country: Option<String>,
-    pub product_tier: &'static str,
-    pub selection_tier: &'static str,
-    pub clean_score: u8,
-    pub clean_static_available: usize,
-    pub resi_avoided: bool,
-    pub reason: String,
-}
 
 pub(super) fn classify_proxy_tier_for_provider(
     proxy: &UpstreamProxy,
@@ -147,13 +123,16 @@ impl ProxyPool {
             selected_proxy_id: proxy.id.clone(),
             selected_host: format!("{}:{}", proxy.host, proxy.port),
             selected_country: proxy.country.clone(),
-            product_tier,
-            selection_tier,
+            product_tier: product_tier.to_string(),
+            selection_tier: selection_tier.to_string(),
             clean_score,
             clean_static_available,
             resi_avoided,
             reason: reason.clone(),
         };
+        if let Err(e) = self.storage.append_dispatch_decision(&entry) {
+            eprintln!("[proxy-guard] Warning: Failed to persist dispatch decision: {e}");
+        }
         if let Ok(mut buf) = self.dispatch_decisions.write() {
             if buf.len() >= MAX_DISPATCH_DECISIONS {
                 buf.pop_front();
@@ -168,6 +147,35 @@ impl ProxyPool {
             "resi_avoided": resi_avoided,
             "reason": reason,
         })
+    }
+
+    fn load_recent_decisions_snapshot(
+        &self,
+        persisted_all: &[DispatchDecisionEntry],
+        norm_prov_filter: Option<&str>,
+        cap: usize,
+    ) -> Vec<DispatchDecisionEntry> {
+        if !persisted_all.is_empty() {
+            return persisted_all
+                .iter()
+                .filter(|d| norm_prov_filter.is_none_or(|pf| d.provider.eq_ignore_ascii_case(pf)))
+                .take(cap)
+                .cloned()
+                .collect();
+        }
+        self.dispatch_decisions
+            .read()
+            .map(|buf| {
+                buf.iter()
+                    .rev()
+                    .filter(|d| {
+                        norm_prov_filter.is_none_or(|pf| d.provider.eq_ignore_ascii_case(pf))
+                    })
+                    .take(cap)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub(super) fn build_provider_analytics_impl(
@@ -188,6 +196,9 @@ impl ProxyPool {
             .filter(|p| p.enabled && proxy_matches_country_list(p, &target_ccs))
             .collect();
         let records = self.provider_dist.export_health_records();
+        let persisted_decisions = self
+            .storage
+            .load_dispatch_decisions(None, MAX_DISPATCH_DECISIONS);
         let resi_allowed_list = self.get_resi_allowed_providers();
         let client_pref_map = self.get_client_preferred_countries();
         let provider_pref_map = self.get_provider_preferred_countries();
@@ -201,6 +212,9 @@ impl ProxyPool {
                 if !p.is_empty() {
                     providers_set.insert(p);
                 }
+            }
+            for d in &persisted_decisions {
+                providers_set.insert(d.provider.clone());
             }
             if let Ok(buf) = self.dispatch_decisions.read() {
                 for d in buf.iter() {
@@ -381,22 +395,11 @@ impl ProxyPool {
         let providers_json: Vec<Value> = provider_reports.into_iter().map(|(_, _, v)| v).collect();
 
         let cap = decision_limit.clamp(1, MAX_DISPATCH_DECISIONS);
-        let recent_decisions: Vec<DispatchDecisionEntry> = self
-            .dispatch_decisions
-            .read()
-            .map(|buf| {
-                buf.iter()
-                    .rev()
-                    .filter(|d| {
-                        norm_prov_filter
-                            .as_ref()
-                            .is_none_or(|pf| d.provider.eq_ignore_ascii_case(pf))
-                    })
-                    .take(cap)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let recent_decisions = self.load_recent_decisions_snapshot(
+            &persisted_decisions,
+            norm_prov_filter.as_deref(),
+            cap,
+        );
 
         json!({
             "status": "ok",
