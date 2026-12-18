@@ -2,11 +2,14 @@
 //!
 //! Clean Architecture: Interface Adapters Layer.
 //! Handles `POST /proxies/test` (and `GET /proxies/test`) to verify live upstream proxy
-//! connectivity, authentication (including HTTP 407), latency, and exit IP.
+//! connectivity, authentication (including HTTP 407), TLS SNI, latency, and exit IP.
 
 use super::proxy_test_batch::probe_group_proxy_hosts;
 pub use super::proxy_test_batch::{handle_test_all_proxies, ProxyGroupHostTest};
-use crate::domain::{ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, UpstreamProxy};
+use crate::domain::{
+    is_permanent_tls_cert_error, ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry,
+    UpstreamProxy,
+};
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::proxy_server::probe::{
     probe_upstream_proxy, ProxyProbeResult, DEFAULT_PROBE_TARGET_URL, DEFAULT_PROBE_TIMEOUT_SECS,
@@ -62,7 +65,6 @@ fn resolve_proxy_for_test_id(
     {
         return Some(by_identity.clone());
     }
-    // Only fall back to bare `host:port` when the requested ID carries no credential component.
     if requested_id.splitn(3, ':').nth(2).is_none() {
         if let Some(by_host_port) = proxies
             .into_iter()
@@ -121,6 +123,10 @@ pub(super) fn record_test_health_and_log(
     group_counts: Option<(usize, usize)>,
     body: &Value,
 ) {
+    let permanent_tls_err = result
+        .error
+        .as_deref()
+        .is_some_and(is_permanent_tls_cert_error);
     if result.ok {
         service.record_proxy_result(&proxy.id, true);
         if let Some(ref ip) = result.exit_ip {
@@ -133,7 +139,6 @@ pub(super) fn record_test_health_and_log(
                 .and_then(crate::domain::extract_inline_session_token_from_id)
                 .or_else(|| crate::domain::extract_inline_session_token_from_id(&proxy.id));
             let session_tok = explicit_sid.or(inline_tok);
-            // Do not cache rotating residential exit IPs unscoped when no sticky session was used.
             if session_tok.is_some() || !proxy.is_residential_product() {
                 service.cache_proxy_exit_ip(&proxy.id, session_tok, ip, None);
                 if let Some(alias) = probed_alias_id.filter(|a| *a != proxy.id) {
@@ -141,7 +146,7 @@ pub(super) fn record_test_health_and_log(
                 }
             }
         }
-    } else if result.auth_error {
+    } else if result.auth_error || permanent_tls_err {
         service.record_proxy_auth_failure_with_reason(&proxy.id, result.error.as_deref());
         service.invalidate_proxy_exit_ip(&proxy.id, None);
         if let Some(alias) = probed_alias_id.filter(|a| *a != proxy.id) {
@@ -163,6 +168,8 @@ pub(super) fn record_test_health_and_log(
                 format!("Test OK ({}ms)", result.latency_ms)
             } else if result.auth_error {
                 "Test 407 (Quarantined)".to_string()
+            } else if permanent_tls_err {
+                "Test TLS Cert Invalid (Quarantined)".to_string()
             } else {
                 "Test Failed".to_string()
             }
@@ -174,7 +181,7 @@ pub(super) fn record_test_health_and_log(
             err.chars().take(100).collect::<String>()
         ),
         (Some(ip), None) => format!("exit_ip={ip} status={}", result.http_status.unwrap_or(0)),
-        (None, Some(err)) => err.chars().take(120).collect(),
+        (None, Some(err)) => err.chars().take(160).collect(),
         (None, None) => format!("status={}", result.http_status.unwrap_or(0)),
     };
     let client_ip = body
@@ -241,6 +248,17 @@ pub fn execute_proxy_test_report(
     {
         let mut parsed = UpstreamProxy::parse(raw_url, None, None, None)
             .map_err(|e| (400, format!("Invalid proxy URL: {e}")))?;
+        if let Some(sni_raw) = body
+            .get("tls_sni")
+            .or_else(|| body.get("sni"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parsed = parsed
+                .with_tls_sni(Some(sni_raw.to_string()), true)
+                .map_err(|e| (400, e))?;
+        }
         let host_clean = parsed
             .host
             .trim()
@@ -264,10 +282,6 @@ pub fn execute_proxy_test_report(
                 "Proxy URL host blocked by SSRF protection (metadata/link-local)".to_string(),
             ));
         }
-        // When the Dashboard UI's "Test Module Proxy" button runs while Module Proxy password
-        // protection is enabled, `#mpPassword` holds the unrevealed `<PROXY_PASSWORD>` placeholder.
-        // Substitute the configured password strictly for loopback probes targeting our own listener
-        // port so the self-test authenticates without ever exposing the password in HTML or JSON.
         let listener_port = service.get_proxy_listener_port();
         if listener_port > 0
             && parsed.port == listener_port
@@ -380,7 +394,12 @@ pub fn execute_proxy_test_report(
         if let Some(req_id) =
             requested_id_opt.filter(|r| *r != health_proxy.id && *r != probe_proxy.id)
         {
-            if result.auth_error {
+            if result.auth_error
+                || result
+                    .error
+                    .as_deref()
+                    .is_some_and(is_permanent_tls_cert_error)
+            {
                 service.invalidate_proxy_exit_ip(req_id, None);
             } else if let Some(ip) = result.exit_ip.as_ref().filter(|_| result.ok) {
                 let explicit_sid = body

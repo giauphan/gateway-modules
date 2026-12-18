@@ -164,12 +164,13 @@ pub(super) fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "proxy-guard__add_upstream_proxy",
-            "description": "Registers one or multiple upstream proxies (including auto-detected regional gateways such as na1/eu1 that serve only requests without a country filter) into the multi-proxy pool.",
+            "description": "Registers one or multiple upstream proxies (including auto-detected regional gateways such as na1/eu1 and raw-IP HTTPS proxies with explicit DNS tls_sni / ?sni= overrides) into the multi-proxy pool.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "Proxy URL or pasted curl -x snippet (e.g. https://user:pass@na1.px.enzonic.com:21403 <= na1)" },
+                    "url": { "type": "string", "description": "Proxy URL or pasted curl -x snippet (e.g. https://user:pass@198.54.131.211:443?sni=us-west-084.totallyacdn.com)" },
                     "name": { "type": "string", "description": "Optional friendly name" },
+                    "tls_sni": { "type": "string", "description": "Optional DNS hostname for TLS SNI and X.509 certificate verification on raw-IP https:// proxies (e.g. 'us-west-084.totallyacdn.com')" },
                     "country": { "type": "string", "description": "Optional ISO country code (e.g. US, VN, SG). Leave unset for region-only proxies." },
                     "region": { "type": "string", "description": "Optional macro-region code (NA, EU, AS, SA, OC, AF, ME, na1, eu1, or 'auto' for live GeoIP auto-region). Marks proxy region-only so it serves only requests without a country filter." },
                     "region_only": { "type": "boolean", "description": "When true, restricts this proxy exclusively to requests that do not select a fixed country" },
@@ -231,7 +232,7 @@ pub(super) fn get_mcp_tools_list() -> Value {
         },
         {
             "name": "proxy-guard__update_upstream_proxy",
-            "description": "Edits an existing registered upstream proxy record (name, pool, protocol, host/server_address, port, account, password, country, region, region_only, tags, enabled, reset_health) while preserving health counters.",
+            "description": "Edits an existing registered upstream proxy record (name, pool, protocol, host/server_address, port, tls_sni, account, password, country, region, region_only, tags, enabled, reset_health) while preserving health counters.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -241,6 +242,7 @@ pub(super) fn get_mcp_tools_list() -> Value {
                     "protocol": { "type": "string", "description": "Updated protocol (http, https, socks5)" },
                     "server_address": { "type": "string", "description": "Updated server hostname or IP" },
                     "port": { "type": "integer", "description": "Updated port (1-65535)" },
+                    "tls_sni": { "type": "string", "description": "Updated DNS hostname for TLS SNI / X.509 verification on raw-IP https:// proxies (empty clears)" },
                     "account": { "type": "string", "description": "Updated proxy account/username" },
                     "password": { "type": "string", "description": "Updated password (omit to keep current password)" },
                     "country": { "type": "string", "description": "Updated 2-letter ISO country code (empty clears)" },
@@ -249,7 +251,7 @@ pub(super) fn get_mcp_tools_list() -> Value {
                     "pool_name": { "type": "string", "description": "Updated pool name (empty or 'default' clears)" },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "Updated tags list" },
                     "enabled": { "type": "boolean", "description": "Enable or disable proxy without removing it" },
-                    "reset_health": { "type": "boolean", "description": "Reset failure_count and clear 407 quarantine" }
+                    "reset_health": { "type": "boolean", "description": "Reset failure_count and clear 407/TLS quarantine" }
                 },
                 "required": ["id"]
             }
@@ -277,11 +279,12 @@ pub(super) fn get_mcp_tools_list() -> Value {
                 "properties": {
                     "id": { "type": "string", "description": "Optional registered proxy ID to test" },
                     "url": { "type": "string", "description": "Optional ad-hoc proxy URL (or curl -x snippet) to test before adding" },
+                    "tls_sni": { "type": "string", "description": "Optional DNS TLS SNI hostname when testing an ad-hoc raw-IP https:// proxy URL" },
                     "country": { "type": "string", "description": "Optional country filter when testing next pool proxy" },
                     "region": { "type": "string", "description": "Optional region filter (NA, EU, AS, SA, OC, AF, ME) when testing next pool proxy" },
                     "target_url": { "type": "string", "description": "Optional public HTTP/HTTPS target URL (default: http://api.ipify.org?format=json)" },
                     "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (1..=20, default: 8)" },
-                    "record_health": { "type": "boolean", "description": "Record test success/failure/407 to pool health and live logs (default: true)" }
+                    "record_health": { "type": "boolean", "description": "Record test success/failure/407/TLS quarantine to pool health and live logs (default: true)" }
                 }
             }
         },

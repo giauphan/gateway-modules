@@ -10,10 +10,10 @@ use super::utils::{
 };
 use super::ProxySlotGuard;
 use crate::domain::{
-    is_explicit_non_resi_pool, is_residential_pool_or_tag, is_shared_captcha_host,
-    is_static_or_unmetered_pool, resolve_effective_target_provider, resolve_route_pool_target,
-    CleanProxyTier, ProxyAuth, ProxyProtocol, ProxyRotationStrategy, ProxySelectionQuery,
-    RequestLogEntry, RuleAction, UpstreamProxy,
+    is_explicit_non_resi_pool, is_permanent_tls_cert_error, is_residential_pool_or_tag,
+    is_shared_captcha_host, is_static_or_unmetered_pool, resolve_effective_target_provider,
+    resolve_route_pool_target, CleanProxyTier, ProxyAuth, ProxyProtocol, ProxyRotationStrategy,
+    ProxySelectionQuery, RequestLogEntry, RuleAction, UpstreamProxy,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::service::{current_utc_time_str, ProxyGuardService};
@@ -423,8 +423,9 @@ pub(super) fn try_dial_connect_proxy(
             }
         }
         ProxyProtocol::Https => {
-            let tls_stream = UpstreamStream::connect_tls(stream, &proxy.host)
-                .map_err(ConnectError::TlsFailed)?;
+            let tls_stream =
+                UpstreamStream::connect_tls_with_sni(stream, &proxy.host, proxy.tls_server_name())
+                    .map_err(ConnectError::TlsFailed)?;
             perform_connect_handshake(tls_stream, host_port, proxy.auth.as_ref())
         }
         ProxyProtocol::Http => perform_connect_handshake(
@@ -452,6 +453,12 @@ fn record_connect_failure(
             &proxy.id,
             Some("HTTP 407 Proxy Authentication Required (CONNECT)"),
         ),
+        ConnectError::TlsFailed(ref msg)
+            if !proxy.is_group_proxy_member() && is_permanent_tls_cert_error(msg) =>
+        {
+            service.invalidate_proxy_exit_ip(&proxy.id, None);
+            service.record_proxy_auth_failure_with_reason(&proxy.id, Some(msg));
+        }
         other if proxy.is_group_proxy_member() => {
             let _ = other;
             service.record_group_host_health(

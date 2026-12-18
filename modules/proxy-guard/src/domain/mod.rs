@@ -16,6 +16,7 @@ mod proxy_range;
 pub mod proxy_region;
 mod proxy_sticky;
 mod proxy_structured;
+pub mod proxy_tls_sni;
 mod proxy_types;
 mod proxy_update;
 pub mod rules;
@@ -60,6 +61,10 @@ pub use proxy_region::{
     strip_trailing_region_annotation, CANONICAL_REGIONS,
 };
 pub use proxy_sticky::extract_inline_session_token_from_id;
+pub use proxy_tls_sni::{
+    extract_suggested_san_hostname_from_tls_error, format_tls_handshake_error, is_ip_literal_host,
+    is_permanent_tls_cert_error, normalize_and_validate_tls_sni, requires_dns_tls_sni_for_raw_ip,
+};
 pub use proxy_types::BanditEwmaSnapshot;
 pub use proxy_types::{
     is_explicit_non_resi_pool, is_residential_pool_or_tag, is_residential_provider_host,

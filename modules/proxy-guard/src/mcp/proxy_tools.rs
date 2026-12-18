@@ -275,7 +275,12 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
                 && proxy.protocol == ProxyProtocol::Socks5
                 && proxy.auth.is_some()
                 && interceptor_reachable;
-            if use_interceptor || auto_socks5_http_bridge {
+            let auto_https_sni_http_bridge = !use_interceptor
+                && explicit_interceptor != Some(false)
+                && proxy.protocol == ProxyProtocol::Https
+                && proxy.has_custom_tls_sni()
+                && interceptor_reachable;
+            if use_interceptor || auto_socks5_http_bridge || auto_https_sni_http_bridge {
                 playwright_cfg.server = force_http_bridge_scheme(&interceptor_server);
                 playwright_cfg.username = Some(module_username.clone());
                 playwright_cfg.password = Some(resolved_password.clone());
@@ -284,6 +289,11 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
                 || (use_interceptor
                     && proxy.protocol == ProxyProtocol::Socks5
                     && proxy.auth.is_some()
+                    && playwright_cfg.server.starts_with("http://"));
+            let playwright_tls_sni_bridged = auto_https_sni_http_bridge
+                || (use_interceptor
+                    && proxy.protocol == ProxyProtocol::Https
+                    && proxy.has_custom_tls_sni()
                     && playwright_cfg.server.starts_with("http://"));
             let applied_strategy = if query.round_robin {
                 ProxyRotationStrategy::RoundRobin.as_str()
@@ -301,7 +311,7 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
                 &resolved_password,
                 password_required,
             );
-            let curl_target = if use_interceptor {
+            let curl_target = if use_interceptor || auto_https_sni_http_bridge {
                 module_proxy
                     .get("http_proxy")
                     .or_else(|| module_proxy.get("url"))
@@ -315,6 +325,7 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
                 "status": "success",
                 "strategy_applied": applied_strategy,
                 "playwright_socks5_bridged": playwright_socks5_bridged,
+                "playwright_tls_sni_bridged": playwright_tls_sni_bridged,
                 "proxy": output_proxy,
                 "playwright_config": playwright_cfg,
                 "interceptor_server": interceptor_server,

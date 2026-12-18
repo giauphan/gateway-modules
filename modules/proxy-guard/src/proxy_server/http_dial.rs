@@ -8,7 +8,9 @@ use super::utils::{
     try_connect_target_socket,
 };
 use super::ProxySlotGuard;
-use crate::domain::{ProxyProtocol, ProxySelectionQuery, UpstreamProxy};
+use crate::domain::{
+    is_permanent_tls_cert_error, ProxyProtocol, ProxySelectionQuery, UpstreamProxy,
+};
 use crate::ports::ProxyPoolManagementPort;
 use crate::request_optimizer::optimize_request_headers_for_target;
 use crate::service::ProxyGuardService;
@@ -110,6 +112,18 @@ pub(super) fn record_http_upstream_failure(
     query: &ProxySelectionQuery,
     reason: &str,
 ) {
+    if is_permanent_tls_cert_error(reason) {
+        service.invalidate_proxy_exit_ip(proxy_id, None);
+        service.record_proxy_auth_failure_with_reason(proxy_id, Some(reason));
+        if let Some(ref prov) = query.provider {
+            service.invalidate_client_provider_lease(
+                query.client_ip.as_deref(),
+                query.session_id.as_deref(),
+                prov,
+            );
+        }
+        return;
+    }
     if let Some(ref prov) = query.provider {
         if let Some(ref cip) = query.client_ip {
             service.record_proxy_client_failure(proxy_id, cip, Some(prov), Some(reason));
@@ -228,7 +242,9 @@ fn try_dial_proxy(proxy: &UpstreamProxy, target_host_port: &str) -> Result<Upstr
                 .map(UpstreamStream::Plain)
                 .ok_or_else(|| "Upstream SOCKS5 handshake failed".to_string())
         }
-        ProxyProtocol::Https => UpstreamStream::connect_tls(stream, &proxy.host),
+        ProxyProtocol::Https => {
+            UpstreamStream::connect_tls_with_sni(stream, &proxy.host, proxy.tls_server_name())
+        }
         ProxyProtocol::Http => Ok(UpstreamStream::Plain(stream)),
     };
     if res.is_ok() {

@@ -4,12 +4,14 @@
 
 use super::proxy::{ProxyAuth, ProxyProtocol};
 use super::proxy_region::{is_unambiguous_region_token, normalize_region_code};
+use super::proxy_tls_sni::extract_tls_sni_from_url_query;
 
 pub(crate) type ParsedProxyComponents = (
     ProxyProtocol,
     String,
     u16,
     Option<ProxyAuth>,
+    Option<String>,
     Option<String>,
 );
 
@@ -294,6 +296,11 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
             (None, rest)
         };
 
+        let parsed_tls_sni = match host_port.split_once('?') {
+            Some((_, query)) => extract_tls_sni_from_url_query(query)?,
+            None => None,
+        };
+
         let clean_hp = host_port.split(['/', '?', '#']).next().unwrap_or(host_port);
         if auth.is_none() && !clean_hp.starts_with('[') {
             let segments: Vec<&str> = clean_hp.split(':').collect();
@@ -305,7 +312,14 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
                     username: url_decode(segments[2]),
                     password: url_decode(segments[3]),
                 });
-                return Ok((protocol, segments[0].to_string(), port, colon_auth, None));
+                return Ok((
+                    protocol,
+                    segments[0].to_string(),
+                    port,
+                    colon_auth,
+                    None,
+                    parsed_tls_sni,
+                ));
             }
             if segments.len() == 5
                 && !segments[0].is_empty()
@@ -325,14 +339,22 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
                     port,
                     colon_auth,
                     Some(segments[4].to_ascii_uppercase()),
+                    parsed_tls_sni,
                 ));
             }
         }
         let (host, port) = parse_host_port(clean_hp)?;
 
-        Ok((protocol, host, port, auth, None))
+        Ok((protocol, host, port, auth, None, parsed_tls_sni))
     } else if let Ok(ip) = s.parse::<std::net::IpAddr>() {
-        Ok((ProxyProtocol::Http, format_ip_host(ip), 8080, None, None))
+        Ok((
+            ProxyProtocol::Http,
+            format_ip_host(ip),
+            8080,
+            None,
+            None,
+            None,
+        ))
     } else if s.starts_with('[') {
         let (host, remainder) = if let Some(close_idx) = s.find(']') {
             (s[..=close_idx].to_string(), &s[close_idx + 1..])
@@ -344,7 +366,7 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
             inner
                 .parse::<std::net::Ipv6Addr>()
                 .map_err(|_| "Invalid IPv6 proxy address".to_string())?;
-            return Ok((ProxyProtocol::Http, host, 8080, None, None));
+            return Ok((ProxyProtocol::Http, host, 8080, None, None, None));
         }
         let rest = remainder
             .strip_prefix(':')
@@ -355,7 +377,7 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
                 let port: u16 = segments[0]
                     .parse()
                     .map_err(|_| "Invalid proxy port".to_string())?;
-                Ok((ProxyProtocol::Http, host, port, None, None))
+                Ok((ProxyProtocol::Http, host, port, None, None, None))
             }
             3 => {
                 let port: u16 = segments[0]
@@ -365,7 +387,7 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
                     username: segments[1].to_string(),
                     password: segments[2].to_string(),
                 });
-                Ok((ProxyProtocol::Http, host, port, auth, None))
+                Ok((ProxyProtocol::Http, host, port, auth, None, None))
             }
             4 if is_country_acronym(segments[3]) => {
                 let port: u16 = segments[0]
@@ -381,6 +403,7 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
                     port,
                     auth,
                     Some(segments[3].to_ascii_uppercase()),
+                    None,
                 ))
             }
             _ => Err(
@@ -426,7 +449,7 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
                     .to_string(),
             );
         };
-        Ok((ProxyProtocol::Http, host, port, auth, None))
+        Ok((ProxyProtocol::Http, host, port, auth, None, None))
     } else {
         let segments: Vec<&str> = s.split(':').collect();
         match segments.len() {
@@ -435,7 +458,7 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
                 let port: u16 = segments[1]
                     .parse()
                     .map_err(|_| "Invalid proxy port".to_string())?;
-                Ok((ProxyProtocol::Http, host, port, None, None))
+                Ok((ProxyProtocol::Http, host, port, None, None, None))
             }
             4 => {
                 let host = segments[0].to_string();
@@ -446,7 +469,7 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
                     username: segments[2].to_string(),
                     password: segments[3].to_string(),
                 });
-                Ok((ProxyProtocol::Http, host, port, auth, None))
+                Ok((ProxyProtocol::Http, host, port, auth, None, None))
             }
             5 if is_country_acronym(segments[4]) => {
                 let host = segments[0].to_string();
@@ -463,6 +486,7 @@ pub(crate) fn parse_proxy_components(s: &str) -> Result<ParsedProxyComponents, S
                     port,
                     auth,
                     Some(segments[4].to_ascii_uppercase()),
+                    None,
                 ))
             }
             _ => Err(
