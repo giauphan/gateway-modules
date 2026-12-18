@@ -6,8 +6,10 @@ on:
       - main
       - "feat/**"
       - "fix/**"
+      - "test/**"
       - "feat*"
       - "fix*"
+      - "test*"
     paths:
       - "modules/muse-ai/**"
       - ".github/workflows/muse-ai-ci.yml"
@@ -50,7 +52,7 @@ jobs:
         with:
           workspaces: modules/muse-ai
 
-      - name: Enforce unsafe_code forbid, <=800-line ceiling, 10s WS heartbeat, Rustls CryptoProvider & version sync
+      - name: Enforce unsafe_code forbid, <=800-line ceiling, 10s WS heartbeat, 7d Video Ledger & version sync
         run: |
           python3 - <<'PY'
           import json, pathlib, re, sys
@@ -77,6 +79,18 @@ jobs:
           assert "pub fn ensure_rustls_crypto_provider()" in transport_rs, \
               "transport.rs must install default Rustls ring CryptoProvider before TLS handshakes"
 
+          ledger_rs = pathlib.Path("src/providers/museai/accounts/ledger.rs").read_text(encoding="utf-8")
+          assert "pub const ROLLING_VIDEO_WINDOW_SECS: u64 = 7 * 86_400;" in ledger_rs, \
+              "ledger.rs must enforce 7-day (604,800s) rolling video window"
+          assert "pub const MIN_7D_ROLLING_COOLDOWN_SECS: u64 = 6 * 3_600;" in ledger_rs, \
+              "ledger.rs must enforce 6h minimum video cooldown floor"
+
+          ffmpeg_rs = pathlib.Path("src/providers/museai/video/ffmpeg.rs").read_text(encoding="utf-8")
+          assert "pub const TELEGRAM_SAFE_VIDEO_MAX_BYTES: u64 = 45 * 1024 * 1024;" in ffmpeg_rs, \
+              "ffmpeg.rs must enforce 45 MiB Telegram-safe H.264 normalization threshold"
+          assert pathlib.Path("src/providers/museai/video/video2_fallback.rs").is_file(), \
+              "video2_fallback.rs must exist for Muse Video 2 post-probe I2V continuation"
+
           over_hard = []
           for root_name in ("src", "tests"):
               for p in sorted(pathlib.Path(root_name).rglob("*.rs")):
@@ -86,7 +100,7 @@ jobs:
           if over_hard:
               print("ERROR: Rust files exceeding <800-line Clean Architecture ceiling:", over_hard)
               sys.exit(1)
-          print(f"Strict architecture, 10s heartbeat, Rustls CryptoProvider & version sync verified for muse-ai v{ver}")
+          print(f"Strict architecture, 10s heartbeat, 7d video ledger, 45 MiB guard & version sync verified for muse-ai v{ver}")
           PY
 
       - name: Check rustfmt
@@ -128,7 +142,7 @@ jobs:
       - name: Run v0.3.0 Skill Bootstrap & Cross-Account Video Memory failover E2E suite
         run: cargo test --locked --test skill_bootstrap_and_video_memory_v030_e2e -- --nocapture
 
-      - name: Run v0.4.0 Capability-Scoped 7-Day Video Ledger & Muse Video 2 30s E2E suite
+      - name: Run v0.4.0 Capability-Scoped 7-Day Video Ledger, 45 MiB H.264 & Muse Video 2 30s E2E suite
         run: cargo test --locked --test video_weekly_limit_and_video2_v040_e2e -- --nocapture
 
       - name: Run full unit, MCP, WebSocket auth & multi-thread regression suite
@@ -153,16 +167,17 @@ jobs:
         with:
           workspaces: modules/muse-ai
 
-      - name: Build release binary & verify out-of-process stdio-stream video activation
+      - name: Build release binary & verify out-of-process stdio-stream 7d ledger, MCP & video activation
         run: |
           cargo build --release --locked
           chmod +x ./target/release/muse-ai
           python3 - <<'PY'
-          import json, os, shutil, subprocess, tempfile
+          import json, os, shutil, sqlite3, subprocess, tempfile
 
           manifest = json.loads(open("module.json", encoding="utf-8").read())
           expected_ver = manifest["version"]
           tmp = tempfile.mkdtemp(prefix="muse_ci_activation_")
+          db_file = os.path.join(tmp, "gateway.db")
           try:
               with open(os.path.join(tmp, ".env"), "w", encoding="utf-8") as f:
                   f.write("GW_MUSEAI_WS_HEARTBEAT_SECS=5\n")
@@ -180,6 +195,38 @@ jobs:
                           "memory_key": "series:ci-smoke",
                           "character_bible": "CI Fox in woven tunic",
                           "style_grade": "35mm Pixar warm grade"
+                      }),
+                  },
+                  {
+                      "method": "POST",
+                      "path": "/custom/muse-ai/v1/accounts",
+                      "body": json.dumps({
+                          "accounts": [
+                              {"id": "ci-acc-1", "label": "CI Alpha", "cookie": "datr=ci_alpha_1;", "enabled": True},
+                              {"id": "ci-acc-2", "label": "CI Beta", "cookie": "datr=ci_beta_2;", "enabled": True}
+                          ]
+                      }),
+                  },
+                  {"method": "GET", "path": "/custom/muse-ai/v1/accounts"},
+                  {
+                      "method": "POST",
+                      "path": "/custom/muse-ai/v1/accounts/cooldown/reset",
+                      "body": json.dumps({"scope": "video"}),
+                  },
+                  {
+                      "method": "POST",
+                      "path": "/custom/muse-ai/v1/accounts/cooldown/reset",
+                      "body": json.dumps({"scope": "invalid_ci_scope"}),
+                  },
+                  {
+                      "method": "POST",
+                      "path": "/custom/muse-ai/mcp",
+                      "headers": {"content-type": "application/json"},
+                      "body": json.dumps({
+                          "jsonrpc": "2.0",
+                          "id": 99,
+                          "method": "tools/call",
+                          "params": {"name": "list_accounts", "arguments": {}}
                       }),
                   },
                   {
@@ -206,7 +253,7 @@ jobs:
                   os.environ,
                   MUSE_AI_BASE_DIR=tmp,
                   GW_STATE_DIR=os.path.join(tmp, "state"),
-                  GW_MODULE_DB_PATH=os.path.join(tmp, "gateway.db"),
+                  GW_MODULE_DB_PATH=db_file,
                   GW_MODULE_DB_PREFIX="mod_muse_ai__",
                   MUSE_AI_DISABLE_BG_CLEANUP="1",
                   MUSE_AI_QUIET_LOGS="1",
@@ -221,7 +268,7 @@ jobs:
                   check=True,
               )
               lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
-              assert len(lines) == 7, f"Expected 7 RPC responses, got {len(lines)}"
+              assert len(lines) == 12, f"Expected 12 RPC responses, got {len(lines)}"
               health = json.loads(lines[0]["body"])
               assert lines[0]["status"] == 200 and health["status"] == "ok", health
               assert health["version"] == expected_ver, f"{health['version']} != {expected_ver}"
@@ -241,9 +288,32 @@ jobs:
               assert lines[3]["status"] == 200 and skills_resp["count"] >= 3, skills_resp
               mem_resp = json.loads(lines[4]["body"])
               assert lines[4]["status"] == 200 and mem_resp["status"] == "saved", mem_resp
-              assert lines[5]["status"] == 400, f"SSRF callback_url must return 400: {lines[5]}"
-              assert lines[6]["status"] == 400, f"Invalid aspect_ratio must return 400: {lines[6]}"
-              print(f"Release binary stdio-stream activation, skills, memory & video security smoke OK (v{expected_ver})")
+              assert lines[5]["status"] == 200, f"Upsert accounts failed: {lines[5]}"
+              accs_resp = json.loads(lines[6]["body"])
+              assert lines[6]["status"] == 200 and accs_resp["video_eligible_count"] == 2, accs_resp
+              assert all("clips_7d" in a and "seconds_7d" in a for a in accs_resp["accounts"]), accs_resp
+              assert lines[7]["status"] == 200, f"Scoped video reset must return 200: {lines[7]}"
+              assert lines[8]["status"] == 400, f"Invalid reset scope must return 400: {lines[8]}"
+              mcp_resp = json.loads(lines[9]["body"])
+              mcp_payload = json.loads(mcp_resp["result"]["content"][0]["text"])
+              assert lines[9]["status"] == 200 and mcp_payload["video_eligible_count"] == 2, mcp_payload
+              assert lines[10]["status"] == 400, f"SSRF callback_url must return 400: {lines[10]}"
+              assert lines[11]["status"] == 400, f"Invalid aspect_ratio must return 400: {lines[11]}"
+
+              conn = sqlite3.connect(db_file)
+              tables = {
+                  r[0]
+                  for r in conn.execute(
+                      "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'mod_muse_ai__%'"
+                  ).fetchall()
+              }
+              conn.close()
+              assert {
+                  "mod_muse_ai__account",
+                  "mod_muse_ai__video_clip_ledger",
+                  "mod_muse_ai__account_quota_state",
+              }.issubset(tables), f"Missing SQLite ledger tables: {tables}"
+              print(f"Release binary stdio-stream activation, 7d SQLite ledger, MCP & video security smoke OK (v{expected_ver})")
           finally:
               shutil.rmtree(tmp, ignore_errors=True)
           PY
