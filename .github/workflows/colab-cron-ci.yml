@@ -2,12 +2,22 @@ name: colab-cron CI
 
 on:
   push:
-    branches: [main, "feat*", "fix*"]
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+      - "perf/**"
+      - "ci/**"
+      - "feat*"
+      - "fix*"
+      - "perf*"
+      - "ci*"
     paths:
       - "modules/colab-cron/**"
       - ".github/workflows/colab-cron-ci.yml"
   pull_request:
-    branches: [main]
+    branches:
+      - main
     paths:
       - "modules/colab-cron/**"
       - ".github/workflows/colab-cron-ci.yml"
@@ -24,9 +34,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  quality_and_tests:
-    name: Format, Clippy, Architecture & Integration Tests
-    runs-on: ubuntu-latest
+  lint_architecture_and_invariants:
+    name: "colab-cron (Strict Lint, <=800L Clean Arch, Zero-Python & Version Sync)"
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: modules/colab-cron
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -36,49 +49,239 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Cache Cargo registry & target
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            modules/colab-cron/target
-          key: ${{ runner.os }}-colab-cron-${{ hashFiles('modules/colab-cron/Cargo.lock') }}
+          workspaces: modules/colab-cron
 
-      - name: Check Clean Architecture file-size ceilings (<= 450 lines target, <= 800 hard limit)
+      - name: Enforce <=800-line ceiling, Zero-Python cleanup, 4x shared-VM, 60s keep-alive, 15m fast-path & version sync
         run: |
           python3 - <<'PY'
-          import pathlib, sys
-          src = pathlib.Path("modules/colab-cron/src")
+          import json, pathlib, re, sys, tomllib
+
+          cargo_data = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ver = cargo_data["package"]["version"]
+          lock_data = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
+          lock_ver = next((p["version"] for p in lock_data.get("package", []) if p.get("name") == "colab-cron"), None)
+          assert lock_ver == ver, f"Cargo.lock {lock_ver} != Cargo.toml {ver}"
+
+          manifest = json.loads(pathlib.Path("module.json").read_text(encoding="utf-8"))
+          assert manifest["version"] == ver, f"module.json {manifest['version']} != Cargo.toml {ver}"
+          assert len(manifest.get("tools", [])) == 37, f"Expected 37 declarative MCP tools, got {len(manifest.get('tools', []))}"
+
+          mod_readme = pathlib.Path("README.md").read_text(encoding="utf-8")
+          assert f"(`v{ver}`)" in mod_readme, f"modules/colab-cron/README.md header out of sync with v{ver}"
+
+          root_readme = pathlib.Path("../../README.md").read_text(encoding="utf-8")
+          assert re.search(rf"\*\*`colab-cron`\*\*[^|]*\|[^|]*\|\s*`{re.escape(ver)}`", root_readme), \
+              f"Root README.md version table out of sync with {ver}"
+
+          orphan_rs = pathlib.Path("src/transport/colab_orphan_reclaim.rs").read_text(encoding="utf-8")
+          prod_fn_match = re.search(r"pub fn cleanup_account_colab_sessions\((.*?)\n\}", orphan_rs, re.S)
+          assert prod_fn_match, "Missing pub fn cleanup_account_colab_sessions in colab_orphan_reclaim.rs"
+          prod_fn_body = prod_fn_match.group(1)
+          assert "cleanup_account_colab_sessions_native_in(" in prod_fn_body, \
+              "Production cleanup_account_colab_sessions must route through Zero-Python cleanup_account_colab_sessions_native_in"
+          assert "find_colab_cli_bin" not in prod_fn_body, \
+              "Production cleanup_account_colab_sessions must not depend on Python colab CLI"
+
+          hosted_rs = pathlib.Path("src/transport/colab_hosted_runners.rs").read_text(encoding="utf-8")
+          assert "pub const MAX_CPU_RUNNERS_PER_COLAB_VM: usize = 4;" in hosted_rs, \
+              "MAX_CPU_RUNNERS_PER_COLAB_VM must be 4 for shared-VM CPU runner multiplexing"
+
+          liveness_rs = pathlib.Path("src/service/gh_runner_liveness.rs").read_text(encoding="utf-8")
+          assert "pub(crate) const SESSION_PULSE_INTERVAL_SECS: u64 = 60;" in liveness_rs, \
+              "SESSION_PULSE_INTERVAL_SECS must remain 60s to prevent disconnected Colab VM teardown"
+
+          cleanup_rs = pathlib.Path("src/service/gh_runner_cleanup.rs").read_text(encoding="utf-8")
+          assert "pub(crate) const FULL_CLEANUP_SWEEP_INTERVAL_SECS: u64 = 900;" in cleanup_rs, \
+              "FULL_CLEANUP_SWEEP_INTERVAL_SECS must remain 900s (15m) for Healthy Watchdog Fast-Path"
+
+          keepalive_rs = pathlib.Path("src/service/gh_runner_keepalive.rs").read_text(encoding="utf-8")
+          assert "fn can_take_healthy_fast_path(" in keepalive_rs, \
+              "gh_runner_keepalive.rs must preserve can_take_healthy_fast_path watchdog optimization"
+
+          checked_files = sorted(pathlib.Path("src").rglob("*.rs")) + sorted(pathlib.Path("tests").glob("test_v118*.rs"))
           over_hard = []
-          over_target = []
-          for p in sorted(src.rglob("*.rs")):
-              lines = len(p.read_text().splitlines())
-              print(f"{lines:4d}  {p}")
+          for p in checked_files:
+              lines = len(p.read_text(encoding="utf-8").splitlines())
               if lines > 800:
-                  over_hard.append((p, lines))
-              elif lines > 450:
-                  over_target.append((p, lines))
-          if over_target:
-              print("WARNING: files over 450-line target:", over_target)
+                  over_hard.append((str(p), lines))
           if over_hard:
-              print("ERROR: files over 800-line hard ceiling:", over_hard)
+              print("ERROR: Rust files exceeding <=800-line Clean Architecture ceiling:", over_hard)
               sys.exit(1)
+          print(f"Strict Clean Architecture ({len(checked_files)} files <=800L), Zero-Python Watchdog invariants & version sync verified for colab-cron v{ver}")
           PY
 
       - name: Check rustfmt
-        run: cargo fmt --manifest-path modules/colab-cron/Cargo.toml --check
+        run: cargo fmt --all -- --check
 
-      - name: Run Clippy with strict lints (-D warnings)
-        run: cargo clippy --manifest-path modules/colab-cron/Cargo.toml --locked --all-targets --all-features -- -D warnings
+      - name: Run Clippy strict (-D warnings)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
-      - name: Run all unit & E2E integration tests
-        run: cargo test --manifest-path modules/colab-cron/Cargo.toml --locked --all-features
+  runner_fleet_keepalive_and_fastpath_e2e:
+    name: "colab-cron (Multi-Account Failover, 4x Shared-VM, Keep-Alive & Zero-Python Fast-Path E2E)"
+    runs-on: ubuntu-24.04-arm
+    needs: lint_architecture_and_invariants
+    defaults:
+      run:
+        working-directory: modules/colab-cron
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Build release binary & run stdio-stream smoke check
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: modules/colab-cron
+
+      - name: Run v1.18.2 Multi-Account Spillover, HTTP 412 Cooldown & Boot-Marker Rollback suite
+        run: cargo test --locked --test test_v1182_multi_account_failover_and_boot_marker -- --nocapture
+
+      - name: Run v1.18.3 Dual-Layer Native Tunnel Keep-Alive, 4x Shared-VM Multiplexing & Busy-Slot Recovery suite
+        run: cargo test --locked --test test_v1183_session_keepalive_and_runner_recovery -- --nocapture
+
+      - name: Run v1.18.4 Zero-Python Native Rust Session Cleanup & Healthy Watchdog Fast-Path suite
+        run: cargo test --locked --test test_v1184_zero_python_native_cleanup_and_fastpath -- --nocapture
+
+      - name: Run Orphan Safety, Priority Healing & Session State Sync regression suites
         run: |
-          cargo build --release --manifest-path modules/colab-cron/Cargo.toml --locked
-          modules/colab-cron/target/release/colab-cron --version
-          printf '{"method":"GET","path":"/custom/colab-cron/health"}\n' | \
-            COLAB_CRON_BASE_DIR=/tmp/ci_smoke modules/colab-cron/target/release/colab-cron --http-port 0 | \
-            python3 -c 'import sys, json; d = json.load(sys.stdin); assert d["status"] == 200; assert json.loads(d["body"])["status"] == "healthy"'
+          cargo test --locked --test test_colab_cleanup_state_dir -- --nocapture
+          cargo test --locked --test test_keepalive_priority_and_session_sync -- --nocapture
+
+      - name: Run full crate unit, MCP, DAG, OAuth, SSRF & concurrency test suite
+        run: cargo test --locked --all-targets --all-features
+
+  release_binary_mcp_and_watchdog_smoke:
+    name: "colab-cron (Release Binary, 37-Tool MCP & Zero-Python Watchdog Smoke)"
+    runs-on: ubuntu-24.04-arm
+    needs: lint_architecture_and_invariants
+    defaults:
+      run:
+        working-directory: modules/colab-cron
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: modules/colab-cron
+
+      - name: Build release binary & verify Zero-Python out-of-process stdio-stream + 37-tool MCP activation
+        run: |
+          cargo build --release --locked
+          chmod +x ./target/release/colab-cron ./run.sh ./colab-cron
+          REL_VER="$(./target/release/colab-cron --version)"
+          BIN_VER="$(./colab-cron --version)"
+          RUN_VER="$(./run.sh --version)"
+          REL_VER="$REL_VER" BIN_VER="$BIN_VER" RUN_VER="$RUN_VER" python3 - <<'PY'
+          import json, os, shutil, subprocess, tempfile
+
+          manifest = json.loads(open("module.json", encoding="utf-8").read())
+          expected_ver = manifest["version"]
+          expected_str = f"colab-cron {expected_ver}"
+          for key in ("REL_VER", "BIN_VER", "RUN_VER"):
+              actual = os.environ[key].strip()
+              assert actual == expected_str, f"{key}={actual!r} != {expected_str!r}"
+
+          tmp = tempfile.mkdtemp(prefix="colab_cron_ci_smoke_")
+          try:
+              reqs = [
+                  {"id": "h1", "method": "GET", "path": "/custom/colab-cron/health"},
+                  {
+                      "id": "m1",
+                      "method": "POST",
+                      "path": "/custom/colab-cron/mcp",
+                      "headers": {"content-type": "application/json"},
+                      "body": json.dumps({
+                          "jsonrpc": "2.0",
+                          "id": 1,
+                          "method": "initialize",
+                          "params": {
+                              "protocolVersion": "2025-11-25",
+                              "capabilities": {},
+                              "clientInfo": {"name": "colab-cron-ci", "version": "1.0.0"}
+                          }
+                      }),
+                  },
+                  {
+                      "id": "m2",
+                      "method": "POST",
+                      "path": "/custom/colab-cron/mcp",
+                      "headers": {"content-type": "application/json"},
+                      "body": json.dumps({
+                          "jsonrpc": "2.0",
+                          "id": 2,
+                          "method": "tools/list",
+                          "params": {}
+                      }),
+                  },
+                  {
+                      "id": "c1",
+                      "method": "POST",
+                      "path": "/custom/colab-cron/github-runners/sessions/cleanup",
+                      "body": json.dumps({"prune_offline_named": True}),
+                  },
+                  {
+                      "id": "k1",
+                      "method": "POST",
+                      "path": "/custom/colab-cron/github-runners/targets/heal",
+                      "body": json.dumps({"force": False}),
+                  },
+                  {
+                      "id": "t1",
+                      "method": "GET",
+                      "path": "/custom/colab-cron/github-runners/targets",
+                  },
+              ]
+              payload = "\n".join(json.dumps(r) for r in reqs) + "\n"
+              env = dict(
+                  os.environ,
+                  HOME=tmp,
+                  COLAB_CRON_BASE_DIR=tmp,
+                  COLAB_CRON_HTTP_PORT="0",
+                  GW_STATE_DIR=os.path.join(tmp, "gw_state"),
+                  GW_MODULE_DB_PATH=os.path.join(tmp, "gateway.db"),
+                  GW_MODULE_DB_PREFIX="mod_colab_cron__",
+                  COLAB_CLI_BIN="/nonexistent/zero-python-colab-cli",
+              )
+              proc = subprocess.run(
+                  ["./target/release/colab-cron", "--http-port", "0"],
+                  input=payload,
+                  text=True,
+                  capture_output=True,
+                  env=env,
+                  timeout=20,
+                  check=True,
+              )
+              lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
+              assert len(lines) == 6, f"Expected 6 RPC frames, got {len(lines)}: {proc.stdout!r}"
+
+              health = json.loads(lines[0]["body"])
+              assert lines[0]["status"] == 200 and health["status"] == "healthy", health
+              assert health["version"] == expected_ver, f"{health['version']} != {expected_ver}"
+
+              mcp_init = json.loads(lines[1]["body"])
+              assert lines[1]["status"] == 200 and mcp_init["result"]["serverInfo"]["version"] == expected_ver, mcp_init
+
+              mcp_tools = json.loads(lines[2]["body"])["result"]["tools"]
+              assert lines[2]["status"] == 200 and len(mcp_tools) == 37, f"Expected 37 MCP tools, got {len(mcp_tools)}"
+
+              clean_body = json.loads(lines[3]["body"])
+              assert lines[3]["status"] == 200 and clean_body["status"] == "ok", clean_body
+
+              heal_body = json.loads(lines[4]["body"])
+              assert lines[4]["status"] == 200 and heal_body["status"] == "ok", heal_body
+
+              assert lines[5]["status"] == 200, lines[5]
+              print(f"Release binary stdio-stream, 37-tool MCP 2025-11-25 & Zero-Python watchdog smoke OK (v{expected_ver})")
+          finally:
+              shutil.rmtree(tmp, ignore_errors=True)
+          PY
