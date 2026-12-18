@@ -2,11 +2,15 @@
 //!
 //! Clean Architecture: Interface Adapters Layer.
 //! Handles `POST /proxies/test` (and `GET /proxies/test`) to verify live upstream proxy
-//! connectivity, authentication (including HTTP 407), latency, and exit IP.
+//! connectivity, authentication (including HTTP 407), TLS SNI, latency, and exit IP.
 
 use super::proxy_test_batch::probe_group_proxy_hosts;
 pub use super::proxy_test_batch::{handle_test_all_proxies, ProxyGroupHostTest};
-use crate::domain::{ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, UpstreamProxy};
+use crate::domain::{
+    extract_suggested_san_hostname_from_tls_error, is_permanent_tls_cert_error, ProxyProtocol,
+    ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, UpstreamProxy,
+    UpstreamProxyUpdate,
+};
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::proxy_server::probe::{
     probe_upstream_proxy, ProxyProbeResult, DEFAULT_PROBE_TARGET_URL, DEFAULT_PROBE_TIMEOUT_SECS,
@@ -22,6 +26,7 @@ pub struct ProxyTestReport {
     pub group_size: usize,
     pub healthy_count: usize,
     pub group_results: Vec<ProxyGroupHostTest>,
+    pub learned_tls_sni: Option<String>,
 }
 
 impl ProxyTestReport {
@@ -31,7 +36,7 @@ impl ProxyTestReport {
         } else {
             "error"
         };
-        if self.group_test {
+        let mut payload = if self.group_test {
             json!({
                 "status": status,
                 "result": self.result,
@@ -45,7 +50,11 @@ impl ProxyTestReport {
                 "status": status,
                 "result": self.result
             })
+        };
+        if let (Some(ref sni), Some(obj)) = (&self.learned_tls_sni, payload.as_object_mut()) {
+            obj.insert("learned_tls_sni".to_string(), Value::String(sni.clone()));
         }
+        payload
     }
 }
 
@@ -62,7 +71,6 @@ fn resolve_proxy_for_test_id(
     {
         return Some(by_identity.clone());
     }
-    // Only fall back to bare `host:port` when the requested ID carries no credential component.
     if requested_id.splitn(3, ':').nth(2).is_none() {
         if let Some(by_host_port) = proxies
             .into_iter()
@@ -121,6 +129,10 @@ pub(super) fn record_test_health_and_log(
     group_counts: Option<(usize, usize)>,
     body: &Value,
 ) {
+    let permanent_tls_err = result
+        .error
+        .as_deref()
+        .is_some_and(is_permanent_tls_cert_error);
     if result.ok {
         service.record_proxy_result(&proxy.id, true);
         if let Some(ref ip) = result.exit_ip {
@@ -133,7 +145,6 @@ pub(super) fn record_test_health_and_log(
                 .and_then(crate::domain::extract_inline_session_token_from_id)
                 .or_else(|| crate::domain::extract_inline_session_token_from_id(&proxy.id));
             let session_tok = explicit_sid.or(inline_tok);
-            // Do not cache rotating residential exit IPs unscoped when no sticky session was used.
             if session_tok.is_some() || !proxy.is_residential_product() {
                 service.cache_proxy_exit_ip(&proxy.id, session_tok, ip, None);
                 if let Some(alias) = probed_alias_id.filter(|a| *a != proxy.id) {
@@ -141,7 +152,7 @@ pub(super) fn record_test_health_and_log(
                 }
             }
         }
-    } else if result.auth_error {
+    } else if result.auth_error || permanent_tls_err {
         service.record_proxy_auth_failure_with_reason(&proxy.id, result.error.as_deref());
         service.invalidate_proxy_exit_ip(&proxy.id, None);
         if let Some(alias) = probed_alias_id.filter(|a| *a != proxy.id) {
@@ -163,6 +174,8 @@ pub(super) fn record_test_health_and_log(
                 format!("Test OK ({}ms)", result.latency_ms)
             } else if result.auth_error {
                 "Test 407 (Quarantined)".to_string()
+            } else if permanent_tls_err {
+                "Test TLS Cert Invalid (Quarantined)".to_string()
             } else {
                 "Test Failed".to_string()
             }
@@ -174,7 +187,7 @@ pub(super) fn record_test_health_and_log(
             err.chars().take(100).collect::<String>()
         ),
         (Some(ip), None) => format!("exit_ip={ip} status={}", result.http_status.unwrap_or(0)),
-        (None, Some(err)) => err.chars().take(120).collect(),
+        (None, Some(err)) => err.chars().take(160).collect(),
         (None, None) => format!("status={}", result.http_status.unwrap_or(0)),
     };
     let client_ip = body
@@ -226,6 +239,10 @@ pub fn execute_proxy_test_report(
         .get("record_health")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let auto_learn_tls_sni = super::proxy_lease::parse_bool_flag(
+        body,
+        &["auto_learn_tls_sni", "auto_fix_tls_sni", "auto_heal_sni"],
+    );
 
     let requested_id_opt = body
         .get("id")
@@ -233,7 +250,7 @@ pub fn execute_proxy_test_report(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let (health_proxy, probe_proxy, is_registered) = if let Some(raw_url) = body
+    let (mut health_proxy, mut probe_proxy, is_registered) = if let Some(raw_url) = body
         .get("url")
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -241,6 +258,17 @@ pub fn execute_proxy_test_report(
     {
         let mut parsed = UpstreamProxy::parse(raw_url, None, None, None)
             .map_err(|e| (400, format!("Invalid proxy URL: {e}")))?;
+        if let Some(sni_raw) = body
+            .get("tls_sni")
+            .or_else(|| body.get("sni"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parsed = parsed
+                .with_tls_sni(Some(sni_raw.to_string()), true)
+                .map_err(|e| (400, e))?;
+        }
         let host_clean = parsed
             .host
             .trim()
@@ -264,10 +292,6 @@ pub fn execute_proxy_test_report(
                 "Proxy URL host blocked by SSRF protection (metadata/link-local)".to_string(),
             ));
         }
-        // When the Dashboard UI's "Test Module Proxy" button runs while Module Proxy password
-        // protection is enabled, `#mpPassword` holds the unrevealed `<PROXY_PASSWORD>` placeholder.
-        // Substitute the configured password strictly for loopback probes targeting our own listener
-        // port so the self-test authenticates without ever exposing the password in HTML or JSON.
         let listener_port = service.get_proxy_listener_port();
         if listener_port > 0
             && parsed.port == listener_port
@@ -314,6 +338,7 @@ pub fn execute_proxy_test_report(
                 group_size,
                 healthy_count,
                 group_results,
+                learned_tls_sni: None,
             });
         }
         let materialized = materialize_sticky_test_target(&found, id, body);
@@ -365,8 +390,55 @@ pub fn execute_proxy_test_report(
         (selected.clone(), selected.with_concrete_lease_id(), true)
     };
 
-    let result =
+    let mut learned_tls_sni = None;
+    let mut result =
         probe_upstream_proxy(&probe_proxy, target_url, timeout_secs).map_err(|e| (400, e))?;
+    if !result.ok
+        && auto_learn_tls_sni
+        && probe_proxy.protocol == ProxyProtocol::Https
+        && probe_proxy.is_raw_ip_host()
+        && !probe_proxy.has_custom_tls_sni()
+    {
+        if let Some(suggested) = result
+            .error
+            .as_deref()
+            .and_then(extract_suggested_san_hostname_from_tls_error)
+        {
+            if is_registered {
+                if let Ok(patch) = UpstreamProxyUpdate::from_json(&json!({
+                    "id": health_proxy.id,
+                    "tls_sni": suggested,
+                    "reset_health": true
+                })) {
+                    if let Ok(updated) = service.update_proxy(patch) {
+                        health_proxy = updated.clone();
+                        probe_proxy = if let Some(id) = requested_id_opt {
+                            materialize_sticky_test_target(&updated, id, body)
+                        } else {
+                            updated.with_concrete_lease_id()
+                        };
+                        if let Ok(retried) =
+                            probe_upstream_proxy(&probe_proxy, target_url, timeout_secs)
+                        {
+                            learned_tls_sni = Some(suggested);
+                            result = retried;
+                        }
+                    }
+                }
+            } else if let Ok(updated_adhoc) = probe_proxy
+                .clone()
+                .with_tls_sni(Some(suggested.clone()), true)
+            {
+                if let Ok(retried) = probe_upstream_proxy(&updated_adhoc, target_url, timeout_secs)
+                {
+                    learned_tls_sni = Some(suggested);
+                    probe_proxy = updated_adhoc;
+                    result = retried;
+                }
+            }
+        }
+    }
+
     if is_registered && record_health {
         record_test_health_and_log(
             service,
@@ -380,7 +452,12 @@ pub fn execute_proxy_test_report(
         if let Some(req_id) =
             requested_id_opt.filter(|r| *r != health_proxy.id && *r != probe_proxy.id)
         {
-            if result.auth_error {
+            if result.auth_error
+                || result
+                    .error
+                    .as_deref()
+                    .is_some_and(is_permanent_tls_cert_error)
+            {
                 service.invalidate_proxy_exit_ip(req_id, None);
             } else if let Some(ip) = result.exit_ip.as_ref().filter(|_| result.ok) {
                 let explicit_sid = body
@@ -403,6 +480,7 @@ pub fn execute_proxy_test_report(
         group_test: false,
         group_size: 1,
         group_results: Vec::new(),
+        learned_tls_sni,
     })
 }
 

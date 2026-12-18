@@ -1,17 +1,17 @@
 //! Unified Plain-TCP and Native TLS (`rustls`) Upstream Proxy Stream.
 //!
 //! Clean Architecture: Infrastructure Adapter Layer (`proxy_server`).
-//! Enables `https://` upstream proxies (e.g. Surfshark or Windscribe static-IP nodes on port 443)
-//! to work natively in both the local `:3128` HTTP/CONNECT interceptor and the live proxy probe
-//! with zero OpenSSL or external `curl` dependencies.
+//! Enables `https://` upstream proxies (e.g. Surfshark / Windscribe on port 443, including raw-IP
+//! endpoints with explicit DNS `tls_sni` overrides) to work natively in both the local `:3128`
+//! HTTP/CONNECT interceptor and the live proxy probe with zero OpenSSL or external `curl` dependencies.
 
-use super::proxy_tls_verifier::{build_proxy_tls_config_with_roots, shared_proxy_tls_config};
+use crate::domain::format_tls_handshake_error;
 use crate::service::SlidingQuotaBucket;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(super) const TLS_SPLICE_BUF_SIZE: usize = 32 * 1024;
@@ -74,21 +74,47 @@ pub(super) fn deduct_quota_buckets(
     Ok(())
 }
 
+fn custom_test_root_cas() -> &'static Mutex<Vec<Vec<u8>>> {
+    static EXTRA_CAS: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+    EXTRA_CAS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Registers an extra DER-encoded X.509 Root CA for local integration test TLS mock servers.
+/// Never populated in production runtime (zero overhead on `shared_tls_config`).
+#[doc(hidden)]
+pub fn register_test_root_ca_der(der: Vec<u8>) {
+    if let Ok(mut guard) = custom_test_root_cas().lock() {
+        if !guard.iter().any(|existing| existing == &der) {
+            guard.push(der);
+        }
+    }
+}
+
+fn build_tls_client_config(extra_roots: &[Vec<u8>]) -> Result<Arc<ClientConfig>, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for der in extra_roots {
+        roots
+            .add(CertificateDer::from(der.clone()))
+            .map_err(|e| format!("Failed to add custom root certificate: {e}"))?;
+    }
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("Failed to configure TLS protocol versions: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
 fn shared_tls_config() -> Result<Arc<ClientConfig>, String> {
+    if let Ok(guard) = custom_test_root_cas().lock() {
+        if !guard.is_empty() {
+            return build_tls_client_config(&guard);
+        }
+    }
     static CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let mut roots = RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let cfg = ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| format!("Failed to configure TLS protocol versions: {e}"))?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            Ok(Arc::new(cfg))
-        })
-        .clone()
+    CONFIG.get_or_init(|| build_tls_client_config(&[])).clone()
 }
 
 /// Transport stream connected to an upstream proxy or direct target.
@@ -98,59 +124,55 @@ pub enum UpstreamStream {
 }
 
 impl UpstreamStream {
-    fn connect_tls_stream_with_config<S: Read + Write>(
+    /// Wraps any `Read + Write` stream in a verified TLS 1.2/1.3 client session using `sni_host`
+    /// for TLS SNI and X.509 certificate verification (recording `dial_host` in raw-IP SAN hints).
+    pub fn connect_tls_stream_with_sni<S: Read + Write>(
         mut stream: S,
-        host: &str,
-        cfg: Arc<ClientConfig>,
+        dial_host: &str,
+        sni_host: &str,
     ) -> Result<StreamOwned<ClientConnection, S>, String> {
-        let clean_host = host.trim().trim_matches(['[', ']']);
-        let server_name = ServerName::try_from(clean_host.to_string())
-            .map_err(|_| format!("Invalid TLS SNI hostname '{clean_host}'"))?;
+        let cfg = shared_tls_config()?;
+        let clean_dial = dial_host.trim().trim_matches(['[', ']']);
+        let clean_sni = sni_host.trim().trim_matches(['[', ']']);
+        let server_name = ServerName::try_from(clean_sni.to_string())
+            .map_err(|_| format!("Invalid TLS SNI hostname '{clean_sni}'"))?;
         let mut conn = ClientConnection::new(cfg, server_name)
-            .map_err(|e| format!("Failed to initialize TLS session for '{clean_host}': {e}"))?;
+            .map_err(|e| format!("Failed to initialize TLS session for '{clean_sni}': {e}"))?;
 
         while conn.is_handshaking() {
-            conn.complete_io(&mut stream)
-                .map_err(|e| format!("TLS handshake failed with '{clean_host}': {e}"))?;
+            conn.complete_io(&mut stream).map_err(|e| {
+                let err_str = e.to_string();
+                format_tls_handshake_error(clean_dial, clean_sni, &err_str)
+            })?;
         }
 
         Ok(StreamOwned::new(conn, stream))
     }
 
     /// Wraps any `Read + Write` stream (plain TCP or an existing TLS proxy tunnel)
-    /// in a strictly verified TLS 1.2/1.3 client session for destination websites.
+    /// in a verified TLS 1.2/1.3 client session using Mozilla's `webpki-roots` CA bundle.
     pub fn connect_tls_stream<S: Read + Write>(
         stream: S,
         host: &str,
     ) -> Result<StreamOwned<ClientConnection, S>, String> {
-        let cfg = shared_tls_config()?;
-        Self::connect_tls_stream_with_config(stream, host, cfg)
+        Self::connect_tls_stream_with_sni(stream, host, host)
     }
 
-    /// Wraps an already-connected `TcpStream` in a strictly verified TLS 1.2/1.3 client session
-    /// for destination websites using Mozilla's `webpki-roots` CA bundle and SNI for `host`.
-    pub fn connect_tls(stream: TcpStream, host: &str) -> Result<Self, String> {
-        Self::connect_tls_stream(stream, host).map(|tls| Self::Tls(Box::new(tls)))
-    }
-
-    /// Establishes a WebPKI-verified TLS 1.2/1.3 client session to an `https://` upstream proxy.
-    /// Enforces full Root CA chain, expiration, and signature validation while allowing raw-IP
-    /// upstream proxies (e.g. `https://198.54.131.211:443`) whose CA-signed certificate presents
-    /// valid provider DNS SANs.
-    pub fn connect_proxy_tls(stream: TcpStream, host: &str) -> Result<Self, String> {
-        let cfg = shared_proxy_tls_config()?;
-        Self::connect_tls_stream_with_config(stream, host, cfg).map(|tls| Self::Tls(Box::new(tls)))
-    }
-
-    /// Establishes an upstream-proxy TLS session against a custom `RootCertStore`
-    /// (used for deterministic loopback TLS verification tests).
-    pub fn connect_proxy_tls_with_roots(
+    /// Wraps an already-connected `TcpStream` in a verified TLS 1.2/1.3 client session
+    /// using `sni_host` as the TLS SNI / X.509 certificate verification hostname.
+    pub fn connect_tls_with_sni(
         stream: TcpStream,
-        host: &str,
-        roots: Arc<RootCertStore>,
+        dial_host: &str,
+        sni_host: &str,
     ) -> Result<Self, String> {
-        let cfg = build_proxy_tls_config_with_roots(roots)?;
-        Self::connect_tls_stream_with_config(stream, host, cfg).map(|tls| Self::Tls(Box::new(tls)))
+        Self::connect_tls_stream_with_sni(stream, dial_host, sni_host)
+            .map(|tls| Self::Tls(Box::new(tls)))
+    }
+
+    /// Wraps an already-connected `TcpStream` in a verified TLS 1.2/1.3 client session
+    /// using Mozilla's `webpki-roots` CA bundle and SNI for `host`.
+    pub fn connect_tls(stream: TcpStream, host: &str) -> Result<Self, String> {
+        Self::connect_tls_with_sni(stream, host, host)
     }
 
     pub fn set_nodelay(&self, nodelay: bool) {
@@ -251,11 +273,11 @@ pub struct TunnelBudgetPolicy {
 impl TunnelBudgetPolicy {
     pub fn residential_default(session_quota: Option<Arc<SlidingQuotaBucket>>) -> Self {
         Self {
-            hard_cap_rx_bytes: 4 * 1024 * 1024, // 4 MiB per CONNECT tunnel RX on RESI
-            hard_cap_tx_bytes: 4 * 1024 * 1024, // 4 MiB per CONNECT tunnel TX on RESI
-            sustained_rate_bps: 384 * 1024,     // 384 KiB/s sustained video flow signature
-            sustained_min_rx_bytes: 1_572_864,  // 1.5 MiB minimum before sustained-flow trip
-            sustained_windows_limit: 3,         // 3 consecutive 1-second high-rate windows
+            hard_cap_rx_bytes: 4 * 1024 * 1024,
+            hard_cap_tx_bytes: 4 * 1024 * 1024,
+            sustained_rate_bps: 384 * 1024,
+            sustained_min_rx_bytes: 1_572_864,
+            sustained_windows_limit: 3,
             session_quota_remaining: session_quota,
             ip_quota_remaining: None,
         }

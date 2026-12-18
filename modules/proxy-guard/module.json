@@ -28,7 +28,7 @@
         "label": "Upstream Proxy Pool (1 IP or Multi-Proxy, 1 per line)",
         "type": "textarea",
         "placeholder": "1.2.3.4\nhttp://username:password@host:port\nhttps://u658:pass@na1.px.enzonic.com:21403 <= na1",
-        "description": "Enter 1 or more upstream proxies (1 per line, e.g. 1.2.3.4, host:port, http://username:password@host:port, or regional proxies like https://user:pass@na1.px.enzonic.com:21403 <= na1). Regional proxies serve only requests that do not select a fixed country."
+        "description": "Enter 1 or more upstream proxies (1 per line, e.g. 1.2.3.4, host:port, http://username:password@host:port, raw-IP HTTPS with SNI like https://user:pass@198.54.131.211:443?sni=us-west-084.totallyacdn.com, or regional proxies like https://user:pass@na1.px.enzonic.com:21403 <= na1). Regional proxies serve only requests that do not select a fixed country."
       },
       {
         "key": "default_country",
@@ -321,14 +321,15 @@
     },
     {
       "name": "add_upstream_proxy",
-      "description": "Registers one or multiple upstream proxies (including auto-detected regional gateways like na1/eu1 that serve only requests without a country filter) into the multi-proxy pool via URL, pasted curl -x snippet, or structured fields.",
+      "description": "Registers one or multiple upstream proxies (including auto-detected regional gateways like na1/eu1 and raw-IP https:// proxies with explicit DNS tls_sni / ?sni= overrides) into the multi-proxy pool via URL, pasted curl -x snippet, or structured fields.",
       "inputSchema": {
         "type": "object",
         "properties": {
-          "url": { "type": "string", "description": "Proxy URL or pasted curl -x command (e.g. https://user:pass@na1.px.enzonic.com:21403 <= na1)" },
+          "url": { "type": "string", "description": "Proxy URL or pasted curl -x command (e.g. https://user:pass@198.54.131.211:443?sni=us-west-084.totallyacdn.com)" },
           "protocol": { "type": "string", "description": "Optional scheme when specifying server_address + port: http, https, or socks5" },
           "server_address": { "type": "string", "description": "Server address / hostname or IP (alternative to url)" },
           "port": { "type": "integer", "description": "Proxy port 1-65535 (when specifying server_address)" },
+          "tls_sni": { "type": "string", "description": "Optional DNS hostname for TLS SNI and X.509 certificate verification on raw-IP https:// proxies (e.g. 'us-west-084.totallyacdn.com')" },
           "account": { "type": "string", "description": "Proxy account / username (alias: username)" },
           "username": { "type": "string", "description": "Optional proxy username (if not embedded in url)" },
           "password": { "type": "string", "description": "Optional proxy password (if not embedded in url)" },
@@ -401,7 +402,7 @@
     },
     {
       "name": "update_upstream_proxy",
-      "description": "Edits an existing registered upstream proxy record (name, pool, protocol, server_address, port, account, password, country, region, region_only, tags, enabled, reset_health) while preserving health counters.",
+      "description": "Edits an existing registered upstream proxy record (name, pool, protocol, server_address, port, tls_sni, account, password, country, region, region_only, tags, enabled, reset_health) while preserving health counters.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -411,6 +412,7 @@
           "protocol": { "type": "string", "description": "Updated protocol (http, https, socks5)" },
           "server_address": { "type": "string", "description": "Updated server hostname or IP" },
           "port": { "type": "integer", "description": "Updated port (1-65535)" },
+          "tls_sni": { "type": "string", "description": "Updated DNS hostname for TLS SNI / X.509 verification on raw-IP https:// proxies (empty clears)" },
           "account": { "type": "string", "description": "Updated proxy account/username" },
           "password": { "type": "string", "description": "Updated password (omit to keep current password)" },
           "country": { "type": "string", "description": "Updated 2-letter ISO country code (empty clears)" },
@@ -420,7 +422,7 @@
           "tags": { "type": "array", "items": { "type": "string" }, "description": "Updated tags list" },
           "sticky_session": { "type": "object", "description": "Optional sticky/dynamic username template config (enabled, ttl_secs, username_template)" },
           "enabled": { "type": "boolean", "description": "Enable or disable proxy without removing it" },
-          "reset_health": { "type": "boolean", "description": "Reset failure_count and clear 407 quarantine & 429/403 cooldown" }
+          "reset_health": { "type": "boolean", "description": "Reset failure_count and clear 407/TLS quarantine & 429/403 cooldown" }
         },
         "required": ["id"]
       }
@@ -432,9 +434,10 @@
         "type": "object",
         "properties": {
           "ids": { "type": "array", "items": { "type": "string" }, "description": "List of registered proxy IDs to update with shared fields" },
-          "updates": { "type": "array", "items": { "type": "object" }, "description": "Optional per-record update objects (each with id and its own password, account, protocol, port, country, region, region_only, pool_name, tags, weight, enabled, reset_health)" },
+          "updates": { "type": "array", "items": { "type": "object" }, "description": "Optional per-record update objects (each with id and its own password, account, protocol, port, tls_sni, country, region, region_only, pool_name, tags, weight, enabled, reset_health)" },
           "protocol": { "type": "string", "description": "Updated protocol (http, https, socks5)" },
           "port": { "type": "integer", "description": "Updated port (1-65535)" },
+          "tls_sni": { "type": "string", "description": "Updated DNS hostname for TLS SNI / X.509 verification on raw-IP https:// proxies" },
           "password": { "type": "string", "description": "New password to apply to all selected proxies" },
           "account": { "type": "string", "description": "New account/username to apply to all selected proxies" },
           "country": { "type": "string", "description": "Updated 2-letter ISO country code" },
@@ -444,7 +447,7 @@
           "tags": { "type": "array", "items": { "type": "string" }, "description": "Updated tags list" },
           "weight": { "type": "integer", "description": "Updated load-balancer weight" },
           "enabled": { "type": "boolean", "description": "Enable or disable all selected proxies" },
-          "reset_health": { "type": "boolean", "description": "Reset failure_count and clear 407 quarantine & cooldowns" }
+          "reset_health": { "type": "boolean", "description": "Reset failure_count and clear 407/TLS quarantine & cooldowns" }
         }
       }
     },
@@ -562,11 +565,13 @@
         "properties": {
           "id": { "type": "string", "description": "Optional registered proxy ID to test" },
           "url": { "type": "string", "description": "Optional ad-hoc proxy URL (or curl -x snippet) to test before adding" },
+          "tls_sni": { "type": "string", "description": "Optional DNS TLS SNI hostname when testing an ad-hoc raw-IP https:// proxy URL" },
+          "auto_learn_tls_sni": { "type": "boolean", "description": "When true, automatically extracts the certificate DNS SAN hostname on raw-IP https:// TLS mismatch, saves tls_sni, and retries the probe" },
           "country": { "type": "string", "description": "Optional country filter when testing next pool proxy" },
           "region": { "type": "string", "description": "Optional region filter (NA, EU, AS, SA, OC, AF, ME) when testing next pool proxy" },
           "target_url": { "type": "string", "description": "Optional public HTTP/HTTPS target URL (default: http://api.ipify.org?format=json)" },
           "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (1..=20, default: 8)" },
-          "record_health": { "type": "boolean", "description": "Record test success/failure/407 to pool health and live logs (default: true)" }
+          "record_health": { "type": "boolean", "description": "Record test success/failure/407/TLS quarantine to pool health and live logs (default: true)" }
         }
       }
     }

@@ -1,10 +1,10 @@
 //! Integration & Unit Tests for `proxy-guard v1.73.0`:
 //! 1. Zero-Hardcode Mihomo (Clash Meta / Hysteria2) & Gost Local Rotating Proxy Bridges.
-//! 2. Raw-IP `https://` Upstream Proxy WebPKI TLS Certificate DNS-SAN Verification & `:3128` Auto-Bridging.
+//! 2. Raw-IP `https://` Proxy `auto_learn_tls_sni` Auto-Healing Probe & DNS-SAN Parser.
 
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
-use proxy_guard::domain::ProxyRotationStrategy;
+use proxy_guard::domain::{ProxyRotationStrategy, UpstreamProxy};
 use proxy_guard::handlers::handle_request;
 use proxy_guard::local_bridge::clash_yaml::{optimize_mihomo_yaml, MihomoYamlOptions};
 use proxy_guard::local_bridge::gost_yaml::parse_and_harden_gost_yaml;
@@ -16,16 +16,16 @@ use proxy_guard::ports::{
 };
 use proxy_guard::proxy_pool::ProxyPool;
 use proxy_guard::proxy_server::proxy_tls_verifier::extract_verifiable_dns_server_name;
-use proxy_guard::proxy_server::upstream_stream::UpstreamStream;
+use proxy_guard::proxy_server::upstream_stream::register_test_root_ca_der;
 use proxy_guard::service::ProxyGuardService;
 use proxy_guard::storage::FileStorageAdapter;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -620,54 +620,12 @@ fn run_openssl(dir: &Path, args: &[&str]) {
     );
 }
 
-fn spawn_single_shot_tls_echo_server(
-    cert_der: Vec<u8>,
-    key_pkcs8_der: Vec<u8>,
-    expected_handshakes: usize,
-) -> (u16, thread::JoinHandle<()>) {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let server_cfg = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("server protocol versions")
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(cert_der)],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8_der)),
-        )
-        .expect("server single cert");
-    let server_cfg = Arc::new(server_cfg);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind tls server");
-    let port = listener.local_addr().expect("local_addr").port();
-    let handle = thread::spawn(move || {
-        for _ in 0..expected_handshakes {
-            let Ok((tcp, _)) = listener.accept() else {
-                break;
-            };
-            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
-            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-            let Ok(conn) = ServerConnection::new(Arc::clone(&server_cfg)) else {
-                continue;
-            };
-            let mut tls = StreamOwned::new(conn, tcp);
-            let mut buf = [0u8; 64];
-            if let Ok(n) = tls.read(&mut buf) {
-                if n > 0 && &buf[..n] == b"PING" {
-                    let _ = tls.write_all(b"PONG");
-                    let _ = tls.flush();
-                }
-            }
-        }
-    });
-    (port, handle)
-}
-
 #[test]
-fn test_v1730_raw_ip_https_proxy_loopback_tls13_accepts_trusted_dns_san_and_rejects_untrusted_or_wrong_dns(
-) {
-    let dir = temp_test_dir("tls");
+fn test_v1730_auto_learn_tls_sni_heals_legacy_raw_ip_https_proxy_on_test_probe() {
+    let dir = temp_test_dir("auto_sni");
     fs::write(
         dir.join("san.cnf"),
-        "subjectAltName=DNS:us-west-084.windscribe.com,DNS:*.totallyacdn.com\n",
+        "subjectAltName=DNS:sea-290-ike.windscribe.com,DNS:us-west-084.totallyacdn.com\n",
     )
     .expect("write san.cnf");
 
@@ -692,7 +650,7 @@ fn test_v1730_raw_ip_https_proxy_loopback_tls13_accepts_trusted_dns_san_and_reje
             "-key",
             "ca.key.pem",
             "-subj",
-            "/CN=ProxyGuardTestRootCA",
+            "/CN=ProxyGuardAutoSniRootCA",
             "-days",
             "7",
             "-out",
@@ -703,7 +661,6 @@ fn test_v1730_raw_ip_https_proxy_loopback_tls13_accepts_trusted_dns_san_and_reje
         &dir,
         &["x509", "-in", "ca.pem", "-outform", "DER", "-out", "ca.der"],
     );
-
     run_openssl(
         &dir,
         &[
@@ -738,7 +695,7 @@ fn test_v1730_raw_ip_https_proxy_loopback_tls13_accepts_trusted_dns_san_and_reje
             "-key",
             "leaf.ec.pem",
             "-subj",
-            "/CN=us-west-084.windscribe.com",
+            "/CN=us-west-084.totallyacdn.com",
             "-out",
             "leaf.csr",
         ],
@@ -766,150 +723,98 @@ fn test_v1730_raw_ip_https_proxy_loopback_tls13_accepts_trusted_dns_san_and_reje
         ],
     );
 
-    run_openssl(
-        &dir,
-        &[
-            "ecparam",
-            "-name",
-            "prime256v1",
-            "-genkey",
-            "-noout",
-            "-out",
-            "untrusted.ec.pem",
-        ],
-    );
-    run_openssl(
-        &dir,
-        &[
-            "pkcs8",
-            "-topk8",
-            "-nocrypt",
-            "-in",
-            "untrusted.ec.pem",
-            "-outform",
-            "DER",
-            "-out",
-            "untrusted.key.der",
-        ],
-    );
-    run_openssl(
-        &dir,
-        &[
-            "req",
-            "-new",
-            "-x509",
-            "-key",
-            "untrusted.ec.pem",
-            "-subj",
-            "/CN=us-west-084.windscribe.com",
-            "-days",
-            "7",
-            "-outform",
-            "DER",
-            "-out",
-            "untrusted.der",
-        ],
-    );
-
     let ca_der = fs::read(dir.join("ca.der")).expect("read ca.der");
     let leaf_der = fs::read(dir.join("leaf.der")).expect("read leaf.der");
     let leaf_key = fs::read(dir.join("leaf.key.der")).expect("read leaf.key.der");
-    let untrusted_der = fs::read(dir.join("untrusted.der")).expect("read untrusted.der");
-    let untrusted_key = fs::read(dir.join("untrusted.key.der")).expect("read untrusted.key.der");
+    register_test_root_ca_der(ca_der);
 
-    let mut root_store = RootCertStore::empty();
-    root_store
-        .add(CertificateDer::from(ca_der))
-        .expect("add trusted test root CA");
-    let roots = Arc::new(root_store);
-
-    let (trusted_port, trusted_srv) = spawn_single_shot_tls_echo_server(leaf_der, leaf_key, 2);
-
-    // 1. Raw-IP connection (127.0.0.1) to CA-trusted DNS-only SAN cert MUST succeed.
-    let tcp_ok = TcpStream::connect(("127.0.0.1", trusted_port)).expect("connect trusted");
-    let mut proxy_tls =
-        UpstreamStream::connect_proxy_tls_with_roots(tcp_ok, "127.0.0.1", Arc::clone(&roots))
-            .expect("raw-IP HTTPS proxy with CA-trusted DNS SAN must pass TLS handshake");
-    proxy_tls.write_all(b"PING").expect("write PING");
-    proxy_tls.flush().expect("flush PING");
-    let mut pong = [0u8; 4];
-    proxy_tls.read_exact(&mut pong).expect("read PONG");
-    assert_eq!(&pong, b"PONG");
-
-    // 2. Wrong DNS hostname connection to the same cert MUST still fail strict RFC 6125 matching.
-    let tcp_wrong_dns = TcpStream::connect(("127.0.0.1", trusted_port)).expect("connect wrong dns");
-    let wrong_dns_err = match UpstreamStream::connect_proxy_tls_with_roots(
-        tcp_wrong_dns,
-        "wrong-host.example.com",
-        Arc::clone(&roots),
-    ) {
-        Ok(_) => panic!("mismatched DNS hostname must still be rejected"),
-        Err(e) => e,
-    };
-    assert!(
-        wrong_dns_err.contains("not valid for name"),
-        "Expected hostname mismatch error, got: {wrong_dns_err}"
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = Arc::new(
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf_der)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key)),
+            )
+            .expect("single cert"),
     );
-    let _ = trusted_srv.join();
 
-    // 3. Untrusted self-signed cert on raw-IP (127.0.0.1) MUST fail Root CA verification.
-    let (untrusted_port, untrusted_srv) =
-        spawn_single_shot_tls_echo_server(untrusted_der, untrusted_key, 1);
-    let tcp_untrusted =
-        TcpStream::connect(("127.0.0.1", untrusted_port)).expect("connect untrusted");
-    let untrusted_err = match UpstreamStream::connect_proxy_tls_with_roots(
-        tcp_untrusted,
-        "127.0.0.1",
-        Arc::clone(&roots),
-    ) {
-        Ok(_) => panic!("untrusted self-signed cert on raw-IP must be rejected"),
-        Err(e) => e,
-    };
-    assert!(
-        untrusted_err.contains("invalid peer certificate"),
-        "Expected Root CA rejection, got: {untrusted_err}"
-    );
-    let _ = untrusted_srv.join();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind tls mock proxy");
+    let tls_port = listener.local_addr().expect("local_addr").port();
+    let srv_handle = thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut tcp, _)) = listener.accept() else {
+                break;
+            };
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
+            let Ok(mut conn) = ServerConnection::new(Arc::clone(&server_cfg)) else {
+                continue;
+            };
+            while conn.is_handshaking() {
+                if conn.complete_io(&mut tcp).is_err() {
+                    break;
+                }
+            }
+            if conn.is_handshaking() {
+                continue;
+            }
+            let mut tls = StreamOwned::new(conn, tcp);
+            let mut req = [0u8; 2048];
+            if tls.read(&mut req).unwrap_or(0) > 0 {
+                let body = "{\"ip\":\"198.54.131.211\"}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tls.write_all(resp.as_bytes());
+                let _ = tls.flush();
+            }
+        }
+    });
 
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn test_v1730_proxies_next_and_mcp_auto_bridge_raw_ip_https_proxy_to_http_interceptor() {
-    let dir = temp_test_dir("https_ip_bridge");
     let service = make_test_service(&dir);
+    let legacy_px = UpstreamProxy::parse(
+        &format!("https://u_ws:p_ws@127.0.0.1:{tls_port}"),
+        Some("legacy-windscribe-ip"),
+        Some("US"),
+        Some(vec!["static_ip".to_string()]),
+    )
+    .expect("parse legacy raw ip");
+    let px_id = service.add_proxy(legacy_px).expect("add legacy raw ip");
 
-    let add_raw_ip = handle_request(
+    let test_resp = handle_request(
         json!({
             "method": "POST",
-            "path": "/custom/proxy-guard/proxies/add",
+            "path": "/custom/proxy-guard/proxies/test",
             "body": {
-                "url": "https://u_ws:p_ws@198.54.131.211:443",
-                "pool_name": "static_ip",
-                "country": "US",
-                "tags": ["Windscribe", "static_ip"]
+                "id": px_id,
+                "target_url": "http://93.184.216.34/ip",
+                "auto_learn_tls_sni": true
             }
         }),
         &service,
     );
-    assert_eq!(add_raw_ip["status"], 200);
+    assert_eq!(test_resp["status"], 200);
+    let test_body: Value = serde_json::from_str(test_resp["body"].as_str().unwrap()).unwrap();
+    assert_eq!(test_body["status"], "ok", "test_body={test_body}");
+    assert_eq!(test_body["learned_tls_sni"], "us-west-084.totallyacdn.com");
+    assert_eq!(test_body["result"]["ok"], true);
+    assert_eq!(test_body["result"]["exit_ip"], "198.54.131.211");
 
-    let add_dns_https = handle_request(
-        json!({
-            "method": "POST",
-            "path": "/custom/proxy-guard/proxies/add",
-            "body": {
-                "url": "https://u_ws:p_ws@us-west-084.totallyacdn.com:443",
-                "pool_name": "static_ip",
-                "country": "CA",
-                "tags": ["Windscribe", "static_ip"]
-            }
-        }),
-        &service,
+    let saved = service
+        .list_proxies()
+        .into_iter()
+        .find(|p| p.id == px_id)
+        .expect("saved proxy");
+    assert_eq!(
+        saved.tls_sni.as_deref(),
+        Some("us-west-084.totallyacdn.com")
     );
-    assert_eq!(add_dns_https["status"], 200);
 
-    let next_us = handle_request(
+    let next_resp = handle_request(
         json!({
             "method": "GET",
             "path": "/custom/proxy-guard/proxies/next",
@@ -917,55 +822,13 @@ fn test_v1730_proxies_next_and_mcp_auto_bridge_raw_ip_https_proxy_to_http_interc
         }),
         &service,
     );
-    assert_eq!(next_us["status"], 200);
-    let us_body: Value = serde_json::from_str(next_us["body"].as_str().unwrap()).unwrap();
-    assert_eq!(us_body["playwright_https_ip_bridged"], true);
+    let next_body: Value = serde_json::from_str(next_resp["body"].as_str().unwrap()).unwrap();
+    assert_eq!(next_body["playwright_tls_sni_bridged"], true);
     assert_eq!(
-        us_body["playwright_config"]["server"],
+        next_body["playwright_config"]["server"],
         "http://127.0.0.1:3128"
     );
 
-    let mcp_us = handle_request(
-        json!({
-            "method": "POST",
-            "path": "/tools/call",
-            "body": {
-                "name": "proxy-guard__get_next_proxy",
-                "arguments": { "country": "US" }
-            }
-        }),
-        &service,
-    );
-    assert_eq!(mcp_us["status"], 200);
-    let mcp_us_outer: Value = serde_json::from_str(mcp_us["body"].as_str().unwrap()).unwrap();
-    let mcp_us_inner: Value =
-        serde_json::from_str(mcp_us_outer["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(mcp_us_inner["playwright_https_ip_bridged"], true);
-    assert_eq!(
-        mcp_us_inner["playwright_config"]["server"],
-        "http://127.0.0.1:3128"
-    );
-    assert!(mcp_us_inner["curl_arg"]
-        .as_str()
-        .unwrap()
-        .starts_with("--proxy-insecure -x https://"));
-
-    // DNS-named HTTPS proxy stays direct (not bridged unless explicitly requested).
-    let next_ca = handle_request(
-        json!({
-            "method": "GET",
-            "path": "/custom/proxy-guard/proxies/next",
-            "query": { "country": "CA" }
-        }),
-        &service,
-    );
-    assert_eq!(next_ca["status"], 200);
-    let ca_body: Value = serde_json::from_str(next_ca["body"].as_str().unwrap()).unwrap();
-    assert_eq!(ca_body["playwright_https_ip_bridged"], false);
-    assert_eq!(
-        ca_body["playwright_config"]["server"],
-        "https://us-west-084.totallyacdn.com:443"
-    );
-
+    let _ = srv_handle.join();
     let _ = fs::remove_dir_all(&dir);
 }

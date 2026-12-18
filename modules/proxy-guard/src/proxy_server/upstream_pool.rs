@@ -3,7 +3,7 @@
 //! Clean Architecture: Infrastructure Adapter Submodule (`proxy_server::upstream_pool`).
 //! Eliminates `150–450 ms` handshake overhead across ALL upstream proxy protocols:
 //! - `Http`: pre-connected TCP socket (`1 RTT` saved).
-//! - `Https`: pre-connected TCP + `rustls` TLS 1.2/1.3 handshake (`2–3 RTTs` saved).
+//! - `Https`: pre-connected TCP + `rustls` TLS 1.2/1.3 handshake (`2–3 RTTs` saved, honoring custom `tls_sni`).
 //! - `Socks5`: pre-connected TCP + RFC 1928 method negotiation `[0x05, 0x01, 0x02/0x00]` (`2 RTTs`
 //!   saved while deferring RFC 1929 username/session-token auth until checkout so dynamic
 //!   residential sticky sessions like Bifrost/Oxylabs work with 100% session isolation).
@@ -40,6 +40,7 @@ struct UpstreamPeerKey {
     protocol: ProxyProtocol,
     host_lower: String,
     port: u16,
+    tls_sni_lower: Option<String>,
     socks5_requires_auth: bool,
 }
 
@@ -50,10 +51,13 @@ impl UpstreamPeerKey {
             return None;
         }
         let socks5_requires_auth = proxy.protocol == ProxyProtocol::Socks5 && proxy.auth.is_some();
+        let tls_sni_lower = (proxy.protocol == ProxyProtocol::Https && proxy.has_custom_tls_sni())
+            .then(|| proxy.tls_server_name().to_ascii_lowercase());
         Some(Self {
             protocol: proxy.protocol,
             host_lower: trimmed.to_ascii_lowercase(),
             port: proxy.port,
+            tls_sni_lower,
             socks5_requires_auth,
         })
     }
@@ -138,14 +142,18 @@ fn verify_pooled_stream_alive(mut stream: UpstreamStream) -> Option<UpstreamStre
     }
 }
 
-fn dial_raw_peer(key: &UpstreamPeerKey, raw_host: &str) -> Result<UpstreamStream, String> {
+fn dial_raw_peer(
+    key: &UpstreamPeerKey,
+    dial_host: &str,
+    sni_host: &str,
+) -> Result<UpstreamStream, String> {
     let addr = key.host_port_addr();
     let tcp =
         try_connect_socket(&addr).ok_or_else(|| "Upstream proxy TCP dial failed".to_string())?;
     let _ = tcp.set_nodelay(true);
     match key.protocol {
         ProxyProtocol::Http => Ok(UpstreamStream::Plain(tcp)),
-        ProxyProtocol::Https => UpstreamStream::connect_proxy_tls(tcp, raw_host),
+        ProxyProtocol::Https => UpstreamStream::connect_tls_with_sni(tcp, dial_host, sni_host),
         ProxyProtocol::Socks5 => {
             prewarm_socks5_greeting(tcp, key.socks5_requires_auth).map(UpstreamStream::Plain)
         }
@@ -221,12 +229,13 @@ pub(super) fn schedule_background_prewarm(proxy: &UpstreamProxy) {
         st.inflight.insert(key.clone());
     }
 
-    let raw_host = proxy.host.clone();
+    let dial_host = proxy.host.clone();
+    let sni_host = proxy.tls_server_name().to_string();
     let err_key = key.clone();
     let spawn_res = thread::Builder::new()
         .name("pg-prewarm".to_string())
         .stack_size(PREWARM_WORKER_STACK_BYTES)
-        .spawn(move || match dial_raw_peer(&key, &raw_host) {
+        .spawn(move || match dial_raw_peer(&key, &dial_host, &sni_host) {
             Ok(stream) => store_prewarmed_socket(key, stream),
             Err(_) => {
                 if let Ok(mut st) = pool_state().lock() {
@@ -274,7 +283,7 @@ pub(super) fn try_checkout_prewarmed(proxy: &UpstreamProxy) -> Option<UpstreamSt
 pub fn prewarm_proxy_socket_now(proxy: &UpstreamProxy) -> Result<(), String> {
     let key = UpstreamPeerKey::from_proxy(proxy)
         .ok_or_else(|| "Invalid proxy address for upstream pre-warming".to_string())?;
-    let stream = dial_raw_peer(&key, &proxy.host)?;
+    let stream = dial_raw_peer(&key, &proxy.host, proxy.tls_server_name())?;
     store_prewarmed_socket(key, stream);
     Ok(())
 }

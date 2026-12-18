@@ -1,27 +1,13 @@
-//! Structured JSON Field Builder for Upstream Proxy Definitions.
+//! Structured JSON Field Builder & Parser for Upstream Proxy Definitions.
 //!
 //! Clean Architecture: Core Domain Layer (Submodule of `domain`).
 
-use super::proxy::{ProxyProtocol, UpstreamProxy};
-use super::proxy_parser::{is_bracketed_ipv6_prefix, strip_cli_proxy_prefix};
+use super::proxy::{ProxyAuth, StickySessionConfig, UpstreamProxy};
+use super::proxy_parser::{
+    extract_cli_proxy_auth, is_bracketed_ipv6_prefix, parse_country_input, strip_cli_proxy_prefix,
+};
 use super::proxy_region::strip_trailing_region_annotation;
-use std::net::IpAddr;
-
-impl UpstreamProxy {
-    /// Returns `true` when this upstream proxy uses `https://` with a raw IPv4/IPv6 literal host.
-    /// Browsers (Chromium/Playwright/Firefox/Camoufox) and strict `curl -x https://IP:443` reject
-    /// raw-IP HTTPS proxies whose TLS certificate SANs only list provider DNS hostnames
-    /// (e.g. Windscribe static-IP nodes), whereas Proxy Guard's local `:3128` HTTP bridge dials
-    /// them with full WebPKI Root-CA + DNS-SAN verification.
-    #[must_use]
-    pub fn is_raw_ip_https_proxy(&self) -> bool {
-        if self.protocol != ProxyProtocol::Https {
-            return false;
-        }
-        let clean = self.host.trim().trim_matches(['[', ']']);
-        clean.parse::<IpAddr>().is_ok()
-    }
-}
+use super::proxy_tls_sni::{extract_tls_sni_from_json_obj, extract_tls_sni_from_url_query};
 
 pub(crate) fn parse_structured_port(val: &serde_json::Value) -> Result<Option<u16>, String> {
     if val.is_null() {
@@ -81,6 +67,10 @@ pub(crate) fn build_url_from_structured_fields(
         (Some(sch.trim()), r.trim())
     } else {
         (None, raw_addr)
+    };
+    let embedded_sni = match rest.split_once('?') {
+        Some((_, q)) => extract_tls_sni_from_url_query(q)?,
+        None => None,
     };
     let frag_suffix = rest
         .split_once('#')
@@ -149,7 +139,7 @@ pub(crate) fn build_url_from_structured_fields(
         })
         .and_then(|v| v.as_str())
         .is_some_and(|s| !s.trim().is_empty());
-    let built = if !has_explicit_user {
+    let mut built = if !has_explicit_user {
         if let Some(uinfo) = embedded_userinfo {
             format!("{scheme}://{uinfo}@{host_only}:{port}")
         } else {
@@ -158,6 +148,9 @@ pub(crate) fn build_url_from_structured_fields(
     } else {
         format!("{scheme}://{host_only}:{port}")
     };
+    if let Some(sni) = embedded_sni {
+        built = format!("{built}?sni={sni}");
+    }
     if let Some(frag) = frag_suffix {
         return Ok(format!("{built}#{frag}"));
     }
@@ -165,4 +158,125 @@ pub(crate) fn build_url_from_structured_fields(
         return Ok(format!("{built}#region:{reg}"));
     }
     Ok(built)
+}
+
+impl UpstreamProxy {
+    pub fn extract_auth_from_json(obj: &serde_json::Value) -> Option<ProxyAuth> {
+        if let Some(auth_obj) = obj.get("auth").and_then(|v| v.as_object()) {
+            let user = auth_obj
+                .get("account")
+                .or_else(|| auth_obj.get("username"))
+                .or_else(|| auth_obj.get("user"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let pass = auth_obj
+                .get("password")
+                .or_else(|| auth_obj.get("pass"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !user.is_empty() {
+                return Some(ProxyAuth {
+                    username: user.to_string(),
+                    password: pass.to_string(),
+                });
+            }
+        }
+        let user = obj
+            .get("account")
+            .or_else(|| obj.get("username"))
+            .or_else(|| obj.get("user"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let pass = obj
+            .get("password")
+            .or_else(|| obj.get("pass"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !user.is_empty() {
+            return Some(ProxyAuth {
+                username: user.to_string(),
+                password: pass.to_string(),
+            });
+        }
+        None
+    }
+
+    pub fn parse_from_json(val: &serde_json::Value) -> Result<Self, String> {
+        match val {
+            serde_json::Value::String(s) => {
+                let p = Self::parse(s, None, None, None)?;
+                p.validate_for_persistence()?;
+                Ok(p)
+            }
+            serde_json::Value::Object(obj) => {
+                let name = obj.get("name").and_then(|v| v.as_str());
+                let country = obj.get("country").and_then(|v| v.as_str());
+                let tags = obj.get("tags").and_then(|v| v.as_array()).map(|t| {
+                    t.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                });
+                let pool_name = obj
+                    .get("pool_name")
+                    .or_else(|| obj.get("pool"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let sticky = StickySessionConfig::parse_optional_from_json(val)?;
+                let explicit_tls_sni = extract_tls_sni_from_json_obj(obj)?;
+
+                let has_nonempty_password = obj
+                    .get("password")
+                    .or_else(|| obj.get("pass"))
+                    .or_else(|| {
+                        obj.get("auth")
+                            .and_then(|a| a.get("password").or_else(|| a.get("pass")))
+                    })
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|p| !p.is_empty());
+                let url_candidate_owned = obj
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let cli_auth_from_server_addr = if url_candidate_owned.is_none() {
+                    obj.get("server_address")
+                        .or_else(|| obj.get("address"))
+                        .or_else(|| obj.get("host"))
+                        .or_else(|| obj.get("server"))
+                        .and_then(|v| v.as_str())
+                        .and_then(extract_cli_proxy_auth)
+                } else {
+                    None
+                };
+                let explicit_auth = Self::extract_auth_from_json(val).or(cli_auth_from_server_addr);
+
+                let url_candidate = if let Some(url) = url_candidate_owned {
+                    url
+                } else {
+                    build_url_from_structured_fields(obj)?
+                };
+
+                if has_nonempty_password && explicit_auth.is_none() && !url_candidate.contains('@')
+                {
+                    return Err("Please enter your account".to_string());
+                }
+
+                let country_explicit = country.and_then(parse_country_input).is_some();
+                let mut proxy = Self::parse(&url_candidate, name, country, tags)?
+                    .with_auth_internal(explicit_auth, !country_explicit);
+                if let Some(sni_patch) = explicit_tls_sni {
+                    proxy = proxy.with_tls_sni(sni_patch, !country_explicit)?;
+                }
+                let proxy = proxy
+                    .apply_json_region_fields(obj)?
+                    .with_pool_and_sticky(pool_name, sticky);
+                proxy.validate_for_persistence()?;
+                Ok(proxy)
+            }
+            _ => Err("Invalid proxy item format: expected URL string or object".to_string()),
+        }
+    }
 }
