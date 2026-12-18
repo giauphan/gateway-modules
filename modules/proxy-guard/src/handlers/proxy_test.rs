@@ -6,17 +6,19 @@
 
 use super::proxy_test_batch::probe_group_proxy_hosts;
 pub use super::proxy_test_batch::{handle_test_all_proxies, ProxyGroupHostTest};
+pub(super) use super::proxy_test_health::record_test_health_and_log;
+use super::proxy_test_health::sync_requested_alias_exit_ip;
 use crate::domain::{
-    extract_suggested_san_hostname_from_tls_error, is_permanent_tls_cert_error, ProxyProtocol,
-    ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry, UpstreamProxy,
-    UpstreamProxyUpdate,
+    extract_suggested_san_hostname_from_tls_error, extract_tls_sni_from_json_obj,
+    is_permanent_tls_cert_error, ProxyProtocol, ProxyRotationStrategy, ProxySelectionQuery,
+    UpstreamProxy, UpstreamProxyUpdate,
 };
-use crate::ports::{MetricsPort, ProxyPoolManagementPort};
+use crate::ports::ProxyPoolManagementPort;
 use crate::proxy_server::probe::{
     probe_upstream_proxy, ProxyProbeResult, DEFAULT_PROBE_TARGET_URL, DEFAULT_PROBE_TIMEOUT_SECS,
 };
 use crate::rpc::{make_error_resp, make_json_resp};
-use crate::service::{current_utc_time_str, ProxyGuardService};
+use crate::service::ProxyGuardService;
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone)]
@@ -58,6 +60,14 @@ impl ProxyTestReport {
     }
 }
 
+struct AutoLearnSniContext<'a> {
+    is_registered: bool,
+    requested_id_opt: Option<&'a str>,
+    body: &'a Value,
+    target_url: &'a str,
+    timeout_secs: u64,
+}
+
 fn resolve_proxy_for_test_id(
     proxies: Vec<UpstreamProxy>,
     requested_id: &str,
@@ -89,12 +99,12 @@ fn materialize_sticky_test_target(
 ) -> UpstreamProxy {
     let req_country = body
         .get("country")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let req_session = body
         .get("session_id")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
@@ -120,95 +130,200 @@ fn materialize_sticky_test_target(
     target.with_concrete_lease_id()
 }
 
-pub(super) fn record_test_health_and_log(
-    service: &ProxyGuardService,
-    proxy: &UpstreamProxy,
-    probed_alias_id: Option<&str>,
-    target_url: &str,
-    result: &ProxyProbeResult,
-    group_counts: Option<(usize, usize)>,
+fn is_metadata_or_link_local_host(host_clean: &str) -> bool {
+    host_clean == "metadata.google.internal"
+        || host_clean.ends_with(".internal")
+        || host_clean
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| match ip {
+                std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+                std::net::IpAddr::V6(v6) => {
+                    let seg0 = v6.segments()[0];
+                    (seg0 & 0xffc0) == 0xfe80 || v6.is_unspecified()
+                }
+            })
+}
+
+fn resolve_adhoc_url_test_target(
+    raw_url: &str,
     body: &Value,
-) {
-    let permanent_tls_err = result
+    service: &ProxyGuardService,
+) -> Result<(UpstreamProxy, UpstreamProxy, bool), (u16, String)> {
+    let mut parsed = UpstreamProxy::parse(raw_url, None, None, None)
+        .map_err(|e| (400, format!("Invalid proxy URL: {e}")))?;
+    if let Some(obj) = body.as_object() {
+        if let Some(sni_patch) = extract_tls_sni_from_json_obj(obj).map_err(|e| (400, e))? {
+            parsed = parsed.with_tls_sni(sni_patch, true).map_err(|e| (400, e))?;
+        }
+    }
+    let host_clean = parsed
+        .host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if is_metadata_or_link_local_host(&host_clean) {
+        return Err((
+            400,
+            "Proxy URL host blocked by SSRF protection (metadata/link-local)".to_string(),
+        ));
+    }
+    let listener_port = service.get_proxy_listener_port();
+    if listener_port > 0
+        && parsed.port == listener_port
+        && matches!(host_clean.as_str(), "127.0.0.1" | "localhost" | "::1")
+    {
+        if let (Some(ref mut auth), Some(saved_pw)) =
+            (&mut parsed.auth, service.get_proxy_auth_password())
+        {
+            if auth.password == "<PROXY_PASSWORD>" {
+                auth.password = saved_pw;
+            }
+        }
+    }
+    Ok((parsed.clone(), parsed, false))
+}
+
+fn select_pool_test_target(
+    body: &Value,
+    service: &ProxyGuardService,
+) -> Result<(UpstreamProxy, UpstreamProxy, bool), (u16, String)> {
+    let strategy = body
+        .get("strategy")
+        .and_then(Value::as_str)
+        .and_then(ProxyRotationStrategy::parse);
+    let query = ProxySelectionQuery {
+        country: body
+            .get("country")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        region: body
+            .get("region")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        pool: body
+            .get("pool")
+            .or_else(|| body.get("pool_name"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        tag: body.get("tag").and_then(Value::as_str).map(str::to_string),
+        session_id: body
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        strategy,
+        dynamic_clean: super::proxy_lease::parse_bool_flag(
+            body,
+            &["dynamic_clean", "clean_balance"],
+        ),
+        round_robin: super::proxy_lease::parse_bool_flag(
+            body,
+            &["round_robin", "round_robin_proxy"],
+        ),
+        ..Default::default()
+    };
+    let selected = service.select_proxy(&query).ok_or_else(|| {
+        (
+            404,
+            "No healthy upstream proxy available in pool".to_string(),
+        )
+    })?;
+    Ok((selected.clone(), selected.with_concrete_lease_id(), true))
+}
+
+fn maybe_auto_learn_raw_ip_tls_sni(
+    service: &ProxyGuardService,
+    health_proxy: &mut UpstreamProxy,
+    probe_proxy: &mut UpstreamProxy,
+    result: &mut ProxyProbeResult,
+    ctx: &AutoLearnSniContext<'_>,
+) -> Option<String> {
+    if result.ok
+        || probe_proxy.protocol != ProxyProtocol::Https
+        || !probe_proxy.is_raw_ip_host()
+        || probe_proxy.has_custom_tls_sni()
+    {
+        return None;
+    }
+    let suggested = result
         .error
         .as_deref()
-        .is_some_and(is_permanent_tls_cert_error);
-    if result.ok {
-        service.record_proxy_result(&proxy.id, true);
-        if let Some(ref ip) = result.exit_ip {
-            let explicit_sid = body
-                .get("session_id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let inline_tok = probed_alias_id
-                .and_then(crate::domain::extract_inline_session_token_from_id)
-                .or_else(|| crate::domain::extract_inline_session_token_from_id(&proxy.id));
-            let session_tok = explicit_sid.or(inline_tok);
-            if session_tok.is_some() || !proxy.is_residential_product() {
-                service.cache_proxy_exit_ip(&proxy.id, session_tok, ip, None);
-                if let Some(alias) = probed_alias_id.filter(|a| *a != proxy.id) {
-                    service.cache_proxy_exit_ip(alias, session_tok, ip, None);
-                }
-            }
-        }
-    } else if result.auth_error || permanent_tls_err {
-        service.record_proxy_auth_failure_with_reason(&proxy.id, result.error.as_deref());
-        service.invalidate_proxy_exit_ip(&proxy.id, None);
-        if let Some(alias) = probed_alias_id.filter(|a| *a != proxy.id) {
-            service.invalidate_proxy_exit_ip(alias, None);
-        }
-    } else {
-        service.record_proxy_failure_with_reason(&proxy.id, result.error.as_deref());
+        .and_then(extract_suggested_san_hostname_from_tls_error)?;
+    if ctx.is_registered {
+        let patch = UpstreamProxyUpdate::from_json(&json!({
+            "id": health_proxy.id,
+            "tls_sni": suggested,
+            "reset_health": true
+        }))
+        .ok()?;
+        let updated = service.update_proxy(patch).ok()?;
+        *health_proxy = updated.clone();
+        *probe_proxy = match ctx.requested_id_opt {
+            Some(id) => materialize_sticky_test_target(&updated, id, ctx.body),
+            None => updated.with_concrete_lease_id(),
+        };
+        let retried = probe_upstream_proxy(probe_proxy, ctx.target_url, ctx.timeout_secs).ok()?;
+        *result = retried;
+        return Some(suggested);
     }
+    let updated_adhoc = probe_proxy
+        .clone()
+        .with_tls_sni(Some(suggested.clone()), true)
+        .ok()?;
+    let retried = probe_upstream_proxy(&updated_adhoc, ctx.target_url, ctx.timeout_secs).ok()?;
+    *probe_proxy = updated_adhoc;
+    *result = retried;
+    Some(suggested)
+}
 
-    let action = match group_counts {
-        Some((healthy, total)) if healthy == total => {
-            format!("Group Test {healthy}/{total} OK ({}ms)", result.latency_ms)
-        }
-        Some((healthy, total)) if healthy > 0 => format!("Group Test Partial {healthy}/{total}"),
-        Some((_, total)) if result.auth_error => format!("Group Test 407 (0/{total})"),
-        Some((_, total)) => format!("Group Test Failed (0/{total})"),
-        None => {
-            if result.ok {
-                format!("Test OK ({}ms)", result.latency_ms)
-            } else if result.auth_error {
-                "Test 407 (Quarantined)".to_string()
-            } else if permanent_tls_err {
-                "Test TLS Cert Invalid (Quarantined)".to_string()
-            } else {
-                "Test Failed".to_string()
-            }
-        }
-    };
-    let reason = match (&result.exit_ip, &result.error) {
-        (Some(ip), Some(err)) => format!(
-            "exit_ip={ip} | {}",
-            err.chars().take(100).collect::<String>()
-        ),
-        (Some(ip), None) => format!("exit_ip={ip} status={}", result.http_status.unwrap_or(0)),
-        (None, Some(err)) => err.chars().take(160).collect(),
-        (None, None) => format!("status={}", result.http_status.unwrap_or(0)),
-    };
-    let client_ip = body
-        .get("client_ip")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    service.log_request(RequestLogEntry {
-        id: format!("test_{}", proxy.host),
-        timestamp: current_utc_time_str(),
-        method: "TEST".to_string(),
-        url: target_url.to_string(),
-        host: format!("{}:{}", proxy.host, proxy.port),
-        action,
-        category: "ProxyTest".to_string(),
-        reason,
-        bytes_saved: 0,
-        client_ip,
-        upstream_proxy: Some(proxy.id.clone()),
-    });
+fn execute_group_proxy_test(
+    found: &UpstreamProxy,
+    requested_id: &str,
+    target_url: &str,
+    timeout_secs: u64,
+    record_health: bool,
+    body: &Value,
+    service: &ProxyGuardService,
+) -> Result<ProxyTestReport, (u16, String)> {
+    let group_size = found.group_size();
+    let (result, healthy_count, group_results) =
+        probe_group_proxy_hosts(found, target_url, timeout_secs)?;
+    if record_health {
+        let host_outcomes: Vec<(String, bool, u64)> = group_results
+            .iter()
+            .map(|r| {
+                let is_perm_tls = r
+                    .probe
+                    .error
+                    .as_deref()
+                    .is_some_and(is_permanent_tls_cert_error);
+                let ttl = if r.probe.auth_error || is_perm_tls {
+                    3600
+                } else {
+                    900
+                };
+                (r.host.clone(), r.probe.ok, ttl)
+            })
+            .collect();
+        service.record_group_host_health(&found.id, &host_outcomes);
+        record_test_health_and_log(
+            service,
+            found,
+            Some(requested_id),
+            target_url,
+            &result,
+            Some((healthy_count, group_results.len())),
+            body,
+        );
+    }
+    Ok(ProxyTestReport {
+        result,
+        group_test: true,
+        group_size,
+        healthy_count,
+        group_results,
+        learned_tls_sni: None,
+    })
 }
 
 /// Executes a proxy probe against an explicit `id` (probing all concrete hosts if it is a Group Proxy),
@@ -222,11 +337,10 @@ pub fn execute_proxy_test_report(
     let target_url = body
         .get("target_url")
         .or_else(|| body.get("test_url"))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_PROBE_TARGET_URL);
-
     let timeout_secs = body
         .get("timeout_secs")
         .and_then(|v| {
@@ -234,210 +348,67 @@ pub fn execute_proxy_test_report(
                 .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
         })
         .unwrap_or(DEFAULT_PROBE_TIMEOUT_SECS);
-
     let record_health = body
         .get("record_health")
-        .and_then(|v| v.as_bool())
+        .and_then(Value::as_bool)
         .unwrap_or(true);
     let auto_learn_tls_sni = super::proxy_lease::parse_bool_flag(
         body,
         &["auto_learn_tls_sni", "auto_fix_tls_sni", "auto_heal_sni"],
     );
-
     let requested_id_opt = body
         .get("id")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
     let (mut health_proxy, mut probe_proxy, is_registered) = if let Some(raw_url) = body
         .get("url")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let mut parsed = UpstreamProxy::parse(raw_url, None, None, None)
-            .map_err(|e| (400, format!("Invalid proxy URL: {e}")))?;
-        if let Some(sni_raw) = body
-            .get("tls_sni")
-            .or_else(|| body.get("sni"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            parsed = parsed
-                .with_tls_sni(Some(sni_raw.to_string()), true)
-                .map_err(|e| (400, e))?;
-        }
-        let host_clean = parsed
-            .host
-            .trim()
-            .trim_matches(['[', ']'])
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        let is_metadata_or_link_local = host_clean == "metadata.google.internal"
-            || host_clean.ends_with(".internal")
-            || host_clean
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| match ip {
-                    std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
-                    std::net::IpAddr::V6(v6) => {
-                        let seg0 = v6.segments()[0];
-                        (seg0 & 0xffc0) == 0xfe80 || v6.is_unspecified()
-                    }
-                });
-        if is_metadata_or_link_local {
-            return Err((
-                400,
-                "Proxy URL host blocked by SSRF protection (metadata/link-local)".to_string(),
-            ));
-        }
-        let listener_port = service.get_proxy_listener_port();
-        if listener_port > 0
-            && parsed.port == listener_port
-            && matches!(host_clean.as_str(), "127.0.0.1" | "localhost" | "::1")
-        {
-            if let (Some(ref mut auth), Some(saved_pw)) =
-                (&mut parsed.auth, service.get_proxy_auth_password())
-            {
-                if auth.password == "<PROXY_PASSWORD>" {
-                    auth.password = saved_pw;
-                }
-            }
-        }
-        (parsed.clone(), parsed, false)
+        resolve_adhoc_url_test_target(raw_url, body, service)?
     } else if let Some(id) = requested_id_opt {
         let found = resolve_proxy_for_test_id(service.list_proxies(), id)
             .ok_or_else(|| (404, format!("Proxy with ID '{id}' not found in pool")))?;
-        let group_size = found.group_size();
-        if group_size > 1 {
-            let (result, healthy_count, group_results) =
-                probe_group_proxy_hosts(&found, target_url, timeout_secs)?;
-            if record_health {
-                let host_outcomes: Vec<(String, bool, u64)> = group_results
-                    .iter()
-                    .map(|r| {
-                        let ttl = if r.probe.auth_error { 3600 } else { 900 };
-                        (r.host.clone(), r.probe.ok, ttl)
-                    })
-                    .collect();
-                service.record_group_host_health(&found.id, &host_outcomes);
-                record_test_health_and_log(
-                    service,
-                    &found,
-                    Some(id),
-                    target_url,
-                    &result,
-                    Some((healthy_count, group_results.len())),
-                    body,
-                );
-            }
-            return Ok(ProxyTestReport {
-                result,
-                group_test: true,
-                group_size,
-                healthy_count,
-                group_results,
-                learned_tls_sni: None,
-            });
+        if found.group_size() > 1 {
+            return execute_group_proxy_test(
+                &found,
+                id,
+                target_url,
+                timeout_secs,
+                record_health,
+                body,
+                service,
+            );
         }
         let materialized = materialize_sticky_test_target(&found, id, body);
         (found, materialized, true)
     } else {
-        let strategy = body
-            .get("strategy")
-            .and_then(|v| v.as_str())
-            .and_then(ProxyRotationStrategy::parse);
-        let query = ProxySelectionQuery {
-            country: body
-                .get("country")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            region: body
-                .get("region")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            pool: body
-                .get("pool")
-                .or_else(|| body.get("pool_name"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            tag: body
-                .get("tag")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            session_id: body
-                .get("session_id")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            strategy,
-            dynamic_clean: super::proxy_lease::parse_bool_flag(
-                body,
-                &["dynamic_clean", "clean_balance"],
-            ),
-            round_robin: super::proxy_lease::parse_bool_flag(
-                body,
-                &["round_robin", "round_robin_proxy"],
-            ),
-            ..Default::default()
-        };
-        let selected = service.select_proxy(&query).ok_or_else(|| {
-            (
-                404,
-                "No healthy upstream proxy available in pool".to_string(),
-            )
-        })?;
-        (selected.clone(), selected.with_concrete_lease_id(), true)
+        select_pool_test_target(body, service)?
     };
 
-    let mut learned_tls_sni = None;
     let mut result =
         probe_upstream_proxy(&probe_proxy, target_url, timeout_secs).map_err(|e| (400, e))?;
-    if !result.ok
-        && auto_learn_tls_sni
-        && probe_proxy.protocol == ProxyProtocol::Https
-        && probe_proxy.is_raw_ip_host()
-        && !probe_proxy.has_custom_tls_sni()
-    {
-        if let Some(suggested) = result
-            .error
-            .as_deref()
-            .and_then(extract_suggested_san_hostname_from_tls_error)
-        {
-            if is_registered {
-                if let Ok(patch) = UpstreamProxyUpdate::from_json(&json!({
-                    "id": health_proxy.id,
-                    "tls_sni": suggested,
-                    "reset_health": true
-                })) {
-                    if let Ok(updated) = service.update_proxy(patch) {
-                        health_proxy = updated.clone();
-                        probe_proxy = if let Some(id) = requested_id_opt {
-                            materialize_sticky_test_target(&updated, id, body)
-                        } else {
-                            updated.with_concrete_lease_id()
-                        };
-                        if let Ok(retried) =
-                            probe_upstream_proxy(&probe_proxy, target_url, timeout_secs)
-                        {
-                            learned_tls_sni = Some(suggested);
-                            result = retried;
-                        }
-                    }
-                }
-            } else if let Ok(updated_adhoc) = probe_proxy
-                .clone()
-                .with_tls_sni(Some(suggested.clone()), true)
-            {
-                if let Ok(retried) = probe_upstream_proxy(&updated_adhoc, target_url, timeout_secs)
-                {
-                    learned_tls_sni = Some(suggested);
-                    probe_proxy = updated_adhoc;
-                    result = retried;
-                }
-            }
-        }
-    }
+    let learned_tls_sni = if auto_learn_tls_sni {
+        let ctx = AutoLearnSniContext {
+            is_registered,
+            requested_id_opt,
+            body,
+            target_url,
+            timeout_secs,
+        };
+        maybe_auto_learn_raw_ip_tls_sni(
+            service,
+            &mut health_proxy,
+            &mut probe_proxy,
+            &mut result,
+            &ctx,
+        )
+    } else {
+        None
+    };
 
     if is_registered && record_health {
         record_test_health_and_log(
@@ -452,25 +423,7 @@ pub fn execute_proxy_test_report(
         if let Some(req_id) =
             requested_id_opt.filter(|r| *r != health_proxy.id && *r != probe_proxy.id)
         {
-            if result.auth_error
-                || result
-                    .error
-                    .as_deref()
-                    .is_some_and(is_permanent_tls_cert_error)
-            {
-                service.invalidate_proxy_exit_ip(req_id, None);
-            } else if let Some(ip) = result.exit_ip.as_ref().filter(|_| result.ok) {
-                let explicit_sid = body
-                    .get("session_id")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let tok = explicit_sid
-                    .or_else(|| crate::domain::extract_inline_session_token_from_id(req_id));
-                if tok.is_some() || !health_proxy.is_residential_product() {
-                    service.cache_proxy_exit_ip(req_id, tok, ip, None);
-                }
-            }
+            sync_requested_alias_exit_ip(service, req_id, &health_proxy, &result, body);
         }
     }
 

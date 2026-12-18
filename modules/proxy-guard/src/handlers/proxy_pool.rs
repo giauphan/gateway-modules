@@ -2,14 +2,15 @@
 //!
 //! Clean Architecture: Interface Adapters.
 
+use super::proxy_bridge::ProxyBridgeResolution;
 use super::proxy_lease::{
-    build_module_proxy_credentials, build_module_proxy_json, force_http_bridge_scheme,
-    parse_bool_flag, resolve_interceptor_server,
+    build_module_proxy_credentials, build_module_proxy_json, parse_bool_flag,
+    resolve_interceptor_server,
 };
 use crate::domain::{
     is_resi_allowed_for_provider, is_static_or_unmetered_pool, json_requests_auto_region,
     parse_proxy_input_with_mode, prefers_group_proxy, resolve_explicit_or_inferred_provider,
-    ProxyProtocol, ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry,
+    ProxyRotationStrategy, ProxySelectionQuery, RequestLogEntry,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::proxy_server::probe::maybe_auto_probe_proxy_region;
@@ -268,20 +269,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
     query.set_clean_tier(effective_clean_tier);
 
     let explicit_interceptor = parse_explicit_interceptor(query_val);
-
-    let mask_credentials = query_val
-        .get("mask_credentials")
-        .and_then(|v| {
-            v.as_bool().or_else(|| {
-                v.as_str().map(|s| {
-                    matches!(
-                        s.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
-                    )
-                })
-            })
-        })
-        .unwrap_or(false);
+    let mask_credentials = parse_bool_flag(query_val, &["mask_credentials"]);
 
     match service.select_proxy(&query) {
         Some(proxy) => {
@@ -291,7 +279,6 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
             } else {
                 proxy.clone()
             };
-            let mut playwright_cfg = output_proxy.to_playwright_config();
             let applied_strategy = if query.round_robin {
                 ProxyRotationStrategy::RoundRobin.as_str()
             } else if query.dynamic_clean {
@@ -343,52 +330,18 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                 "x"
             };
 
-            let interceptor_reachable = is_interceptor_reachable(
+            let bridge = ProxyBridgeResolution::resolve(
+                &proxy,
+                &output_proxy,
+                query_val,
+                explicit_interceptor,
                 listener_port,
                 query.client_ip.as_deref(),
                 &interceptor_server,
+                &module_username,
+                module_password,
+                true,
             );
-            let use_interceptor = explicit_interceptor
-                .unwrap_or_else(|| proxy.is_residential_product() && interceptor_reachable);
-
-            let auto_socks5_http_bridge = !use_interceptor
-                && explicit_interceptor != Some(false)
-                && proxy.protocol == ProxyProtocol::Socks5
-                && proxy.auth.is_some()
-                && interceptor_reachable;
-
-            let auto_https_sni_http_bridge = !use_interceptor
-                && explicit_interceptor != Some(false)
-                && proxy.protocol == ProxyProtocol::Https
-                && proxy.has_custom_tls_sni()
-                && interceptor_reachable;
-
-            let explicit_socks5_client = query_val
-                .get("protocol")
-                .and_then(|v| v.as_str())
-                .is_some_and(|p| {
-                    let t = p.trim();
-                    t.eq_ignore_ascii_case("socks5") || t.eq_ignore_ascii_case("socks5h")
-                });
-            if use_interceptor || auto_socks5_http_bridge || auto_https_sni_http_bridge {
-                playwright_cfg.server = if use_interceptor && explicit_socks5_client {
-                    interceptor_server.clone()
-                } else {
-                    force_http_bridge_scheme(&interceptor_server)
-                };
-                playwright_cfg.username = Some(module_username.clone());
-                playwright_cfg.password = Some(module_password.to_string());
-            }
-            let playwright_socks5_bridged = auto_socks5_http_bridge
-                || (use_interceptor
-                    && proxy.protocol == ProxyProtocol::Socks5
-                    && proxy.auth.is_some()
-                    && playwright_cfg.server.starts_with("http://"));
-            let playwright_tls_sni_bridged = auto_https_sni_http_bridge
-                || (use_interceptor
-                    && proxy.protocol == ProxyProtocol::Https
-                    && proxy.has_custom_tls_sni()
-                    && playwright_cfg.server.starts_with("http://"));
 
             let pool_label = proxy
                 .pool_name
@@ -410,15 +363,6 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                     .or_else(|| query.normalized_region())
                     .map(|r| format!(" region={r}"))
                     .unwrap_or_default();
-                let mode_label = if use_interceptor {
-                    "intercept"
-                } else if auto_socks5_http_bridge {
-                    "socks5-http-bridge"
-                } else if auto_https_sni_http_bridge {
-                    "https-sni-http-bridge"
-                } else {
-                    "direct-proxy"
-                };
                 let prov_suffix = query
                     .provider
                     .as_deref()
@@ -444,7 +388,8 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                     action: format!("Leased ({applied_strategy})"),
                     category: "ProxyPool".to_string(),
                     reason: format!(
-                        "pool={pool_label} country={cc_label}{reg_suffix} mode={mode_label}{prov_suffix} tier={selection_tier} score={clean_score}"
+                        "pool={pool_label} country={cc_label}{reg_suffix} mode={}{prov_suffix} tier={selection_tier} score={clean_score}",
+                        bridge.mode_label
                     ),
                     bytes_saved: 0,
                     client_ip,
@@ -464,6 +409,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                             .flatten()
                     })
             };
+            let puppeteer_server = bridge.playwright_config.server.clone();
             make_json_resp(
                 200,
                 json!({
@@ -478,10 +424,10 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                     "clean_tier": effective_clean_tier.as_str(),
                     "exit_ip": cached_exit_ip,
                     "geoip_hint": cached_exit_ip,
-                    "playwright_socks5_bridged": playwright_socks5_bridged,
-                    "playwright_tls_sni_bridged": playwright_tls_sni_bridged,
+                    "playwright_socks5_bridged": bridge.playwright_socks5_bridged,
+                    "playwright_tls_sni_bridged": bridge.playwright_tls_sni_bridged,
                     "proxy": output_proxy,
-                    "playwright_config": playwright_cfg,
+                    "playwright_config": bridge.playwright_config,
                     "interceptor_server": interceptor_server,
                     "module_proxy": build_module_proxy_json(
                         &interceptor_server,
@@ -499,7 +445,7 @@ pub fn handle_get_next_proxy(query_val: &Value, service: &ProxyGuardService) -> 
                         "--autoplay-policy=document-user-activation-required"
                     ],
                     "puppeteer_args": [
-                        format!("--proxy-server={}", playwright_cfg.server)
+                        format!("--proxy-server={puppeteer_server}")
                     ]
                 }),
             )

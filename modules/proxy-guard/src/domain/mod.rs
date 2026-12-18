@@ -61,9 +61,11 @@ pub use proxy_region::{
     strip_trailing_region_annotation, CANONICAL_REGIONS,
 };
 pub use proxy_sticky::extract_inline_session_token_from_id;
+pub(crate) use proxy_tls_sni::extract_tls_sni_from_json_obj;
 pub use proxy_tls_sni::{
     extract_suggested_san_hostname_from_tls_error, format_tls_handshake_error, is_ip_literal_host,
     is_permanent_tls_cert_error, normalize_and_validate_tls_sni, requires_dns_tls_sni_for_raw_ip,
+    TlsSniHostname,
 };
 pub use proxy_types::BanditEwmaSnapshot;
 pub use proxy_types::{

@@ -1,11 +1,11 @@
-//! Strict Unit, Validation & Live `rustls` X.509 Handshake Tests for `proxy-guard v1.72.3`:
-//! Raw-IP `https://` Proxy TLS SNI Support (`?sni=` / `tls_sni`), DNS-Cert Provider Validation Guard,
+//! Strict Unit, Validation & Live `rustls` X.509 Handshake Tests for `proxy-guard v1.72.3+` / `v1.73.1`:
+//! Raw-IP `https://` Proxy TLS SNI Value Object (`TlsSniHostname`), DNS-Cert Provider Validation Guard,
 //! Suggested SAN Extraction, Instant First-Failure Global Quarantine, and `:3128` Auto-Bridging.
 
 use proxy_guard::domain::{
     extract_suggested_san_hostname_from_tls_error, format_tls_handshake_error,
     is_permanent_tls_cert_error, normalize_and_validate_tls_sni, ProxyRotationStrategy,
-    ProxySelectionQuery, UpstreamProxy, UpstreamProxyUpdate,
+    ProxySelectionQuery, TlsSniHostname, UpstreamProxy, UpstreamProxyUpdate,
 };
 use proxy_guard::handlers::handle_request;
 use proxy_guard::mcp::handle_mcp_tool_request;
@@ -128,6 +128,89 @@ fn parse_body(resp: &Value) -> Value {
     parsed
 }
 
+fn record_observed_sni(snis: &Mutex<Vec<Option<String>>>, conn: &ServerConnection) {
+    if let Ok(mut guard) = snis.lock() {
+        guard.push(conn.server_name().map(str::to_string));
+    }
+}
+
+fn write_json_200(tls: &mut StreamOwned<ServerConnection, TcpStream>, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = tls.write_all(resp.as_bytes());
+    let _ = tls.flush();
+}
+
+fn serve_mock_tls_client(
+    mut tcp: TcpStream,
+    cfg: Arc<ServerConfig>,
+    snis: Arc<Mutex<Vec<Option<String>>>>,
+) {
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
+    let Ok(mut conn) = ServerConnection::new(cfg) else {
+        return;
+    };
+    while conn.is_handshaking() {
+        if conn.complete_io(&mut tcp).is_err() {
+            record_observed_sni(&snis, &conn);
+            return;
+        }
+    }
+    record_observed_sni(&snis, &conn);
+
+    let mut tls = StreamOwned::new(conn, tcp);
+    let mut req_buf = [0u8; 4096];
+    let Ok(n) = tls.read(&mut req_buf) else {
+        return;
+    };
+    if n == 0 {
+        return;
+    }
+    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+    if req_str.lines().next().unwrap_or("").starts_with("CONNECT ") {
+        let _ = tls.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+        let _ = tls.flush();
+        let mut inner = [0u8; 2048];
+        if tls.read(&mut inner).unwrap_or(0) > 0 {
+            write_json_200(
+                &mut tls,
+                "{\"ip\":\"198.44.131.188\",\"via\":\"tls-sni-connect\"}",
+            );
+        }
+    } else {
+        write_json_200(
+            &mut tls,
+            "{\"ip\":\"198.44.131.188\",\"via\":\"tls-sni-http\"}",
+        );
+    }
+}
+
+fn run_mock_tls_accept_loop(
+    listener: TcpListener,
+    server_cfg: Arc<ServerConfig>,
+    stop: Arc<AtomicBool>,
+    observed_snis: Arc<Mutex<Vec<Option<String>>>>,
+    handshake_attempts: Arc<AtomicUsize>,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((tcp, _)) => {
+                handshake_attempts.fetch_add(1, Ordering::Relaxed);
+                let cfg = Arc::clone(&server_cfg);
+                let snis = Arc::clone(&observed_snis);
+                thread::spawn(move || serve_mock_tls_client(tcp, cfg, snis));
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 struct MockTlsHttpsProxy {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -162,74 +245,8 @@ impl MockTlsHttpsProxy {
         let stop_clone = Arc::clone(&stop);
         let snis_clone = Arc::clone(&observed_snis);
         let attempts_clone = Arc::clone(&handshake_attempts);
-
         let handle = thread::spawn(move || {
-            while !stop_clone.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut tcp, _)) => {
-                        attempts_clone.fetch_add(1, Ordering::Relaxed);
-                        let cfg = Arc::clone(&server_cfg);
-                        let snis = Arc::clone(&snis_clone);
-                        thread::spawn(move || {
-                            let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
-                            let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
-                            let Ok(mut conn) = ServerConnection::new(cfg) else {
-                                return;
-                            };
-                            while conn.is_handshaking() {
-                                if conn.complete_io(&mut tcp).is_err() {
-                                    if let Ok(mut g) = snis.lock() {
-                                        g.push(conn.server_name().map(str::to_string));
-                                    }
-                                    return;
-                                }
-                            }
-                            if let Ok(mut g) = snis.lock() {
-                                g.push(conn.server_name().map(str::to_string));
-                            }
-                            let mut tls = StreamOwned::new(conn, tcp);
-                            let mut req_buf = [0u8; 4096];
-                            let Ok(n) = tls.read(&mut req_buf) else {
-                                return;
-                            };
-                            if n == 0 {
-                                return;
-                            }
-                            let req_str = String::from_utf8_lossy(&req_buf[..n]);
-                            let first_line = req_str.lines().next().unwrap_or("");
-                            if first_line.starts_with("CONNECT ") {
-                                let _ =
-                                    tls.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
-                                let _ = tls.flush();
-                                let mut inner = [0u8; 2048];
-                                if let Ok(m) = tls.read(&mut inner) {
-                                    if m > 0 {
-                                        let body = "{\"ip\":\"198.44.131.188\",\"via\":\"tls-sni-connect\"}";
-                                        let resp = format!(
-                                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                            body.len()
-                                        );
-                                        let _ = tls.write_all(resp.as_bytes());
-                                        let _ = tls.flush();
-                                    }
-                                }
-                            } else {
-                                let body = "{\"ip\":\"198.44.131.188\",\"via\":\"tls-sni-http\"}";
-                                let resp = format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                    body.len()
-                                );
-                                let _ = tls.write_all(resp.as_bytes());
-                                let _ = tls.flush();
-                            }
-                        });
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
+            run_mock_tls_accept_loop(listener, server_cfg, stop_clone, snis_clone, attempts_clone);
         });
 
         Self {
@@ -253,6 +270,16 @@ impl Drop for MockTlsHttpsProxy {
 
 #[test]
 fn test_tls_sni_url_json_update_parsing_validation_and_storage_roundtrip() {
+    // 0. Domain Value Object TlsSniHostname ("Parse, Don't Validate", including serde Deserialize)
+    let vo = TlsSniHostname::parse("US-West-084.TotallyACDN.com.").expect("valid TlsSniHostname");
+    assert_eq!(vo.as_str(), "us-west-084.totallyacdn.com");
+    assert_eq!(vo.to_string(), "us-west-084.totallyacdn.com");
+    assert!(TlsSniHostname::try_from("198.54.131.211").is_err());
+    let deser_vo: TlsSniHostname =
+        serde_json::from_str("\"  Edge-01.TotallyACDN.com. \"").expect("deser normalized");
+    assert_eq!(deser_vo.as_str(), "edge-01.totallyacdn.com");
+    assert!(serde_json::from_str::<TlsSniHostname>("\"198.54.131.211\"").is_err());
+
     // 1. Raw-IP HTTPS proxy with ?sni= infers country ("US" / "CA") and region ("NA") automatically
     let px_us = UpstreamProxy::parse(
         "https://asffo4al-3uw2r7x:secret@198.54.131.211:443?sni=us-west-084.totallyacdn.com",
@@ -283,7 +310,30 @@ fn test_tls_sni_url_json_update_parsing_validation_and_storage_roundtrip() {
     );
     px_us.validate_for_persistence().expect("valid persistence");
 
-    // Re-parsing pool_line() preserves ?sni= and #US 100% losslessly
+    // Deserializing UpstreamProxy with non-canonical whitespace/trailing-dot tls_sni normalizes cleanly
+    let mut dirty_json = serde_json::to_value(&px_us).expect("to value");
+    dirty_json["tls_sni"] = json!("  US-West-084.TotallyACDN.com. ");
+    let restored_dirty: UpstreamProxy =
+        serde_json::from_value(dirty_json).expect("deserialize dirty tls_sni");
+    assert_eq!(
+        restored_dirty.tls_sni.as_deref(),
+        Some("us-west-084.totallyacdn.com")
+    );
+    assert_eq!(
+        restored_dirty.tls_server_name(),
+        "us-west-084.totallyacdn.com"
+    );
+
+    // Structured JSON url with ?sni=na1.px.enzonic.com overridden by "tls_sni": null clears stale SNI region
+    let cleared_reg = UpstreamProxy::parse_from_json(&json!({
+        "url": "https://u:p@93.184.216.34:443?sni=na1.px.enzonic.com",
+        "tls_sni": null
+    }))
+    .expect("parse cleared sni");
+    assert_eq!(cleared_reg.tls_sni, None);
+    assert_eq!(cleared_reg.region, None);
+    assert!(!cleared_reg.region_only);
+
     let reparsed =
         UpstreamProxy::parse(&px_us.pool_line(), None, None, None).expect("reparse pool_line");
     assert_eq!(reparsed.host, "198.54.131.211");
@@ -335,9 +385,12 @@ fn test_tls_sni_url_json_update_parsing_validation_and_storage_roundtrip() {
     )
     .is_err());
 
-    // 4. SAN suggestion extraction picks non-IKE provider FQDN from exact Windscribe rustls error
+    // 4. SAN suggestion extraction, NotValidYet clock-skew exclusion, and 240-char long-SAN preservation
     let real_windscribe_err = "invalid peer certificate: certificate not valid for name \"198.54.131.211\"; certificate is only valid for DnsName(\"sea-290-ike.akakamaized.net\"), DnsName(\"sea-290-ike.totallyacdn.com\"), DnsName(\"us-west-084.akakamaized.net\"), DnsName(\"us-west-084.totallyacdn.com\") or DnsName(\"us-west-084.windscribe.com\")";
     assert!(is_permanent_tls_cert_error(real_windscribe_err));
+    assert!(!is_permanent_tls_cert_error(
+        "invalid peer certificate: CertificateNotValidYet"
+    ));
     assert_eq!(
         extract_suggested_san_hostname_from_tls_error(real_windscribe_err).as_deref(),
         Some("us-west-084.totallyacdn.com")
@@ -346,7 +399,23 @@ fn test_tls_sni_url_json_update_parsing_validation_and_storage_roundtrip() {
         format_tls_handshake_error("198.54.131.211", "198.54.131.211", real_windscribe_err);
     assert!(formatted.contains("?sni=us-west-084.totallyacdn.com"));
 
-    // 5. SQLite & FileStorage persistence + UpstreamProxyUpdate round-trip
+    let long_san = format!(
+        "{}.{}.{}.example.com",
+        "a".repeat(55),
+        "b".repeat(55),
+        "c".repeat(55)
+    );
+    let long_err = format!(
+        "invalid peer certificate: certificate not valid for name \"198.54.131.211\"; valid for DnsName(\"{long_san}\")"
+    );
+    let long_formatted = format_tls_handshake_error("198.54.131.211", "198.54.131.211", &long_err);
+    let truncated_240: String = long_formatted.chars().take(240).collect();
+    assert!(
+        truncated_240.contains(&format!("?sni={long_san}")),
+        "240-char persisted last_error must retain complete ?sni=, got: {truncated_240}"
+    );
+
+    // 5. SQLite & FileStorage persistence + UpstreamProxyUpdate with full URL & port quarantine reset
     let dir = temp_test_dir("storage_sni");
     let db_path = dir.join("gateway.db");
     let svc = build_sqlite_service(&db_path);
@@ -369,7 +438,6 @@ fn test_tls_sni_url_json_update_parsing_validation_and_storage_roundtrip() {
     assert_eq!(add_resp["_http_status"], 200, "add_resp={add_resp}");
     let pid = add_resp["id"].as_str().expect("id").to_string();
 
-    // Re-open fresh SQLite worker and verify tls_sni + inferred CA country survived
     let svc2 = build_sqlite_service(&db_path);
     let saved = svc2
         .list_proxies()
@@ -382,15 +450,41 @@ fn test_tls_sni_url_json_update_parsing_validation_and_storage_roundtrip() {
         Some("ca-west-030.totallyacdn.com")
     );
 
-    // Updating host directly to FQDN clears redundant tls_sni automatically
-    let patch = UpstreamProxyUpdate::from_json(&json!({
+    // Quarantine saved proxy on wrong port, then verify updating ONLY port clears quarantine
+    svc2.record_proxy_auth_failure_with_reason(&pid, Some("TLS handshake failed on wrong port"));
+    let port_patch = UpstreamProxyUpdate::from_json(&json!({
         "id": pid,
-        "server_address": "ca-west-030.totallyacdn.com"
+        "port": 8443
+    }))
+    .expect("port patch");
+    let port_updated = svc2.update_proxy(port_patch).expect("update port");
+    assert_eq!(port_updated.port, 8443);
+    assert_eq!(port_updated.quarantined_until_epoch_secs, None);
+
+    // Updating server_address with embedded scheme://host:port strips :443 cleanly and clears redundant tls_sni
+    let patch = UpstreamProxyUpdate::from_json(&json!({
+        "id": port_updated.id,
+        "server_address": "https://ca-west-030.totallyacdn.com:443"
     }))
     .expect("patch");
     let updated = svc2.update_proxy(patch).expect("update host to fqdn");
     assert_eq!(updated.host, "ca-west-030.totallyacdn.com");
+    assert_eq!(updated.port, 443);
     assert_eq!(updated.tls_sni, None);
+
+    // /proxies/test rejects non-string tls_sni (HTTP 400) instead of silently ignoring it
+    let bad_test = parse_body(&handle_request(
+        json!({
+            "method": "POST",
+            "path": "/proxies/test",
+            "body": {
+                "url": "https://u:p@93.184.216.34:443",
+                "tls_sni": 12345
+            }
+        }),
+        &svc2,
+    ));
+    assert_eq!(bad_test["_http_status"], 400, "bad_test={bad_test}");
 
     // FileStorageAdapter round-trip
     let file_dir = dir.join("file_state");
@@ -410,12 +504,10 @@ fn test_tls_sni_url_json_update_parsing_validation_and_storage_roundtrip() {
 fn test_live_rustls_raw_ip_https_proxy_sni_override_quarantine_failover_and_bridge() {
     let mock_tls = MockTlsHttpsProxy::spawn();
 
-    // Plain HTTP target server for end-to-end forwarding through `:3128` -> `MockTlsHttpsProxy`
     let target_listener = TcpListener::bind("127.0.0.1:0").expect("bind target");
     let target_port = target_listener.local_addr().expect("target addr").port();
     thread::spawn(move || {
-        for stream in target_listener.incoming().flatten() {
-            let mut s = stream;
+        for mut s in target_listener.incoming().flatten() {
             let mut b = [0u8; 1024];
             let _ = s.read(&mut b);
             let _ = s.write_all(
@@ -424,18 +516,15 @@ fn test_live_rustls_raw_ip_https_proxy_sni_override_quarantine_failover_and_brid
         }
     });
 
-    // Healthy plain HTTP backup proxy for failover verification
     let backup_listener = TcpListener::bind("127.0.0.1:0").expect("bind backup proxy");
     let backup_port = backup_listener.local_addr().expect("backup addr").port();
     thread::spawn(move || {
-        for stream in backup_listener.incoming().flatten() {
-            let mut s = stream;
+        for mut s in backup_listener.incoming().flatten() {
             let mut b = [0u8; 2048];
             let Ok(n) = s.read(&mut b) else {
                 continue;
             };
-            let req = String::from_utf8_lossy(&b[..n]);
-            if req.starts_with("CONNECT ") {
+            if String::from_utf8_lossy(&b[..n]).starts_with("CONNECT ") {
                 let _ = s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
                 let mut inner = [0u8; 1024];
                 if s.read(&mut inner).unwrap_or(0) > 0 {
@@ -454,8 +543,6 @@ fn test_live_rustls_raw_ip_https_proxy_sni_override_quarantine_failover_and_brid
     let dir = temp_test_dir("live_rustls_sni");
     let svc = build_sqlite_service(&dir.join("gateway.db"));
 
-    // Register broken raw-IP HTTPS proxy (NO tls_sni -> cert only valid for us-west-084.totallyacdn.com!)
-    // plus healthy backup HTTP proxy in static_ip pool.
     let raw_broken = UpstreamProxy::parse(
         &format!("https://u1:p1@127.0.0.1:{}", mock_tls.port),
         Some("raw-no-sni"),
@@ -478,9 +565,8 @@ fn test_live_rustls_raw_ip_https_proxy_sni_override_quarantine_failover_and_brid
     let (_srv_handle, bound_port) = server.start_background().expect("start :3128 listener");
     let _ = svc.set_proxy_listener_port(bound_port);
 
-    // 1. Live CONNECT request with provider="muse" hits raw_broken FIRST, triggers rustls
-    //    NotValidForName, immediately quarantines raw_broken GLOBALLY (even for other providers!),
-    //    and fails over transparently to backup_px in the SAME request!
+    // 1. Live CONNECT request hits raw_broken FIRST, quarantines it globally on 1st failure,
+    //    invalidates sticky lease, and fails over transparently to backup_px in the SAME request!
     {
         let mut client =
             TcpStream::connect(format!("127.0.0.1:{bound_port}")).expect("connect :3128");
@@ -511,7 +597,6 @@ fn test_live_rustls_raw_ip_https_proxy_sni_override_quarantine_failover_and_brid
         );
     }
 
-    // Verify raw_broken was quarantined GLOBALLY on that SINGLE failure and recorded the SAN hint!
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -539,7 +624,7 @@ fn test_live_rustls_raw_ip_https_proxy_sni_override_quarantine_failover_and_brid
         .expect("select for metaaivm");
     assert_eq!(next_for_other_prov.id, backup_id);
 
-    // 2. Remove backup_px and fix raw_broken in place by setting `tls_sni: "us-west-084.totallyacdn.com"`!
+    // 2. Remove backup_px and fix raw_broken in place by setting `tls_sni`!
     svc.remove_proxy(&backup_id).expect("remove backup");
     let upd_resp = parse_body(&handle_request(
         json!({
@@ -590,12 +675,10 @@ fn test_live_rustls_raw_ip_https_proxy_sni_override_quarantine_failover_and_brid
         format!("http://127.0.0.1:{bound_port}")
     );
 
-    // 4. Pre-warm 1 TLS socket (0-RTT pool) and verify BOTH HTTP forwarding and CONNECT tunneling
-    //    through `:3128` -> `127.0.0.1:<mock_tls.port>` with SNI `us-west-084.totallyacdn.com`!
+    // 4. Pre-warm 1 TLS socket (0-RTT pool) and verify BOTH HTTP forwarding and CONNECT tunneling!
     prewarm_proxy_socket_now(&fixed_px).expect("prewarm TLS socket with custom SNI");
     assert_eq!(idle_prewarmed_socket_count(&fixed_px), 1);
 
-    // 4a. Plain HTTP GET via `:3128` -> raw-IP HTTPS upstream with custom SNI (consumes pre-warmed TLS socket!)
     {
         let mut client =
             TcpStream::connect(format!("127.0.0.1:{bound_port}")).expect("connect :3128 http");
@@ -616,15 +699,15 @@ fn test_live_rustls_raw_ip_https_proxy_sni_override_quarantine_failover_and_brid
         );
     }
 
-    // 4b. HTTPS CONNECT via `:3128` -> raw-IP HTTPS upstream with custom SNI
     {
         let mut client =
             TcpStream::connect(format!("127.0.0.1:{bound_port}")).expect("connect :3128 connect");
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout");
-        let req = "CONNECT 93.184.216.34:80 HTTP/1.1\r\nHost: 93.184.216.34:80\r\n\r\n";
-        client.write_all(req.as_bytes()).expect("write connect");
+        client
+            .write_all(b"CONNECT 93.184.216.34:80 HTTP/1.1\r\nHost: 93.184.216.34:80\r\n\r\n")
+            .expect("write connect");
         let mut head_buf = [0u8; 256];
         let n = client.read(&mut head_buf).expect("read connect 200");
         assert!(
@@ -642,7 +725,6 @@ fn test_live_rustls_raw_ip_https_proxy_sni_override_quarantine_failover_and_brid
         );
     }
 
-    // 4c. Live probe (`probe_upstream_proxy`) over raw-IP HTTPS+SNI
     let probe_res = proxy_guard::proxy_server::probe::probe_upstream_proxy(
         &fixed_px,
         "http://93.184.216.34/ip",
@@ -652,7 +734,6 @@ fn test_live_rustls_raw_ip_https_proxy_sni_override_quarantine_failover_and_brid
     assert!(probe_res.ok, "probe_res={probe_res:?}");
     assert_eq!(probe_res.exit_ip.as_deref(), Some("198.44.131.188"));
 
-    // Confirm the mock TLS server actually received `Some("us-west-084.totallyacdn.com")` in ClientHello SNI!
     assert!(mock_tls.handshake_attempts.load(Ordering::Relaxed) >= 4);
     let snis = mock_tls.observed_snis.lock().expect("snis lock").clone();
     assert!(

@@ -3,10 +3,13 @@
 //! Clean Architecture: Core Domain Layer (Submodule of `domain`).
 
 use super::proxy::{parse_country_input, ProxyAuth, ProxyProtocol, UpstreamProxy};
-use super::proxy_parser::{infer_provider_host_country, parse_structured_port};
+use super::proxy_parser::{
+    infer_provider_host_country, parse_structured_port, strip_cli_proxy_prefix, url_decode,
+};
 use super::proxy_region::{
     infer_provider_host_region, is_auto_region_token, normalize_region_code,
 };
+use super::proxy_structured::split_authority_host_and_port;
 use super::proxy_tls_sni::{
     extract_tls_sni_from_json_obj, extract_tls_sni_from_url_query, format_proxy_url,
 };
@@ -34,6 +37,58 @@ pub struct UpstreamProxyUpdate {
     pub enabled: Option<bool>,
     pub weight: Option<u32>,
     pub reset_health: bool,
+}
+
+struct ParsedHostField {
+    host: String,
+    scheme: Option<ProxyProtocol>,
+    embedded_port: Option<u16>,
+    embedded_auth: Option<ProxyAuth>,
+    query_sni: Option<String>,
+}
+
+fn parse_host_patch_input(raw_host: &str) -> Result<ParsedHostField, String> {
+    let stripped = strip_cli_proxy_prefix(raw_host).trim();
+    let (scheme, without_scheme) = match stripped.split_once("://") {
+        Some((sch, r)) => (Some(parse_protocol_str(sch)?), r.trim()),
+        None => (None, stripped),
+    };
+    let query_sni = match without_scheme.split_once('?') {
+        Some((_, q)) => extract_tls_sni_from_url_query(q)?,
+        None => None,
+    };
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme)
+        .trim();
+    let (embedded_auth, host_port_part) = match authority.rsplit_once('@') {
+        Some((uinfo, h)) if !uinfo.is_empty() => {
+            let auth = match uinfo.split_once(':') {
+                Some((u, p)) if !u.trim().is_empty() => Some(ProxyAuth {
+                    username: url_decode(u.trim()),
+                    password: url_decode(p),
+                }),
+                _ => None,
+            };
+            (auth, h.trim())
+        }
+        _ => (None, authority),
+    };
+    if host_port_part.is_empty() {
+        return Err("Proxy host cannot be empty".to_string());
+    }
+    let (host, embedded_port) = split_authority_host_and_port(host_port_part)?;
+    if host.trim().is_empty() {
+        return Err("Proxy host cannot be empty".to_string());
+    }
+    Ok(ParsedHostField {
+        host,
+        scheme,
+        embedded_port,
+        embedded_auth,
+        query_sni,
+    })
 }
 
 fn opt_trimmed_str(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
@@ -250,15 +305,12 @@ impl UpstreamProxyUpdate {
 
         let host = opt_trimmed_str(obj, &["server_address", "serverAddress", "host", "server"])
             .filter(|s| !s.is_empty());
-
         let tls_sni = extract_tls_sni_from_json_obj(obj)?;
-
         let account = if obj.contains_key("account") || obj.contains_key("username") {
             opt_trimmed_str(obj, &["account", "username"])
         } else {
             None
         };
-
         let password = obj
             .get("password")
             .and_then(|v| v.as_str())
@@ -272,7 +324,6 @@ impl UpstreamProxyUpdate {
             ),
             _ => None,
         };
-
         let weight = match obj.get("weight") {
             Some(v) if !v.is_null() => {
                 let w = v
@@ -283,7 +334,6 @@ impl UpstreamProxyUpdate {
             }
             _ => None,
         };
-
         let sticky_session = if obj.contains_key("sticky_session") {
             Some(StickySessionConfig::parse_optional_from_json(body)?)
         } else {
@@ -354,27 +404,26 @@ impl UpstreamProxyUpdate {
         };
 
         let host_changed = self.host.is_some();
+        let mut host_query_sni = None;
+        let mut embedded_host_auth = None;
+        if let Some(ref raw_host) = self.host {
+            let parsed_host = parse_host_patch_input(raw_host)?;
+            updated.host = parsed_host.host;
+            if self.protocol.is_none() {
+                if let Some(sch) = parsed_host.scheme {
+                    updated.protocol = sch;
+                }
+            }
+            if self.port.is_none() {
+                if let Some(p) = parsed_host.embedded_port {
+                    updated.port = p;
+                }
+            }
+            host_query_sni = parsed_host.query_sni;
+            embedded_host_auth = parsed_host.embedded_auth;
+        }
         if let Some(proto) = self.protocol {
             updated.protocol = proto;
-        }
-        let mut host_query_sni = None;
-        if let Some(ref raw_host) = self.host {
-            let without_scheme = raw_host
-                .split_once("://")
-                .map(|(_, r)| r)
-                .unwrap_or(raw_host);
-            if let Some((_, q)) = without_scheme.split_once('?') {
-                host_query_sni = extract_tls_sni_from_url_query(q)?;
-            }
-            let trimmed = without_scheme
-                .split(['/', '?', '#'])
-                .next()
-                .unwrap_or(raw_host)
-                .trim();
-            if trimmed.is_empty() {
-                return Err("Proxy host cannot be empty".to_string());
-            }
-            updated.host = trimmed.to_string();
         }
         if let Some(port) = self.port {
             updated.port = port;
@@ -396,6 +445,11 @@ impl UpstreamProxyUpdate {
         if self.url.is_none() {
             if self.clear_auth {
                 updated.auth = None;
+            } else if self.account.is_none()
+                && self.password.is_none()
+                && embedded_host_auth.is_some()
+            {
+                updated.auth = embedded_host_auth;
             } else {
                 let next_user = match &self.account {
                     Some(acc) if acc.is_empty() => None,
@@ -504,6 +558,8 @@ impl UpstreamProxyUpdate {
         }
         let creds_or_tls_changed = self.url.is_some()
             || self.host.is_some()
+            || updated.port != existing.port
+            || updated.protocol != existing.protocol
             || self.tls_sni.is_some()
             || self.account.is_some()
             || self.password.is_some()

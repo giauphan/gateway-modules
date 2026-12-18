@@ -7,12 +7,19 @@
 
 use crate::domain::format_tls_handshake_error;
 use crate::service::SlidingQuotaBucket;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+#[cfg(any(test, debug_assertions, feature = "test-helpers"))]
+use rustls::pki_types::CertificateDer;
+#[cfg(any(test, debug_assertions, feature = "test-helpers"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(test, debug_assertions, feature = "test-helpers"))]
+use std::sync::Mutex;
 
 pub(super) const TLS_SPLICE_BUF_SIZE: usize = 32 * 1024;
 pub(super) const TLS_SPLICE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -74,23 +81,44 @@ pub(super) fn deduct_quota_buckets(
     Ok(())
 }
 
+#[cfg(any(test, debug_assertions, feature = "test-helpers"))]
+static HAS_CUSTOM_TEST_ROOT_CA: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(test, debug_assertions, feature = "test-helpers"))]
 fn custom_test_root_cas() -> &'static Mutex<Vec<Vec<u8>>> {
     static EXTRA_CAS: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
     EXTRA_CAS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 /// Registers an extra DER-encoded X.509 Root CA for local integration test TLS mock servers.
-/// Never populated in production runtime (zero overhead on `shared_tls_config`).
+/// Compiled out of production release binaries (`cfg(any(test, debug_assertions, feature = "test-helpers"))`).
+#[cfg(any(test, debug_assertions, feature = "test-helpers"))]
 #[doc(hidden)]
 pub fn register_test_root_ca_der(der: Vec<u8>) {
     if let Ok(mut guard) = custom_test_root_cas().lock() {
         if !guard.iter().any(|existing| existing == &der) {
             guard.push(der);
+            HAS_CUSTOM_TEST_ROOT_CA.store(true, Ordering::Release);
         }
     }
 }
 
-fn build_tls_client_config(extra_roots: &[Vec<u8>]) -> Result<Arc<ClientConfig>, String> {
+fn build_default_tls_client_config() -> Result<Arc<ClientConfig>, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("Failed to configure TLS protocol versions: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
+#[cfg(any(test, debug_assertions, feature = "test-helpers"))]
+fn build_tls_client_config_with_extra_roots(
+    extra_roots: &[Vec<u8>],
+) -> Result<Arc<ClientConfig>, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -108,13 +136,16 @@ fn build_tls_client_config(extra_roots: &[Vec<u8>]) -> Result<Arc<ClientConfig>,
 }
 
 fn shared_tls_config() -> Result<Arc<ClientConfig>, String> {
-    if let Ok(guard) = custom_test_root_cas().lock() {
-        if !guard.is_empty() {
-            return build_tls_client_config(&guard);
+    #[cfg(any(test, debug_assertions, feature = "test-helpers"))]
+    if HAS_CUSTOM_TEST_ROOT_CA.load(Ordering::Acquire) {
+        if let Ok(guard) = custom_test_root_cas().lock() {
+            if !guard.is_empty() {
+                return build_tls_client_config_with_extra_roots(&guard);
+            }
         }
     }
     static CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
-    CONFIG.get_or_init(|| build_tls_client_config(&[])).clone()
+    CONFIG.get_or_init(build_default_tls_client_config).clone()
 }
 
 /// Transport stream connected to an upstream proxy or direct target.

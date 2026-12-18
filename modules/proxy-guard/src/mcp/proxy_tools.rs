@@ -5,18 +5,26 @@
 use super::{make_mcp_error, make_mcp_success};
 use crate::domain::{
     is_resi_allowed_for_provider, json_requests_auto_region, parse_proxy_input_with_mode,
-    prefers_group_proxy, ProxyProtocol, ProxyRotationStrategy, ProxySelectionQuery,
-    UpstreamProxyUpdate,
+    prefers_group_proxy, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxyUpdate,
 };
+use crate::handlers::proxy_bridge::ProxyBridgeResolution;
 use crate::handlers::proxy_lease::{
     apply_server_protocol, build_module_proxy_credentials, build_module_proxy_json,
-    force_http_bridge_scheme, parse_bool_flag, resolve_module_proxy_endpoint,
+    parse_bool_flag, resolve_module_proxy_endpoint,
 };
 use crate::handlers::proxy_pool::{is_interceptor_reachable, parse_explicit_interceptor};
 use crate::ports::ProxyPoolManagementPort;
 use crate::proxy_server::probe::maybe_auto_probe_proxy_region;
 use crate::service::ProxyGuardService;
 use serde_json::{json, Value};
+
+fn maybe_apply_round_robin_switch(switch_rr: bool, service: &ProxyGuardService) {
+    if switch_rr {
+        if let Err(err) = service.set_strategy(ProxyRotationStrategy::RoundRobin) {
+            eprintln!("[proxy-guard] failed to switch strategy to round_robin: {err}");
+        }
+    }
+}
 
 pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardService) -> Value {
     let switch_rr = arguments
@@ -59,86 +67,70 @@ pub(super) fn tool_add_upstream_proxy(arguments: &Value, service: &ProxyGuardSer
                 Vec::new()
             }
         };
-        if switch_rr && !added_ids.is_empty() {
-            if let Err(err) = service.set_strategy(ProxyRotationStrategy::RoundRobin) {
-                eprintln!("[proxy-guard] failed to switch strategy to round_robin: {err}");
-            }
+        if !added_ids.is_empty() {
+            maybe_apply_round_robin_switch(switch_rr, service);
         }
 
-        make_mcp_success(&json!({
+        return make_mcp_success(&json!({
             "status": "success",
             "added_count": added_ids.len(),
             "added_ids": added_ids,
             "errors": errors
-        }))
-    } else {
-        match parse_proxy_input_with_mode(arguments, default_group) {
-            Ok(mut items) if items.len() > 1 => {
-                for p in &mut items {
-                    maybe_auto_probe_proxy_region(p, top_auto_region);
+        }));
+    }
+
+    match parse_proxy_input_with_mode(arguments, default_group) {
+        Ok(mut items) if items.len() > 1 => {
+            for p in &mut items {
+                maybe_auto_probe_proxy_region(p, top_auto_region);
+            }
+            match service.add_proxies_batch(items) {
+                Ok(added_ids) => {
+                    if !added_ids.is_empty() {
+                        maybe_apply_round_robin_switch(switch_rr, service);
+                    }
+                    make_mcp_success(&json!({
+                        "status": "success",
+                        "message": format!("Expanded range and registered {} proxies", added_ids.len()),
+                        "id": added_ids.first().cloned().unwrap_or_default(),
+                        "added_count": added_ids.len(),
+                        "added_ids": added_ids,
+                        "expanded_range": true,
+                        "group_proxy": false
+                    }))
                 }
-                match service.add_proxies_batch(items) {
-                    Ok(added_ids) => {
-                        if switch_rr && !added_ids.is_empty() {
-                            if let Err(err) =
-                                service.set_strategy(ProxyRotationStrategy::RoundRobin)
-                            {
-                                eprintln!(
-                                    "[proxy-guard] failed to switch strategy to round_robin: {err}"
-                                );
-                            }
-                        }
+                Err(e) => make_mcp_error(&e),
+            }
+        }
+        Ok(mut items) => match items.pop() {
+            Some(mut p) => {
+                maybe_auto_probe_proxy_region(&mut p, top_auto_region);
+                let group_size = p.group_size();
+                let resolved_region = p.region.clone();
+                let is_region_only = p.is_region_only();
+                match service.add_proxy(p) {
+                    Ok(id) => {
+                        maybe_apply_round_robin_switch(switch_rr, service);
                         make_mcp_success(&json!({
                             "status": "success",
-                            "message": format!("Expanded range and registered {} proxies", added_ids.len()),
-                            "id": added_ids.first().cloned().unwrap_or_default(),
-                            "added_count": added_ids.len(),
-                            "added_ids": added_ids,
-                            "expanded_range": true,
-                            "group_proxy": false
+                            "message": if group_size > 1 {
+                                format!("Group Proxy registered covering {group_size} hosts")
+                            } else {
+                                "Proxy registered in pool".to_string()
+                            },
+                            "id": id,
+                            "region": resolved_region,
+                            "region_only": is_region_only,
+                            "group_proxy": group_size > 1,
+                            "group_size": group_size
                         }))
                     }
                     Err(e) => make_mcp_error(&e),
                 }
             }
-            Ok(mut items) => match items.pop() {
-                Some(mut p) => {
-                    maybe_auto_probe_proxy_region(&mut p, top_auto_region);
-                    let group_size = p.group_size();
-                    let resolved_region = p.region.clone();
-                    let is_region_only = p.is_region_only();
-                    match service.add_proxy(p) {
-                        Ok(id) => {
-                            if switch_rr {
-                                if let Err(err) =
-                                    service.set_strategy(ProxyRotationStrategy::RoundRobin)
-                                {
-                                    eprintln!(
-                                        "[proxy-guard] failed to switch strategy to round_robin: {err}"
-                                    );
-                                }
-                            }
-                            make_mcp_success(&json!({
-                                "status": "success",
-                                "message": if group_size > 1 {
-                                    format!("Group Proxy registered covering {group_size} hosts")
-                                } else {
-                                    "Proxy registered in pool".to_string()
-                                },
-                                "id": id,
-                                "region": resolved_region,
-                                "region_only": is_region_only,
-                                "group_proxy": group_size > 1,
-                                "group_size": group_size
-                            }))
-                        }
-                        Err(e) => make_mcp_error(&e),
-                    }
-                }
-                None => make_mcp_error("No valid proxy resolved from payload"),
-            },
-            Err(e) => make_mcp_error(&format!("Invalid proxy definition: {e}")),
-        }
+            None => make_mcp_error("No valid proxy resolved from payload"),
+        },
+        Err(e) => make_mcp_error(&format!("Invalid proxy definition: {e}")),
     }
 }
 
@@ -156,12 +148,10 @@ pub(super) fn tool_list_upstream_proxies(service: &ProxyGuardService) -> Value {
         .into_iter()
         .map(|p| p.to_masked())
         .collect();
-    let strategy = service.get_strategy();
-    let resi_allowed_providers = service.get_resi_allowed_providers();
     make_mcp_success(&json!({
         "status": "success",
-        "strategy": strategy,
-        "resi_allowed_providers": resi_allowed_providers,
+        "strategy": service.get_strategy(),
+        "resi_allowed_providers": service.get_resi_allowed_providers(),
         "client_preferred_countries": service.get_client_preferred_countries(),
         "provider_preferred_countries": service.get_provider_preferred_countries(),
         "total_proxies": list.len(),
@@ -169,16 +159,20 @@ pub(super) fn tool_list_upstream_proxies(service: &ProxyGuardService) -> Value {
     }))
 }
 
-pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService) -> Value {
-    service.sync_from_storage_if_due();
-    let strategy_override = arguments
-        .get("strategy")
-        .and_then(|v| v.as_str())
-        .and_then(ProxyRotationStrategy::parse);
+fn opt_str_field(arguments: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| arguments.get(*k))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
 
-    let exclude_ids: Vec<String> = arguments
+fn build_mcp_selection_query(
+    arguments: &Value,
+    strategy_override: Option<ProxyRotationStrategy>,
+) -> ProxySelectionQuery {
+    let exclude_ids = arguments
         .get("exclude_ids")
-        .and_then(|v| v.as_array())
+        .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
@@ -187,170 +181,129 @@ pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService
         })
         .unwrap_or_default();
 
-    let query = ProxySelectionQuery {
-        session_id: arguments
-            .get("session_id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-        country: arguments
-            .get("country")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-        region: arguments
-            .get("region")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-        tag: arguments
-            .get("tag")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-        pool: arguments
-            .get("pool")
-            .or_else(|| arguments.get("pool_name"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
-        preferred_id: arguments
-            .get("preferred_id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
+    ProxySelectionQuery {
+        session_id: opt_str_field(arguments, &["session_id"]),
+        country: opt_str_field(arguments, &["country", "countries"]),
+        region: opt_str_field(arguments, &["region"]),
+        tag: opt_str_field(arguments, &["tag"]),
+        pool: opt_str_field(arguments, &["pool", "pool_name"]),
+        preferred_id: opt_str_field(arguments, &["preferred_id"]),
         strategy: strategy_override,
         dynamic_clean: parse_bool_flag(arguments, &["dynamic_clean", "clean_balance"]),
         round_robin: parse_bool_flag(arguments, &["round_robin", "round_robin_proxy"]),
-        client_ip: arguments
-            .get("client_ip")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        provider: arguments
-            .get("provider")
-            .or_else(|| arguments.get("service"))
-            .or_else(|| arguments.get("target_provider"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase),
+        client_ip: opt_str_field(arguments, &["client_ip"])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        provider: opt_str_field(arguments, &["provider", "service", "target_provider"])
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty()),
         lease_affinity: false,
         exclude_ids,
-    };
+    }
+}
 
-    let mask_credentials = arguments
-        .get("mask_credentials")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+fn format_empty_pool_mcp_error(query: &ProxySelectionQuery, service: &ProxyGuardService) -> Value {
+    let mut msg = match (query.normalized_country(), query.normalized_region()) {
+        (Some(c), _) => format!("No available upstream proxy for country '{c}' in pool"),
+        (None, Some(r)) => format!("No available upstream proxy for region '{r}' in pool"),
+        (None, None) => "No available upstream proxy in pool".to_string(),
+    };
+    let resi_allowed = service.get_resi_allowed_providers();
+    if !resi_allowed.is_empty()
+        && !is_resi_allowed_for_provider(query.provider.as_deref(), &resi_allowed)
+    {
+        msg.push_str(&format!(
+            " (RESI proxies restricted to fixed providers: [{}])",
+            resi_allowed.join(", ")
+        ));
+    }
+    make_mcp_error(&msg)
+}
+
+pub(super) fn tool_get_next_proxy(arguments: &Value, service: &ProxyGuardService) -> Value {
+    service.sync_from_storage_if_due();
+    let strategy_override = arguments
+        .get("strategy")
+        .and_then(Value::as_str)
+        .and_then(ProxyRotationStrategy::parse);
+    let query = build_mcp_selection_query(arguments, strategy_override);
+    let mask_credentials = parse_bool_flag(arguments, &["mask_credentials"]);
     let explicit_interceptor = parse_explicit_interceptor(arguments);
 
-    match service.select_proxy(&query) {
-        Some(proxy) => {
-            let proxy = proxy.with_concrete_lease_id();
-            let output_proxy = if mask_credentials {
-                proxy.to_masked()
-            } else {
-                proxy.clone()
-            };
-            let mut playwright_cfg = output_proxy.to_playwright_config();
-            let listener_port = service.get_proxy_listener_port();
-            let detected_ip = service.get_detected_public_ip();
-            let (_, _, raw_server) =
-                resolve_module_proxy_endpoint(None, listener_port, detected_ip.as_deref(), false);
-            let interceptor_reachable =
-                is_interceptor_reachable(listener_port, query.client_ip.as_deref(), &raw_server);
-            let use_interceptor = explicit_interceptor
-                .unwrap_or_else(|| proxy.is_residential_product() && interceptor_reachable);
-            let interceptor_server = if use_interceptor {
-                apply_server_protocol(arguments, raw_server)
-            } else {
-                raw_server
-            };
-            let (module_username, _) = build_module_proxy_credentials(&proxy, &query);
-            let auth_password = service.get_proxy_auth_password();
-            let password_required = auth_password.is_some();
-            let resolved_password = if mask_credentials && password_required {
-                "***".to_string()
-            } else {
-                auth_password.unwrap_or_else(|| "x".to_string())
-            };
-            let auto_socks5_http_bridge = !use_interceptor
-                && explicit_interceptor != Some(false)
-                && proxy.protocol == ProxyProtocol::Socks5
-                && proxy.auth.is_some()
-                && interceptor_reachable;
-            let auto_https_sni_http_bridge = !use_interceptor
-                && explicit_interceptor != Some(false)
-                && proxy.protocol == ProxyProtocol::Https
-                && proxy.has_custom_tls_sni()
-                && interceptor_reachable;
-            if use_interceptor || auto_socks5_http_bridge || auto_https_sni_http_bridge {
-                playwright_cfg.server = force_http_bridge_scheme(&interceptor_server);
-                playwright_cfg.username = Some(module_username.clone());
-                playwright_cfg.password = Some(resolved_password.clone());
-            }
-            let playwright_socks5_bridged = auto_socks5_http_bridge
-                || (use_interceptor
-                    && proxy.protocol == ProxyProtocol::Socks5
-                    && proxy.auth.is_some()
-                    && playwright_cfg.server.starts_with("http://"));
-            let playwright_tls_sni_bridged = auto_https_sni_http_bridge
-                || (use_interceptor
-                    && proxy.protocol == ProxyProtocol::Https
-                    && proxy.has_custom_tls_sni()
-                    && playwright_cfg.server.starts_with("http://"));
-            let applied_strategy = if query.round_robin {
-                ProxyRotationStrategy::RoundRobin.as_str()
-            } else if query.dynamic_clean {
-                ProxyRotationStrategy::DynamicClean.as_str()
-            } else {
-                strategy_override
-                    .unwrap_or_else(|| service.get_strategy())
-                    .as_str()
-            };
-            let module_proxy = build_module_proxy_json(
-                &interceptor_server,
-                listener_port,
-                &module_username,
-                &resolved_password,
-                password_required,
-            );
-            let curl_target = if use_interceptor || auto_https_sni_http_bridge {
-                module_proxy
-                    .get("http_proxy")
-                    .or_else(|| module_proxy.get("url"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(output_proxy.url.as_str())
-            } else {
-                output_proxy.url.as_str()
-            };
-            let curl_arg = format!("-x {curl_target}");
-            make_mcp_success(&json!({
-                "status": "success",
-                "strategy_applied": applied_strategy,
-                "playwright_socks5_bridged": playwright_socks5_bridged,
-                "playwright_tls_sni_bridged": playwright_tls_sni_bridged,
-                "proxy": output_proxy,
-                "playwright_config": playwright_cfg,
-                "interceptor_server": interceptor_server,
-                "module_proxy": module_proxy,
-                "curl_arg": curl_arg
-            }))
-        }
-        None => {
-            let mut msg = match (query.normalized_country(), query.normalized_region()) {
-                (Some(c), _) => format!("No available upstream proxy for country '{c}' in pool"),
-                (None, Some(r)) => format!("No available upstream proxy for region '{r}' in pool"),
-                (None, None) => "No available upstream proxy in pool".to_string(),
-            };
-            let resi_allowed = service.get_resi_allowed_providers();
-            if !resi_allowed.is_empty()
-                && !is_resi_allowed_for_provider(query.provider.as_deref(), &resi_allowed)
-            {
-                msg.push_str(&format!(
-                    " (RESI proxies restricted to fixed providers: [{}])",
-                    resi_allowed.join(", ")
-                ));
-            }
-            make_mcp_error(&msg)
-        }
-    }
+    let Some(selected) = service.select_proxy(&query) else {
+        return format_empty_pool_mcp_error(&query, service);
+    };
+
+    let proxy = selected.with_concrete_lease_id();
+    let output_proxy = if mask_credentials {
+        proxy.to_masked()
+    } else {
+        proxy.clone()
+    };
+    let listener_port = service.get_proxy_listener_port();
+    let detected_ip = service.get_detected_public_ip();
+    let (_, _, raw_server) =
+        resolve_module_proxy_endpoint(None, listener_port, detected_ip.as_deref(), false);
+    let reachable =
+        is_interceptor_reachable(listener_port, query.client_ip.as_deref(), &raw_server);
+    let use_interceptor =
+        explicit_interceptor.unwrap_or_else(|| proxy.is_residential_product() && reachable);
+    let interceptor_server = if use_interceptor {
+        apply_server_protocol(arguments, raw_server)
+    } else {
+        raw_server
+    };
+
+    let (module_username, _) = build_module_proxy_credentials(&proxy, &query);
+    let auth_password = service.get_proxy_auth_password();
+    let password_required = auth_password.is_some();
+    let resolved_password = if mask_credentials && password_required {
+        "***".to_string()
+    } else {
+        auth_password.unwrap_or_else(|| "x".to_string())
+    };
+
+    let bridge = ProxyBridgeResolution::resolve(
+        &proxy,
+        &output_proxy,
+        arguments,
+        explicit_interceptor,
+        listener_port,
+        query.client_ip.as_deref(),
+        &interceptor_server,
+        &module_username,
+        &resolved_password,
+        false,
+    );
+    let applied_strategy = if query.round_robin {
+        ProxyRotationStrategy::RoundRobin.as_str()
+    } else if query.dynamic_clean {
+        ProxyRotationStrategy::DynamicClean.as_str()
+    } else {
+        strategy_override
+            .unwrap_or_else(|| service.get_strategy())
+            .as_str()
+    };
+    let module_proxy = build_module_proxy_json(
+        &interceptor_server,
+        listener_port,
+        &module_username,
+        &resolved_password,
+        password_required,
+    );
+    let curl_arg = bridge.resolve_curl_arg(&module_proxy, &output_proxy.url);
+
+    make_mcp_success(&json!({
+        "status": "success",
+        "strategy_applied": applied_strategy,
+        "playwright_socks5_bridged": bridge.playwright_socks5_bridged,
+        "playwright_tls_sni_bridged": bridge.playwright_tls_sni_bridged,
+        "proxy": output_proxy,
+        "playwright_config": bridge.playwright_config,
+        "interceptor_server": interceptor_server,
+        "module_proxy": module_proxy,
+        "curl_arg": curl_arg
+    }))
 }
 
 pub(super) fn tool_remove_upstream_proxy(arguments: &Value, service: &ProxyGuardService) -> Value {
