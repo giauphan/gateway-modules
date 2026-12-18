@@ -292,6 +292,22 @@ fn sweep_stale_boot_scripts(home_dir: &Path) {
     }
 }
 
+fn resolve_token_uri(token_path: &Path) -> String {
+    if let Ok(raw) = fs::read_to_string(token_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(uri) = val
+                .get("token_uri")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|u| u.starts_with("http://127.0.0.1:"))
+            {
+                return uri.to_string();
+            }
+        }
+    }
+    "https://oauth2.googleapis.com/token".to_string()
+}
+
 pub(crate) fn prepare_account_cli_auth(
     base_dir: &Path,
     account: &ColabAccount,
@@ -329,6 +345,7 @@ pub(crate) fn prepare_account_cli_auth(
 
     let token_path = cfg_dir.join("token.json");
     let seeded_marker_path = cfg_dir.join(".seeded_token");
+    let token_uri = resolve_token_uri(&token_path);
     let effective_token =
         preserve_fresher_disk_token(&token_path, &seeded_marker_path, account, ram_token)
             .unwrap_or_else(|| ram_token.to_string());
@@ -337,7 +354,7 @@ pub(crate) fn prepare_account_cli_auth(
         "type": "authorized_user",
         "token": effective_token,
         "refresh_token": refresh_token,
-        "token_uri": "https://oauth2.googleapis.com/token",
+        "token_uri": token_uri,
         "client_id": client_id,
         "client_secret": client_secret,
         "scopes": COLAB_CLI_SCOPES

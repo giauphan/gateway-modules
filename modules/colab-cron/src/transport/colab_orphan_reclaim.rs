@@ -1,9 +1,10 @@
-//! Automatic Reclaimer for Untracked (`[?]`) Orphan Google Colab Sessions on HTTP 412 / 503.
+//! Automatic Reclaimer for Untracked (`[?]`) Orphan & Offline Google Colab Sessions (`v1.18.4+`).
 //!
-//! Parses `[?] <endpoint>` rows (and idle default `[colab]` scratch sessions) from `colab sessions`
-//! (never touching named runner sessions like `[colab-cpu-worker-1]`) and calls Google Colab's
-//! `/tun/m/unassign/<endpoint>` (`GET` XSRF token -> `POST` unassign) using the account's logged-in
-//! OAuth bearer token.
+//! In `v1.18.4+`, production session discovery & cleanup (`cleanup_account_colab_sessions` /
+//! `cleanup_account_colab_sessions_native_in`) queries Google Colab's `/tun/m/assignments?authuser=0`
+//! directly in native Rust (`ureq`, **zero** Python `colab sessions` subprocesses!) and correlates
+//! remote endpoints against local `sessions.json`, eliminating ~100% CPU spikes on multi-account
+//! sweeps while preserving `cleanup_account_colab_sessions_in` for CLI-mock integration tests.
 
 use crate::domain::{ColabAccount, DomainError};
 use crate::transport::colab_cli_auth::{
@@ -13,9 +14,15 @@ use crate::transport::colab_cli_exec::sanitize_slug;
 use crate::transport::colab_hosted_runners::{
     expand_surviving_with_hosted_runners, reconcile_hosted_runners_for_cleanup,
 };
-use crate::transport::oauth::{discover_colab_cli_oauth_client, url_encode_component};
+use crate::transport::colab_session_keepalive::{
+    build_keepalive_agent, fetch_assignments_with_refresh, read_local_tracked_sessions,
+};
+pub use crate::transport::colab_token_refresh::refresh_oauth_token_at;
+pub(crate) use crate::transport::colab_token_refresh::{
+    read_fresh_access_token, try_refresh_token_json,
+};
 use crate::transport::process_runner::{run_command_with_timeout, DEFAULT_COLAB_SESSIONS_TIMEOUT};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -24,7 +31,7 @@ use std::time::Duration;
 pub(crate) const COLAB_WEB_DOMAIN: &str = "https://colab.research.google.com";
 const SESSION_BOOT_GRACE_SECS: u64 = 120;
 
-/// Parsed entry from `colab sessions` output: `(session_name_if_named, endpoint_id)`.
+/// Parsed entry from Colab session discovery: `(session_name_if_named, endpoint_id)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedColabSession {
     pub name: Option<String>,
@@ -134,140 +141,6 @@ pub fn unassign_colab_endpoint_at(
     Ok(())
 }
 
-/// Exchanges `refresh_token` for a fresh `OAuth2` `access_token` at `token_uri`.
-///
-/// # Errors
-/// Returns `DomainError::Dispatch` if the token refresh request fails or returns no `access_token`.
-pub fn refresh_oauth_token_at(
-    token_uri: &str,
-    client_id: &str,
-    client_secret: &str,
-    refresh_token: &str,
-) -> Result<String, DomainError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .timeout_connect(Some(Duration::from_secs(5)))
-        .build()
-        .into();
-    let mut form = format!(
-        "grant_type=refresh_token&refresh_token={}&client_id={}",
-        url_encode_component(refresh_token),
-        url_encode_component(client_id)
-    );
-    if !client_secret.trim().is_empty() {
-        form.push_str("&client_secret=");
-        form.push_str(&url_encode_component(client_secret));
-    }
-    let mut resp = agent
-        .post(token_uri)
-        .header("content-type", "application/x-www-form-urlencoded")
-        .send(form.as_bytes())
-        .map_err(|e| DomainError::Dispatch(format!("OAuth token refresh failed: {e}")))?;
-    let body: serde_json::Value = resp
-        .body_mut()
-        .read_json()
-        .map_err(|e| DomainError::Dispatch(format!("invalid OAuth refresh JSON: {e}")))?;
-    body.get("access_token")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| DomainError::Dispatch("OAuth refresh response missing access_token".into()))
-}
-
-pub(crate) fn try_refresh_token_json(home_dir: &Path) -> Option<String> {
-    let token_path = home_dir
-        .join(".config")
-        .join("colab-cli")
-        .join("token.json");
-    let raw = fs::read_to_string(&token_path).ok()?;
-    let mut val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let refresh_token = val
-        .get("refresh_token")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let disk_client_id = val
-        .get("client_id")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let disk_client_secret = val
-        .get("client_secret")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
-    let (client_id, client_secret) = if let Some(cid) = disk_client_id {
-        (cid, disk_client_secret.unwrap_or_default())
-    } else {
-        let discovered = discover_colab_cli_oauth_client()?;
-        (
-            discovered.client_id,
-            discovered.client_secret.unwrap_or_default(),
-        )
-    };
-    let token_uri = val
-        .get("token_uri")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("https://oauth2.googleapis.com/token")
-        .to_string();
-    let fresh = refresh_oauth_token_at(&token_uri, &client_id, &client_secret, &refresh_token)
-        .map_err(|e| eprintln!("colab-cron: warning: orphan reclaimer token refresh failed: {e}"))
-        .ok()?;
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert(
-            "token".to_string(),
-            serde_json::Value::String(fresh.clone()),
-        );
-        obj.insert(
-            "client_id".to_string(),
-            serde_json::Value::String(client_id),
-        );
-        if !client_secret.is_empty() {
-            obj.insert(
-                "client_secret".to_string(),
-                serde_json::Value::String(client_secret),
-            );
-        }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&val) {
-            if let Err(e) =
-                crate::transport::colab_cli_exec::write_secret_file_0600(&token_path, &bytes)
-            {
-                eprintln!("colab-cron: warning: failed to update token.json after refresh: {e}");
-            }
-        }
-    }
-    Some(fresh)
-}
-
-pub(crate) fn read_fresh_access_token(home_dir: &Path, account: &ColabAccount) -> Option<String> {
-    let token_path = home_dir
-        .join(".config")
-        .join("colab-cli")
-        .join("token.json");
-    if let Ok(raw) = fs::read_to_string(&token_path) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(tok) = val
-                .get("token")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(tok.to_string());
-            }
-        }
-    }
-    account
-        .access_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
 #[must_use]
 pub(crate) fn is_allocation_refused_error(err: &DomainError) -> bool {
     let msg = err.to_string().to_ascii_lowercase();
@@ -313,6 +186,42 @@ fn run_colab_sessions_list(
     )))
 }
 
+/// Pure native Rust session discovery via `/tun/m/assignments?authuser=0` + local `sessions.json`.
+/// Returns `(live_remote_sessions, vanished_local_session_names)`.
+fn list_sessions_native_in(
+    colab_domain: &str,
+    home_dir: &Path,
+    token: &mut String,
+    refreshed_once: &mut bool,
+) -> Result<(Vec<ParsedColabSession>, Vec<String>), DomainError> {
+    let sessions_file = home_dir.join("sessions.json");
+    let tracked = read_local_tracked_sessions(&sessions_file);
+    let agent = build_keepalive_agent();
+    let by_endpoint =
+        fetch_assignments_with_refresh(&agent, colab_domain, home_dir, token, refreshed_once)?;
+
+    let mut endpoint_to_name = HashMap::with_capacity(tracked.len());
+    let mut vanished_local_names = Vec::new();
+    for item in tracked {
+        if by_endpoint.contains_key(&item.endpoint) {
+            endpoint_to_name.entry(item.endpoint).or_insert(item.name);
+        } else {
+            vanished_local_names.push(item.name);
+        }
+    }
+
+    let mut remote_eps: Vec<&String> = by_endpoint.keys().collect();
+    remote_eps.sort();
+    let mut parsed = Vec::with_capacity(remote_eps.len());
+    for ep in remote_eps {
+        parsed.push(ParsedColabSession {
+            name: endpoint_to_name.get(ep.as_str()).cloned(),
+            endpoint: (*ep).clone(),
+        });
+    }
+    Ok((parsed, vanished_local_names))
+}
+
 #[must_use]
 pub(crate) fn reclaim_orphan_sessions(
     bin: &Path,
@@ -320,9 +229,31 @@ pub(crate) fn reclaim_orphan_sessions(
     sessions_arg: &str,
     account: &ColabAccount,
 ) -> usize {
-    let Ok(parsed) = run_colab_sessions_list(bin, auth, sessions_arg) else {
+    let Some(mut token) = read_fresh_access_token(&auth.home_dir, account) else {
         return 0;
     };
+    let mut refreshed_once = false;
+    let use_native = bin.file_name().and_then(|n| n.to_str()) == Some("colab");
+    let parsed = if use_native {
+        match list_sessions_native_in(
+            COLAB_WEB_DOMAIN,
+            &auth.home_dir,
+            &mut token,
+            &mut refreshed_once,
+        ) {
+            Ok((p, _)) => p,
+            Err(_) => match run_colab_sessions_list(bin, auth, sessions_arg) {
+                Ok(p) => p,
+                Err(_) => return 0,
+            },
+        }
+    } else {
+        let Ok(p) = run_colab_sessions_list(bin, auth, sessions_arg) else {
+            return 0;
+        };
+        p
+    };
+
     let sessions_file = auth.home_dir.join("sessions.json");
     let local_tracked = read_session_names_from_file(&sessions_file);
     let live_named: HashSet<String> = parsed
@@ -333,10 +264,6 @@ pub(crate) fn reclaim_orphan_sessions(
     let allow_unnamed_orphans = local_tracked
         .iter()
         .all(|tracked| tracked == "colab" || live_named.contains(tracked));
-    let Some(mut token) = read_fresh_access_token(&auth.home_dir, account) else {
-        return 0;
-    };
-    let mut refreshed_once = false;
     let mut reclaimed = 0usize;
     let mut surviving_hosts = Vec::with_capacity(parsed.len());
     let mut surviving_orphans = Vec::new();
@@ -391,23 +318,20 @@ pub(crate) fn reclaim_orphan_sessions(
     reclaimed
 }
 
-/// Scans `account` via `colab sessions`, reclaims all `[?]` orphans, and (if `prune_offline_named`)
-/// also terminates named sessions whose hosted runners are no longer in `protected_online_names`.
+/// Scans `account` natively via `/tun/m/assignments?authuser=0` (**zero** Python subprocesses),
+/// reclaims all `[?]` orphans, prunes vanished local `sessions.json` entries, and (if
+/// `prune_offline_named`) terminates named sessions whose hosted runners are no longer online.
 ///
 /// # Errors
-/// Returns `DomainError::Dispatch` if `colab` CLI is missing or `colab sessions` fails.
+/// Returns `DomainError::Dispatch` if credential setup or `/tun/m/assignments` fails.
 pub fn cleanup_account_colab_sessions(
     account: &ColabAccount,
     protected_online_names: &[String],
     prune_offline_named: bool,
     oauth_client: Option<(&str, &str)>,
 ) -> Result<(usize, usize, Vec<String>), DomainError> {
-    let bin = crate::transport::colab_cli_exec::find_colab_cli_bin().ok_or_else(|| {
-        DomainError::Dispatch("google-colab-cli ('colab') not found on host".to_string())
-    })?;
     let base_dir = crate::transport::colab_cli_exec::ensure_default_colab_cli_base_dir()?;
-    cleanup_account_colab_sessions_in(
-        &bin,
+    cleanup_account_colab_sessions_native_in(
         &base_dir,
         COLAB_WEB_DOMAIN,
         account,
@@ -436,9 +360,7 @@ fn read_session_names_from_file(path: &Path) -> HashSet<String> {
     }
     if let Some(home_dir) = path.parent() {
         if let Ok(hosted_raw) = fs::read_to_string(home_dir.join(".hosted_runners.json")) {
-            if let Ok(hmap) =
-                serde_json::from_str::<std::collections::HashMap<String, Vec<String>>>(&hosted_raw)
-            {
+            if let Ok(hmap) = serde_json::from_str::<HashMap<String, Vec<String>>>(&hosted_raw) {
                 for guests in hmap.values() {
                     for g in guests {
                         names.insert(g.to_ascii_lowercase());
@@ -543,8 +465,170 @@ fn unassign_with_token_refresh(
     }
 }
 
-/// Testable / DI-friendly entrypoint for Colab session cleanup using an explicit `colab` binary,
-/// CLI state base directory, and Colab API domain.
+struct CleanupReconcileCtx<'a> {
+    base_dir: &'a Path,
+    colab_domain: &'a str,
+    home_dir: &'a Path,
+    sessions_file: &'a Path,
+    account_id: &'a str,
+    protected_online_names: &'a [String],
+    prune_offline_named: bool,
+}
+
+fn reconcile_parsed_sessions_cleanup(
+    ctx: &CleanupReconcileCtx<'_>,
+    parsed: Vec<ParsedColabSession>,
+    token: &mut String,
+    refreshed_once: &mut bool,
+) -> (usize, usize, Vec<String>, bool) {
+    let all_live_hosts: Vec<String> = parsed.iter().filter_map(|s| s.name.clone()).collect();
+    let allow_orphan_prune = can_safely_prune_orphans(
+        ctx.base_dir,
+        ctx.sessions_file,
+        &parsed,
+        ctx.protected_online_names,
+    );
+
+    let mut orphans_reclaimed = 0usize;
+    let mut offline_reclaimed = 0usize;
+    let mut errors = Vec::new();
+    let mut surviving_sessions = Vec::with_capacity(parsed.len() * 2);
+    let mut has_surviving_orphan = false;
+
+    for sess in parsed {
+        let is_orphan = sess.name.is_none();
+        let (should_prune, active_runners_on_host) = if is_orphan {
+            (allow_orphan_prune, Vec::new())
+        } else {
+            let name = sess.name.as_deref().unwrap_or("");
+            let (keep_vm, active_runners) = reconcile_hosted_runners_for_cleanup(
+                ctx.home_dir,
+                &all_live_hosts,
+                name,
+                ctx.protected_online_names,
+                ctx.prune_offline_named,
+                SESSION_BOOT_GRACE_SECS,
+            );
+            (!keep_vm, active_runners)
+        };
+        if !should_prune {
+            if is_orphan {
+                has_surviving_orphan = true;
+                surviving_sessions.push(session_label(&sess));
+            } else if active_runners_on_host.is_empty() {
+                surviving_sessions.push(session_label(&sess));
+            } else {
+                surviving_sessions.extend(active_runners_on_host);
+            }
+            continue;
+        }
+        if let Err(e) = unassign_with_token_refresh(
+            ctx.colab_domain,
+            ctx.home_dir,
+            token,
+            refreshed_once,
+            &sess.endpoint,
+        ) {
+            errors.push(format!(
+                "{}: unassign '{}' failed: {e}",
+                ctx.account_id, sess.endpoint
+            ));
+            if is_orphan {
+                has_surviving_orphan = true;
+            }
+            surviving_sessions.push(session_label(&sess));
+            continue;
+        }
+        if is_orphan {
+            orphans_reclaimed += 1;
+        } else {
+            offline_reclaimed += 1;
+            if let Some(ref name) = sess.name {
+                crate::transport::colab_cli_exec::prune_session_from_config(
+                    ctx.sessions_file,
+                    name,
+                );
+            }
+        }
+    }
+    crate::transport::colab_cli_exec::write_live_sessions_snapshot(
+        ctx.home_dir,
+        &surviving_sessions,
+    );
+    (
+        orphans_reclaimed,
+        offline_reclaimed,
+        errors,
+        has_surviving_orphan,
+    )
+}
+
+/// Zero-Python Native Rust Colab session cleanup (`v1.18.4+`): queries `/tun/m/assignments`
+/// directly via `ureq`, reclaims `[?]` orphans and offline named VMs, and prunes dead local
+/// `sessions.json` entries whose endpoints vanished server-side on Google Colab.
+///
+/// # Errors
+/// Returns `DomainError` if credentials cannot be prepared or `/tun/m/assignments` fails.
+pub fn cleanup_account_colab_sessions_native_in(
+    base_dir: &Path,
+    colab_domain: &str,
+    account: &ColabAccount,
+    protected_online_names: &[String],
+    prune_offline_named: bool,
+    oauth_client: Option<(&str, &str)>,
+) -> Result<(usize, usize, Vec<String>), DomainError> {
+    let acct_lock = crate::transport::colab_cli_exec::lock_account_cli(account.id.as_str());
+    let _acct_guard = acct_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let auth = prepare_account_cli_auth(base_dir, account, oauth_client)?;
+    let Some(mut token) = read_fresh_access_token(&auth.home_dir, account) else {
+        return Ok((0, 0, Vec::new()));
+    };
+    let sessions_file = auth.home_dir.join("sessions.json");
+    let mut refreshed_once = false;
+    let (parsed, vanished_local_names) = list_sessions_native_in(
+        colab_domain,
+        &auth.home_dir,
+        &mut token,
+        &mut refreshed_once,
+    )?;
+
+    let ctx = CleanupReconcileCtx {
+        base_dir,
+        colab_domain,
+        home_dir: &auth.home_dir,
+        sessions_file: &sessions_file,
+        account_id: account.id.as_str(),
+        protected_online_names,
+        prune_offline_named,
+    };
+    let (orphans_reclaimed, offline_reclaimed, errors, has_surviving_orphan) =
+        reconcile_parsed_sessions_cleanup(&ctx, parsed, &mut token, &mut refreshed_once);
+
+    for vanished in vanished_local_names {
+        if crate::transport::colab_cli_exec::is_session_recently_booted(
+            &auth.home_dir,
+            &vanished,
+            SESSION_BOOT_GRACE_SECS,
+        ) {
+            continue;
+        }
+        let matches_protected = protected_online_names.iter().any(|p| {
+            p.eq_ignore_ascii_case(&vanished)
+                || sanitize_slug(p, "").eq_ignore_ascii_case(&vanished)
+        });
+        if has_surviving_orphan && matches_protected {
+            continue;
+        }
+        crate::transport::colab_cli_exec::prune_session_from_config(&sessions_file, &vanished);
+    }
+
+    Ok((orphans_reclaimed, offline_reclaimed, errors))
+}
+
+/// Testable / DI-friendly CLI entrypoint for Colab session cleanup using an explicit `colab`
+/// binary, CLI state base directory, and Colab API domain.
 ///
 /// # Errors
 /// Returns `DomainError` if credentials cannot be prepared or `colab sessions` fails.
@@ -578,65 +662,18 @@ pub fn cleanup_account_colab_sessions_in(
         crate::transport::colab_cli_exec::write_live_sessions_snapshot(&auth.home_dir, &surviving);
         return Ok((0, 0, Vec::new()));
     };
-    let allow_orphan_prune =
-        can_safely_prune_orphans(base_dir, &sessions_file, &parsed, protected_online_names);
 
+    let ctx = CleanupReconcileCtx {
+        base_dir,
+        colab_domain,
+        home_dir: &auth.home_dir,
+        sessions_file: &sessions_file,
+        account_id: account.id.as_str(),
+        protected_online_names,
+        prune_offline_named,
+    };
     let mut refreshed_once = false;
-    let mut orphans_reclaimed = 0usize;
-    let mut offline_reclaimed = 0usize;
-    let mut errors = Vec::new();
-    let mut surviving_sessions = Vec::with_capacity(parsed.len() * 2);
-
-    for sess in parsed {
-        let is_orphan = sess.name.is_none();
-        let (should_prune, active_runners_on_host) = if is_orphan {
-            (allow_orphan_prune, Vec::new())
-        } else {
-            let name = sess.name.as_deref().unwrap_or("");
-            let (keep_vm, active_runners) = reconcile_hosted_runners_for_cleanup(
-                &auth.home_dir,
-                &all_live_hosts,
-                name,
-                protected_online_names,
-                prune_offline_named,
-                SESSION_BOOT_GRACE_SECS,
-            );
-            (!keep_vm, active_runners)
-        };
-        if !should_prune {
-            if is_orphan || active_runners_on_host.is_empty() {
-                surviving_sessions.push(session_label(&sess));
-            } else {
-                surviving_sessions.extend(active_runners_on_host);
-            }
-            continue;
-        }
-        if let Err(e) = unassign_with_token_refresh(
-            colab_domain,
-            &auth.home_dir,
-            &mut token,
-            &mut refreshed_once,
-            &sess.endpoint,
-        ) {
-            errors.push(format!(
-                "{}: unassign '{}' failed: {e}",
-                account.id, sess.endpoint
-            ));
-            surviving_sessions.push(session_label(&sess));
-            continue;
-        }
-        if is_orphan {
-            orphans_reclaimed += 1;
-        } else {
-            offline_reclaimed += 1;
-            if let Some(ref name) = sess.name {
-                crate::transport::colab_cli_exec::prune_session_from_config(&sessions_file, name);
-            }
-        }
-    }
-    crate::transport::colab_cli_exec::write_live_sessions_snapshot(
-        &auth.home_dir,
-        &surviving_sessions,
-    );
+    let (orphans_reclaimed, offline_reclaimed, errors, _) =
+        reconcile_parsed_sessions_cleanup(&ctx, parsed, &mut token, &mut refreshed_once);
     Ok((orphans_reclaimed, offline_reclaimed, errors))
 }
