@@ -177,6 +177,13 @@ pub struct ColabRuntimeInfo {
     pub proxy_token: Option<String>,
 }
 
+/// Summary of a native Google Colab tunnel + runtime-proxy keep-alive pulse for one account.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColabSessionPulseOutcome {
+    pub sessions_pulsed: usize,
+    pub vanished_pruned: usize,
+}
+
 impl ColabRuntimeInfo {
     /// Classifies whether this runtime uses a GPU/TPU accelerator (`Some(true)`), CPU (`Some(false)`),
     /// or `None` when the upstream descriptor omitted hardware fields.
@@ -253,6 +260,23 @@ pub trait ColabApiPort: Send + Sync {
         ))
     }
 
+    /// Multiplexes an additional isolated CPU runner (`guest_runner_name`) onto the least-loaded
+    /// existing live CPU Colab VM of `account` via `colab exec`, returning `Ok(None)` when no
+    /// eligible live CPU VM with free runner capacity exists on `account`.
+    ///
+    /// # Errors
+    /// Returns `DomainError` if credential setup fails or `colab exec` times out.
+    fn execute_script_on_shared_session(
+        &self,
+        _account: &ColabAccount,
+        _guest_runner_name: &str,
+        _gpu: &GpuType,
+        _python_script: &str,
+        _oauth_client: Option<(&str, &str)>,
+    ) -> Result<Option<String>, DomainError> {
+        Ok(None)
+    }
+
     /// Reclaims untracked `[?]` orphan Colab sessions and (when `prune_offline_named` is true)
     /// named sessions not present in `protected_online_names`, returning
     /// `(orphans_reclaimed, offline_named_reclaimed, endpoint_errors)`.
@@ -267,6 +291,21 @@ pub trait ColabApiPort: Send + Sync {
         _oauth_client: Option<(&str, &str)>,
     ) -> Result<(usize, usize, Vec<String>), DomainError> {
         Ok((0, 0, Vec::new()))
+    }
+
+    /// Sends native Google Colab tunnel (`GET /tun/m/<endpoint>/keep-alive/?authuser=0` with
+    /// `X-Colab-Tunnel: Google`) and runtime-proxy (`GET <proxy_url>/api/kernels`) heartbeats
+    /// for `account`'s active tracked sessions, pruning any locally tracked session whose
+    /// assignment vanished server-side on Google Colab.
+    ///
+    /// # Errors
+    /// Returns `DomainError::Dispatch` if credential preparation or the assignments query fails.
+    fn pulse_tracked_sessions(
+        &self,
+        _account: &ColabAccount,
+        _oauth_client: Option<(&str, &str)>,
+    ) -> Result<ColabSessionPulseOutcome, DomainError> {
+        Ok(ColabSessionPulseOutcome::default())
     }
 
     /// Reads back a refreshed OAuth `access_token` persisted on disk by `colab-cli` or orphan

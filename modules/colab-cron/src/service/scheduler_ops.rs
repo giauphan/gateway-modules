@@ -162,6 +162,8 @@ impl ColabCronService {
     /// 2. Reaps stale Colab workers AND timed-out jobs, failing over interrupted tasks.
     /// 3. Evaluates due cronjobs according to overlap policies and advances DAG job dependencies.
     /// 4. Dispatches queued jobs to eligible `PushTunnel` Colab workers (with lock-free I/O).
+    /// 5. Pulses active Google Colab tunnel + runtime-proxy sessions every 60s and reconciles
+    ///    saved 24/7 GitHub Actions runner targets.
     ///
     /// # Errors
     /// Returns `DomainError::Storage` on lock or persistence failure.
@@ -190,6 +192,10 @@ impl ColabCronService {
         }
 
         let (push_dispatched, push_failed_over) = self.dispatch_push_tunnel_jobs(now)?;
+
+        if let Err(e) = self.pulse_active_colab_sessions(false) {
+            eprintln!("[colab-cron] Warning: Colab session keep-alive pulse failed: {e}");
+        }
 
         if let Err(e) = self.reconcile_saved_runner_targets(false) {
             eprintln!("[colab-cron] Warning: runner keep-alive reconcile failed: {e}");

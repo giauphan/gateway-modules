@@ -4,6 +4,7 @@ pub mod auth_config_ops;
 pub mod colab_account_ops;
 pub mod gh_runner_cleanup;
 pub mod gh_runner_keepalive;
+pub mod gh_runner_liveness;
 pub mod gh_runner_multi;
 pub mod gh_runner_ops;
 pub mod gh_runner_targets;
@@ -31,6 +32,7 @@ use crate::ports::{
     NoopOAuthAdapter, NotificationPort, OAuthPort, PendingOAuthFlow, WorkerPushDispatchPort,
 };
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 
 pub(crate) const MAX_STORED_RUNS: usize = 200;
@@ -130,6 +132,7 @@ pub struct ColabCronService {
     pub(crate) oauth: Arc<dyn OAuthPort>,
     pub(crate) github_actions: Arc<dyn GitHubActionsPort>,
     pub(crate) clock: Arc<dyn ClockPort>,
+    pub(crate) last_session_pulse_at: AtomicU64,
 }
 
 impl ColabCronService {
@@ -153,6 +156,7 @@ impl ColabCronService {
             oauth: Arc::new(NoopOAuthAdapter),
             github_actions: Arc::new(NoopGitHubActionsAdapter),
             clock,
+            last_session_pulse_at: AtomicU64::new(0),
         })
     }
 
