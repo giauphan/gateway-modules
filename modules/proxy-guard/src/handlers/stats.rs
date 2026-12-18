@@ -12,6 +12,8 @@ pub fn handle_get_metrics(service: &ProxyGuardService) -> Value {
     let metrics = service.get_metrics();
     let metered_upstream_bytes = metrics.reconciled_metered_upstream_bytes();
     let resi_upstream_bytes = metrics.residential_upstream_bytes();
+    let static_upstream_bytes = metrics.static_unmetered_upstream_bytes();
+    let static_requests = metrics.static_unmetered_requests();
     let (resi_bytes_tx, resi_bytes_rx) = metrics.residential_tx_rx_bytes();
     let resi_requests = metrics.residential_requests();
     let resi_bytes_saved = metrics.effective_resi_bytes_saved();
@@ -28,6 +30,8 @@ pub fn handle_get_metrics(service: &ProxyGuardService) -> Value {
         (metered_upstream_bytes as f64 / 1_000_000_000.0 * 10_000.0).round() / 10_000.0;
     let gb_resi_upstream_used =
         (resi_upstream_bytes as f64 / 1_073_741_824.0 * 10_000.0).round() / 10_000.0;
+    let gb_static_upstream_used =
+        (static_upstream_bytes as f64 / 1_073_741_824.0 * 10_000.0).round() / 10_000.0;
     let gb_resi_total_original = ((resi_bytes_saved.saturating_add(resi_upstream_bytes)) as f64
         / 1_073_741_824.0
         * 10_000.0)
@@ -88,6 +92,15 @@ pub fn handle_get_metrics(service: &ProxyGuardService) -> Value {
             "gb_resi_upstream_used".to_string(),
             json!(gb_resi_upstream_used),
         );
+        obj.insert(
+            "static_upstream_bytes".to_string(),
+            json!(static_upstream_bytes),
+        );
+        obj.insert(
+            "gb_static_upstream_used".to_string(),
+            json!(gb_static_upstream_used),
+        );
+        obj.insert("static_requests".to_string(), json!(static_requests));
         obj.insert(
             "gb_estimated_unmetered".to_string(),
             json!(gb_estimated_unmetered),

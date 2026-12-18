@@ -351,6 +351,24 @@ impl FlowMetrics {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// Sums wire bytes (`tx + rx`) attributed specifically to unmetered static IP / VPN / datacenter pools.
+    pub fn static_unmetered_upstream_bytes(&self) -> u64 {
+        self.pool_stats
+            .iter()
+            .filter(|(pool, _)| super::proxy_types::is_static_or_unmetered_pool(pool))
+            .map(|(_, st)| st.bytes_tx.saturating_add(st.bytes_rx))
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Sums request counts attributed specifically to unmetered static IP / VPN / datacenter pools.
+    pub fn static_unmetered_requests(&self) -> u64 {
+        self.pool_stats
+            .iter()
+            .filter(|(pool, _)| super::proxy_types::is_static_or_unmetered_pool(pool))
+            .map(|(_, st)| st.requests)
+            .fold(0u64, u64::saturating_add)
+    }
+
     /// Returns RESI-scoped bytes saved (excluding static/unmetered pools).
     pub fn effective_resi_bytes_saved(&self) -> u64 {
         if self.resi_savings_tracked {
@@ -450,13 +468,20 @@ impl FlowMetrics {
         } else {
             report.pool_key.trim()
         };
+        let has_wire_or_forwarded =
+            report.forwarded_requests > 0 || report.effective_upstream_bytes() > 0;
+        let has_pre_intercept_savings_only = !has_wire_or_forwarded
+            && (explicit_events > 0
+                || report.bytes_saved > 0
+                || report.cache_hits > 0
+                || report.cache_bytes_saved > 0);
 
-        let entry = self.pool_stats.entry(pool_name.to_string()).or_default();
-        if explicit_events == 0 {
+        if explicit_events == 0 && !has_pre_intercept_savings_only {
             self.total_requests = self.total_requests.saturating_add(1);
             self.forwarded_requests = self.forwarded_requests.saturating_add(1);
+            let entry = self.pool_stats.entry(pool_name.to_string()).or_default();
             entry.requests = entry.requests.saturating_add(1);
-        } else {
+        } else if explicit_events > 0 {
             self.total_requests = self.total_requests.saturating_add(explicit_events);
             self.blocked_requests = self.blocked_requests.saturating_add(counted_blocked);
             if !is_static {
@@ -469,7 +494,15 @@ impl FlowMetrics {
             self.direct_bypassed_requests = self
                 .direct_bypassed_requests
                 .saturating_add(report.direct_bypassed_requests);
-            entry.requests = entry.requests.saturating_add(explicit_events);
+            if has_wire_or_forwarded {
+                let entry = self.pool_stats.entry(pool_name.to_string()).or_default();
+                entry.requests = entry.requests.saturating_add(explicit_events);
+            } else if report.direct_bypassed_requests > 0 {
+                let direct_entry = self.pool_stats.entry("direct".to_string()).or_default();
+                direct_entry.requests = direct_entry
+                    .requests
+                    .saturating_add(report.direct_bypassed_requests);
+            }
         }
 
         let transfer_bytes = report.bytes_tx.saturating_add(report.bytes_rx);
@@ -483,6 +516,7 @@ impl FlowMetrics {
             self.resi_bytes_saved = self.resi_bytes_saved.saturating_add(report.bytes_saved);
         }
         self.upstream_bytes_used = self.upstream_bytes_used.saturating_add(upstream_used);
+        let entry = self.pool_stats.entry(pool_name.to_string()).or_default();
         if upstream_used > 0 && transfer_bytes == 0 {
             self.bytes_rx = self.bytes_rx.saturating_add(upstream_used);
             entry.bytes_rx = entry.bytes_rx.saturating_add(upstream_used);
@@ -622,6 +656,7 @@ mod tests {
         metrics.record_upstream_transfer("surfshark", 2 * 1024 * 1024, 20 * 1024 * 1024);
 
         assert_eq!(metrics.residential_upstream_bytes(), 200 * 1024 * 1024);
+        assert_eq!(metrics.static_unmetered_upstream_bytes(), 22 * 1024 * 1024);
         assert_eq!(metrics.upstream_bytes_used, 222 * 1024 * 1024);
 
         let unmetered = ProxyReportMetrics {

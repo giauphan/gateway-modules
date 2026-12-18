@@ -119,6 +119,8 @@ pub fn render_dashboard_html_with_context(
 
     let metered_upstream_bytes = metrics.reconciled_metered_upstream_bytes();
     let resi_upstream_bytes = metrics.residential_upstream_bytes();
+    let static_upstream_bytes = metrics.static_unmetered_upstream_bytes();
+    let static_reqs = metrics.static_unmetered_requests();
     let (resi_tx_bytes, resi_rx_bytes) = metrics.residential_tx_rx_bytes();
     let resi_reqs = metrics.residential_requests();
     let resi_saved_bytes = metrics.effective_resi_bytes_saved();
@@ -264,9 +266,23 @@ pub fn render_dashboard_html_with_context(
     let resi_compact = crate::domain::format_bytes_compact(resi_upstream_bytes);
     let resi_tx_compact = crate::domain::format_bytes_compact(resi_tx_bytes);
     let resi_rx_compact = crate::domain::format_bytes_compact(resi_rx_bytes);
-    let non_resi_compact = crate::domain::format_bytes_compact(
-        metered_upstream_bytes.saturating_sub(resi_upstream_bytes),
-    );
+    let non_resi_bytes = metered_upstream_bytes.saturating_sub(resi_upstream_bytes);
+    let non_resi_compact = crate::domain::format_bytes_compact(non_resi_bytes);
+    let effective_static_bytes = if static_upstream_bytes > 0 || non_resi_bytes == 0 {
+        static_upstream_bytes
+    } else {
+        non_resi_bytes
+    };
+    let static_compact = crate::domain::format_bytes_compact(effective_static_bytes);
+    let other_non_resi_bytes = non_resi_bytes.saturating_sub(effective_static_bytes);
+    let legacy_other_note = if other_non_resi_bytes > 0 {
+        format!(
+            " &middot; +{} default pool",
+            crate::domain::format_bytes_compact(other_non_resi_bytes)
+        )
+    } else {
+        String::new()
+    };
     let tx_compact = crate::domain::format_bytes_compact(metrics.bytes_tx);
     let rx_compact = crate::domain::format_bytes_compact(metrics.bytes_rx);
     let upstream_metric_headline = if metered_upstream_bytes == 0 && est_unmetered_bytes > 0 {
@@ -407,8 +423,8 @@ pub fn render_dashboard_html_with_context(
       </div>
       <div style="padding:8px 12px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);">
         <div class="muted" style="font-size:11px;">Static / Unmetered Non-RESI</div>
-        <div style="font-size:16px;font-weight:700;color:#79c0ff;">{non_resi_compact} <span class="muted" style="font-size:12px;font-weight:400;">(0 B logged)</span></div>
-        <div class="muted" style="font-size:11px;">Direct pass-through &middot; 0 fake GB savings</div>
+        <div style="font-size:16px;font-weight:700;color:#79c0ff;">{static_compact} <span class="muted" style="font-size:12px;font-weight:400;">({static_reqs} reqs &middot; logs skipped)</span></div>
+        <div class="muted" style="font-size:11px;">Direct pass-through &middot; 0 fake GB savings{legacy_other_note}</div>
       </div>
     </div>
     <div class="bar-track" style="height:10px;">
