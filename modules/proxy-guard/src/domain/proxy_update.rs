@@ -3,9 +3,12 @@
 //! Clean Architecture: Core Domain Layer (Submodule of `domain`).
 
 use super::proxy::{parse_country_input, ProxyAuth, ProxyProtocol, UpstreamProxy};
-use super::proxy_parser::{parse_structured_port, url_encode_userinfo};
+use super::proxy_parser::{infer_provider_host_country, parse_structured_port};
 use super::proxy_region::{
     infer_provider_host_region, is_auto_region_token, normalize_region_code,
+};
+use super::proxy_tls_sni::{
+    extract_tls_sni_from_json_obj, extract_tls_sni_from_url_query, format_proxy_url,
 };
 use super::proxy_types::StickySessionConfig;
 use serde_json::Value;
@@ -18,6 +21,7 @@ pub struct UpstreamProxyUpdate {
     pub protocol: Option<ProxyProtocol>,
     pub host: Option<String>,
     pub port: Option<u16>,
+    pub tls_sni: Option<Option<String>>,
     pub account: Option<String>,
     pub password: Option<String>,
     pub clear_auth: bool,
@@ -194,7 +198,7 @@ impl UpstreamProxyUpdate {
         }
         let patch = Self::from_json_with_id(body, obj, String::new())?;
         if !patch.has_any_change() {
-            return Err("At least one field to update (e.g. 'password', 'account', 'country', 'region', 'pool_name', 'enabled', 'reset_health') is required".to_string());
+            return Err("At least one field to update (e.g. 'password', 'account', 'tls_sni', 'country', 'region', 'pool_name', 'enabled', 'reset_health') is required".to_string());
         }
         Ok((ids, patch))
     }
@@ -205,6 +209,7 @@ impl UpstreamProxyUpdate {
             || self.protocol.is_some()
             || self.host.is_some()
             || self.port.is_some()
+            || self.tls_sni.is_some()
             || self.account.is_some()
             || self.password.is_some()
             || self.clear_auth
@@ -245,6 +250,8 @@ impl UpstreamProxyUpdate {
 
         let host = opt_trimmed_str(obj, &["server_address", "serverAddress", "host", "server"])
             .filter(|s| !s.is_empty());
+
+        let tls_sni = extract_tls_sni_from_json_obj(obj)?;
 
         let account = if obj.contains_key("account") || obj.contains_key("username") {
             opt_trimmed_str(obj, &["account", "username"])
@@ -291,6 +298,7 @@ impl UpstreamProxyUpdate {
             protocol,
             host,
             port,
+            tls_sni,
             account,
             password,
             clear_auth: obj
@@ -349,11 +357,16 @@ impl UpstreamProxyUpdate {
         if let Some(proto) = self.protocol {
             updated.protocol = proto;
         }
+        let mut host_query_sni = None;
         if let Some(ref raw_host) = self.host {
-            let trimmed = raw_host
+            let without_scheme = raw_host
                 .split_once("://")
                 .map(|(_, r)| r)
-                .unwrap_or(raw_host)
+                .unwrap_or(raw_host);
+            if let Some((_, q)) = without_scheme.split_once('?') {
+                host_query_sni = extract_tls_sni_from_url_query(q)?;
+            }
+            let trimmed = without_scheme
                 .split(['/', '?', '#'])
                 .next()
                 .unwrap_or(raw_host)
@@ -365,6 +378,19 @@ impl UpstreamProxyUpdate {
         }
         if let Some(port) = self.port {
             updated.port = port;
+        }
+
+        if let Some(ref sni_patch) = self.tls_sni {
+            updated.tls_sni = sni_patch
+                .as_ref()
+                .filter(|s| !s.eq_ignore_ascii_case(&updated.host))
+                .cloned();
+        } else if let Some(q_sni) = host_query_sni {
+            updated.tls_sni = (!q_sni.eq_ignore_ascii_case(&updated.host)).then_some(q_sni);
+        } else if updated.protocol != ProxyProtocol::Https
+            || (host_changed && !updated.is_raw_ip_host())
+        {
+            updated.tls_sni = None;
         }
 
         if self.url.is_none() {
@@ -401,11 +427,19 @@ impl UpstreamProxyUpdate {
                 updated.region = None;
                 updated.region_only = false;
             }
+        } else if updated.country.is_none() && !updated.region_only {
+            updated.country = infer_provider_host_country(&updated.host).or_else(|| {
+                updated
+                    .tls_sni
+                    .as_deref()
+                    .and_then(infer_provider_host_country)
+            });
         }
 
         match &self.region {
             Some(Some(reg)) if reg == "AUTO" => {
-                updated.region = infer_provider_host_region(&updated.host).map(str::to_string);
+                updated.region =
+                    infer_provider_host_region(updated.tls_server_name()).map(str::to_string);
                 updated.region_only = self.region_only.unwrap_or(true);
             }
             Some(Some(reg)) => {
@@ -421,8 +455,8 @@ impl UpstreamProxyUpdate {
             None => {
                 if let Some(ro) = self.region_only {
                     updated.region_only = ro;
-                } else if host_changed && updated.country.is_none() {
-                    if let Some(inferred) = infer_provider_host_region(&updated.host) {
+                } else if (host_changed || self.tls_sni.is_some()) && updated.country.is_none() {
+                    if let Some(inferred) = infer_provider_host_region(updated.tls_server_name()) {
                         updated.region = Some(inferred.to_string());
                         updated.region_only = true;
                     }
@@ -439,22 +473,14 @@ impl UpstreamProxyUpdate {
             updated.auth.as_ref(),
             updated.country.as_deref(),
         );
-        updated.url = match &updated.auth {
-            Some(a) => format!(
-                "{}://{}:{}@{}:{}",
-                updated.protocol.scheme(),
-                url_encode_userinfo(&a.username),
-                url_encode_userinfo(&a.password),
-                updated.host,
-                updated.port
-            ),
-            None => format!(
-                "{}://{}:{}",
-                updated.protocol.scheme(),
-                updated.host,
-                updated.port
-            ),
-        };
+        updated.url = format_proxy_url(
+            updated.protocol,
+            &updated.host,
+            updated.port,
+            updated.auth.as_ref(),
+            updated.tls_sni.as_deref(),
+            false,
+        );
 
         if let Some(ref name) = self.name {
             updated.name.clone_from(name);
@@ -476,11 +502,15 @@ impl UpstreamProxyUpdate {
         if let Some(weight) = self.weight {
             updated.weight = weight;
         }
-        let creds_changed = self.url.is_some()
+        let creds_or_tls_changed = self.url.is_some()
+            || self.host.is_some()
+            || self.tls_sni.is_some()
             || self.account.is_some()
             || self.password.is_some()
             || self.clear_auth;
-        if self.reset_health || (creds_changed && existing.quarantined_until_epoch_secs.is_some()) {
+        if self.reset_health
+            || (creds_or_tls_changed && existing.quarantined_until_epoch_secs.is_some())
+        {
             updated.failure_count = 0;
             updated.quarantined_until_epoch_secs = None;
             updated.cooldown_until_epoch_secs = None;
