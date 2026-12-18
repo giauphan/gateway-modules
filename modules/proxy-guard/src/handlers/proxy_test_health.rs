@@ -78,7 +78,7 @@ pub(super) fn record_test_health_and_log(
         if let Some(alias) = probed_alias_id.filter(|a| *a != proxy.id) {
             service.invalidate_proxy_exit_ip(alias, None);
         }
-    } else if permanent_tls_err {
+    } else if permanent_tls_err && group_counts.is_none() {
         let query = ProxySelectionQuery {
             client_ip: non_empty_body_str(body, "client_ip"),
             session_id: non_empty_body_str(body, "session_id"),

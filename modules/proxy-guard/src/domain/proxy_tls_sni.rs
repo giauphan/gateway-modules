@@ -11,7 +11,7 @@
 use super::proxy::{ProxyAuth, ProxyProtocol, UpstreamProxy};
 use super::proxy_parser::{has_malformed_auth_username, url_decode, url_encode_userinfo};
 use super::proxy_region::normalize_region_code;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use std::net::IpAddr;
 
@@ -28,10 +28,40 @@ const DNS_CERT_ONLY_PROVIDER_TAGS: &[&str] = &[
 ];
 
 /// Domain Value Object representing a normalized, RFC-valid DNS hostname for TLS Server Name Indication.
-/// Guaranteed by construction never to be empty, never to contain ports/paths/control chars, and never to be an IP literal.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Guaranteed by construction (including `Deserialize`) never to be empty, never to contain
+/// ports/paths/control chars/trailing dots, and never to be an IP literal.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct TlsSniHostname(String);
+
+impl<'de> Deserialize<'de> for TlsSniHostname {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Normalizes an optional `tls_sni` string during deserialization of persisted `UpstreamProxy` records.
+/// Trims whitespace/trailing dots and lowercases valid DNS names while treating blank strings as `None`.
+pub(crate) fn deserialize_opt_tls_sni<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    let Some(raw) = opt else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        normalize_and_validate_tls_sni(trimmed).unwrap_or_else(|_| trimmed.to_ascii_lowercase()),
+    ))
+}
 
 impl TlsSniHostname {
     /// Parses and validates a raw TLS SNI DNS hostname into a canonical lowercase [`TlsSniHostname`].
@@ -339,10 +369,14 @@ pub(crate) fn validate_proxy_for_persistence(proxy: &UpstreamProxy) -> Result<()
 }
 
 /// Returns `true` when a TLS error message indicates a deterministic X.509 certificate / SNI
-/// mismatch (rather than a transient TCP reset or timeout), warranting immediate global quarantine.
+/// mismatch (rather than a transient TCP reset, timeout, or minor clock-skew `NotValidYet`),
+/// warranting immediate quarantine.
 #[must_use]
 pub fn is_permanent_tls_cert_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
+    if lower.contains("notvalidyet") || lower.contains("not valid yet") {
+        return false;
+    }
     lower.contains("invalid peer certificate")
         || lower.contains("certificate not valid for name")
         || lower.contains("notvalidforname")
@@ -398,8 +432,8 @@ pub fn extract_suggested_san_hostname_from_tls_error(err: &str) -> Option<String
     best.map(|(_, host)| host)
 }
 
-/// Formats an upstream `rustls` handshake error, prepending the extracted SAN hostname and
-/// `?sni=` remediation hint upfront so 240-char persisted `last_error` columns never truncate it.
+/// Formats an upstream `rustls` handshake error, prepending a compact `?sni=<suggested>`
+/// remediation hint upfront so 240-char persisted `last_error` columns never truncate long SANs.
 #[must_use]
 pub fn format_tls_handshake_error(dial_host: &str, sni_host: &str, err_display: &str) -> String {
     if is_ip_literal_host(sni_host)
@@ -409,11 +443,11 @@ pub fn format_tls_handshake_error(dial_host: &str, sni_host: &str, err_display: 
     {
         if let Some(suggested) = extract_suggested_san_hostname_from_tls_error(err_display) {
             return format!(
-                "TLS handshake failed with '{sni_host}' [hint: no IP SAN for '{dial_host}'; use '{suggested}' or '?sni={suggested}']: {err_display}"
+                "TLS handshake failed ['{dial_host}' -> '?sni={suggested}']: {err_display}"
             );
         }
         return format!(
-            "TLS handshake failed with '{sni_host}' [hint: no IP SAN for '{dial_host}'; use provider FQDN or '?sni=<hostname>']: {err_display}"
+            "TLS handshake failed [no IP SAN for '{dial_host}'; use provider FQDN or '?sni=<hostname>']: {err_display}"
         );
     }
     format!("TLS handshake failed with '{sni_host}': {err_display}")

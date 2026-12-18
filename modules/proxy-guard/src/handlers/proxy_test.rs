@@ -9,8 +9,9 @@ pub use super::proxy_test_batch::{handle_test_all_proxies, ProxyGroupHostTest};
 pub(super) use super::proxy_test_health::record_test_health_and_log;
 use super::proxy_test_health::sync_requested_alias_exit_ip;
 use crate::domain::{
-    extract_suggested_san_hostname_from_tls_error, extract_tls_sni_from_json_obj, ProxyProtocol,
-    ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy, UpstreamProxyUpdate,
+    extract_suggested_san_hostname_from_tls_error, extract_tls_sni_from_json_obj,
+    is_permanent_tls_cert_error, ProxyProtocol, ProxyRotationStrategy, ProxySelectionQuery,
+    UpstreamProxy, UpstreamProxyUpdate,
 };
 use crate::ports::ProxyPoolManagementPort;
 use crate::proxy_server::probe::{
@@ -291,7 +292,16 @@ fn execute_group_proxy_test(
         let host_outcomes: Vec<(String, bool, u64)> = group_results
             .iter()
             .map(|r| {
-                let ttl = if r.probe.auth_error { 3600 } else { 900 };
+                let is_perm_tls = r
+                    .probe
+                    .error
+                    .as_deref()
+                    .is_some_and(is_permanent_tls_cert_error);
+                let ttl = if r.probe.auth_error || is_perm_tls {
+                    3600
+                } else {
+                    900
+                };
                 (r.host.clone(), r.probe.ok, ttl)
             })
             .collect();

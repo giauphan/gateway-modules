@@ -270,11 +270,15 @@ impl Drop for MockTlsHttpsProxy {
 
 #[test]
 fn test_tls_sni_url_json_update_parsing_validation_and_storage_roundtrip() {
-    // 0. Domain Value Object TlsSniHostname ("Parse, Don't Validate")
+    // 0. Domain Value Object TlsSniHostname ("Parse, Don't Validate", including serde Deserialize)
     let vo = TlsSniHostname::parse("US-West-084.TotallyACDN.com.").expect("valid TlsSniHostname");
     assert_eq!(vo.as_str(), "us-west-084.totallyacdn.com");
     assert_eq!(vo.to_string(), "us-west-084.totallyacdn.com");
     assert!(TlsSniHostname::try_from("198.54.131.211").is_err());
+    let deser_vo: TlsSniHostname =
+        serde_json::from_str("\"  Edge-01.TotallyACDN.com. \"").expect("deser normalized");
+    assert_eq!(deser_vo.as_str(), "edge-01.totallyacdn.com");
+    assert!(serde_json::from_str::<TlsSniHostname>("\"198.54.131.211\"").is_err());
 
     // 1. Raw-IP HTTPS proxy with ?sni= infers country ("US" / "CA") and region ("NA") automatically
     let px_us = UpstreamProxy::parse(
@@ -305,6 +309,30 @@ fn test_tls_sni_url_json_update_parsing_validation_and_storage_roundtrip() {
         "https://asffo4al-3uw2r7x:secret@198.54.131.211:443?sni=us-west-084.totallyacdn.com#US"
     );
     px_us.validate_for_persistence().expect("valid persistence");
+
+    // Deserializing UpstreamProxy with non-canonical whitespace/trailing-dot tls_sni normalizes cleanly
+    let mut dirty_json = serde_json::to_value(&px_us).expect("to value");
+    dirty_json["tls_sni"] = json!("  US-West-084.TotallyACDN.com. ");
+    let restored_dirty: UpstreamProxy =
+        serde_json::from_value(dirty_json).expect("deserialize dirty tls_sni");
+    assert_eq!(
+        restored_dirty.tls_sni.as_deref(),
+        Some("us-west-084.totallyacdn.com")
+    );
+    assert_eq!(
+        restored_dirty.tls_server_name(),
+        "us-west-084.totallyacdn.com"
+    );
+
+    // Structured JSON url with ?sni=na1.px.enzonic.com overridden by "tls_sni": null clears stale SNI region
+    let cleared_reg = UpstreamProxy::parse_from_json(&json!({
+        "url": "https://u:p@93.184.216.34:443?sni=na1.px.enzonic.com",
+        "tls_sni": null
+    }))
+    .expect("parse cleared sni");
+    assert_eq!(cleared_reg.tls_sni, None);
+    assert_eq!(cleared_reg.region, None);
+    assert!(!cleared_reg.region_only);
 
     let reparsed =
         UpstreamProxy::parse(&px_us.pool_line(), None, None, None).expect("reparse pool_line");
@@ -357,9 +385,12 @@ fn test_tls_sni_url_json_update_parsing_validation_and_storage_roundtrip() {
     )
     .is_err());
 
-    // 4. SAN suggestion extraction picks non-IKE provider FQDN from exact Windscribe rustls error
+    // 4. SAN suggestion extraction, NotValidYet clock-skew exclusion, and 240-char long-SAN preservation
     let real_windscribe_err = "invalid peer certificate: certificate not valid for name \"198.54.131.211\"; certificate is only valid for DnsName(\"sea-290-ike.akakamaized.net\"), DnsName(\"sea-290-ike.totallyacdn.com\"), DnsName(\"us-west-084.akakamaized.net\"), DnsName(\"us-west-084.totallyacdn.com\") or DnsName(\"us-west-084.windscribe.com\")";
     assert!(is_permanent_tls_cert_error(real_windscribe_err));
+    assert!(!is_permanent_tls_cert_error(
+        "invalid peer certificate: CertificateNotValidYet"
+    ));
     assert_eq!(
         extract_suggested_san_hostname_from_tls_error(real_windscribe_err).as_deref(),
         Some("us-west-084.totallyacdn.com")
@@ -368,7 +399,23 @@ fn test_tls_sni_url_json_update_parsing_validation_and_storage_roundtrip() {
         format_tls_handshake_error("198.54.131.211", "198.54.131.211", real_windscribe_err);
     assert!(formatted.contains("?sni=us-west-084.totallyacdn.com"));
 
-    // 5. SQLite & FileStorage persistence + UpstreamProxyUpdate with full URL in server_address
+    let long_san = format!(
+        "{}.{}.{}.example.com",
+        "a".repeat(55),
+        "b".repeat(55),
+        "c".repeat(55)
+    );
+    let long_err = format!(
+        "invalid peer certificate: certificate not valid for name \"198.54.131.211\"; valid for DnsName(\"{long_san}\")"
+    );
+    let long_formatted = format_tls_handshake_error("198.54.131.211", "198.54.131.211", &long_err);
+    let truncated_240: String = long_formatted.chars().take(240).collect();
+    assert!(
+        truncated_240.contains(&format!("?sni={long_san}")),
+        "240-char persisted last_error must retain complete ?sni=, got: {truncated_240}"
+    );
+
+    // 5. SQLite & FileStorage persistence + UpstreamProxyUpdate with full URL & port quarantine reset
     let dir = temp_test_dir("storage_sni");
     let db_path = dir.join("gateway.db");
     let svc = build_sqlite_service(&db_path);
@@ -403,9 +450,20 @@ fn test_tls_sni_url_json_update_parsing_validation_and_storage_roundtrip() {
         Some("ca-west-030.totallyacdn.com")
     );
 
+    // Quarantine saved proxy on wrong port, then verify updating ONLY port clears quarantine
+    svc2.record_proxy_auth_failure_with_reason(&pid, Some("TLS handshake failed on wrong port"));
+    let port_patch = UpstreamProxyUpdate::from_json(&json!({
+        "id": pid,
+        "port": 8443
+    }))
+    .expect("port patch");
+    let port_updated = svc2.update_proxy(port_patch).expect("update port");
+    assert_eq!(port_updated.port, 8443);
+    assert_eq!(port_updated.quarantined_until_epoch_secs, None);
+
     // Updating server_address with embedded scheme://host:port strips :443 cleanly and clears redundant tls_sni
     let patch = UpstreamProxyUpdate::from_json(&json!({
-        "id": pid,
+        "id": port_updated.id,
         "server_address": "https://ca-west-030.totallyacdn.com:443"
     }))
     .expect("patch");

@@ -105,8 +105,8 @@ impl ProxyBridgeResolution {
         let target = if self.use_interceptor || self.auto_https_sni_http_bridge {
             module_proxy
                 .get("http_proxy")
-                .or_else(|| module_proxy.get("url"))
                 .and_then(Value::as_str)
+                .or_else(|| module_proxy.get("url").and_then(Value::as_str))
                 .unwrap_or(direct_url)
         } else {
             direct_url

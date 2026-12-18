@@ -16,7 +16,7 @@ use super::proxy_region::{
     is_unambiguous_region_token, normalize_region_code, strip_trailing_region_annotation,
 };
 use super::proxy_tls_sni::{
-    format_proxy_url, is_ip_literal_host, normalize_and_validate_tls_sni,
+    deserialize_opt_tls_sni, format_proxy_url, is_ip_literal_host, normalize_and_validate_tls_sni,
     validate_proxy_for_persistence,
 };
 pub use super::proxy_types::{
@@ -70,7 +70,11 @@ pub struct UpstreamProxy {
     pub host: String,
     pub port: u16,
     /// Optional DNS hostname used for TLS SNI and X.509 certificate verification on raw-IP `https://` proxies.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_tls_sni",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tls_sni: Option<String>,
     pub auth: Option<ProxyAuth>,
     pub country: Option<String>,
@@ -272,7 +276,8 @@ impl UpstreamProxy {
     pub fn tls_server_name(&self) -> &str {
         self.tls_sni
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().trim_end_matches('.'))
+            .filter(|s| !s.is_empty())
             .unwrap_or(&self.host)
     }
 
@@ -281,7 +286,8 @@ impl UpstreamProxy {
     pub fn has_custom_tls_sni(&self) -> bool {
         self.tls_sni
             .as_deref()
-            .is_some_and(|sni| !sni.trim().is_empty() && !sni.eq_ignore_ascii_case(&self.host))
+            .map(|s| s.trim().trim_end_matches('.'))
+            .is_some_and(|sni| !sni.is_empty() && !sni.eq_ignore_ascii_case(&self.host))
     }
 
     /// Returns `true` when `host` is an IPv4 or IPv6 literal rather than a DNS hostname.
@@ -295,6 +301,7 @@ impl UpstreamProxy {
         tls_sni: Option<String>,
         allow_recompute_geo: bool,
     ) -> Result<Self, String> {
+        let prev_sni = self.tls_sni.clone();
         let normalized = match tls_sni {
             Some(raw) => {
                 if self.protocol != ProxyProtocol::Https {
@@ -309,6 +316,24 @@ impl UpstreamProxy {
             None => None,
         };
         self.tls_sni = normalized;
+        if allow_recompute_geo && self.tls_sni.is_none() && prev_sni.is_some() {
+            let auth_has_reg = self.auth.as_ref().is_some_and(|a| {
+                extract_region_from_auth_text(&a.username).is_some()
+                    || extract_region_from_auth_text(&a.password).is_some()
+            });
+            if !auth_has_reg && infer_provider_host_region(&self.host).is_none() {
+                self.region = None;
+                self.region_only = false;
+            }
+            let auth_has_cc = self
+                .auth
+                .as_ref()
+                .and_then(extract_country_from_auth)
+                .is_some();
+            if !auth_has_cc && infer_provider_host_country(&self.host).is_none() {
+                self.country = None;
+            }
+        }
         if allow_recompute_geo && !self.is_region_only() && self.country.is_none() {
             self.country = self
                 .tls_sni

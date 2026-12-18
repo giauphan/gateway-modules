@@ -558,6 +558,8 @@ impl UpstreamProxyUpdate {
         }
         let creds_or_tls_changed = self.url.is_some()
             || self.host.is_some()
+            || updated.port != existing.port
+            || updated.protocol != existing.protocol
             || self.tls_sni.is_some()
             || self.account.is_some()
             || self.password.is_some()
