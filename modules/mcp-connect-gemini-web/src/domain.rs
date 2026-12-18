@@ -78,10 +78,11 @@ pub const SERVER_INSTRUCTIONS: &str =
 Use agy_server_status to check server health and git state, agy_ask_readonly \
 for read-only code inspection or planning, agy_write_files to write codebase \
 files directly into an allowed workspace, agy_run_command to execute allowlisted \
-local dev/git/gh commands, agy_ssh_exec to run commands on configured SSH hosts \
-(such as sandbox-video), agy_cleanup to safely remove temp/release files, prune \
-worktrees, run cargo clean, or atomically swap & reload the bridge binary, and \
-agy_run_task for full autonomous agentic tasks.";
+local dev/git/gh commands, agy_ssh_exec to upload non-secret release artifacts \
+and run commands on configured SSH hosts (such as sandbox-video or server-game), \
+agy_cleanup to safely remove temp/release files, prune worktrees, run cargo clean, \
+atomically swap binaries, or live-reload config.json, and agy_run_task for full \
+autonomous agentic tasks.";
 
 #[derive(Debug, Error)]
 pub enum DomainError {
@@ -416,7 +417,7 @@ pub fn tools_schema(
 fn cleanup_tool_schema() -> Value {
     json!({
         "name": "agy_cleanup",
-        "description": "Safely cleans up temporary/release files inside ALLOWED_ROOT or /tmp, prunes stale git worktrees, runs cargo clean, atomically installs compiled binaries without 'Text file busy' (ETXTBSY), and optionally triggers a graceful bridge reload. Hard-blocks git repo roots and protected credential paths.",
+        "description": "Safely cleans up temporary/release files inside ALLOWED_ROOT or /tmp, prunes stale git worktrees, runs cargo clean, atomically installs compiled binaries without 'Text file busy' (ETXTBSY), and live-reloads config.json in-memory (or triggers a supervised daemon restart when AGY_SUPERVISED_DAEMON=1). Hard-blocks git repo roots and protected credential paths.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -457,13 +458,13 @@ fn cleanup_tool_schema() -> Value {
                 },
                 "reload_bridge": {
                     "type": "boolean",
-                    "description": "If true (and dry_run=false), schedules a graceful self-exit 500ms after replying so the watchdog/systemd restarts the updated bridge."
+                    "description": "If true (and dry_run=false), reloads config.json (including ssh_allowed_hosts) in-memory immediately; schedules process exit only when AGY_SUPERVISED_DAEMON=1."
                 }
             },
             "additionalProperties": false
         },
         "annotations": {
-            "title": "Cleanup Workspace Artifacts & Atomic Reload",
+            "title": "Cleanup Workspace Artifacts & Reload Bridge Config",
             "readOnlyHint": false,
             "destructiveHint": true,
             "idempotentHint": true,
@@ -480,7 +481,7 @@ fn ssh_exec_tool_schema(ssh_allowed_hosts: &[String]) -> Value {
     };
     json!({
         "name": "agy_ssh_exec",
-        "description": format!("Executes a command over non-interactive SSH (BatchMode=yes) on an allowlisted remote host alias configured in ~/.ssh/config (allowed hosts: {hosts_hint}). Blocks destructive commands (sudo, rm -rf /, force-push) and credential paths."),
+        "description": format!("Optionally uploads a verified non-secret workspace artifact via scp and/or executes a command over non-interactive SSH (BatchMode=yes) on an allowlisted remote host alias configured in ~/.ssh/config (allowed hosts: {hosts_hint}). Blocks destructive commands (sudo, rm -rf /, force-push) and credential paths."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -490,7 +491,15 @@ fn ssh_exec_tool_schema(ssh_allowed_hosts: &[String]) -> Value {
                 },
                 "command": {
                     "type": "string",
-                    "description": "Remote shell command or deploy script to execute on the target host."
+                    "description": "Remote shell command or deploy script to execute on the target host (optional when upload_src and upload_dst are provided)."
+                },
+                "upload_src": {
+                    "type": "string",
+                    "description": "Optional local non-secret file inside ALLOWED_ROOT to upload via scp before running command."
+                },
+                "upload_dst": {
+                    "type": "string",
+                    "description": "Optional remote destination path under /tmp/ or /home/ when upload_src is specified."
                 },
                 "timeout_sec": {
                     "type": "integer",
@@ -499,11 +508,11 @@ fn ssh_exec_tool_schema(ssh_allowed_hosts: &[String]) -> Value {
                     "description": "Timeout in seconds (default 120, max 300)."
                 }
             },
-            "required": ["host", "command"],
+            "required": ["host"],
             "additionalProperties": false
         },
         "annotations": {
-            "title": "Run Command on Allowlisted SSH Host",
+            "title": "Upload Artifact & Run Command on Allowlisted SSH Host",
             "readOnlyHint": false,
             "destructiveHint": true,
             "idempotentHint": false,
