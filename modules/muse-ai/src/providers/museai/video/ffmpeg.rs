@@ -584,6 +584,9 @@ fn run_normalized_reencode_concat(
     Ok(())
 }
 
+/// Maximum MP4 size kept un-transcoded so 30s–60s Muse Video 2 clips stay safely under Telegram Bot API's 50 MB `sendVideo` cap.
+pub const TELEGRAM_SAFE_VIDEO_MAX_BYTES: u64 = 45 * 1024 * 1024;
+
 /// Concatenates one or more local MP4 clips sequentially into `output_path` atomically.
 pub fn stitch_video_clips(clip_paths: &[PathBuf], output_path: &Path) -> io::Result<()> {
     stitch_video_clips_with_aspect(clip_paths, output_path, None)
@@ -627,12 +630,19 @@ pub fn stitch_video_clips_with_aspect(
         None => true,
     };
 
-    if clip_paths.len() == 1 && matches_target_aspect {
+    let total_input_bytes: u64 = clip_paths
+        .iter()
+        .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+        .sum();
+    let within_tg_limit = total_input_bytes <= TELEGRAM_SAFE_VIDEO_MAX_BYTES;
+
+    if clip_paths.len() == 1 && matches_target_aspect && within_tg_limit {
         fs::copy(&clip_paths[0], &tmp_out)?;
         return finalize_stitched_output(&tmp_out, output_path);
     }
 
     let compatible_for_copy = matches_target_aspect
+        && within_tg_limit
         && clip_paths.len() > 1
         && profiles
             .first()
@@ -684,7 +694,10 @@ pub fn ensure_video_aspect_ratio(
     let Some(prof) = probe_clip_profile(video_path) else {
         return Ok(());
     };
-    if profile_matches_aspect_ratio(&prof, tw, th) {
+    let oversized = fs::metadata(video_path)
+        .map(|m| m.len() > TELEGRAM_SAFE_VIDEO_MAX_BYTES)
+        .unwrap_or(false);
+    if profile_matches_aspect_ratio(&prof, tw, th) && !oversized {
         return Ok(());
     }
     let clips = [video_path.to_path_buf()];

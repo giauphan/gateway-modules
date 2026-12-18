@@ -199,6 +199,10 @@ pub fn cleanup_cycle_with_config(ttl_secs: u64, config: &Config) -> (usize, usiz
         }
     }
 
+    if let Some(ref pool) = global_pool {
+        let _ = pool.purge_expired_ledger_clips();
+    }
+
     let threads_cleaned =
         cleanup_tracked_threads_with_ttl_and_config(ttl_secs, config, global_pool.as_deref());
 

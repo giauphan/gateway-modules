@@ -90,6 +90,16 @@ impl SqliteAccountStore {
         &self.table_name
     }
 
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn table_prefix(&self) -> &str {
+        self.table_name
+            .strip_suffix("account")
+            .unwrap_or("mod_muse_ai__")
+    }
+
     pub fn load_accounts(&self) -> io::Result<Vec<MuseAccount>> {
         let conn = self.connect()?;
         let sql = format!(
