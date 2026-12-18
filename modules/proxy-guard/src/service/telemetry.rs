@@ -87,19 +87,41 @@ impl ProxyGuardService {
         Ok(())
     }
 
-    pub fn flush_metrics(&self) -> Result<(), String> {
-        let _guard = self.metrics_lock.lock().map_err(|e| e.to_string())?;
-        let metrics = self
+    /// Atomically merges this process's accumulated delta into backing storage (`BEGIN IMMEDIATE`
+    /// on SQLite) while preserving any concurrent in-flight increments inside this process.
+    fn merge_and_sync_metrics_locked(&self) -> Result<(), String> {
+        let cur_snap = self
             .cached_metrics
             .read()
             .map(|m| m.clone())
             .map_err(|e| e.to_string())?;
-        self.metrics_repo.save_metrics(&metrics)?;
+        let base_snap = self
+            .last_persisted_metrics
+            .read()
+            .map(|m| m.clone())
+            .map_err(|e| e.to_string())?;
+        let delta = cur_snap.delta_since(&base_snap);
+        let merged_db = self.metrics_repo.merge_metrics_delta(&delta)?;
+        if let (Ok(mut live), Ok(mut base)) = (
+            self.cached_metrics.write(),
+            self.last_persisted_metrics.write(),
+        ) {
+            let in_flight = live.delta_since(&cur_snap);
+            *base = merged_db.clone();
+            let mut next_live = merged_db;
+            next_live.add_delta(&in_flight);
+            *live = next_live;
+        }
         self.dirty_metrics_count.store(0, Ordering::Relaxed);
         if let Ok(mut last) = self.last_metrics_flush.lock() {
             *last = Instant::now();
         }
         Ok(())
+    }
+
+    pub fn flush_metrics(&self) -> Result<(), String> {
+        let _guard = self.metrics_lock.lock().map_err(|e| e.to_string())?;
+        self.merge_and_sync_metrics_locked()
     }
 
     /// Marks metrics dirty and persists when either the configured batch threshold
@@ -117,23 +139,16 @@ impl ProxyGuardService {
                 .map(|t| t.elapsed() >= interval)
                 .unwrap_or(false);
         if time_elapsed {
-            self.dirty_metrics_count.store(0, Ordering::Relaxed);
             self.persist_latest_metrics();
         }
     }
 
-    /// Persists the latest in-memory metrics under the metrics lock, preventing
-    /// out-of-order writes or stale snapshots overwriting newer state.
+    /// Merges the latest in-memory metrics delta under `metrics_lock`, preventing `:3128` daemon
+    /// flushes from overwriting sibling `:20129` `POST /proxies/report` updates in SQLite.
     pub(super) fn persist_latest_metrics(&self) {
         if let Ok(_guard) = self.metrics_lock.lock() {
-            if let Ok(metrics) = self.cached_metrics.read() {
-                let snapshot = metrics.clone();
-                drop(metrics);
-                if let Err(e) = self.metrics_repo.save_metrics(&snapshot) {
-                    eprintln!("[proxy-guard] Warning: Failed to persist metrics: {e}");
-                } else if let Ok(mut last) = self.last_metrics_flush.lock() {
-                    *last = Instant::now();
-                }
+            if let Err(e) = self.merge_and_sync_metrics_locked() {
+                eprintln!("[proxy-guard] Warning: Failed to persist metrics delta: {e}");
             }
         }
     }

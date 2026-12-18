@@ -51,6 +51,7 @@ pub struct ProxyGuardService {
     pub(super) default_route: RwLock<DefaultRoute>,
     pub(super) cached_engine: RwLock<RulesEngine>,
     pub(super) cached_metrics: RwLock<FlowMetrics>,
+    pub(super) last_persisted_metrics: RwLock<FlowMetrics>,
     pub(super) dirty_metrics_count: AtomicU64,
     metrics_batch_threshold: AtomicU64,
     metrics_flush_interval_ms: AtomicU64,
@@ -110,6 +111,7 @@ impl ProxyGuardService {
         let engine = RulesEngine::with_default_route(rules, whitelist, default_route.clone());
         let mut metrics = metrics_repo.load_metrics();
         metrics.cost_per_gb_usd = cost_per_gb_usd;
+        let persisted_baseline = metrics.clone();
         let persisted_logs = metrics_repo.load_request_logs();
         let mut initial_logs = VecDeque::with_capacity(100);
         let skip = persisted_logs.len().saturating_sub(100);
@@ -128,6 +130,7 @@ impl ProxyGuardService {
             default_route: RwLock::new(default_route),
             cached_engine: RwLock::new(engine),
             cached_metrics: RwLock::new(metrics),
+            last_persisted_metrics: RwLock::new(persisted_baseline),
             dirty_metrics_count: AtomicU64::new(0),
             metrics_batch_threshold: AtomicU64::new(DEFAULT_METRICS_FLUSH_BATCH_THRESHOLD),
             metrics_flush_interval_ms: AtomicU64::new(DEFAULT_METRICS_FLUSH_INTERVAL_MS),
@@ -246,10 +249,18 @@ impl ProxyGuardService {
     /// Reloads persisted metrics, logs, proxies, rules, and cache settings from storage
     /// so `/custom/proxy-guard/*` reflects live updates from sibling processes.
     pub fn reload_live_state(&self) {
-        if self.dirty_metrics_count.load(Ordering::Relaxed) == 0 {
-            if let Some(fresh_metrics) = self.metrics_repo.reload_metrics_from_disk() {
-                if let Ok(mut lock) = self.cached_metrics.write() {
-                    *lock = fresh_metrics;
+        if self.dirty_metrics_count.load(Ordering::Relaxed) > 0 {
+            let _ = self.flush_metrics();
+        } else if let Ok(_guard) = self.metrics_lock.lock() {
+            if self.dirty_metrics_count.load(Ordering::Relaxed) == 0 {
+                if let Some(fresh_metrics) = self.metrics_repo.reload_metrics_from_disk() {
+                    if let (Ok(mut live), Ok(mut base)) = (
+                        self.cached_metrics.write(),
+                        self.last_persisted_metrics.write(),
+                    ) {
+                        *base = fresh_metrics.clone();
+                        *live = fresh_metrics;
+                    }
                 }
             }
         }
@@ -315,7 +326,6 @@ impl ProxyGuardService {
     }
 
     /// Acquires a rolling 60s sliding-window 25 MiB bandwidth quota bucket for a RESI session/client.
-    /// Named `session_id` buckets also enforce a lifetime byte ceiling (default 12 MiB, `R4-5`).
     pub fn resi_session_quota_bucket(
         &self,
         session_id: Option<&str>,
@@ -363,8 +373,7 @@ impl ProxyGuardService {
         ))
     }
 
-    /// Acquires a rolling 60s sliding-window 50 MiB per-IP ceiling bucket for RESI traffic
-    /// so rotating `session_id` values cannot mint unbounded residential bandwidth quota.
+    /// Acquires a rolling 60s sliding-window 50 MiB per-IP ceiling bucket for RESI traffic.
     pub fn resi_ip_quota_bucket(&self, client_ip: Option<&str>) -> Option<Arc<SlidingQuotaBucket>> {
         let ip = client_ip.map(str::trim).filter(|s| !s.is_empty())?;
         let key = format!("ip:{ip}");
@@ -387,8 +396,6 @@ impl ProxyGuardService {
         )))
     }
 
-    /// Records an HTTP 403 outcome for `(provider, caller_scope)` and returns
-    /// `(consecutive_403_count, fail_fast_triggered)` (`LEAK-6`).
     pub fn record_provider_403(
         &self,
         provider: Option<&str>,
@@ -399,13 +406,11 @@ impl ProxyGuardService {
             .record_403(provider, caller_scope, proxy_id)
     }
 
-    /// Resets the consecutive HTTP 403 streak for `(provider, caller_scope)` on success.
     pub fn reset_provider_403(&self, provider: Option<&str>, caller_scope: Option<&str>) {
         self.consecutive_403_by_provider
             .record_success(provider, caller_scope);
     }
 
-    /// Returns the active consecutive HTTP 403 count for `(provider, caller_scope)`.
     pub fn consecutive_403_for_provider(
         &self,
         provider: Option<&str>,
@@ -415,7 +420,6 @@ impl ProxyGuardService {
             .consecutive_count(provider, caller_scope)
     }
 
-    /// Attaches a file-backed rotating/zipping debug log archive to this service.
     pub fn with_debug_log_archive(mut self, archive: Arc<dyn DebugLogArchivePort>) -> Self {
         self.debug_log_archive = archive;
         self
@@ -433,12 +437,6 @@ impl ProxyGuardService {
         self.debug_log_archive.prune_expired()
     }
 
-    /// Evaluates a live socket request (`:3128` HTTP / CONNECT / SOCKS5) where actual wire bytes
-    /// will be metered via `record_upstream_transfer`, avoiding synthetic 10 KB placeholder estimates
-    /// or double-counted `BypassDirect` savings.
-    /// Evaluates rules for a live socket request without mutating metrics or logs yet,
-    /// allowing pre-dial policy checks (`forbid_resi`, `CleanStrict` 503, `502` dial failure)
-    /// to complete without inflating `forwarded_requests`.
     #[must_use]
     pub fn preview_url_decision(
         &self,
@@ -453,7 +451,6 @@ impl ProxyGuardService {
         }
     }
 
-    /// Commits metrics and audit log for a previously previewed live socket decision.
     pub fn commit_live_proxy_decision(
         &self,
         decision: &FilterDecision,
@@ -465,7 +462,6 @@ impl ProxyGuardService {
         self.append_decision_log(decision, client_ip, upstream_proxy);
     }
 
-    /// Records a zero-byte blocked raw-IP `CONNECT` attempt lacking TLS SNI on a RESI route.
     pub fn record_raw_ip_resi_block(&self, url: &str, client_ip: Option<&str>) {
         let blocked = FilterDecision {
             url: url.to_string(),
@@ -569,7 +565,6 @@ impl ProxyGuardService {
         self.record_decision(&decision, size_override);
 
         let host = crate::rules_engine::extract_host(url);
-
         let action_str = if decision.is_blocked() {
             match decision.action {
                 RuleAction::Block204 => "Blocked (204)".to_string(),
@@ -591,8 +586,7 @@ impl ProxyGuardService {
             "req_{}",
             self.next_req_seq.fetch_add(1, Ordering::Relaxed) + 1
         );
-
-        let log_entry = RequestLogEntry {
+        self.log_request(RequestLogEntry {
             id: req_id,
             timestamp: current_utc_time_str(),
             method: method.to_ascii_uppercase(),
@@ -607,8 +601,7 @@ impl ProxyGuardService {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
             upstream_proxy: None,
-        };
-        self.log_request(log_entry);
+        });
 
         decision
     }
@@ -644,9 +637,7 @@ impl FlowOptimizerPort for ProxyGuardService {
 
             if decision.is_blocked() {
                 blocked_count = blocked_count.saturating_add(1);
-            } else if decision.action == RuleAction::BypassDirect {
-                // Split-routed DIRECT: 0 bytes consumed on paid upstream proxy
-            } else {
+            } else if decision.action != RuleAction::BypassDirect {
                 forwarded_count = forwarded_count.saturating_add(1);
                 optimized_bytes = optimized_bytes.saturating_add(req_size);
             }
@@ -661,7 +652,6 @@ impl FlowOptimizerPort for ProxyGuardService {
             }
         }
         self.persist_latest_metrics();
-        self.dirty_metrics_count.store(0, Ordering::Relaxed);
 
         let orig_mb = (original_bytes as f64) / 1_048_576.0;
         let opt_mb = (optimized_bytes as f64) / 1_048_576.0;
