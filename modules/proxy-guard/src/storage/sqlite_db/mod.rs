@@ -2,20 +2,22 @@
 //!
 //! Clean Architecture: Interface Adapters / Infrastructure Layer.
 //! Persists Proxy Guard rules, metrics, request logs, upstream proxy pool health,
-//! and cache/routing settings directly inside Toolcase Gateway's SQLite database
-//! (`mod_proxy_guard__*` tables registered in `module_tables`).
+//! dispatch decision audit logs, and cache/routing settings directly inside Toolcase Gateway's
+//! SQLite database (`mod_proxy_guard__*` tables registered in `module_tables`).
 
+mod dispatch_decisions;
 mod provider_health;
 mod queries;
 
 use super::config_sync::{apply_config_json, compute_salted_config_hash, resolve_config_file};
 use crate::domain::{
-    BanditEwmaSnapshot, DefaultRoute, FlowMetrics, MetricsCheckpoint, ProviderHealthRecord,
-    ProxyRotationStrategy, RequestLogEntry, Rule, UpstreamProxy,
+    BanditEwmaSnapshot, DefaultRoute, DispatchDecisionEntry, FlowMetrics, MetricsCheckpoint,
+    ProviderHealthRecord, ProxyRotationStrategy, RequestLogEntry, Rule, UpstreamProxy,
 };
 use crate::http_cache::HttpCacheConfig;
 use crate::ports::{MetricsStoragePort, ProxyPoolStoragePort, RuleRepositoryPort};
 use crate::rules_engine::RulesEngine;
+use dispatch_decisions::{append_dispatch_decision_conn, load_dispatch_decisions_conn};
 use provider_health::{
     clear_provider_cooldowns_conn, load_provider_health_conn, save_provider_health_conn,
 };
@@ -642,5 +644,21 @@ impl ProxyPoolStoragePort for GatewaySqliteStorage {
     fn save_bandit_ewma_snapshot(&self, snapshot: &BanditEwmaSnapshot) -> Result<(), String> {
         let conn = self.lock_conn()?;
         save_setting_conn(&conn, "bandit_ewma_snapshot_v1", snapshot)
+    }
+
+    fn append_dispatch_decision(&self, entry: &DispatchDecisionEntry) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        append_dispatch_decision_conn(&conn, entry)
+    }
+
+    fn load_dispatch_decisions(
+        &self,
+        provider: Option<&str>,
+        limit: usize,
+    ) -> Vec<DispatchDecisionEntry> {
+        match self.lock_conn() {
+            Ok(conn) => load_dispatch_decisions_conn(&conn, provider, limit),
+            Err(_) => Vec::new(),
+        }
     }
 }

@@ -4,6 +4,7 @@
 //! Pure business rules with zero transport, framework, or database dependencies.
 
 mod bounded_map;
+pub mod dispatch_decision;
 mod host_stats;
 mod metrics;
 mod metrics_checkpoint;
@@ -20,6 +21,7 @@ mod proxy_update;
 pub mod rules;
 
 pub use bounded_map::{evict_oldest_by_key, GenerationalMap};
+pub use dispatch_decision::{DispatchDecisionEntry, MAX_DISPATCH_DECISIONS};
 pub use host_stats::{ResiHostUsage, MAX_RESI_HOST_ENTRIES};
 pub use metrics::{
     format_bytes_compact, FlowMetrics, FlowOptimizationResult, PoolTrafficStats,

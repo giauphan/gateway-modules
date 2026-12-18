@@ -22,13 +22,13 @@ mod strategy;
 use bandit_ewma::BanditEwmaEngine;
 use client_blocks::ClientIpBlockStore;
 use exit_ip_cache::ExitIpCache;
-use provider_analytics::DispatchDecisionEntry;
 use provider_distribution::ProviderDistributionStore;
 
 use crate::domain::{
     normalize_client_preferred_countries, normalize_provider_preferred_countries,
-    normalize_resi_allowed_providers, PlaywrightProxyConfig, ProxyFeedbackSignal,
-    ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy, UpstreamProxyUpdate,
+    normalize_resi_allowed_providers, DispatchDecisionEntry, PlaywrightProxyConfig,
+    ProxyFeedbackSignal, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
+    UpstreamProxyUpdate, MAX_DISPATCH_DECISIONS,
 };
 use crate::ports::{ProxyPoolManagementPort, ProxyPoolStoragePort};
 pub(crate) use identity::same_proxy_identity;
@@ -108,6 +108,11 @@ impl ProxyPool {
         if let Some(snap) = storage.load_bandit_ewma_snapshot() {
             bandit_ewma.merge_snapshot(&snap);
         }
+        let persisted_decisions: VecDeque<DispatchDecisionEntry> = storage
+            .load_dispatch_decisions(None, MAX_DISPATCH_DECISIONS)
+            .into_iter()
+            .rev()
+            .collect();
         Self {
             storage,
             proxies: RwLock::new(loaded),
@@ -144,7 +149,7 @@ impl ProxyPool {
             bandit_ewma,
             exit_ip_cache: ExitIpCache::new(),
             group_unhealthy_hosts: RwLock::new(HashMap::new()),
-            dispatch_decisions: RwLock::new(VecDeque::with_capacity(64)),
+            dispatch_decisions: RwLock::new(persisted_decisions),
         }
     }
 
