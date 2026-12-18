@@ -5,6 +5,7 @@
 pub mod chat;
 pub mod config;
 pub mod evaluate;
+pub mod provider_analytics;
 pub mod proxy_edit;
 pub mod proxy_lease;
 pub mod proxy_pool;
@@ -19,6 +20,7 @@ mod tools_schema;
 pub use chat::*;
 pub use config::*;
 pub use evaluate::*;
+pub use provider_analytics::*;
 pub use proxy_edit::*;
 pub use proxy_lease::*;
 pub use proxy_pool::*;
@@ -260,6 +262,14 @@ fn handle_custom_route(
     method: &str,
     service: &ProxyGuardService,
 ) -> Option<Value> {
+    if clean_path.ends_with("/providers/analytics")
+        || clean_path.ends_with("/proxies/analytics")
+        || clean_path.ends_with("/analytics/providers")
+    {
+        let body = extract_body_with_query(req, query_str);
+        return Some(handle_provider_analytics(&body, service));
+    }
+
     if clean_path.ends_with("/evaluate") {
         let mut body = if query_str.is_empty() {
             match extract_request_body(req) {

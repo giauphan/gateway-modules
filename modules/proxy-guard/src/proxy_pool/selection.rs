@@ -145,33 +145,36 @@ fn apply_pool_country_tag_filters<'a>(
         }
     }
 
-    // Region-only proxies cannot pin a specific country and MUST ONLY run for requests
-    // that do NOT specify a `country` filter.
-    if let Some(target_country) = query.normalized_country() {
+    let target_countries = query.normalized_countries();
+    if !target_countries.is_empty() {
         candidates.retain(|p| !p.is_region_only());
         if candidates.is_empty() {
             return Vec::new();
         }
+        let primary_cc = &target_countries[0];
         let mut matched: Vec<Cow<'a, UpstreamProxy>> = Vec::with_capacity(candidates.len());
         for p in &candidates {
-            if p.country
-                .as_ref()
-                .is_some_and(|pc| countries_match(pc, &target_country))
-            {
+            let matched_cc = p.country.as_ref().and_then(|pc| {
+                target_countries
+                    .iter()
+                    .find(|tc| countries_match(pc, tc))
+                    .map(String::as_str)
+            });
+            if let Some(eff_cc) = matched_cc {
                 let username_mismatch = p
                     .auth
                     .as_ref()
                     .and_then(|a| extract_country_from_username(&a.username))
-                    .is_some_and(|u_cc| !countries_match(&u_cc, &target_country));
+                    .is_some_and(|u_cc| !countries_match(&u_cc, eff_cc));
                 if username_mismatch {
-                    if let Some(adapted) = p.adapt_country(&target_country) {
+                    if let Some(adapted) = p.adapt_country(eff_cc) {
                         matched.push(Cow::Owned(adapted));
                         continue;
                     }
                 }
                 matched.push(p.clone());
             } else if p.country.is_none() {
-                if let Some(adapted) = p.adapt_country(&target_country) {
+                if let Some(adapted) = p.adapt_country(primary_cc) {
                     matched.push(Cow::Owned(adapted));
                 }
             }
@@ -181,7 +184,7 @@ fn apply_pool_country_tag_filters<'a>(
         } else {
             let adapted: Vec<Cow<'a, UpstreamProxy>> = candidates
                 .iter()
-                .filter_map(|p| p.adapt_country(&target_country).map(Cow::Owned))
+                .filter_map(|p| p.adapt_country(primary_cc).map(Cow::Owned))
                 .collect();
             if !adapted.is_empty() {
                 candidates = adapted;
@@ -376,23 +379,57 @@ pub(super) fn select_dynamic_clean_candidate(
     }
 
     if !static_tier.is_empty() {
+        let non_degraded: Vec<&UpstreamProxy> = static_tier
+            .iter()
+            .copied()
+            .filter(|p| !provider_snap.is_provider_degraded(p))
+            .collect();
+        if non_degraded.is_empty() && !resi_tier.is_empty() {
+            let top_resi = filter_high_success_rate_band(resi_tier, provider_snap);
+            let cursor =
+                client_cursor.unwrap_or_else(|| resi_rr_counter.fetch_add(1, Ordering::Relaxed));
+            return pick_least_recently_used_with_cursor(
+                top_resi,
+                active_slots,
+                provider_snap,
+                cursor,
+            );
+        }
+        let pool = if non_degraded.is_empty() {
+            static_tier
+        } else {
+            non_degraded
+        };
+        let best_score = pool
+            .iter()
+            .map(|p| provider_snap.clean_score(p))
+            .max()
+            .unwrap_or(0);
+        let band_floor = best_score.saturating_sub(PROVIDER_RR_CLEAN_BAND_DELTA);
+        let clean_band: Vec<&UpstreamProxy> = pool
+            .iter()
+            .copied()
+            .filter(|p| provider_snap.clean_score(p) >= band_floor)
+            .collect();
+        let candidates = if clean_band.is_empty() {
+            pool
+        } else {
+            clean_band
+        };
         let key_for = |p: &UpstreamProxy| {
             let load = active_slots.get(&p.id).copied().unwrap_or(0);
             let decayed_fail = bandit_ewma.map_or(0, |(b, prov)| b.decayed_failure_tenths(p, prov));
-            let rtt_bucket = bandit_ewma.map_or(12, |(b, _)| b.latency_10ms_bucket(p));
             (
                 provider_snap.in_use_by_same_provider_other_client(p),
-                std::cmp::Reverse(provider_snap.clean_score(p)),
-                std::cmp::Reverse(provider_snap.effective_success_rate_bps(p)),
+                provider_snap.in_inflight_by_other_worker(p),
                 provider_snap.effective_failure_count(p),
                 decayed_fail,
                 load,
-                rtt_bucket,
                 provider_snap.last_leased_seq(p),
             )
         };
-        let best_key = static_tier.iter().map(|p| key_for(p)).min()?;
-        let tied: Vec<&UpstreamProxy> = static_tier
+        let best_key = candidates.iter().map(|p| key_for(p)).min()?;
+        let tied: Vec<&UpstreamProxy> = candidates
             .into_iter()
             .filter(|p| key_for(p) == best_key)
             .collect();
@@ -480,7 +517,8 @@ pub(super) fn select_fallback_candidate(
     let use_dynamic_clean = !query.round_robin
         && (ctx.strategy == ProxyRotationStrategy::DynamicClean || query.dynamic_clean);
 
-    if let Some(target_country) = query.normalized_country() {
+    let target_countries = query.normalized_countries();
+    if !target_countries.is_empty() {
         fallback_candidates.retain(|p| !p.is_region_only());
         if fallback_candidates.is_empty() {
             return None;
@@ -491,7 +529,7 @@ pub(super) fn select_fallback_candidate(
             .filter(|p| {
                 p.country
                     .as_deref()
-                    .is_some_and(|pc| countries_match(pc, &target_country))
+                    .is_some_and(|pc| target_countries.iter().any(|tc| countries_match(pc, tc)))
             })
             .collect();
         if !exact.is_empty() {
@@ -508,9 +546,10 @@ pub(super) fn select_fallback_candidate(
             }
             return exact.into_iter().min_by_key(|p| p.failure_count).cloned();
         }
+        let primary_cc = &target_countries[0];
         let adapted: Vec<UpstreamProxy> = fallback_candidates
             .iter()
-            .filter_map(|p| p.adapt_country(&target_country))
+            .filter_map(|p| p.adapt_country(primary_cc))
             .collect();
         if !adapted.is_empty() {
             if use_dynamic_clean {

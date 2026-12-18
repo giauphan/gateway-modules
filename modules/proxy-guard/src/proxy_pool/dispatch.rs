@@ -52,7 +52,8 @@ impl ProxyPool {
             .preferred_id
             .as_deref()
             .filter(|_| !query.round_robin)?;
-        let req_cc = query.normalized_country();
+        let req_ccs = query.normalized_countries();
+        let req_cc = req_ccs.first().cloned();
         let req_reg = query.normalized_region();
         if query
             .region
@@ -112,6 +113,14 @@ impl ProxyPool {
                     .any(|ex| same_proxy_identity(p, ex));
             if !eligible {
                 return None;
+            }
+            if !req_ccs.is_empty()
+                && !p.is_region_only()
+                && p.country
+                    .as_deref()
+                    .is_some_and(|pc| req_ccs.iter().any(|tc| countries_match(pc, tc)))
+            {
+                return Some(p.clone());
             }
             let pref_cc = if req_cc.is_none() && !p.is_region_only() {
                 pref_id
@@ -173,10 +182,11 @@ impl ProxyPool {
             &resi_allowed_providers,
         ) {
             drop(guard);
+            let target_cc = leased_proxy.country.clone().or_else(|| req_cc.clone());
             let effective_session =
                 self.resolve_effective_session_token(&leased_proxy, query, strategy);
             return if let Some(token) = effective_session {
-                Some(leased_proxy.with_sticky_session_for(&token, req_cc.as_deref()))
+                Some(leased_proxy.with_sticky_session_for(&token, target_cc.as_deref()))
             } else {
                 Some(leased_proxy)
             };
@@ -251,14 +261,14 @@ impl ProxyPool {
                 .and_then(extract_inline_session_token_from_id)
         })
         .flatten();
+        let mat_cc = materialized.country.clone().or_else(|| req_cc.clone());
         if let Some(pin_tok) = pref_pinned_tok {
-            let pref_cc = req_cc.as_deref().or(materialized.country.as_deref());
-            return Some(materialized.with_pinned_session_token(pin_tok, pref_cc));
+            return Some(materialized.with_pinned_session_token(pin_tok, mat_cc.as_deref()));
         }
         let effective_session =
             self.resolve_effective_session_token(&materialized, query, strategy);
         if let Some(token) = effective_session {
-            Some(materialized.with_sticky_session_for(&token, req_cc.as_deref()))
+            Some(materialized.with_sticky_session_for(&token, mat_cc.as_deref()))
         } else {
             Some(materialized)
         }
@@ -314,9 +324,10 @@ impl ProxyPool {
                 );
             }
             self.record_active_lease_for_proxy(&caller_key, query, &mat);
+            let mat_cc = mat.country.clone().or_else(|| req_cc.clone());
             let effective_session = self.resolve_effective_session_token(&mat, query, strategy);
             return if let Some(token) = effective_session {
-                Some(mat.with_sticky_session_for(&token, req_cc.as_deref()))
+                Some(mat.with_sticky_session_for(&token, mat_cc.as_deref()))
             } else {
                 Some(mat)
             };
@@ -368,9 +379,10 @@ impl ProxyPool {
                 &caller_key,
             );
         }
+        let mat_cc = mat.country.clone().or_else(|| req_cc.clone());
         let effective_session = self.resolve_effective_session_token(&mat, query, strategy);
         if let Some(token) = effective_session {
-            Some(mat.with_sticky_session_for(&token, req_cc.as_deref()))
+            Some(mat.with_sticky_session_for(&token, mat_cc.as_deref()))
         } else {
             Some(mat)
         }
@@ -382,19 +394,19 @@ impl ProxyPool {
         req_cc: Option<&str>,
         req_reg: Option<&str>,
     ) -> bool {
+        let req_ccs = query.normalized_countries();
         query
             .pool
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .is_none_or(|pool| p.matches_pool(pool))
-            && !(req_cc.is_some() && p.is_region_only())
-            && req_cc.is_none_or(|cc| {
-                p.country
+            && !(!req_ccs.is_empty() && p.is_region_only())
+            && (req_ccs.is_empty()
+                || p.country
                     .as_deref()
-                    .is_some_and(|pc| countries_match(pc, cc))
-                    || p.adapt_country(cc).is_some()
-            })
+                    .is_some_and(|pc| req_ccs.iter().any(|tc| countries_match(pc, tc)))
+                || req_cc.is_some_and(|cc| p.adapt_country(cc).is_some()))
             && req_reg.is_none_or(|target_reg| p.matches_region(target_reg))
     }
 
