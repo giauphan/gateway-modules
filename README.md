@@ -65,7 +65,7 @@ gateway-modules/
 | **`gemini-web-module`** | **Gemini Web Module** | `0.3.9` | `/custom/gemini-web` | `chat_completions`, `models`, `tasks`, `conversations`, `mcp` | [`modules/gemini-web-module`](modules/gemini-web-module) |
 | **`colab-cron`** | **Colab CI/CD & Cron Orchestrator** | `1.18.4` | `/custom/colab-cron` | `cron`, `cicd`, `colab_cluster`, `tasks`, `mcp`, `persistent_stdio`, `models`, `chat_completions` | [`modules/colab-cron`](modules/colab-cron) |
 | **`muse-ai`** | **Muse AI Standalone Module** | `0.4.0` | `/custom/muse-ai` | `chat_completions`, `chat`, `models`, `image`, `video`, `skills`, `memory`, `threads`, `cron`, `mcp`, `persistent_stdio` | [`modules/muse-ai`](modules/muse-ai) |
-| **`mcp-connect-gemini-web`** | **MCP Connect Gemini Web** | `1.6.2` | `/custom/mcp-connect-gemini-web` | `mcp`, `streamable_http`, `agy_bridge`, `cloudflare_tunnel`, `tasks` | [`modules/mcp-connect-gemini-web`](modules/mcp-connect-gemini-web) |
+| **`mcp-connect-gemini-web`** | **MCP Connect Gemini Web** | `1.6.3` | `/custom/mcp-connect-gemini-web` | `mcp`, `streamable_http`, `agy_bridge`, `cloudflare_tunnel`, `tasks` | [`modules/mcp-connect-gemini-web`](modules/mcp-connect-gemini-web) |
 
 ### 2.1 Separate Isolated Per-Module MCP Control Planes (`toolcase-gateway v0.17.0+` / `v0.18.1+`)
 
@@ -78,7 +78,7 @@ Every module in this repository exposes **both** an isolated gateway MCP control
 | `muse-ai` | `0.4.0` | 13 | `POST /mcp/muse-ai` | `/mcp/muse-ai/t/<tok>` | `POST /custom/muse-ai/mcp` | `GW_MCP_KEY_MUSE_AI` |
 | `daily-news` | `1.22.9` | 11 | `POST /mcp/daily-news` | `/mcp/daily-news/t/<tok>` | `POST /custom/daily-news/mcp` | `GW_MCP_KEY_DAILY_NEWS` |
 | `gemini-web-module` | `0.3.9` | 11 | `POST /mcp/gemini-web-module` | `/mcp/gemini-web-module/t/<tok>` | `POST /custom/gemini-web/mcp` | `GW_MCP_KEY_GEMINI_WEB_MODULE` |
-| `mcp-connect-gemini-web` | `1.6.2` | 8 | `POST /mcp/mcp-connect-gemini-web` | `/mcp/mcp-connect-gemini-web/t/<tok>` | `POST /custom/mcp-connect-gemini-web/mcp/<secret>` | `GW_MCP_KEY_MCP_CONNECT_GEMINI_WEB` |
+| `mcp-connect-gemini-web` | `1.6.3` | 8 | `POST /mcp/mcp-connect-gemini-web` | `/mcp/mcp-connect-gemini-web/t/<tok>` | `POST /custom/mcp-connect-gemini-web/mcp/<secret>` | `GW_MCP_KEY_MCP_CONNECT_GEMINI_WEB` |
 | `tiktok-studio` | `1.1.0` | 5 | `POST /mcp/tiktok-studio` | `/mcp/tiktok-studio/t/<tok>` | `POST /custom/tiktok/mcp` | `GW_MCP_KEY_TIKTOK_STUDIO` |
 | `facebook-suite` | `1.3.3` | 4 | `POST /mcp/facebook-suite` | `/mcp/facebook-suite/t/<tok>` | `POST /custom/facebook/mcp` | `GW_MCP_KEY_FACEBOOK_SUITE` |
 
@@ -137,9 +137,9 @@ Every module in this repository exposes **both** an isolated gateway MCP control
 - **HAR Session Bootstrap & Task Persistence**: Imports `gemini.google.com.har` (`/har/import` and MCP `import_har_session`) to extract `authuser`, `at` XSRF tokens, `bl` build labels, and cookies, persisting async prompt tasks in SQLite (`mod_gemini_web_module__task`).
 - **Native Rust `batchexecute` & WebChannel Streaming**: Executes `MaZiqc` / `hNvQHb` RPCs and `processSession` streaming behind OpenAI-compatible `/v1/chat/completions` and 11 isolated MCP tools on `/mcp/gemini-web-module`.
 
-### Module Highlights: `mcp-connect-gemini-web` (`v1.6.2`)
+### Module Highlights: `mcp-connect-gemini-web` (`v1.6.3`)
 - **Dual-Mode DevOps & Gemini Web Connected App Bridge**: Runs either as a standalone Streamable HTTP server (`--serve` on `127.0.0.1:8788` with optional built-in `cloudflared` tunnel) or inside Toolcase Gateway (`/custom/mcp-connect-gemini-web` & `/mcp/mcp-connect-gemini-web`).
-- **8 Guarded Workspace & SSH Tools**: Provides `agy_server_status`, `agy_ask_readonly`, `agy_run_task`, `agy_cloudflare_tunnel`, `agy_write_files` (up to 100 files atomically), `agy_run_command` (shell-free allowlisted `cargo`/`git`/`pytest`/`npm`/`go`/`gh` PR & `gh release view/list/create/edit` without `--admin` or `delete`), `agy_ssh_exec` (`BatchMode=yes` allowlisted hosts), and `agy_cleanup` (`install -m 755` `ETXTBSY`-safe binary swaps).
+- **8 Guarded Workspace & SSH Tools**: Provides `agy_server_status`, `agy_ask_readonly`, `agy_run_task`, `agy_cloudflare_tunnel`, `agy_write_files` (up to 100 files atomically), `agy_run_command` (shell-free allowlisted `cargo`/`git`/`pytest`/`npm`/`go`/`gh` PR & `gh release view/list/create/edit` without `--admin` or `delete`), `agy_ssh_exec` (`BatchMode=yes` allowlisted hosts with guarded `upload_src`/`upload_dst` `scp` artifact staging), and `agy_cleanup` (`install -m 755` `ETXTBSY`-safe binary swaps + zero-downtime in-memory `config.json` reload for standalone `--serve` daemons).
 
 ---
 

@@ -2,7 +2,7 @@
   "id": "mcp-connect-gemini-web",
   "name": "MCP Connect Gemini Web",
   "short_name": "Agy MCP Bridge",
-  "version": "1.6.2",
+  "version": "1.6.3",
   "namespace": "/custom/mcp-connect-gemini-web",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -128,7 +128,7 @@
         "key": "ssh_allowed_hosts",
         "label": "Allowed SSH Host Aliases",
         "type": "text",
-        "placeholder": "sandbox-video,sandbox-ssh",
+        "placeholder": "sandbox-video,sandbox-ssh,server-game",
         "description": "Comma-separated SSH host aliases from ~/.ssh/config permitted for agy_ssh_exec"
       }
     ]
@@ -371,17 +371,25 @@
     },
     {
       "name": "agy_ssh_exec",
-      "description": "Executes a command over non-interactive SSH (BatchMode=yes) on an allowlisted remote host alias configured in ~/.ssh/config. Blocks destructive commands and credential paths.",
+      "description": "Optionally uploads a verified non-secret workspace artifact via scp and/or executes a command over non-interactive SSH (BatchMode=yes) on an allowlisted remote host alias configured in ~/.ssh/config. Blocks destructive commands and credential paths.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "host": {
             "type": "string",
-            "description": "Allowlisted SSH host alias configured in ssh_allowed_hosts (e.g. 'sandbox-video')."
+            "description": "Allowlisted SSH host alias configured in ssh_allowed_hosts (e.g. 'sandbox-video', 'server-game')."
           },
           "command": {
             "type": "string",
-            "description": "Remote shell command or deploy script to execute on the target host."
+            "description": "Remote shell command or deploy script to execute on the target host (optional when upload_src and upload_dst are provided)."
+          },
+          "upload_src": {
+            "type": "string",
+            "description": "Optional local non-secret file inside ALLOWED_ROOT to upload via scp before running command."
+          },
+          "upload_dst": {
+            "type": "string",
+            "description": "Optional remote destination path under /tmp/ or /home/ when upload_src is specified."
           },
           "timeout_sec": {
             "type": "integer",
@@ -390,11 +398,11 @@
             "description": "Timeout in seconds (default 120, max 300)."
           }
         },
-        "required": ["host", "command"],
+        "required": ["host"],
         "additionalProperties": false
       },
       "annotations": {
-        "title": "Run Command on Allowlisted SSH Host",
+        "title": "Upload Artifact & Run Command on Allowlisted SSH Host",
         "readOnlyHint": false,
         "destructiveHint": true,
         "idempotentHint": false,
@@ -403,7 +411,7 @@
     },
     {
       "name": "agy_cleanup",
-      "description": "Safely cleans up temporary/release files inside ALLOWED_ROOT or /tmp, prunes stale git worktrees, runs cargo clean, atomically installs compiled binaries without 'Text file busy' (ETXTBSY), and optionally triggers a graceful bridge reload.",
+      "description": "Safely cleans up temporary/release files inside ALLOWED_ROOT or /tmp, prunes stale git worktrees, runs cargo clean, atomically installs compiled binaries without 'Text file busy' (ETXTBSY), and reloads bridge runtime config in-memory (or restarts under AGY_SUPERVISED_DAEMON=1).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -426,12 +434,12 @@
             "required": ["src", "dst"],
             "additionalProperties": false
           },
-          "reload_bridge": { "type": "boolean", "description": "Schedule a graceful self-exit 500ms after replying for watchdog restart." }
+          "reload_bridge": { "type": "boolean", "description": "Reload config.json in-memory immediately (and schedule exit only when AGY_SUPERVISED_DAEMON=1)." }
         },
         "additionalProperties": false
       },
       "annotations": {
-        "title": "Cleanup Workspace Artifacts & Atomic Reload",
+        "title": "Cleanup Workspace Artifacts & Reload Bridge Config",
         "readOnlyHint": false,
         "destructiveHint": true,
         "idempotentHint": true,

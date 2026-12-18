@@ -235,15 +235,12 @@ pub fn load_bridge_config(base_dir: &Path) -> BridgeConfig {
         .or_else(|| file_cfg.as_ref().map(|c| c.cloudflare_auto_start))
         .unwrap_or(false);
 
-    let ssh_allowed_hosts = env_non_empty("AGY_SSH_ALLOWED_HOSTS")
-        .map(|raw| {
-            raw.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<String>>()
-        })
-        .or_else(|| file_cfg.as_ref().map(|c| c.ssh_allowed_hosts.clone()))
-        .unwrap_or_default();
+    let ssh_allowed_hosts = merge_ssh_allowed_hosts(
+        env_non_empty("AGY_SSH_ALLOWED_HOSTS").as_deref(),
+        file_cfg
+            .as_ref()
+            .map_or(&[], |c| c.ssh_allowed_hosts.as_slice()),
+    );
 
     let mcp_secret = file_cfg.and_then(|c| c.mcp_secret);
 
@@ -264,6 +261,25 @@ pub fn load_bridge_config(base_dir: &Path) -> BridgeConfig {
         cloudflare_auto_start,
         ssh_allowed_hosts,
     }
+}
+
+fn merge_ssh_allowed_hosts(env_csv: Option<&str>, file_hosts: &[String]) -> Vec<String> {
+    let mut merged: Vec<String> = Vec::new();
+    if let Some(raw) = env_csv {
+        for item in raw.split(',') {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() && !merged.iter().any(|h| h == trimmed) {
+                merged.push(trimmed.to_string());
+            }
+        }
+    }
+    for item in file_hosts {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !merged.iter().any(|h| h == trimmed) {
+            merged.push(trimmed.to_string());
+        }
+    }
+    merged
 }
 
 /// Persists `config.json` inside `base_dir` with `0600` permissions.
