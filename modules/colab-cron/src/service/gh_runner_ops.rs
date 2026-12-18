@@ -1,7 +1,10 @@
 //! Application Layer: 1-Click GitHub Actions Self-Hosted Runner (`runs-on: self-hosted`) on Google Colab.
 
-use crate::domain::{CreateTaskInput, DomainError, GpuType, SecretName, MAX_TARGET_RUNNERS};
+use crate::domain::{
+    ColabAccount, CreateTaskInput, DomainError, GpuType, SecretName, MAX_TARGET_RUNNERS,
+};
 use crate::ports::{ColabRuntimeInfo, GitHubActionsRunnerInfo, GitHubRegistrationToken};
+use crate::service::gh_runner_keepalive::{is_account_exhausted_error, is_colab_503_or_tos_error};
 use crate::service::gh_runner_templates::{
     build_colab_cell_snippet, build_detached_runner_python, build_runner_bash_script,
     build_runner_notebook, gpu_label, sanitize_labels, sanitize_runner_token,
@@ -11,8 +14,12 @@ use crate::service::ColabCronService;
 use crate::transport::github_actions::validate_owner_repo;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
-const HEADLESS_503_COOLDOWN_SECS: u64 = 300;
+pub(crate) const HEADLESS_503_COOLDOWN_SECS: u64 = 300;
+pub(crate) const HEADLESS_412_COOLDOWN_SECS: u64 = 180;
+
+type OAuthClientPair = Option<(String, String)>;
 
 #[derive(Debug, Clone)]
 pub struct GitHubRunnerSpec {
@@ -150,9 +157,104 @@ impl ColabCronService {
         })
     }
 
+    /// Builds an ordered list of enabled Google Colab account IDs for headless runner allocation.
+    ///
+    /// - Places `preferred_account_id` first whenever it is fresh (not in active cooldown), while
+    ///   still appending all remaining fresh accounts so HTTP 412 / 503 / multi-runner batches
+    ///   automatically spill over onto the next account.
+    /// - Places fresh accounts ahead of cooled accounts; includes cooled accounts at the tail only
+    ///   when `include_cooled_fallback` is true.
+    pub(crate) fn eligible_headless_account_pool(
+        &self,
+        preferred_account_id: Option<&str>,
+        include_cooled_fallback: bool,
+    ) -> Result<Vec<String>, DomainError> {
+        self.sync_from_storage();
+        let now = self.now();
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+
+        let has_any_token_acct = guard.colab_accounts.iter().any(|a| {
+            a.enabled
+                && a.access_token
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty())
+        });
+
+        let mut fresh: Vec<(bool, usize, usize, String)> = Vec::new();
+        let mut cooled: Vec<(u64, usize, usize, String)> = Vec::new();
+        for (idx, a) in guard.colab_accounts.iter().enumerate() {
+            if !a.enabled {
+                continue;
+            }
+            let has_tok = a
+                .access_token
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty());
+            if has_any_token_acct && !has_tok {
+                continue;
+            }
+            let active_len = self.effective_account_runtime_names(a).len();
+            if let Some(until) = a.cooldown_until.filter(|u| *u > now) {
+                cooled.push((until, active_len, idx, a.id.as_str().to_string()));
+            } else {
+                let is_full = active_len >= a.effective_session_policy().max_sessions as usize;
+                fresh.push((is_full, active_len, idx, a.id.as_str().to_string()));
+            }
+        }
+        fresh.sort_by_key(|(is_full, active, idx, _)| (*is_full, *active, *idx));
+        cooled.sort_by_key(|(until, active, idx, _)| (*until, *active, *idx));
+
+        let fresh_ids: Vec<String> = fresh.into_iter().map(|(_, _, _, id)| id).collect();
+        let cooled_ids: Vec<String> = cooled.into_iter().map(|(_, _, _, id)| id).collect();
+        let pref_opt = preferred_account_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut out: Vec<String> = Vec::with_capacity(fresh_ids.len() + cooled_ids.len() + 1);
+        let push_unique = |vec: &mut Vec<String>, id: String| {
+            if !vec.iter().any(|existing| existing == &id) {
+                vec.push(id);
+            }
+        };
+
+        if let Some(pref) = pref_opt {
+            let pref_is_fresh = fresh_ids.iter().any(|id| id == pref);
+            let pref_is_cooled = cooled_ids.iter().any(|id| id == pref);
+            let pref_exists_in_state = guard.colab_accounts.iter().any(|a| a.id.as_str() == pref);
+            if pref_is_fresh || (pref_exists_in_state && !pref_is_cooled) {
+                push_unique(&mut out, pref.to_string());
+            }
+            for id in fresh_ids {
+                push_unique(&mut out, id);
+            }
+            if include_cooled_fallback {
+                if pref_is_cooled {
+                    push_unique(&mut out, pref.to_string());
+                }
+                for id in cooled_ids {
+                    push_unique(&mut out, id);
+                }
+            }
+        } else {
+            for id in fresh_ids {
+                push_unique(&mut out, id);
+            }
+            if include_cooled_fallback {
+                for id in cooled_ids {
+                    push_unique(&mut out, id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// 1-click launch: obtains a short-lived GitHub Actions registration token, optionally
-    /// provisions a Colab runtime on `spec.account_id`, dispatches a runner boot task if an
-    /// eligible Colab pull-worker is online, and always returns the ready-to-run `.ipynb` bundle.
+    /// provisions a Colab runtime on `spec.account_id` (automatically failing over to the next
+    /// eligible logged-in Colab account on HTTP 412 / 503 / cooldown), dispatches a runner boot
+    /// task if an eligible Colab pull-worker is online, and always returns the `.ipynb` bundle.
     ///
     /// # Errors
     /// Returns `DomainError` if validation, PAT lookup, or GitHub registration-token API fails.
@@ -160,6 +262,25 @@ impl ColabCronService {
         &self,
         spec: &GitHubRunnerSpec,
         auto_provision: bool,
+    ) -> Result<GitHubRunnerLaunchResult, DomainError> {
+        self.launch_github_runner_with_failover_opt(spec, auto_provision, true)
+    }
+
+    /// Internal single-account variant used by outer batch / keep-alive failover loops that manage
+    /// `exhausted_accounts` and round-robin indices directly without nested `O(N^2)` retries.
+    pub(crate) fn launch_github_runner_for_exact_account(
+        &self,
+        spec: &GitHubRunnerSpec,
+        auto_provision: bool,
+    ) -> Result<GitHubRunnerLaunchResult, DomainError> {
+        self.launch_github_runner_with_failover_opt(spec, auto_provision, false)
+    }
+
+    fn launch_github_runner_with_failover_opt(
+        &self,
+        spec: &GitHubRunnerSpec,
+        auto_provision: bool,
+        allow_account_failover: bool,
     ) -> Result<GitHubRunnerLaunchResult, DomainError> {
         let reg = if let Some(raw_tok) = spec
             .registration_token
@@ -222,7 +343,12 @@ impl ColabCronService {
                 bundle.runner_name
             )
         } else if auto_provision {
-            match self.try_headless_colab_runner_boot(spec, &bundle, &reg.token) {
+            match self.try_headless_colab_runner_boot(
+                spec,
+                &bundle,
+                &reg.token,
+                allow_account_failover,
+            ) {
                 Ok((acct_id, exec_summary)) => {
                     dispatched_task_id = Some(format!("colab-session:{}", bundle.runner_name));
                     format!(
@@ -289,104 +415,142 @@ impl ColabCronService {
         Ok(dispatched.id.as_str().to_string())
     }
 
+    fn resolve_headless_candidate_accounts(
+        &self,
+        explicit_account_id: Option<&str>,
+        allow_account_failover: bool,
+    ) -> Result<(Vec<ColabAccount>, OAuthClientPair), DomainError> {
+        let pool_ids = if allow_account_failover {
+            self.eligible_headless_account_pool(explicit_account_id, true)?
+        } else if let Some(needle) = explicit_account_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.sync_from_storage();
+            vec![needle.to_string()]
+        } else {
+            self.eligible_headless_account_pool(None, true)?
+                .into_iter()
+                .take(1)
+                .collect()
+        };
+
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
+        let accounts: Vec<ColabAccount> = pool_ids
+            .iter()
+            .filter_map(|id| {
+                guard
+                    .colab_accounts
+                    .iter()
+                    .find(|a| {
+                        a.id.as_str() == id
+                            && a.access_token
+                                .as_deref()
+                                .is_some_and(|t| !t.trim().is_empty())
+                    })
+                    .cloned()
+            })
+            .collect();
+        if accounts.is_empty() {
+            return Err(DomainError::Validation(
+                "no enabled Google Colab account with OAuth token logged in".to_string(),
+            ));
+        }
+        let pair = guard
+            .config
+            .oauth_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|cid| {
+                (
+                    cid.to_string(),
+                    guard
+                        .config
+                        .oauth_client_secret
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            });
+        Ok((accounts, pair))
+    }
+
     /// Attempts to boot a headless Google Colab session (`colab new` + `colab exec`) for the
-    /// target account (or first enabled logged-in account) and start the GitHub Actions runner
-    /// detached in the background.
+    /// preferred account (or least-loaded account), failing over across remaining logged-in
+    /// accounts when `allow_account_failover` is true and an account hits HTTP 412 / 503 / `ToS`.
     fn try_headless_colab_runner_boot(
         &self,
         spec: &GitHubRunnerSpec,
         bundle: &GitHubRunnerBundle,
         reg_token: &str,
+        allow_account_failover: bool,
     ) -> Result<(String, String), DomainError> {
-        self.sync_from_storage();
-        let now = self.now();
-        let (account, oauth_pair) = {
-            let guard = self
-                .state
-                .read()
-                .map_err(|_| DomainError::Storage("state lock poisoned".to_string()))?;
-            let acct = if let Some(ref explicit_id) = spec.account_id {
-                let needle = explicit_id.trim();
-                guard
-                    .colab_accounts
-                    .iter()
-                    .find(|a| a.id.as_str() == needle)
-                    .cloned()
-            } else {
-                guard
-                    .colab_accounts
-                    .iter()
-                    .filter(|a| {
-                        a.enabled
-                            && a.access_token
-                                .as_deref()
-                                .is_some_and(|t| !t.trim().is_empty())
-                    })
-                    .min_by_key(|a| {
-                        (
-                            a.cooldown_until.is_some_and(|u| u > now),
-                            !a.effective_session_policy().can_provision_more,
-                            a.active_runtime_names.len(),
-                        )
-                    })
-                    .cloned()
-            }
-            .ok_or_else(|| {
-                DomainError::Validation(
-                    "no enabled Google Colab account with OAuth token logged in".to_string(),
-                )
-            })?;
-            let pair = guard
-                .config
-                .oauth_client_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|cid| {
-                    (
-                        cid.to_string(),
-                        guard
-                            .config
-                            .oauth_client_secret
-                            .as_deref()
-                            .unwrap_or("")
-                            .to_string(),
-                    )
-                });
-            (acct, pair)
-        };
-
+        let (candidates, oauth_pair) = self.resolve_headless_candidate_accounts(
+            spec.account_id.as_deref(),
+            allow_account_failover,
+        )?;
         let boot_py = build_detached_runner_python(&bundle.runner_script, reg_token);
         let oauth_ref = oauth_pair
             .as_ref()
             .map(|(cid, csec)| (cid.as_str(), csec.as_str()));
-        let exec_res = self.colab_api.execute_script_on_session(
-            &account,
-            &bundle.runner_name,
-            &spec.gpu,
-            &boot_py,
-            oauth_ref,
-        );
-        // Always sync back any refreshed OAuth access_token written by `colab-cli` or orphan
-        // reclaimer into ClusterState/SQLite so sessions stay alive across 60-minute expiries (`BUG-5`).
-        self.sync_refreshed_account_token(&account);
-        if let Err(ref err) = exec_res {
-            let err_text = err.to_string();
-            if crate::service::gh_runner_keepalive::is_colab_503_or_tos_error(&err_text) {
-                self.record_headless_503_cooldown(account.id.as_str(), HEADLESS_503_COOLDOWN_SECS);
+
+        let total_candidates = candidates.len();
+        let mut last_err: Option<DomainError> = None;
+        for (idx, account) in candidates.into_iter().enumerate() {
+            let exec_res = self.colab_api.execute_script_on_session(
+                &account,
+                &bundle.runner_name,
+                &spec.gpu,
+                &boot_py,
+                oauth_ref,
+            );
+            // Always sync back any refreshed OAuth access_token written by `colab-cli` or orphan
+            // reclaimer into ClusterState/SQLite so sessions stay alive across 60-minute expiries (`BUG-5`).
+            self.sync_refreshed_account_token(&account);
+            match exec_res {
+                Ok(exec_out) => {
+                    self.record_headless_session_and_slot(
+                        account.id.as_str(),
+                        &spec.repo_full_name,
+                        &bundle.runner_name,
+                        !spec.gpu.is_cpu(),
+                    );
+                    return Ok((account.id.as_str().to_string(), exec_out));
+                }
+                Err(err) => {
+                    self.sync_account_tracked_sessions(&account);
+                    let err_text = err.to_string();
+                    let can_failover_err = if is_colab_503_or_tos_error(&err_text) {
+                        self.record_headless_account_cooldown(
+                            account.id.as_str(),
+                            HEADLESS_503_COOLDOWN_SECS,
+                        );
+                        true
+                    } else if is_account_exhausted_error(&err_text) {
+                        self.record_headless_account_cooldown(
+                            account.id.as_str(),
+                            HEADLESS_412_COOLDOWN_SECS,
+                        );
+                        true
+                    } else {
+                        matches!(err, DomainError::Unauthorized(_))
+                    };
+                    last_err = Some(err);
+                    if !allow_account_failover || !can_failover_err || idx + 1 >= total_candidates {
+                        break;
+                    }
+                }
             }
         }
-        let exec_out = exec_res?;
-        self.record_headless_session_and_slot(
-            account.id.as_str(),
-            &spec.repo_full_name,
-            &bundle.runner_name,
-            !spec.gpu.is_cpu(),
-        );
-        Ok((account.id.as_str().to_string(), exec_out))
+        Err(last_err.unwrap_or_else(|| {
+            DomainError::Validation(
+                "no enabled Google Colab account with OAuth token logged in".to_string(),
+            )
+        }))
     }
 
-    fn record_headless_503_cooldown(&self, account_id: &str, duration_secs: u64) {
+    pub(crate) fn record_headless_account_cooldown(&self, account_id: &str, duration_secs: u64) {
         let now = self.now();
         let until = now.saturating_add(duration_secs);
         if let Err(e) = self.sync_mutate_and_persist(|state| {
@@ -405,7 +569,7 @@ impl ColabCronService {
             Ok(((), false))
         }) {
             eprintln!(
-                "colab-cron: warning: failed to set HTTP 503 cooldown on '{account_id}': {e}"
+                "colab-cron: warning: failed to set headless cooldown on '{account_id}': {e}"
             );
         }
     }
@@ -454,7 +618,7 @@ impl ColabCronService {
         }
     }
 
-    pub(crate) fn sync_refreshed_account_token(&self, account: &crate::domain::ColabAccount) {
+    pub(crate) fn sync_refreshed_account_token(&self, account: &ColabAccount) {
         let Some(fresh_token) = self.colab_api.read_refreshed_access_token(account) else {
             return;
         };
@@ -483,13 +647,16 @@ impl ColabCronService {
         }
     }
 
-    fn launch_batch_slot_with_failover(
+    pub(crate) fn launch_batch_slot_with_failover(
         &self,
         base_spec: &GitHubRunnerSpec,
         account_pool: &[String],
-        exhausted: &mut std::collections::HashSet<String>,
+        exhausted: &mut HashSet<String>,
         start_idx: usize,
     ) -> Result<GitHubRunnerLaunchResult, DomainError> {
+        if account_pool.is_empty() {
+            return self.launch_github_runner_for_exact_account(base_spec, true);
+        }
         let len = account_pool.len();
         let mut last_res: Option<GitHubRunnerLaunchResult> = None;
         for offset in 0..len {
@@ -499,12 +666,11 @@ impl ColabCronService {
             }
             let mut attempt = base_spec.clone();
             attempt.account_id = Some(acct_id.clone());
-            let res = self.launch_github_runner_on_colab(&attempt, true)?;
+            let res = self.launch_github_runner_for_exact_account(&attempt, true)?;
             if res.dispatched_task_id.is_some() {
                 return Ok(res);
             }
-            if crate::service::gh_runner_keepalive::is_account_exhausted_error(&res.status_message)
-            {
+            if is_account_exhausted_error(&res.status_message) {
                 exhausted.insert(acct_id.clone());
                 last_res = Some(res);
                 continue;
@@ -512,14 +678,19 @@ impl ColabCronService {
             return Ok(res);
         }
         if let Some(res) = last_res {
-            Ok(res)
-        } else {
-            self.launch_github_runner_on_colab(base_spec, true)
+            return Ok(res);
         }
+        let mut skipped = self.launch_github_runner_for_exact_account(base_spec, false)?;
+        skipped.status_message = format!(
+            "Headless Colab boot skipped (Colab VM capacity reached across accounts (HTTP 412 Allocation refused)). Registration token ready (expires {}). Download the .ipynb or copy the Colab cell below to boot '{}' on Google Colab.",
+            skipped.token_expires_at, skipped.runner_name
+        );
+        Ok(skipped)
     }
 
     /// Launches `count` (`1..=32`) uniquely named GitHub Actions self-hosted runners in one click,
-    /// round-robining across all enabled logged-in Colab accounts when `spec.account_id` is omitted.
+    /// trying `spec.account_id` first (if provided) and automatically failing over / round-robining
+    /// across all remaining enabled logged-in Colab accounts.
     ///
     /// # Errors
     /// Returns `DomainError` if `count` is out of range, validation fails, or token lookup fails.
@@ -548,41 +719,13 @@ impl ColabCronService {
         } else {
             self.create_github_runner_token(&repo, &spec.github_secret_name)?
         };
-        let now = self.now();
-        let account_pool: Vec<String> = if let Some(ref explicit) = spec.account_id {
-            vec![explicit.clone()]
-        } else {
-            let all_enabled: Vec<_> = self
-                .list_colab_accounts()?
-                .into_iter()
-                .filter(|a| a.enabled)
-                .collect();
-            let mut pool: Vec<_> = all_enabled
-                .iter()
-                .filter(|a| a.has_access_token)
-                .cloned()
-                .collect();
-            if pool.is_empty() {
-                pool = all_enabled;
-            }
-            pool.sort_by_key(|a| {
-                (
-                    a.cooldown_until.is_some_and(|u| u > now),
-                    !a.session_policy.can_provision_more,
-                    a.session_policy.active_sessions,
-                )
-            });
-            pool.into_iter()
-                .map(|a| a.id.as_str().to_string())
-                .collect()
-        };
+        let account_pool = self.eligible_headless_account_pool(spec.account_id.as_deref(), true)?;
         let base_name = sanitize_runner_token(
             &spec.runner_name,
             &format!("colab-{}", gpu_label(&spec.gpu).to_ascii_lowercase()),
         )?;
         let mut launched = Vec::with_capacity(count);
-        let mut exhausted = std::collections::HashSet::new();
-        let can_failover = spec.account_id.is_none() && auto_provision && account_pool.len() > 1;
+        let mut exhausted = HashSet::new();
         for idx in 0..count {
             let mut item_spec = spec.clone();
             item_spec.repo_full_name.clone_from(&repo);
@@ -594,7 +737,7 @@ impl ColabCronService {
                 .trim_end_matches('-');
             item_spec.runner_name = format!("{prefix}{suffix}");
             item_spec.registration_token = Some(reg.token.clone());
-            let res = if can_failover {
+            let res = if auto_provision && !account_pool.is_empty() {
                 self.launch_batch_slot_with_failover(
                     &item_spec,
                     &account_pool,
@@ -603,7 +746,7 @@ impl ColabCronService {
                 )?
             } else {
                 item_spec.account_id = account_pool.get(idx % account_pool.len().max(1)).cloned();
-                self.launch_github_runner_on_colab(&item_spec, auto_provision)?
+                self.launch_github_runner_for_exact_account(&item_spec, auto_provision)?
             };
             launched.push(res);
         }

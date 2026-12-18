@@ -1,6 +1,6 @@
-# `colab-cron` — Self-Hosted Multi-Google Colab CI/CD, GitHub Runner & Cron Orchestrator (`v1.18.1`)
+# `colab-cron` — Self-Hosted Multi-Google Colab CI/CD, GitHub Runner & Cron Orchestrator (`v1.18.2`)
 
-Native Rust Toolcase Gateway module (`v1.18.1`) that schedules cronjobs, provisions multi-account Google Colab GPU/CPU runtimes, links self-hosted GitHub Actions runners (Organization & Repository scopes), and executes full DAG + matrix CI/CD pipelines with automatic heartbeat failover, session TTL draining, zero-copy secret redaction, standalone Streamable HTTP MCP (`v1.17.8+`), and an interactive zero-CDN dashboard (`/custom/colab-cron/ui`).
+Native Rust Toolcase Gateway module (`v1.18.2`) that schedules cronjobs, provisions multi-account Google Colab GPU/CPU runtimes, links self-hosted GitHub Actions runners (Organization & Repository scopes), and executes full DAG + matrix CI/CD pipelines with automatic heartbeat failover, session TTL draining, zero-copy secret redaction, standalone Streamable HTTP MCP (`v1.17.8+`), and an interactive zero-CDN dashboard (`/custom/colab-cron/ui`).
 
 ---
 
@@ -21,7 +21,7 @@ modules/colab-cron/src/
 ├── transport/       # HTTP/1.1 listener (127.0.0.1:3190), ureq push client, constant-time HMAC-SHA256
 ├── handlers/        # stdio-stream & HTTP routes + standalone Streamable HTTP `/mcp` & `/mcp/sse`
 ├── mcp/             # 37 MCP tools loaded from declarative `module.json` schemas (`OnceLock`)
-└── ui/              # Zero-CDN XSS-hardened dashboard with active template preview & live target preservation (`v1.18.1`)
+└── ui/              # Zero-CDN XSS-hardened dashboard with active template preview & live target preservation (`v1.18.2`)
 ```
 
 ---
@@ -34,9 +34,9 @@ modules/colab-cron/src/
    - Runtimes auto-probe hardware (`CPU`, `T4`, `L4`, `V100`, `A100`, `TPU_V2`), optionally mount Google Drive build caches, poll `/jobs/poll`, mask secrets, and drain gracefully ahead of Colab's 12-hour session ceiling.
 2. **Multi-Account Google OAuth & Colab CLI Profile Provisioning**:
    - Manage Google accounts (`upsert_colab_account`, `start_google_oauth_login`, `import_colab_cli_profiles`, `refresh_colab_account_token`) and provision Colab runtimes programmatically (`provision_colab_runtime`, `list_colab_runtimes`, `delete_colab_runtime`).
-3. **Self-Hosted GitHub Actions Runner Templates & 24/7 Watchdog (`v1.18.1+`)**:
+3. **Self-Hosted GitHub Actions Runner Templates & 24/7 Watchdog (`v1.18.2+`)**:
    - Link Organization-level or Repository-level GitHub Actions runners (`upsert_github_link`, `list_github_links`, `delete_github_link`) up to **32 parallel workers per target** (`MAX_TARGET_RUNNERS = 32`) with 1-click dashboard presets (`org_cpu`, `rust_cpu`, `android_cpu`, `gpu_t4`) and pipeline presets (`rust_ci`, `gpu_ml`).
-   - `v1.18.1` adds atomic cross-process SQLite read-modify-write synchronization (`sync_mutate_and_persist`) across `stdio-stream` worker pools so background keep-alive ticks never overwrite concurrent `Save Target` edits, preserves active `runner_name` & live online counts, auto-deduplicates cross-repo `runner_name` collisions, and automatically fails over with 5-minute cooldown + idle `[colab]` scratch reclamation on `HTTP 503 while allocating` or Terms-of-Service errors.
+   - `v1.18.2` delivers universal multi-account spillover across 1-click launch, batch launch, multi-repo launch, `launch-all`, and 24/7 `keep_alive` (treating any configured `account_id` as preferred first account rather than a single-account dead end), adds 180s HTTP `412` capacity cooldowns that automatically clear as soon as orphan/offline VMs are reclaimed, caps parallel CLI workers at 4 to prevent CPU stampedes, and prevents failed `colab new` calls from refreshing `.booted_<session>` grace timestamps.
 4. **Push-Tunnel Mode (`push_tunnel`) & Heartbeat Failover**:
    - Supports direct HTTPS worker endpoints (`gpu_priority`, `round_robin`, `least_loaded`, `failover_priority`) and automatic job re-queueing whenever a notebook exceeds `heartbeat_timeout_secs` (default `90s`).
 
@@ -52,7 +52,7 @@ modules/colab-cron/src/
 
 ## 4. Separate Isolated Per-Module MCP Server (`toolcase-gateway v0.17.0+` / `v0.18.1+`)
 
-`colab-cron` (`v1.18.1`) exposes its own **isolated, zero-leakage MCP control plane** (`serverInfo.name = "toolcase-gateway/colab-cron"`) compliant with MCP specifications **`2024-11-05`**, **`2025-03-26`**, **`2025-06-18`**, and **`2025-11-25`** (JSON-RPC 2.0 single & batch requests, `202 Accepted` notifications, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`).
+`colab-cron` (`v1.18.2`) exposes its own **isolated, zero-leakage MCP control plane** (`serverInfo.name = "toolcase-gateway/colab-cron"`) compliant with MCP specifications **`2024-11-05`**, **`2025-03-26`**, **`2025-06-18`**, and **`2025-11-25`** (JSON-RPC 2.0 single & batch requests, `202 Accepted` notifications, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`).
 
 | Transport Mode | Endpoint / Command | Tool Naming & Isolation |
 | :--- | :--- | :--- |
