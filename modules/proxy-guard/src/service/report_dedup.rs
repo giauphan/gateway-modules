@@ -44,11 +44,40 @@ pub(crate) fn is_via_interceptor_report(body: &Value) -> bool {
         })
 }
 
-/// Returns `true` when client-side route interception / local CDN splice (`pre_interceptor_savings`)
-/// suppressed traffic *before* `:3128`, so `bytes_saved`, `blocked_requests`, and
-/// `direct_bypassed_requests` must be credited while `:3128`-metered wire counters are stripped.
+/// Returns `true` when client-side route interception / local CDN splice (`pre_interceptor_savings`
+/// or `pre_intercept_savings`) suppressed traffic *before* `:3128`.
 pub(crate) fn has_pre_interceptor_savings(body: &Value) -> bool {
-    body.get("pre_interceptor_savings").and_then(Value::as_bool) == Some(true)
+    body.get("pre_interceptor_savings")
+        .or_else(|| body.get("pre_intercept_savings"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+/// Returns `true` when the caller explicitly declares discrete per-session (non-cumulative) counters.
+pub(crate) fn is_explicit_per_session_report(body: &Value) -> bool {
+    body.get("cumulative").and_then(Value::as_bool) == Some(false)
+        || body
+            .get("metrics_mode")
+            .and_then(Value::as_str)
+            .is_some_and(|m| {
+                matches!(
+                    m.trim().to_ascii_lowercase().as_str(),
+                    "delta" | "session" | "per_session"
+                )
+            })
+}
+
+fn has_zero_wire_savings_only(report: &ProxyReportMetrics) -> bool {
+    let zero_wire = report.forwarded_requests == 0
+        && report.upstream_bytes_used == 0
+        && report.bytes_tx == 0
+        && report.bytes_rx == 0;
+    let has_savings = report.bytes_saved > 0
+        || report.blocked_requests > 0
+        || report.direct_bypassed_requests > 0
+        || report.cache_hits > 0
+        || report.cache_bytes_saved > 0;
+    zero_wire && has_savings
 }
 
 impl ProxyGuardService {
@@ -65,14 +94,13 @@ impl ProxyGuardService {
     }
 
     /// Resolves effective report metrics for `POST /proxies/report`:
-    /// - When `via_interceptor` is set without `pre_interceptor_savings`, suppresses all client
-    ///   counters (already metered on `:3128`).
-    /// - When `pre_interceptor_savings` is set alongside `via_interceptor` / `mode="intercept"`,
-    ///   strips `forwarded_requests` and wire byte counters (`bytes_tx`, `bytes_rx`,
-    ///   `upstream_bytes_used`) while preserving and deduplicating pre-`:3128` client savings.
-    /// - Otherwise deduplicates cumulative or replayed reports across session/family watermarks.
-    ///
-    /// Returns `(effective_report, delta_applied, skip_metrics_record)`.
+    /// - When `via_interceptor` is set without `pre_interceptor_savings` / `pre_intercept_savings`
+    ///   (and with non-zero wire/forwarded counters), suppresses all client counters.
+    /// - When `pre_interceptor_savings` / `pre_intercept_savings` is set (or a zero-wire savings
+    ///   report arrives on `via_interceptor`), strips wire counters while preserving and
+    ///   deduplicating pre-`:3128` client savings.
+    /// - Honors `cumulative: false` / `metrics_mode: session` so independent per-session browser
+    ///   flows are never subtracted against prior sessions in `family_report_watermarks`.
     pub fn prepare_report_metrics(
         &self,
         body: &Value,
@@ -81,8 +109,11 @@ impl ProxyGuardService {
         explicit_cumulative: bool,
         mut report: ProxyReportMetrics,
     ) -> (ProxyReportMetrics, bool, bool) {
-        let pre_interceptor = has_pre_interceptor_savings(body);
-        if is_via_interceptor_report(body) && !pre_interceptor {
+        let explicit_per_session = !explicit_cumulative && is_explicit_per_session_report(body);
+        let via_interceptor = is_via_interceptor_report(body);
+        let pre_interceptor = has_pre_interceptor_savings(body)
+            || (via_interceptor && has_zero_wire_savings_only(&report));
+        if via_interceptor && !pre_interceptor {
             let zeroed = ProxyReportMetrics {
                 pool_key: report.pool_key,
                 ..Default::default()
@@ -98,10 +129,11 @@ impl ProxyGuardService {
                 return (report, false, true);
             }
         }
-        let (effective, delta_applied) = self.normalize_report_metrics_for_lease(
+        let (effective, delta_applied) = self.normalize_report_metrics_with_mode(
             proxy_id,
             session_id,
             explicit_cumulative,
+            explicit_per_session,
             report,
         );
         let skip_record = (delta_applied || pre_interceptor) && !effective.has_any_counters();
@@ -118,21 +150,43 @@ impl ProxyGuardService {
         explicit_cumulative: bool,
         report: ProxyReportMetrics,
     ) -> (ProxyReportMetrics, bool) {
+        self.normalize_report_metrics_with_mode(
+            proxy_id,
+            session_id,
+            explicit_cumulative,
+            false,
+            report,
+        )
+    }
+
+    fn normalize_report_metrics_with_mode(
+        &self,
+        proxy_id: &str,
+        session_id: Option<&str>,
+        explicit_cumulative: bool,
+        explicit_per_session: bool,
+        report: ProxyReportMetrics,
+    ) -> (ProxyReportMetrics, bool) {
         const REPORT_WATERMARK_TTL_SECS: u64 = 3_600;
         const CROSS_SESSION_REPLAY_WINDOW_SECS: u64 = 60;
         const MAX_WATERMARK_ENTRIES: usize = 512;
 
         let id_low = proxy_id.to_ascii_lowercase();
         let has_session_token = SESSION_TOKEN_MARKERS.iter().any(|m| id_low.contains(m));
-        if !(explicit_cumulative || session_id.is_some() || has_session_token) {
+        if !(explicit_cumulative
+            || explicit_per_session
+            || session_id.is_some()
+            || has_session_token)
+        {
             return (report, false);
         }
 
         let now = current_epoch_secs();
-        let significant_for_cross_session = report.bytes_saved >= 1024 * 1024
-            || report.blocked_requests >= 50
-            || report.forwarded_requests >= 50
-            || report.effective_upstream_bytes() >= 1024 * 1024;
+        let significant_for_cross_session = !explicit_per_session
+            && (report.bytes_saved >= 1024 * 1024
+                || report.blocked_requests >= 50
+                || report.forwarded_requests >= 50
+                || report.effective_upstream_bytes() >= 1024 * 1024);
         if report.has_any_counters() && significant_for_cross_session {
             let family = canonical_proxy_family(&id_low);
             let sig = format!(
@@ -201,10 +255,12 @@ impl ProxyGuardService {
             }
         }
 
-        // Cross-session cumulative worker watermark: long-lived workers that rotate sticky
-        // `-session-<hex>` tokens per lease while reporting cumulative lifetime counters
-        // (`blocked_requests` / `forwarded_requests` / `bytes_saved`) are normalized per track.
-        if (explicit_cumulative || has_session_token) && report.has_any_counters() {
+        // Cross-session cumulative worker watermark: skipped when caller explicitly marks
+        // `cumulative: false` / `metrics_mode: session` for discrete per-session browser runs.
+        if !explicit_per_session
+            && (explicit_cumulative || has_session_token)
+            && report.has_any_counters()
+        {
             const MAX_TRACKS_PER_FAMILY: usize = 8;
             let family = canonical_proxy_family(&id_low);
             if let Ok(mut fam_map) = self.family_report_watermarks.lock() {

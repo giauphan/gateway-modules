@@ -2,7 +2,7 @@
   "id": "proxy-guard",
   "name": "Proxy Guard",
   "short_name": "Proxy Guard",
-  "version": "1.71.0",
+  "version": "1.71.1",
   "namespace": "/custom/proxy-guard",
   "entrypoint": "run.sh",
   "protocol": "stdio-stream",
@@ -137,7 +137,7 @@
           },
           "resource_type": {
             "type": "string",
-            "description": "Resource type hint (e.g. 'script', 'image', 'media', 'font', 'xhr', 'document')",
+            "description": "Resource type hint (e.g. 'script', 'image', 'media', 'font', 'stylesheet', 'xhr', 'document')",
             "enum": ["script", "image", "media", "font", "stylesheet", "xhr", "document", "beacon", "other"]
           }
         },
