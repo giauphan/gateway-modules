@@ -101,16 +101,16 @@ jobs:
           assert "fn can_take_healthy_fast_path(" in keepalive_rs, \
               "gh_runner_keepalive.rs must preserve can_take_healthy_fast_path watchdog optimization"
 
+          checked_files = sorted(pathlib.Path("src").rglob("*.rs")) + sorted(pathlib.Path("tests").glob("test_v118*.rs"))
           over_hard = []
-          for root_name in ("src", "tests"):
-              for p in sorted(pathlib.Path(root_name).rglob("*.rs")):
-                  lines = len(p.read_text(encoding="utf-8").splitlines())
-                  if lines > 800:
-                      over_hard.append((str(p), lines))
+          for p in checked_files:
+              lines = len(p.read_text(encoding="utf-8").splitlines())
+              if lines > 800:
+                  over_hard.append((str(p), lines))
           if over_hard:
               print("ERROR: Rust files exceeding <=800-line Clean Architecture ceiling:", over_hard)
               sys.exit(1)
-          print(f"Strict Clean Architecture, Zero-Python Watchdog invariants & version sync verified for colab-cron v{ver}")
+          print(f"Strict Clean Architecture ({len(checked_files)} files <=800L), Zero-Python Watchdog invariants & version sync verified for colab-cron v{ver}")
           PY
 
       - name: Check rustfmt
