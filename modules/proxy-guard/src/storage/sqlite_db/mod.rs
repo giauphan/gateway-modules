@@ -27,7 +27,7 @@ use queries::{
     save_setting_conn, table_is_empty, upsert_proxy_conn, TBL_LOGS, TBL_METRICS, TBL_PROXIES,
     TBL_RULES, TBL_SETTINGS,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -223,8 +223,6 @@ impl GatewaySqliteStorage {
         Ok(())
     }
 
-    /// One-time idempotent migration that removes legacy Zero-MITM conflicting built-in rules
-    /// (`threatmetrix-profiling` and `launchdarkly-app-flags`) from upgraded databases (`BUG-1`).
     fn migrate_retired_conflict_rules(&self) -> Result<(), String> {
         const MIGRATION_KEY: &str = "retired_conflict_rules_v1_61_migrated";
         let mut conn = self.lock_conn()?;
@@ -397,6 +395,24 @@ impl MetricsStoragePort for GatewaySqliteStorage {
     fn save_metrics(&self, metrics: &FlowMetrics) -> Result<(), String> {
         let conn = self.lock_conn()?;
         save_metrics_conn(&conn, metrics)
+    }
+
+    fn merge_metrics_delta(&self, delta: &FlowMetrics) -> Result<FlowMetrics, String> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed to begin IMMEDIATE metrics transaction: {e}"))?;
+        let default_rate = if delta.cost_per_gb_usd > 0.0 {
+            delta.cost_per_gb_usd
+        } else {
+            3.5
+        };
+        let mut base = load_metrics_conn(&tx).unwrap_or_else(|| FlowMetrics::new(default_rate));
+        base.add_delta(delta);
+        save_metrics_conn(&tx, &base)?;
+        tx.commit()
+            .map_err(|e| format!("Failed to commit metrics delta transaction: {e}"))?;
+        Ok(base)
     }
 
     fn load_request_logs(&self) -> Vec<RequestLogEntry> {

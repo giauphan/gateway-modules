@@ -79,12 +79,6 @@ impl ProxyGuardService {
         }
     }
 
-    /// Evaluates whether heavy/unmetered payload bypass is permitted for `query` on `target_url_or_host`.
-    ///
-    /// - Explicit `~allow_heavy` permits heavy streams unless RESI was forced onto a non-RESI client.
-    /// - `~unmetered` permits heavy pass-through on non-RESI pools, and on `RESI` **only** when
-    ///   `target_url_or_host` is explicitly whitelisted (e.g. `muse.ai` / `metaaivm.com` CVM WebSockets),
-    ///   keeping `TunnelBudgetPolicy` and Layer-2 MIME Guard active for all other hosts on RESI.
     #[must_use]
     pub fn allows_heavy_payload_for_route(
         &self,
@@ -351,15 +345,24 @@ impl MetricsPort for ProxyGuardService {
         if rate < 0.0 || !rate.is_finite() {
             return Err("cost_per_gb_usd must be a non-negative finite number".to_string());
         }
+        let _ = self.flush_dirty_state();
         let _guard = self.metrics_lock.lock().map_err(|e| e.to_string())?;
-        let mut metrics_lock = self.cached_metrics.write().map_err(|e| e.to_string())?;
-        let mut updated = metrics_lock.clone();
+        let mut updated = self
+            .metrics_repo
+            .reload_metrics_from_disk()
+            .unwrap_or_else(|| self.get_metrics());
         updated.cost_per_gb_usd = rate;
         updated.recompute_cost_saved();
 
         self.metrics_repo.save_metrics(&updated)?;
 
-        *metrics_lock = updated;
+        if let (Ok(mut live), Ok(mut base)) = (
+            self.cached_metrics.write(),
+            self.last_persisted_metrics.write(),
+        ) {
+            *base = updated.clone();
+            *live = updated;
+        }
         if let Ok(mut lock) = self.cost_per_gb_usd.write() {
             *lock = rate;
         }
@@ -371,11 +374,15 @@ impl MetricsPort for ProxyGuardService {
         self.clear_request_logs();
         self.clear_report_dedup_state();
         if let Ok(_guard) = self.metrics_lock.lock() {
-            if let Ok(mut metrics_lock) = self.cached_metrics.write() {
+            if let (Ok(mut metrics_lock), Ok(mut base_lock)) = (
+                self.cached_metrics.write(),
+                self.last_persisted_metrics.write(),
+            ) {
                 let rate = self.cost_per_gb_usd.read().map(|r| *r).unwrap_or(3.5);
                 let blank = FlowMetrics::new(rate);
                 if self.metrics_repo.save_metrics(&blank).is_ok() {
                     self.reanchor_checkpoint_on_reset(&blank);
+                    *base_lock = blank.clone();
                     *metrics_lock = blank;
                     self.dirty_metrics_count.store(0, Ordering::Relaxed);
                 }

@@ -58,7 +58,7 @@ impl FlowMetrics {
     }
 
     /// Drops the lowest-usage quarter of tracked hosts to make room for new ones.
-    fn evict_smallest_resi_hosts(&mut self) {
+    pub(super) fn evict_smallest_resi_hosts(&mut self) {
         let mut totals: Vec<u64> = self
             .resi_host_stats
             .values()

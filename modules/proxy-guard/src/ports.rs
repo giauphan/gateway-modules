@@ -137,19 +137,14 @@ pub trait RuleRepositoryPort: Send + Sync {
     }
 
     /// Persists default fallback route.
-    fn save_default_route(&self, _route: &DefaultRoute) -> Result<(), String> {
-        Ok(())
-    }
-
+    fn save_default_route(&self, _route: &DefaultRoute) -> Result<(), String>;
     /// Loads persisted HTTP response cache configuration.
     fn load_cache_config(&self) -> HttpCacheConfig {
         HttpCacheConfig::default()
     }
 
     /// Persists HTTP response cache configuration.
-    fn save_cache_config(&self, _config: &HttpCacheConfig) -> Result<(), String> {
-        Ok(())
-    }
+    fn save_cache_config(&self, _config: &HttpCacheConfig) -> Result<(), String>;
 
     /// Loads IDs of built-in rules explicitly deleted by the user so they are not re-inserted.
     fn load_tombstoned_builtin_rules(&self) -> Vec<String> {
@@ -174,6 +169,18 @@ pub trait MetricsStoragePort: Send + Sync {
 
     /// Persists metrics to storage.
     fn save_metrics(&self, metrics: &FlowMetrics) -> Result<(), String>;
+
+    /// Atomically merges a positive counter `delta` onto the latest persisted metrics and returns
+    /// the merged snapshot so concurrent OS processes (`:3128` daemon vs `:20129` HTTP worker)
+    /// never overwrite each other's counters.
+    fn merge_metrics_delta(&self, delta: &FlowMetrics) -> Result<FlowMetrics, String> {
+        let mut base = self
+            .reload_metrics_from_disk()
+            .unwrap_or_else(|| self.load_metrics());
+        base.add_delta(delta);
+        self.save_metrics(&base)?;
+        Ok(base)
+    }
 
     /// Loads persisted recent request audit logs (up to 100 entries).
     fn load_request_logs(&self) -> Vec<RequestLogEntry> {
@@ -218,10 +225,8 @@ pub trait MetricsStoragePort: Send + Sync {
 
 /// Inbound Port: Managing upstream multi-proxy pool and rotation strategies.
 pub trait ProxyPoolManagementPort: Send + Sync {
-    /// Adds or updates an upstream proxy in the pool.
     fn add_proxy(&self, proxy: UpstreamProxy) -> Result<String, String>;
 
-    /// Adds or updates multiple upstream proxies in a single persistence batch.
     fn add_proxies_batch(&self, proxies: Vec<UpstreamProxy>) -> Result<Vec<String>, String> {
         let mut ids = Vec::with_capacity(proxies.len());
         for proxy in proxies {
@@ -230,22 +235,15 @@ pub trait ProxyPoolManagementPort: Send + Sync {
         Ok(ids)
     }
 
-    /// Replaces the active proxy pool with a new set of proxies.
     fn replace_proxies(&self, proxies: Vec<UpstreamProxy>) -> Result<(), String>;
-
-    /// Removes an upstream proxy from the pool by ID.
     fn remove_proxy(&self, id: &str) -> Result<(), String>;
-
-    /// Removes multiple upstream proxies by ID in a single atomic batch.
     fn remove_proxies_batch(&self, ids: &[String]) -> Result<Vec<String>, String>;
 
-    /// Updates editable fields on an existing registered upstream proxy record.
     fn update_proxy(&self, patch: UpstreamProxyUpdate) -> Result<UpstreamProxy, String> {
         let _ = patch;
         Err("Proxy editing is not implemented for this pool adapter".to_string())
     }
 
-    /// Updates editable fields across multiple registered upstream proxy records in one atomic batch.
     fn update_proxies_batch(
         &self,
         ids: &[String],
@@ -255,7 +253,6 @@ pub trait ProxyPoolManagementPort: Send + Sync {
         Err("Batch proxy editing is not implemented for this pool adapter".to_string())
     }
 
-    /// Applies heterogeneous per-record updates (e.g. different passwords/fields per ID) in one atomic batch.
     fn apply_proxy_updates_batch(
         &self,
         patches: &[UpstreamProxyUpdate],
@@ -264,15 +261,12 @@ pub trait ProxyPoolManagementPort: Send + Sync {
         Err("Per-record batch proxy editing is not implemented for this pool adapter".to_string())
     }
 
-    /// Lists all registered upstream proxies with their health status.
     fn list_proxies(&self) -> Vec<UpstreamProxy>;
 
-    /// Fast O(1) check indicating whether at least one upstream proxy is configured.
     fn has_proxies(&self) -> bool {
         !self.list_proxies().is_empty()
     }
 
-    /// Resolves the configured pool name for a given proxy ID without cloning the full pool.
     fn find_proxy_pool(&self, id: &str) -> Option<String> {
         self.list_proxies()
             .into_iter()
@@ -280,46 +274,37 @@ pub trait ProxyPoolManagementPort: Send + Sync {
             .and_then(|p| p.pool_name)
     }
 
-    /// Selects an upstream proxy from the pool based on criteria (Round-Robin, Sticky, Country, Tag).
     fn select_proxy(&self, query: &ProxySelectionQuery) -> Option<UpstreamProxy>;
 
-    /// Returns a fallback proxy if the primary proxy fails.
     fn select_fallback(
         &self,
         failed_id: &str,
         query: &ProxySelectionQuery,
     ) -> Option<UpstreamProxy>;
 
-    /// Records the success or failure outcome of forwarding through a proxy.
     fn record_proxy_result(&self, id: &str, success: bool);
 
-    /// Records a proxy failure along with a human-readable diagnostic reason.
     fn record_proxy_failure_with_reason(&self, id: &str, reason: Option<&str>) {
         let _ = reason;
         self.record_proxy_result(id, false);
     }
 
-    /// Immediately quarantines a proxy after a hard authentication/quota failure (e.g. HTTP 407).
     fn record_proxy_auth_failure(&self, id: &str) {
         for _ in 0..3 {
             self.record_proxy_result(id, false);
         }
     }
 
-    /// Immediately quarantines a proxy after HTTP 407 with a diagnostic reason.
     fn record_proxy_auth_failure_with_reason(&self, id: &str, reason: Option<&str>) {
         let _ = reason;
         self.record_proxy_auth_failure(id);
     }
 
-    /// Places a proxy into temporary rate-limit/anti-bot cooldown (e.g. HTTP 429/403).
     fn record_proxy_rate_limit_cooldown(&self, id: &str, status_code: u16, reason: Option<&str>) {
         let _ = status_code;
         self.record_proxy_failure_with_reason(id, reason);
     }
 
-    /// Isolates a client-reported failure to `(client_ip, provider)` so other client IPs—and even
-    /// the same client IP requesting for a different provider—can still round-robin this proxy.
     fn record_proxy_client_failure(
         &self,
         _id: &str,
@@ -329,15 +314,10 @@ pub trait ProxyPoolManagementPort: Send + Sync {
     ) {
     }
 
-    /// Clears any per-`(client_ip, provider)` block for the given proxy ID.
     fn clear_proxy_client_failure(&self, _id: &str, _client_ip: &str, _provider: Option<&str>) {}
 
-    /// Records per-host health for a multi-host group proxy so unhealthy/407 hosts
-    /// are excluded from group round-robin and sticky selection.
-    /// Each tuple is `(host, healthy, ttl_secs)`.
     fn record_group_host_health(&self, _group_id: &str, _outcomes: &[(String, bool, u64)]) {}
 
-    /// Returns `true` if the proxy is currently isolated/blocked for `(client_ip, provider)`.
     fn is_proxy_blocked_for_client(
         &self,
         _id: &str,
@@ -347,14 +327,9 @@ pub trait ProxyPoolManagementPort: Send + Sync {
         false
     }
 
-    /// Records a per-provider success/failure outcome for clean-proxy distribution scoring.
     fn record_provider_proxy_outcome(&self, _id: &str, _provider: &str, _success: bool) {}
-
-    /// Places a proxy into a 60s cooldown scoped strictly to `provider` (other providers unaffected).
     fn record_provider_rate_limit_cooldown(&self, _id: &str, _provider: &str) {}
 
-    /// Resolves the most recently active provider for `(client_ip, session_id)` within
-    /// the short CAPTCHA inheritance window (30s) so shared CAPTCHA hosts keep the same Exit IP.
     fn resolve_active_lease_provider(
         &self,
         _client_ip: Option<&str>,
@@ -363,8 +338,6 @@ pub trait ProxyPoolManagementPort: Send + Sync {
         None
     }
 
-    /// Invalidates any short-TTL active lease for `(client_ip, session_id, provider)` so the
-    /// next failover attempt immediately selects a fresh clean IP.
     fn invalidate_client_provider_lease(
         &self,
         _client_ip: Option<&str>,
@@ -373,114 +346,82 @@ pub trait ProxyPoolManagementPort: Send + Sync {
     ) {
     }
 
-    /// Returns the configured client IP/CIDR allowlist for the inbound proxy listener.
     fn get_client_ip_allowlist(&self) -> Vec<String> {
         Vec::new()
     }
 
-    /// Persists the client IP/CIDR allowlist for the inbound proxy listener.
     fn set_client_ip_allowlist(&self, _entries: Vec<String>) -> Result<(), String> {
         Ok(())
     }
 
-    /// Sets an in-memory runtime client IP allowlist override (e.g. from env var).
     fn set_runtime_client_ip_allowlist(&self, _entries: Vec<String>) {}
 
-    /// Returns the fixed list of providers allowed to use RESI (residential) proxies (`[]` = allow all).
     fn get_resi_allowed_providers(&self) -> Vec<String> {
         Vec::new()
     }
 
-    /// Persists the fixed list of providers allowed to use RESI (residential) proxies (`[]` = allow all).
     fn set_resi_allowed_providers(&self, _entries: Vec<String>) -> Result<(), String> {
         Ok(())
     }
 
-    /// Sets an in-memory runtime override for RESI-allowed providers (e.g. from env var or `config.json`).
     fn set_runtime_resi_allowed_providers(&self, _entries: Vec<String>) {}
 
-    /// Returns the configured maximum concurrent connections per upstream proxy (`0` = unlimited).
     fn get_max_concurrent_per_proxy(&self) -> usize {
         0
     }
 
-    /// Persists the maximum concurrent connections per upstream proxy (`0` = unlimited).
     fn set_max_concurrent_per_proxy(&self, _limit: usize) -> Result<(), String> {
         Ok(())
     }
 
-    /// Sets an in-memory runtime max-concurrent-per-proxy override (e.g. from env var).
     fn set_runtime_max_concurrent_per_proxy(&self, _limit: usize) {}
 
-    /// Attempts to acquire an active connection slot for the given upstream proxy ID.
     fn try_acquire_proxy_slot(&self, _id: &str) -> bool {
         true
     }
 
-    /// Releases an active connection slot for the given upstream proxy ID.
     fn release_proxy_slot(&self, _id: &str) {}
 
-    /// Returns the current number of active in-flight connections for the given upstream proxy ID.
     fn active_proxy_connections(&self, _id: &str) -> usize {
         0
     }
 
-    /// Updates the rotation strategy (e.g. round_robin, random, sticky_session, lowest_failures).
     fn set_strategy(&self, strategy: ProxyRotationStrategy) -> Result<(), String>;
-
-    /// Reloads persisted proxies and counters from backing storage when idle.
     fn reload_from_storage(&self) {}
-
-    /// Periodically synchronizes strategy, pool membership, and config from storage if stale.
     fn sync_from_storage_if_due(&self) {}
-
-    /// Returns the current rotation strategy.
     fn get_strategy(&self) -> ProxyRotationStrategy;
-
-    /// Enables batched non-blocking health/cursor persistence for long-lived proxy daemons.
     fn enable_daemon_batching(&self) {}
 
-    /// Returns the active local proxy listener port (`0` means explicitly disabled).
     fn get_proxy_listener_port(&self) -> u16 {
         3128
     }
 
-    /// Persists the local proxy listener port (`0` disables auto-start).
     fn set_proxy_listener_port(&self, _port: u16) -> Result<(), String> {
         Ok(())
     }
 
-    /// Updates only the in-memory runtime listener port (used by CLI/env/config.json overrides).
     fn set_runtime_proxy_listener_port(&self, _port: u16) {}
 
-    /// Returns auto-detected public IPv4 of this host when behind Cloudflare/reverse proxy.
     fn get_detected_public_ip(&self) -> Option<String> {
         None
     }
 
-    /// Stores auto-detected public IPv4 of this host cleanly in memory.
     fn set_detected_public_ip(&self, _ip: String) {}
 
-    /// Returns the configured inbound module proxy authentication password, if enabled.
     fn get_proxy_auth_password(&self) -> Option<String> {
         None
     }
 
-    /// Persists the inbound module proxy authentication password (`None` or empty disables auth).
     fn set_proxy_auth_password(&self, _password: Option<String>) -> Result<(), String> {
         Ok(())
     }
 
-    /// Sets an in-memory runtime password override (e.g. from `PROXY_GUARD_PROXY_PASSWORD` env).
     fn set_runtime_proxy_auth_password(&self, _password: Option<String>) {}
 
-    /// Restores all quarantined or failing proxies back to healthy status.
     fn restore_unhealthy_proxies(&self) -> Result<usize, String> {
         Ok(0)
     }
 
-    /// Records an application-layer anti-bot / reputation feedback signal (`CleanOk`, `Captcha`, `Http429`, etc.)
-    /// for `(id, provider)` and returns the updated `CleanScore` (`0..=100`).
     fn record_proxy_feedback_signal(
         &self,
         _id: &str,
@@ -492,13 +433,10 @@ pub trait ProxyPoolManagementPort: Send + Sync {
         85
     }
 
-    /// Computes the live `CleanScore` (`0..=100`) of a proxy for an optional target provider.
     fn compute_proxy_clean_score(&self, proxy: &UpstreamProxy, _provider: Option<&str>) -> u8 {
         proxy.base_clean_score()
     }
 
-    /// Caches a verified Exit IP for `(proxy_id, session_token)` (default TTL 15 min) to avoid
-    /// redundant external GeoIP lookups on sticky sessions (`LEAK-4`).
     fn cache_proxy_exit_ip(
         &self,
         _proxy_id: &str,
@@ -508,7 +446,6 @@ pub trait ProxyPoolManagementPort: Send + Sync {
     ) {
     }
 
-    /// Returns a non-expired cached Exit IP for `(proxy_id, session_token)` when available.
     fn get_cached_proxy_exit_ip(
         &self,
         _proxy_id: &str,
@@ -517,30 +454,21 @@ pub trait ProxyPoolManagementPort: Send + Sync {
         None
     }
 
-    /// Returns any non-expired cached Exit IP for `proxy_id` across sticky sessions,
-    /// used exclusively for zero-byte passive health reporting (`POST /proxies/test-all`).
     fn get_any_live_exit_ip_for_proxy(&self, _proxy_id: &str) -> Option<String> {
         None
     }
 
-    /// Invalidates a cached Exit IP for `(proxy_id, session_token)` (or all sessions if `None`).
     fn invalidate_proxy_exit_ip(&self, _proxy_id: &str, _session_token: Option<&str>) {}
-
-    /// Records a live upstream dial/handshake RTT (`rtt_us`) into the Peak-EWMA & Gradient2 engine.
     fn record_proxy_latency_us(&self, _id: &str, _rtt_us: u64, _ok: bool) {}
 
-    /// Recommended Happy-Eyeballs hedge delay (`ms`) derived from `Peak-EWMA` for `proxy`.
     fn recommended_hedge_delay_ms(&self, _proxy: &UpstreamProxy) -> u64 {
         600
     }
 
-    /// Active Netflix `Gradient2` soft concurrency ceiling for `proxy`.
     fn adaptive_concurrency_limit(&self, _proxy: &UpstreamProxy) -> usize {
         16
     }
 
-    /// Returns `true` when `proxy` is the sole rotating-session gateway matching `query`
-    /// (so transient exit-peer drops should rotate session tokens rather than poisoning the gateway ID).
     fn is_single_rotating_session_gateway(
         &self,
         _proxy: &UpstreamProxy,
@@ -549,19 +477,14 @@ pub trait ProxyPoolManagementPort: Send + Sync {
         false
     }
 
-    /// Flushes any buffered daemon health, provider health, and Bandit/EWMA snapshots to storage.
     fn flush_pool_state(&self) {}
 }
 
 /// Outward Port: Storage abstraction for upstream proxy pool persistence.
 pub trait ProxyPoolStoragePort: Send + Sync {
-    /// Loads configured upstream proxies from storage.
     fn load_proxies(&self) -> Vec<UpstreamProxy>;
-
-    /// Persists upstream proxies to storage (durable config update).
     fn save_proxies(&self, proxies: &[UpstreamProxy]) -> Result<(), String>;
 
-    /// Persists a single new or updated proxy record without rewriting the entire pool.
     fn upsert_proxy(
         &self,
         _proxy: &UpstreamProxy,
@@ -570,117 +493,94 @@ pub trait ProxyPoolStoragePort: Send + Sync {
         self.save_proxies(all_proxies)
     }
 
-    /// Deletes a single proxy record by ID without rewriting the entire pool.
     fn delete_proxy(&self, _id: &str, remaining_proxies: &[UpstreamProxy]) -> Result<(), String> {
         self.save_proxies(remaining_proxies)
     }
 
-    /// Persists high-frequency proxy health counters without forced `fsync` stalls.
     fn save_proxy_health(&self, proxies: &[UpstreamProxy]) -> Result<(), String> {
         self.save_proxies(proxies)
     }
 
-    /// Loads persisted round-robin cursor index (defaults to 0).
     fn load_rr_counter(&self) -> usize {
         0
     }
 
-    /// Persists round-robin cursor index so rotation works across process restarts.
     fn save_rr_counter(&self, _counter: usize) -> Result<(), String> {
         Ok(())
     }
 
-    /// Loads persisted rotation strategy, if explicitly configured.
     fn load_strategy(&self) -> Option<ProxyRotationStrategy> {
         None
     }
 
-    /// Persists the active rotation strategy across restarts and sibling processes.
     fn save_strategy(&self, _strategy: ProxyRotationStrategy) -> Result<(), String> {
         Ok(())
     }
 
-    /// Loads persisted local proxy listener port (`Some(0)` disables listener).
     fn load_proxy_listener_port(&self) -> Option<u16> {
         None
     }
 
-    /// Persists the local proxy listener port across restarts.
     fn save_proxy_listener_port(&self, _port: u16) -> Result<(), String> {
         Ok(())
     }
 
-    /// Loads persisted inbound proxy authentication password, if set.
     fn load_proxy_auth_password(&self) -> Option<String> {
         None
     }
 
-    /// Persists inbound proxy authentication password (`None` disables auth).
     fn save_proxy_auth_password(&self, _password: Option<&str>) -> Result<(), String> {
         Ok(())
     }
 
-    /// Loads monotonic counter incremented whenever another process resets proxy health counters.
     fn load_health_reset_seq(&self) -> u64 {
         0
     }
 
-    /// Increments and persists the health reset sequence number across sibling processes.
     fn bump_health_reset_seq(&self) -> Result<u64, String> {
         Ok(0)
     }
 
-    /// Loads persisted client IP/CIDR allowlist entries.
     fn load_client_ip_allowlist(&self) -> Vec<String> {
         Vec::new()
     }
 
-    /// Persists client IP/CIDR allowlist entries.
     fn save_client_ip_allowlist(&self, _entries: &[String]) -> Result<(), String> {
         Ok(())
     }
 
-    /// Loads persisted fixed providers allowed to use RESI (residential) proxies.
     fn load_resi_allowed_providers(&self) -> Vec<String> {
         Vec::new()
     }
 
-    /// Persists fixed providers allowed to use RESI (residential) proxies.
     fn save_resi_allowed_providers(&self, _entries: &[String]) -> Result<(), String> {
         Ok(())
     }
 
-    /// Loads persisted max concurrent connections per upstream proxy (`Some(0)` = unlimited).
     fn load_max_concurrent_per_proxy(&self) -> Option<usize> {
         None
     }
 
-    /// Persists max concurrent connections per upstream proxy (`0` = unlimited).
     fn save_max_concurrent_per_proxy(&self, _limit: usize) -> Result<(), String> {
         Ok(())
     }
 
-    /// Loads persisted per-`(proxy_id, provider)` health and LRU lease state.
     fn load_provider_health(&self) -> Vec<ProviderHealthRecord> {
         Vec::new()
     }
 
-    /// Persists per-`(proxy_id, provider)` health and LRU lease state.
     fn save_provider_health(&self, _records: &[ProviderHealthRecord]) -> Result<(), String> {
         Ok(())
     }
 
-    /// Clears all persisted per-provider cooldowns and failure counts (used by restore-all).
     fn clear_provider_cooldowns(&self) -> Result<(), String> {
         Ok(())
     }
 
-    /// Loads persisted cross-process `BanditEwmaEngine` snapshot from SQLite WAL settings.
     fn load_bandit_ewma_snapshot(&self) -> Option<BanditEwmaSnapshot> {
         None
     }
 
-    /// Persists cross-process `BanditEwmaEngine` snapshot into SQLite WAL settings.
     fn save_bandit_ewma_snapshot(&self, _snapshot: &BanditEwmaSnapshot) -> Result<(), String> {
         Ok(())
     }
