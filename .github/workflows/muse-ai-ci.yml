@@ -230,9 +230,9 @@ jobs:
               tool_names = {t["name"] for t in tools}
               assert {
                   "create_video",
-                  "create_videos_batch",
                   "get_video_job",
                   "cleanup_threads",
+                  "list_accounts",
                   "list_video_skills",
                   "recall_video_memory",
                   "save_video_memory",
