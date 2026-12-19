@@ -1,4 +1,4 @@
-"""Unit tests for Round-4 Camoufox hardening (`R4-2`, `R4-4`) and Workstream B (`camoufox_tiered_pool.py`)."""
+"""Unit tests for Round-4 Camoufox hardening (`R4-2`, `R4-4`), Workstream B (`camoufox_tiered_pool.py`), and `v1.74.0` ReDoS/Radio-Silence fixes."""
 
 from __future__ import annotations
 
@@ -386,16 +386,8 @@ class TestRound4CamoufoxAndTieredPool(unittest.TestCase):
             self.assertEqual(camoufox_calls, 1)
             self.assertTrue(bpath.is_file())
 
-
-
     def test_v1734_shared_bundle_cache_accepts_nextjs_auth_chunks_base62_hashes_and_meta_rsrc(self) -> None:
-        import sys
-        src_dir = str(Path(__file__).resolve().parents[1] / "src" / "script_generator")
-        if src_dir not in sys.path:
-            sys.path.insert(0, src_dir)
-        import camoufox_shared_bundle_cache as cbc
-
-        evaluator = cbc._PolicyEvaluator(cbc.CachePolicyConfig())
+        evaluator = csbc._PolicyEvaluator(csbc.CachePolicyConfig())
         # 1. Next.js /_next/static/chunks/app/(auth)/login/page-*.js with ambient Cookie + max-age=31536000
         v_next = evaluator.classify_capturable_response(
             raw_url="https://muse.ai/_next/static/chunks/app/(auth)/login/page-7a8b9c0d.js",
@@ -442,7 +434,31 @@ class TestRound4CamoufoxAndTieredPool(unittest.TestCase):
         )
         self.assertIsNone(v_api)
 
+    def test_v1740_linear_time_rsc_regex_redos_immunity_and_radio_silence_prefs(self) -> None:
+        # 1. Firefox Remote Settings & Ping-Centre cold-boot RESI leaks must be hard-disabled
+        self.assertEqual(csbc.CAMOUFOX_RADIO_SILENCE_PREFS["services.settings.server"], "")
+        self.assertIs(csbc.CAMOUFOX_RADIO_SILENCE_PREFS["browser.ping-centre.telemetry"], False)
+
+        # 2. SCOPED_RSC_PREFETCH_ROUTE_RE positive & negative matches
+        pattern = csbc.SCOPED_RSC_PREFETCH_ROUTE_RE
+        self.assertIsNotNone(pattern.match("https://muse.ai/login?_rsc=1a2b3c"))
+        self.assertIsNotNone(pattern.match("https://muse.ai/pricing?plan=pro&ref=nav&_rsc=9z8y7x"))
+        self.assertIsNotNone(pattern.match("https://muse.ai/app?foo=1&_rsc=abc&bar=2"))
+        self.assertIsNone(pattern.match("https://muse.ai/app?foo=1&not_rsc=abc"))
+        self.assertIsNone(pattern.match("https://muse.ai/app?foo=1#&_rsc=abc"))
+
+        # 3. Linear-time ReDoS immunity on 32,000+ byte adversarial query string with 4,000 '&' delimiters
+        adversarial = "https://muse.ai/app?" + ("a=1&" * 8000) + "not_rsc=end"
+        self.assertGreater(len(adversarial), 32_000)
+        started = time.perf_counter()
+        self.assertIsNone(pattern.match(adversarial))
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        self.assertLess(
+            elapsed_ms,
+            25.0,
+            f"SCOPED_RSC_PREFETCH_ROUTE_RE must evaluate 32KB adversarial query in <25ms, took {elapsed_ms:.2f}ms",
+        )
+
 
 if __name__ == "__main__":
-
     unittest.main()

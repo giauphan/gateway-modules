@@ -127,6 +127,8 @@ CAMOUFOX_RADIO_SILENCE_PREFS: Dict[str, Any] = {
     "extensions.systemAddon.update.enabled": False,
     "extensions.blocklist.enabled": False,
     "services.settings.poll_interval": 31536000,
+    "services.settings.server": "",
+    "browser.ping-centre.telemetry": False,
     "security.OCSP.enabled": 0,
     "browser.newtabpage.activity-stream.feeds.telemetry": False,
     "browser.newtabpage.activity-stream.telemetry": False,
@@ -367,7 +369,7 @@ SCOPED_MEDIA_FONT_BLOCK_RE: re.Pattern[str] = re.compile(
     re.IGNORECASE,
 )
 SCOPED_RSC_PREFETCH_ROUTE_RE: re.Pattern[str] = re.compile(
-    r"^https?://[^/?#]+/[^?#]*\?(?:[^#]*&)?_rsc=[^#]*$",
+    r"^https?://[^/?#]+/[^?#]*\?(?:[^#&]*&)*_rsc=[^#]*$",
     re.IGNORECASE,
 )
 HEAVY_BLOAT_SUBRESOURCE_SUFFIXES: Tuple[str, ...] = (

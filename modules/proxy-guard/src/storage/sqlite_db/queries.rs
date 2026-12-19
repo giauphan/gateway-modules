@@ -8,7 +8,7 @@ use super::dispatch_decisions::{
 };
 use crate::domain::{DefaultRoute, FlowMetrics, RequestLogEntry, Rule, RuleAction, UpstreamProxy};
 use crate::http_cache::HttpCacheConfig;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::json;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -347,7 +347,9 @@ pub(super) fn save_logs_conn(
     conn: &mut Connection,
     logs: &[RequestLogEntry],
 ) -> Result<(), String> {
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
     tx.execute(&format!("DELETE FROM \"{TBL_LOGS}\""), [])
         .map_err(|e| e.to_string())?;
     {
@@ -441,7 +443,9 @@ pub(super) fn save_proxies_conn(
         }
     }
     let now = now_epoch_secs();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
     tx.execute(&format!("DELETE FROM \"{TBL_PROXIES}\""), [])
         .map_err(|e| e.to_string())?;
     {
@@ -542,7 +546,9 @@ pub(super) fn save_proxy_health_conn(
     proxies: &[UpstreamProxy],
 ) -> Result<(), String> {
     let now = now_epoch_secs();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
     {
         let mut stmt = tx
             .prepare(&format!(
@@ -598,7 +604,9 @@ pub(super) fn load_proxies_conn(conn: &Connection) -> Vec<UpstreamProxy> {
 
 pub(super) fn save_rules_conn(conn: &mut Connection, rules: &[Rule]) -> Result<(), String> {
     let now = now_epoch_secs();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
     tx.execute(&format!("DELETE FROM \"{TBL_RULES}\""), [])
         .map_err(|e| e.to_string())?;
     {

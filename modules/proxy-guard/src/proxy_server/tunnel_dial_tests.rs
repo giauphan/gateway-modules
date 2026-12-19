@@ -1,4 +1,9 @@
-use super::*;
+use super::{
+    perform_connect_handshake, record_connect_failure, ConnectError, ProxyGuardService,
+    ProxyPoolManagementPort, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
+    UpstreamStream,
+};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
 fn run_mock_connect_handshake(raw_response: &'static [u8]) -> Result<Vec<u8>, ConnectError> {

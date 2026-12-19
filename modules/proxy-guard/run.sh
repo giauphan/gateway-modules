@@ -22,14 +22,13 @@ IS_LINUX_ARM64=0
 if [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
         aarch64|arm64) IS_LINUX_ARM64=1 ;;
+        *) ;;
     esac
 fi
 
 # 1. Prefer target/release binary when newer than precompiled binary or on non-Linux-ARM64 hosts
-if [ -x "$REL_BIN" ]; then
-    if [ "$IS_LINUX_ARM64" -ne 1 ] || [ ! -x "$PRE_BIN" ] || [ -n "$(find "$REL_BIN" -prune -newer "$PRE_BIN" 2>/dev/null)" ]; then
-        exec "$REL_BIN" "$@"
-    fi
+if [ -x "$REL_BIN" ] && { [ "$IS_LINUX_ARM64" -ne 1 ] || [ ! -x "$PRE_BIN" ] || [ -n "$(find "$REL_BIN" -prune -newer "$PRE_BIN" 2>/dev/null)" ]; }; then
+    exec "$REL_BIN" "$@"
 fi
 
 # 2. Execute precompiled standalone Linux ARM64 ELF binary only on Linux aarch64/arm64

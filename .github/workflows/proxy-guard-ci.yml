@@ -50,23 +50,29 @@ jobs:
         with:
           workspaces: modules/proxy-guard
 
+      - name: Verify POSIX launcher shell syntax across modules
+        run: |
+          for launcher in ../../modules/*/run.sh; do
+            sh -n "$launcher"
+          done
+
       - name: Check Clean Architecture module line limits
         run: |
           python3 - <<'PY'
           import pathlib, sys
           src = pathlib.Path("src")
           over_450 = []
-          over_800_critical = []
+          over_800 = []
           for p in sorted(src.rglob("*.rs")):
               lines = len(p.read_text(encoding="utf-8").splitlines())
               if lines > 450:
                   over_450.append((str(p), lines))
-              if lines > 800 and (p.parts[1] in ("proxy_server", "handlers")):
-                  over_800_critical.append((str(p), lines))
+              if lines >= 800:
+                  over_800.append((str(p), lines))
           if over_450:
               print("INFO/WARN files > 450 lines:", over_450)
-          if over_800_critical:
-              print("ERROR critical adapter files > 800 lines:", over_800_critical)
+          if over_800:
+              print("ERROR source files >= 800 lines:", over_800)
               sys.exit(1)
           PY
 
@@ -91,6 +97,8 @@ jobs:
           cargo test --locked --test test_proxy_server resi_allowed_providers
           cargo test --locked --test test_storage resi_allowed_providers
           cargo test --locked --test test_v2_stream_guard_and_clean_score
+          cargo test --locked --test test_v1_74_0_resi_zero_waste_security_and_wal
+          cargo test --locked --test test_v1_74_0_ssrf_pq_sni_and_wal
           cargo test --locked --lib domain::metrics::tests
           cargo test --locked --lib storage::debug_log_cache::tests
           cargo test --locked --test test_rpc_and_mcp test_v1_56_1_report_proxy_logs_distinguish_saved_vs_heavy_resi_usage
@@ -99,6 +107,16 @@ jobs:
 
       - name: Build release binary (locked)
         run: cargo build --release --locked
+
+      - name: Verify production ELF binary excludes test root CA injection hooks
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          data = pathlib.Path("target/release/proxy-guard").read_bytes()
+          assert b"register_test_root_ca_der" not in data, \
+              "Production release binary must never compile or expose register_test_root_ca_der"
+          print("ELF security symbol check OK: zero test root CA hooks in production binary")
+          PY
 
       - name: Verify manifest, launcher, and binary version sync
         run: |

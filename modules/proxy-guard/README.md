@@ -1,4 +1,4 @@
-# Proxy Guard & Traffic Optimizer (`v1.73.4`)
+# Proxy Guard & Traffic Optimizer (`v1.74.0`)
 
 > **Native Rust intercepting proxy, multi-tier upstream load balancer, local Mihomo/Clash Meta (Hysteria2) & Gost bridge manager, bandwidth optimizer, and isolated MCP server for Toolcase Gateway (`v0.18.1+`).**
 > Blocks high-bandwidth bloat, mocks ad/telemetry scripts, split-routes public static CDNs direct, orchestrates local Mihomo/Gost rotating bridges without hardcoding, and load-balances paid upstream HTTP/HTTPS/SOCKS5 proxy pools—cutting proxy bandwidth costs by **60% to 95%** per automation flow.
@@ -25,20 +25,21 @@ A flow that previously consumed **16 MB – 30 MB** drops to **< 1 MB – 6 MB**
 - **1-Click Clash Subscription & `mihomo_backup.zip` Ingestion**: Downloads Clash YAML subscriptions (`User-Agent: Clash/1.18.0`, SSRF & redirect protected) or extracts uploaded `.zip` backups (`config.yaml` + `clash-rules/*` in pure Rust, skipping untrusted binaries and blocking Zip-Slip), automatically converting `"节点选择"` / `"PROXY"` from `select` to `load-balance` (`round-robin`), stripping duplicate `(server, port)` alias nodes, enforcing loopback-only `127.0.0.1:7890` + unprivileged DNS `127.0.0.1:1053`, and inferring 2-letter ISO countries (`US`, `JP`, `SG`, `KR`, `GB`, `DE`, `FR`, `HK`, ...).
 - **Flexible Pool Registration Modes (`per_node`, `rotating_port`, `both`, `none`)**: Either injects dedicated per-node local `listeners:` (`127.0.0.1:27901..`) so country-pinned `country="US"` or `country="JP"` leases hit exact country Hysteria2 nodes, or registers the single rotating `127.0.0.1:7890` `mixed-port` (or `gost -C gost.yaml` on `127.0.0.1:1080`), with ELF CPU architecture validation (`aarch64` vs `x86_64`), `:3128` self-loop protection, and 3x sequential `checkip.windscribe.com` exit-IP rotation verification.
 
-### RESI-Only Optimization, Checkpoints & `#resi-efficiency` Telemetry (`v1.69.0+` / `v1.70.2+`)
+### RESI-Only Optimization, Zero-Waste Paid-RESI Dialing & Checkpoints (`v1.69.0+` / `v1.74.0+`)
 
+- **Zero-Speculative Paid-RESI Dialing (`v1.74.0+`)**: Paid per-GB residential gateways (`is_paid_metered_resi()`, e.g. Bifrost/Oxylabs) bypass Happy-Eyeballs parallel dual-leg racing (`hedged_dial`) and background 0-RTT idle socket pre-warming (`upstream_pool`)—preventing duplicate paid tunnel handshakes and Turnstile/WAF exit-IP splits while preserving sub-300ms hedged rescue and 0-RTT pre-warming on `static_ip` and flat-rate `bridge_resi` pools.
 - **Metered-Pool Scoped Blocking (`resi_only_optimization: true`)**: Bandwidth-saving blocks (`Block204`, `MockScript`, Layer-2 streaming MIME Guard, and `TunnelBudgetPolicy`), `bytes_saved` / `resi_bytes_saved` / `resi_cost_saved_usd` counters, and routine request-log writes (`LEASE`, `Report OK`, `Forwarded (Upstream)`) apply **exclusively** when traffic routes through metered residential/mobile pools (`residential`, `resi`, `mobile`, `bifrost`, `oxylabs`).
 - **Pre-`:3128` Client Savings Deduplication (`pre_interceptor_savings: true`, `v1.70.2+`)**: Browser clients running local Playwright `RouteOptimizer` bundle caches or `BypassDirect` CDN splices in front of `:3128` report pre-`:3128` `bytes_saved`, `blocked_requests`, and `direct_bypassed_requests` on both successful and failed RESI runs while stripping `:3128`-metered wire counters (`forwarded_requests`, `bytes_tx`, `bytes_rx`) so wire bytes are never double-counted.
 - **Non-Destructive Window Checkpoints (`POST /custom/proxy-guard/metrics/checkpoint`, `v1.70.2+`)**: Snapshots a persistent baseline in SQLite `gateway.db` / `.state` without resetting cumulative telemetry, returning live `since_checkpoint` window deltas (`resi_upstream_bytes`, `resi_bytes_saved`, `resi_data_reduction_percentage`, `resi_cost_saved_usd`) in `GET /custom/proxy-guard/metrics`, MCP `get_metrics`, and the `#resi-efficiency` **Since Last Checkpoint** dashboard bar.
 - **Unthrottled Unmetered Static/VPN Pools**: Traffic routed over flat-rate `static_ip`, `static_isp`, `vpn`, or `datacenter` pools bypasses heavy-content blocks and routine log churn so full media/CDN payloads load untouched without inflating residential USD savings, while still recording accurate per-pool `pool_stats` TX/RX bytes and surfacing genuine upstream errors (`407`, `502`, `404`).
 
-## 2. Clean Architecture & Source Layout (`v1.73.4`)
+## 2. Clean Architecture & Source Layout (`v1.74.0`)
 
 `proxy-guard` is written in **Native Rust** (`< 800` LOC per file) organized along Clean Architecture boundaries:
 
 ```text
 modules/proxy-guard/
-├── Cargo.toml                  # Crate manifest (v1.73.4)
+├── Cargo.toml                  # Crate manifest (v1.74.0)
 ├── module.json                 # Declarative gateway manifest, SQLite schema & 19 MCP tools
 ├── run.sh                      # Precompiled binary launcher for stdio-stream & daemon modes
 ├── proxy-guard                 # Prebuilt release binary

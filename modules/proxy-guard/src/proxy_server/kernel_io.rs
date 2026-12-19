@@ -474,26 +474,25 @@ pub(super) fn splice_socket_direction(
                 out.bytes_read_from_src = out.bytes_read_from_src.saturating_add(pulled as u64);
                 out.did_work = true;
                 break;
-            } else if n == 0 {
+            }
+            if n == 0 {
                 out.src_eof = true;
                 out.did_work = true;
                 break;
-            } else {
-                let err = io::Error::last_os_error();
-                if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS))
-                    && pipe.buffered == 0
-                {
-                    out.unsupported = true;
+            }
+            let err = io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) && pipe.buffered == 0
+            {
+                out.unsupported = true;
+                return out;
+            }
+            match err.kind() {
+                ErrorKind::WouldBlock => break,
+                ErrorKind::Interrupted => continue,
+                _ => {
+                    out.src_eof = true;
+                    out.fatal_err = true;
                     return out;
-                }
-                match err.kind() {
-                    ErrorKind::WouldBlock => break,
-                    ErrorKind::Interrupted => continue,
-                    _ => {
-                        out.src_eof = true;
-                        out.fatal_err = true;
-                        return out;
-                    }
                 }
             }
         }

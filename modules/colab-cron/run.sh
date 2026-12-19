@@ -15,6 +15,7 @@ IS_LINUX_ARM64=0
 if [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
         aarch64|arm64) IS_LINUX_ARM64=1 ;;
+        *) ;;
     esac
 fi
 
@@ -25,10 +26,8 @@ if [ -f "$PREBUILT_BIN" ] && [ ! -x "$PREBUILT_BIN" ]; then
     chmod +x "$PREBUILT_BIN" 2>/dev/null
 fi
 
-if [ -x "$RELEASE_BIN" ]; then
-    if [ "$IS_LINUX_ARM64" -ne 1 ] || [ ! -x "$PREBUILT_BIN" ] || [ -n "$(find "$RELEASE_BIN" -prune -newer "$PREBUILT_BIN" 2>/dev/null)" ]; then
-        exec "$RELEASE_BIN" "$@"
-    fi
+if [ -x "$RELEASE_BIN" ] && { [ "$IS_LINUX_ARM64" -ne 1 ] || [ ! -x "$PREBUILT_BIN" ] || [ -n "$(find "$RELEASE_BIN" -prune -newer "$PREBUILT_BIN" 2>/dev/null)" ]; }; then
+    exec "$RELEASE_BIN" "$@"
 fi
 
 if [ "$IS_LINUX_ARM64" -eq 1 ] && [ -x "$PREBUILT_BIN" ]; then

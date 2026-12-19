@@ -1,12 +1,9 @@
-//! Pre-Warmed Upstream TCP, Native TLS (`rustls`), and Pre-Greeted `SOCKS5` Proxy Socket Pool (`v1.67.0`).
+//! Pre-Warmed Upstream TCP, Native TLS (`rustls`), and Pre-Greeted `SOCKS5` Proxy Socket Pool (`v1.67.0` / `v1.74.0`).
 //!
 //! Clean Architecture: Infrastructure Adapter Submodule (`proxy_server::upstream_pool`).
-//! Eliminates `150–450 ms` handshake overhead across ALL upstream proxy protocols:
-//! - `Http`: pre-connected TCP socket (`1 RTT` saved).
-//! - `Https`: pre-connected TCP + `rustls` TLS 1.2/1.3 handshake (`2–3 RTTs` saved, honoring custom `tls_sni`).
-//! - `Socks5`: pre-connected TCP + RFC 1928 method negotiation `[0x05, 0x01, 0x02/0x00]` (`2 RTTs`
-//!   saved while deferring RFC 1929 username/session-token auth until checkout so dynamic
-//!   residential sticky sessions like Bifrost/Oxylabs work with 100% session isolation).
+//! Eliminates `150–450 ms` handshake overhead across unmetered upstream proxy protocols
+//! (`static_ip`, `surfshark`, `totallyacdn`, `datacenter`) while strictly skipping speculative
+//! background pre-warming on paid per-GB residential gateways (`UpstreamProxy::is_paid_metered_resi()`).
 
 use super::kernel_io::is_idle_tcp_alive;
 use super::upstream_stream::UpstreamStream;
@@ -33,6 +30,13 @@ static PREWARM_CHECKOUT_HITS: AtomicU64 = AtomicU64::new(0);
 #[must_use]
 pub fn prewarmed_upstream_hits() -> u64 {
     PREWARM_CHECKOUT_HITS.load(Ordering::Relaxed)
+}
+
+/// Returns `true` when background idle socket pre-warming is permitted for `proxy`'s billing tier.
+/// Paid per-GB metered residential gateways (`is_paid_metered_resi()`) never pre-open idle sockets.
+#[must_use]
+pub fn should_background_prewarm_proxy(proxy: &UpstreamProxy) -> bool {
+    !proxy.is_paid_metered_resi()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -200,10 +204,13 @@ fn is_public_prewarm_eligible(key: &UpstreamPeerKey) -> bool {
 }
 
 /// Spawns an asynchronous background pre-connect (`TCP` / `rustls` / `SOCKS5 greeting`)
-/// for public upstream proxies whenever the peer's warm spare queue is empty.
-/// Skips loopback/private addresses automatically so single-accept unit-test mock servers never
-/// receive unexpected background connections.
+/// for unmetered public upstream proxies whenever the peer's warm spare queue is empty.
+/// Skips paid per-GB metered residential gateways (`is_paid_metered_resi()`) and loopback/private
+/// addresses automatically so single-accept unit-test mock servers never receive background dials.
 pub(super) fn schedule_background_prewarm(proxy: &UpstreamProxy) {
+    if !should_background_prewarm_proxy(proxy) {
+        return;
+    }
     let Some(key) = UpstreamPeerKey::from_proxy(proxy) else {
         return;
     };

@@ -153,7 +153,7 @@ pub fn extract_region_from_auth_text(text: &str) -> Option<&'static str> {
             let after = &lower[pos + marker.len()..];
             let token: String = after
                 .chars()
-                .take_while(|c| c.is_ascii_alphanumeric())
+                .take_while(char::is_ascii_alphanumeric)
                 .collect();
             if let Some(reg) = normalize_region_code(&token) {
                 return Some(reg);
