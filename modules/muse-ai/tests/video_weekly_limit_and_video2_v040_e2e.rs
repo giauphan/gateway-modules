@@ -37,6 +37,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+static GW_STATE_ENV_LOCK: Mutex<()> = Mutex::new(());
+
 fn now_epoch() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -332,6 +334,7 @@ fn thirty_account_pool_prioritizes_lowest_7d_clips_and_reaches_past_16_account_c
 
 #[test]
 fn muse_video_2_single_clip_30s_planning_and_post_probe_i2v_continuation_fallback() {
+    let _env_guard = GW_STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let p10 = build_video_prompt("muse-video", "bamboo stream", "9:16", 10);
     assert!(p10.starts_with("Create a video with vertical portrait aspect ratio 9:16"));
     let p30 = build_video_prompt("muse-video", "bamboo stream", "9:16", 30);
@@ -403,6 +406,7 @@ fn muse_video_2_single_clip_30s_planning_and_post_probe_i2v_continuation_fallbac
 
 #[test]
 fn standalone_accounts_and_mcp_expose_video_quota_telemetry_and_scoped_reset() {
+    let _env_guard = GW_STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("muse_v040_standalone_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     std::env::set_var("MUSE_AI_DISABLE_BG_CLEANUP", "1");
@@ -589,6 +593,7 @@ fn ledger_min_6h_floor_fallback_12h_and_http_412_global_cooldown_isolation() {
 
 #[test]
 fn muse_chat_reset_code_5_and_cvm_stream_resets_fail_over_across_pool_e2e() {
+    let _env_guard = GW_STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("muse_reset_c5_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     std::env::set_var("GW_STATE_DIR", &dir);
