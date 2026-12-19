@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-repo strict security, media-integrity, zero-panic, and Clean Architecture CI gate for Muse-AI."""
+"""Cross-repo strict security, media-integrity, repo-wide zero-panic, and Clean Architecture CI gate."""
 
 from __future__ import annotations
 
@@ -10,6 +10,9 @@ from typing import NoReturn
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HARD_LOC_LIMIT = 800
+
+TEST_ONLY_FILENAMES = frozenset({"tests.rs", "test_helpers.rs"})
+TEST_ONLY_SUFFIXES = ("_tests.rs", "_test_support.rs")
 
 FORBIDDEN_PROD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (".unwrap()", re.compile(r"\.unwrap\s*\(")),
@@ -35,6 +38,15 @@ def resolve_museai_root() -> tuple[pathlib.Path, bool]:
     fail("Could not locate Muse-AI source tree in repository")
 
 
+def is_test_only_rust_file(path: pathlib.Path, base: pathlib.Path) -> bool:
+    rel_parts = path.relative_to(base).parts
+    return (
+        "tests" in rel_parts
+        or path.name in TEST_ONLY_FILENAMES
+        or path.name.endswith(TEST_ONLY_SUFFIXES)
+    )
+
+
 def strip_cfg_test_and_comments(rust_src: str) -> str:
     """Strips inline `#[cfg(test)]` tail modules, line comments, and string literals for zero-panic scanning."""
     cfg_match = re.search(r"(?m)^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", rust_src)
@@ -47,17 +59,25 @@ def strip_cfg_test_and_comments(rust_src: str) -> str:
     return "\n".join(cleaned_lines)
 
 
+def scan_file_for_prod_panics(rs_file: pathlib.Path) -> list[str]:
+    rel = rs_file.relative_to(ROOT).as_posix()
+    prod_code = strip_cfg_test_and_comments(rs_file.read_text(encoding="utf-8"))
+    return [
+        f"{rel}: forbidden production `{label}`"
+        for label, pattern in FORBIDDEN_PROD_PATTERNS
+        if pattern.search(prod_code)
+    ]
+
+
 def verify_zero_prod_panics(scan_roots: list[pathlib.Path]) -> int:
     checked = 0
     violations: list[str] = []
     for base in scan_roots:
         for rs_file in sorted(base.rglob("*.rs")):
+            if is_test_only_rust_file(rs_file, base):
+                continue
             checked += 1
-            rel = rs_file.relative_to(ROOT).as_posix()
-            prod_code = strip_cfg_test_and_comments(rs_file.read_text(encoding="utf-8"))
-            for label, pattern in FORBIDDEN_PROD_PATTERNS:
-                if pattern.search(prod_code):
-                    violations.append(f"{rel}: forbidden production `{label}`")
+            violations.extend(scan_file_for_prod_panics(rs_file))
     if violations:
         fail("Production panic/unwrap violations:\n  " + "\n  ".join(violations))
     return checked
@@ -101,31 +121,32 @@ def verify_security_and_failover_contracts(muse_root: pathlib.Path) -> None:
         fail("video/multipart.rs must preserve distinct 'job_id' and 'id' fields")
 
 
+def collect_loc_targets(is_standalone_repo: bool) -> list[pathlib.Path]:
+    if not is_standalone_repo:
+        return [ROOT / "src", ROOT / "tests"]
+    return [
+        ROOT / "modules" / "muse-ai" / "src",
+        ROOT / "modules" / "muse-ai" / "tests",
+        ROOT / "modules" / "mcp-connect-gemini-web" / "src",
+        ROOT / "modules" / "mcp-connect-gemini-web" / "tests",
+        ROOT / "modules" / "daily-news" / "src",
+        ROOT / "modules" / "daily-news" / "tests",
+        ROOT / "modules" / "gemini-web-module" / "src",
+        ROOT / "modules" / "gemini-web-module" / "tests",
+        ROOT / "modules" / "colab-cron" / "src",
+        ROOT / "modules" / "proxy-guard" / "src",
+    ]
+
+
 def verify_strict_loc_ceilings(is_standalone_repo: bool) -> int:
     checked = 0
     over: list[tuple[str, int]] = []
-    if is_standalone_repo:
-        targets = [
-            ROOT / "modules" / "muse-ai" / "src",
-            ROOT / "modules" / "muse-ai" / "tests",
-            ROOT / "modules" / "mcp-connect-gemini-web" / "src",
-            ROOT / "modules" / "mcp-connect-gemini-web" / "tests",
-            ROOT / "modules" / "daily-news" / "src",
-            ROOT / "modules" / "daily-news" / "tests",
-            ROOT / "modules" / "gemini-web-module" / "src",
-            ROOT / "modules" / "gemini-web-module" / "tests",
-            ROOT / "modules" / "colab-cron" / "src",
-            ROOT / "modules" / "proxy-guard" / "src",
-        ]
-    else:
-        targets = [ROOT / "src", ROOT / "tests"]
-
-    for base in targets:
+    for base in collect_loc_targets(is_standalone_repo):
         if not base.exists():
             continue
-        for p in sorted(base.rglob("*.rs")):
-            rel = p.relative_to(ROOT).as_posix()
-            lines = len(p.read_text(encoding="utf-8").splitlines())
+        for path in sorted(base.rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            lines = len(path.read_text(encoding="utf-8").splitlines())
             checked += 1
             if lines >= HARD_LOC_LIMIT:
                 over.append((rel, lines))
@@ -137,17 +158,17 @@ def verify_strict_loc_ceilings(is_standalone_repo: bool) -> int:
 def main() -> None:
     muse_root, is_standalone = resolve_museai_root()
     panic_roots = (
-        [ROOT / "modules" / "muse-ai" / "src"]
+        sorted((ROOT / "modules").glob("*/src"))
         if is_standalone
-        else [ROOT / "src" / "modules" / "builtins" / "museai"]
+        else [ROOT / "src"]
     )
     zero_panic_files = verify_zero_prod_panics(panic_roots)
     verify_security_and_failover_contracts(muse_root)
     loc_files = verify_strict_loc_ceilings(is_standalone)
-    mode = "gateway-modules/muse-ai" if is_standalone else "toolcase-gateway/builtins/museai"
+    mode = "gateway-modules (all 6 Rust crates)" if is_standalone else "toolcase-gateway (full src/)"
     print(
-        f"[OK] verify_museai_invariants ({mode}): "
-        f"{zero_panic_files} files zero-prod-panic, 7 security/failover contracts locked, "
+        f"[OK] verify_museai_invariants [{mode}]: "
+        f"{zero_panic_files} prod files zero-panic, 7 security/failover contracts locked, "
         f"{loc_files} Rust files strictly < {HARD_LOC_LIMIT} LOC."
     )
 

@@ -29,7 +29,7 @@ libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
-rusqlite = { version = "0.30", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }

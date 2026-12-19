@@ -729,6 +729,7 @@ fn test_v1730_auto_learn_tls_sni_heals_legacy_raw_ip_https_proxy_on_test_probe()
     let leaf_key = fs::read(dir.join("leaf.key.der")).expect("read leaf.key.der");
     register_test_root_ca_der(ca_der);
 
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server_cfg = Arc::new(
         ServerConfig::builder_with_provider(provider)

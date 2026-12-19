@@ -104,6 +104,7 @@ pub fn register_test_root_ca_der(der: Vec<u8>) {
 }
 
 fn build_default_tls_client_config() -> Result<Arc<ClientConfig>, String> {
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -119,6 +120,7 @@ fn build_default_tls_client_config() -> Result<Arc<ClientConfig>, String> {
 fn build_tls_client_config_with_extra_roots(
     extra_roots: &[Vec<u8>],
 ) -> Result<Arc<ClientConfig>, String> {
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

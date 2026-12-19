@@ -172,6 +172,7 @@ fn complete_noise_xx_responder_handshake(
         .expect("responder keypair");
     let mut responder = Builder::new(NOISE_PATTERN_XX.parse().unwrap())
         .local_private_key(&kp.private)
+        .unwrap()
         .build_responder()
         .expect("build Noise XX responder");
 
