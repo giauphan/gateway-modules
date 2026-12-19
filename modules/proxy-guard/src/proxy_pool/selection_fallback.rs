@@ -5,7 +5,7 @@
 //! failover prefers flat-rate subscription `bridge_resi` nodes before metered pay-per-GB RESI.
 
 use super::client_blocks::is_proxy_blocked_for_client_ids;
-use super::identity::{now_epoch_secs, same_proxy_identity, UNHEALTHY_FAILURE_THRESHOLD};
+use super::identity::{effective_unhealthy_threshold, now_epoch_secs, same_proxy_identity};
 use super::provider_distribution::ProviderDistributionSnapshot;
 use super::selection::{
     is_proxy_saturated, prefer_bridge_resi_over_metered_slice, query_has_explicit_metered_resi_tag,
@@ -83,6 +83,7 @@ fn select_country_scoped_fallback(
     let primary_cc = &target_countries[0];
     let adapted: Vec<UpstreamProxy> = fallback_candidates
         .iter()
+        .filter(|p| !p.is_loopback_host())
         .filter_map(|p| p.adapt_country(primary_cc))
         .collect();
     if adapted.is_empty() {
@@ -93,18 +94,25 @@ fn select_country_scoped_fallback(
 }
 
 fn narrow_fallback_by_preferred_countries<'a>(
-    fallback_candidates: Vec<&'a UpstreamProxy>,
+    mut fallback_candidates: Vec<&'a UpstreamProxy>,
     preferred_countries: &[String],
 ) -> Vec<&'a UpstreamProxy> {
+    fallback_candidates.retain(|p| {
+        !p.is_region_only()
+            && (p.country.is_some()
+                || (!p.is_loopback_host()
+                    && preferred_countries
+                        .iter()
+                        .any(|cc| p.adapt_country(cc).is_some())))
+    });
     for pref_cc in preferred_countries {
         let pref_exact: Vec<&UpstreamProxy> = fallback_candidates
             .iter()
             .copied()
             .filter(|p| {
-                !p.is_region_only()
-                    && p.country
-                        .as_deref()
-                        .is_some_and(|pc| countries_match(pc, pref_cc))
+                p.country
+                    .as_deref()
+                    .is_some_and(|pc| countries_match(pc, pref_cc))
             })
             .collect();
         if !pref_exact.is_empty() {
@@ -184,7 +192,7 @@ pub(super) fn select_fallback_candidate(
     let healthy: Vec<&UpstreamProxy> = fallback_candidates
         .iter()
         .copied()
-        .filter(|p| p.failure_count < UNHEALTHY_FAILURE_THRESHOLD)
+        .filter(|p| p.failure_count < effective_unhealthy_threshold(p))
         .collect();
     if !healthy.is_empty() {
         fallback_candidates = healthy;
@@ -208,14 +216,25 @@ pub(super) fn select_fallback_candidate(
     if !ctx.preferred_countries.is_empty() {
         fallback_candidates =
             narrow_fallback_by_preferred_countries(fallback_candidates, ctx.preferred_countries);
+        if fallback_candidates.is_empty() {
+            return None;
+        }
     }
 
-    pick_best_from_fallback_slice(
+    let picked = pick_best_from_fallback_slice(
         &fallback_candidates,
         use_dynamic_clean,
         explicit_metered_tag,
         ctx,
-    )
+    )?;
+    if picked.country.is_none() {
+        if let Some(pref_cc) = ctx.preferred_countries.first() {
+            if let Some(adapted) = picked.adapt_country(pref_cc) {
+                return Some(adapted);
+            }
+        }
+    }
+    Some(picked)
 }
 
 fn provider_snap_satisfies(

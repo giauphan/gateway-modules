@@ -121,6 +121,7 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         )
     };
 
+    let loopback_target = crate::proxy_pool::is_loopback_proxy_id(id);
     if !success && is_auth_error {
         service.record_proxy_auth_failure_with_reason(id, failure_reason.as_deref());
         service.invalidate_proxy_exit_ip(id, None);
@@ -134,7 +135,7 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
                 session_id.as_deref(),
             );
         }
-        if force_global {
+        if force_global || (loopback_target && !is_rate_limited) {
             if is_rate_limited {
                 service.record_proxy_rate_limit_cooldown(
                     id,
@@ -165,6 +166,9 @@ pub fn handle_report_proxy(body: &Value, service: &ProxyGuardService) -> Value {
         }
         if let Some(ref prov) = provider {
             service.record_provider_proxy_outcome(id, prov, false);
+        }
+        if loopback_target {
+            service.record_proxy_failure_with_reason(id, failure_reason.as_deref());
         }
     } else if !success {
         service.record_proxy_failure_with_reason(id, failure_reason.as_deref());

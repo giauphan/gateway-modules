@@ -3,7 +3,7 @@
 //! Clean Architecture: Application Layer Submodule (`proxy_pool`).
 
 use super::client_blocks::is_proxy_blocked_for_client_ids;
-use super::identity::{now_epoch_secs, same_proxy_identity, UNHEALTHY_FAILURE_THRESHOLD};
+use super::identity::{effective_unhealthy_threshold, now_epoch_secs, same_proxy_identity};
 use super::provider_distribution::ProviderDistributionSnapshot;
 use super::provider_rr::{best_provider_clean_score, is_candidate_provider_degraded};
 use crate::domain::{
@@ -32,7 +32,7 @@ pub(super) struct CandidateFilterContext<'a> {
 }
 
 fn is_usable_candidate(p: &UpstreamProxy, provider_snap: &ProviderDistributionSnapshot) -> bool {
-    p.failure_count < UNHEALTHY_FAILURE_THRESHOLD
+    p.failure_count < effective_unhealthy_threshold(p)
         && !is_candidate_provider_degraded(provider_snap, p)
 }
 
@@ -142,7 +142,8 @@ fn prefer_non_residential_matches<'a>(
 
 /// Narrows an already-filtered wildcard-country candidate list to the first configured
 /// preferred country (`client_preferred_countries` / `provider_preferred_countries`) that
-/// has usable healthy candidates, falling back gracefully to `candidates` if none are healthy.
+/// has usable healthy candidates, while strictly excluding unadaptable `country == None`
+/// rotating ports (such as `127.0.0.1:7890`) so unknown-country exits never leak.
 pub(super) fn narrow_candidates_by_preferred_countries<'a>(
     candidates: Vec<Cow<'a, UpstreamProxy>>,
     preferred_countries: &[String],
@@ -150,6 +151,20 @@ pub(super) fn narrow_candidates_by_preferred_countries<'a>(
 ) -> Vec<Cow<'a, UpstreamProxy>> {
     if candidates.is_empty() || preferred_countries.is_empty() {
         return candidates;
+    }
+    let candidates: Vec<Cow<'a, UpstreamProxy>> = candidates
+        .into_iter()
+        .filter(|p| {
+            !p.is_region_only()
+                && (p.country.is_some()
+                    || (!p.is_loopback_host()
+                        && preferred_countries
+                            .iter()
+                            .any(|cc| p.adapt_country(cc).is_some())))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
     }
     let any_usable_in_pool = candidates
         .iter()
@@ -269,7 +284,7 @@ pub(super) fn filter_candidates<'a>(
         && !eligible[0].is_in_cooldown(now_secs)
         && !is_proxy_saturated(&eligible[0].id, ctx.active_slots, ctx.max_concurrent)
         && (can_rotate_exit_session
-            || (eligible[0].failure_count < UNHEALTHY_FAILURE_THRESHOLD
+            || (eligible[0].failure_count < effective_unhealthy_threshold(&eligible[0])
                 && matches!(
                     ctx.strategy,
                     ProxyRotationStrategy::RoundRobin
@@ -339,7 +354,7 @@ fn apply_pool_country_tag_filters<'a>(
             });
             if let Some(eff_cc) = matched_cc {
                 matched.push(adapt_if_username_country_mismatched(p, eff_cc));
-            } else if p.country.is_none() {
+            } else if p.country.is_none() && !p.is_loopback_host() {
                 let skip_template_metered = pool_unspecified
                     && !explicit_metered_tag
                     && has_native_non_metered
@@ -357,6 +372,7 @@ fn apply_pool_country_tag_filters<'a>(
         } else {
             let adapted: Vec<Cow<'a, UpstreamProxy>> = candidates
                 .iter()
+                .filter(|p| !p.is_loopback_host())
                 .filter_map(|p| p.adapt_country(primary_cc).map(Cow::Owned))
                 .collect();
             if !adapted.is_empty() {
@@ -394,10 +410,10 @@ fn apply_pool_country_tag_filters<'a>(
         if !tag_matches.is_empty() {
             let tag_has_healthy = tag_matches
                 .iter()
-                .any(|p| p.failure_count < UNHEALTHY_FAILURE_THRESHOLD);
+                .any(|p| p.failure_count < effective_unhealthy_threshold(p));
             let any_other_healthy = candidates
                 .iter()
-                .any(|p| p.failure_count < UNHEALTHY_FAILURE_THRESHOLD);
+                .any(|p| p.failure_count < effective_unhealthy_threshold(p));
             if tag_has_healthy || !any_other_healthy {
                 candidates = tag_matches;
             }
@@ -412,7 +428,7 @@ fn apply_pool_country_tag_filters<'a>(
     });
     if pool_is_generic_or_default && !explicit_metered_tag {
         let has_healthy_bridge_resi = candidates.iter().any(|p| {
-            p.is_subscription_bridge_resi() && p.failure_count < UNHEALTHY_FAILURE_THRESHOLD
+            p.is_subscription_bridge_resi() && p.failure_count < effective_unhealthy_threshold(p)
         });
         let has_metered_resi = candidates
             .iter()

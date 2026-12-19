@@ -51,8 +51,7 @@ impl ProxyBridgeResolution {
             && proxy.has_custom_tls_sni()
             && interceptor_reachable;
 
-        let loopback_bridged = !use_interceptor
-            && explicit_interceptor != Some(false)
+        let loopback_bridged = explicit_interceptor != Some(false)
             && proxy.is_loopback_host()
             && is_remote_client_ip(client_ip)
             && interceptor_reachable;

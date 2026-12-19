@@ -2,7 +2,7 @@
 //!
 //! Clean Architecture: Application Layer Submodule (`proxy_pool`).
 
-use super::identity::UNHEALTHY_FAILURE_THRESHOLD;
+use super::identity::effective_unhealthy_threshold;
 use super::provider_distribution::ProviderDistributionSnapshot;
 use super::selection::{
     pick_least_recently_used_with_cursor, select_dynamic_clean_candidate,
@@ -45,7 +45,7 @@ impl ProxyPool {
         let healthy: Vec<&UpstreamProxy> = candidates
             .iter()
             .map(Cow::as_ref)
-            .filter(|p| p.failure_count < UNHEALTHY_FAILURE_THRESHOLD)
+            .filter(|p| p.failure_count < effective_unhealthy_threshold(p))
             .collect();
         let active: Vec<&UpstreamProxy> = if !healthy.is_empty() {
             healthy

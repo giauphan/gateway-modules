@@ -501,11 +501,17 @@ fn record_connect_failure(
                 if let Some(ref prov) = query.provider {
                     service.record_provider_proxy_outcome(&proxy.concrete_id(), prov, false);
                 }
+                if proxy.is_loopback_host() {
+                    service.record_proxy_failure_with_reason(&proxy.id, Some(&reason));
+                }
             } else if let Some(ref prov) = query.provider {
                 if let Some(ref cip) = query.client_ip {
                     service.record_proxy_client_failure(&proxy.id, cip, Some(prov), Some(&reason));
                 }
                 service.record_provider_proxy_outcome(&proxy.id, prov, false);
+                if proxy.is_loopback_host() {
+                    service.record_proxy_failure_with_reason(&proxy.id, Some(&reason));
+                }
             } else {
                 service.record_proxy_failure_with_reason(&proxy.id, Some(&reason));
             }

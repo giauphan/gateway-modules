@@ -121,6 +121,9 @@ pub(super) fn record_http_upstream_failure(
             service.record_proxy_client_failure(proxy_id, cip, Some(prov), Some(reason));
         }
         service.record_provider_proxy_outcome(proxy_id, prov, false);
+        if crate::proxy_pool::is_loopback_proxy_id(proxy_id) {
+            service.record_proxy_failure_with_reason(proxy_id, Some(reason));
+        }
         service.invalidate_client_provider_lease(
             query.client_ip.as_deref(),
             query.session_id.as_deref(),
@@ -201,6 +204,9 @@ pub(super) fn dial_named_pool_upstream<'a>(
                     }
                 } else if service.is_single_rotating_session_gateway(&proxy, &local_query) {
                     service.invalidate_proxy_exit_ip(&proxy.id, None);
+                    if proxy.is_loopback_host() {
+                        service.record_proxy_failure_with_reason(&proxy.id, Some(&reason));
+                    }
                     local_query.exclude_ids.push(proxy.id.clone());
                 } else {
                     record_http_upstream_failure(service, &proxy.id, &local_query, &reason);

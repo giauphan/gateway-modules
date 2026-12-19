@@ -2,7 +2,10 @@
 //!
 //! Clean Architecture: Application Layer Submodule (`proxy_pool`).
 
-use super::identity::{now_epoch_secs, same_proxy_identity};
+use super::identity::{
+    now_epoch_secs, same_proxy_identity, LOOPBACK_CIRCUIT_BREAKER_COOLDOWN_SECS,
+    LOOPBACK_UNHEALTHY_FAILURE_THRESHOLD,
+};
 use super::{ProxyPool, DAEMON_HEALTH_PERSIST_BATCH};
 use std::sync::atomic::Ordering;
 
@@ -101,8 +104,18 @@ impl ProxyPool {
                     if let Some(ttl) = quarantine_ttl_secs {
                         p.quarantined_until_epoch_secs = Some(now_epoch_secs().saturating_add(ttl));
                     }
-                    if let Some(ttl) = cooldown_ttl_secs {
-                        p.cooldown_until_epoch_secs = Some(now_epoch_secs().saturating_add(ttl));
+                    let effective_cooldown = cooldown_ttl_secs.or_else(|| {
+                        (p.is_loopback_host()
+                            && quarantine_ttl_secs.is_none()
+                            && p.failure_count >= LOOPBACK_UNHEALTHY_FAILURE_THRESHOLD)
+                            .then_some(LOOPBACK_CIRCUIT_BREAKER_COOLDOWN_SECS)
+                    });
+                    if let Some(ttl) = effective_cooldown {
+                        let until = now_epoch_secs().saturating_add(ttl);
+                        p.cooldown_until_epoch_secs = Some(
+                            p.cooldown_until_epoch_secs
+                                .map_or(until, |existing| existing.max(until)),
+                        );
                     }
                     if let Some(reason) = error_reason.map(str::trim).filter(|s| !s.is_empty()) {
                         let truncated: String = reason.chars().take(240).collect();
