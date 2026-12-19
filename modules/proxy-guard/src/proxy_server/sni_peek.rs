@@ -20,17 +20,21 @@ pub fn is_raw_ip_host_port(host_port: &str) -> bool {
     host.parse::<IpAddr>().is_ok()
 }
 
-/// Returns `true` when `host_port` is a public raw IPv4/IPv6 literal on a standard TLS port
-/// eligible for SNI-first deferred upstream dialing.
-pub(super) fn should_defer_raw_ip_sni_dial(host_port: &str) -> bool {
-    let (host, port) = super::utils::split_host_port(host_port, 443);
-    if !matches!(port, 443 | 8443 | 2053 | 2083 | 2087 | 2096) {
-        return false;
-    }
+/// Returns `true` when `host_port` targets a public (non-loopback, non-private/restricted)
+/// raw IPv4 or IPv6 literal on any port (e.g. `157.240.1.1:5222`, `[2606:4700::1]:80`).
+pub(super) fn is_public_raw_ip_host_port(host_port: &str) -> bool {
+    let (host, _) = super::utils::split_host_port(host_port, 443);
     match host.parse::<IpAddr>() {
         Ok(ip) => !super::utils::is_private_or_restricted(&ip),
         Err(_) => false,
     }
+}
+
+/// Returns `true` when `host_port` is a public raw IPv4/IPv6 literal on a standard TLS port
+/// eligible for SNI-first deferred upstream dialing.
+pub(super) fn should_defer_raw_ip_sni_dial(host_port: &str) -> bool {
+    let (_, port) = super::utils::split_host_port(host_port, 443);
+    matches!(port, 443 | 8443 | 2053 | 2083 | 2087 | 2096) && is_public_raw_ip_host_port(host_port)
 }
 
 /// Defragments consecutive TLS `0x16 0x03` Handshake records into a single logical synthetic

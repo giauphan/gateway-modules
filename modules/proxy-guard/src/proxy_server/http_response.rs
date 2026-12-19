@@ -140,6 +140,19 @@ pub(super) fn should_retry_upstream_status(
     false
 }
 
+fn record_http_upstream_and_host_transfer(
+    service: &ProxyGuardService,
+    pool_label: &str,
+    host: &str,
+    tx: u64,
+    rx: u64,
+) {
+    service.record_upstream_transfer(pool_label, tx, rx);
+    if crate::domain::is_metered_residential_pool_or_tag(pool_label) {
+        service.record_resi_host_transfer(host, tx, rx);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn send_http_502_or_retryable(
     client: &mut TcpStream,
@@ -154,7 +167,13 @@ pub(super) fn send_http_502_or_retryable(
     client_ip: Option<String>,
 ) {
     if let Some((chunk_retry, tx_retry)) = last_retryable_chunk {
-        service.record_upstream_transfer(pool_label, *tx_retry, chunk_retry.len() as u64);
+        record_http_upstream_and_host_transfer(
+            service,
+            pool_label,
+            host,
+            *tx_retry,
+            chunk_retry.len() as u64,
+        );
         if let Err(e) = client.write_all(chunk_retry).and_then(|()| client.flush()) {
             eprintln!("[proxy-guard] HTTP retryable response write failed: {e}");
         }
@@ -204,7 +223,7 @@ pub(super) fn abort_resi_http(
 ) {
     let consumed_rx = transfer.map_or(0, |(_, rx)| rx);
     if let Some((tx, rx)) = transfer {
-        service.record_upstream_transfer(pool_label, tx, rx);
+        record_http_upstream_and_host_transfer(service, pool_label, host, tx, rx);
         quotas.deduct(tx.saturating_add(rx));
     }
     let saved_bytes = estimate_http_abort_saved_bytes(reason, consumed_rx);
@@ -314,8 +333,13 @@ pub(super) fn handle_bounded_revalidation_response(
                 }
             }
             if is_not_modified_response(&resp_bytes) {
-                ctx.service
-                    .record_upstream_transfer(ctx.pool_label, ctx.bytes_tx, rx);
+                record_http_upstream_and_host_transfer(
+                    ctx.service,
+                    ctx.pool_label,
+                    ctx.target_host_port,
+                    ctx.bytes_tx,
+                    rx,
+                );
                 ctx.resi_quotas.deduct(ctx.bytes_tx.saturating_add(rx));
                 let served = ctx
                     .cache
@@ -336,8 +360,13 @@ pub(super) fn handle_bounded_revalidation_response(
                 return RevalidationOutcome::Completed;
             }
             if !is_http_response_complete(&resp_bytes, ctx.method) {
-                ctx.service
-                    .record_upstream_transfer(ctx.pool_label, ctx.bytes_tx, rx);
+                record_http_upstream_and_host_transfer(
+                    ctx.service,
+                    ctx.pool_label,
+                    ctx.target_host_port,
+                    ctx.bytes_tx,
+                    rx,
+                );
                 ctx.resi_quotas.deduct(ctx.bytes_tx.saturating_add(rx));
                 if let Some(proxy) = proxy_opt {
                     let effective_proxy_id = proxy.concrete_id();
@@ -378,8 +407,13 @@ pub(super) fn handle_bounded_revalidation_response(
                     return RevalidationOutcome::Completed;
                 }
             }
-            ctx.service
-                .record_upstream_transfer(ctx.pool_label, ctx.bytes_tx, rx);
+            record_http_upstream_and_host_transfer(
+                ctx.service,
+                ctx.pool_label,
+                ctx.target_host_port,
+                ctx.bytes_tx,
+                rx,
+            );
             ctx.resi_quotas.deduct(ctx.bytes_tx.saturating_add(rx));
             ctx.cache
                 .store(ctx.cache_key, ctx.canonical_target, &resp_bytes);
@@ -449,8 +483,13 @@ pub(super) fn handle_bounded_revalidation_response(
                 pipe_cap,
                 ctx.is_resi_route.then_some(ctx.resi_quotas),
             );
-            ctx.service
-                .record_upstream_transfer(ctx.pool_label, ctx.bytes_tx, bytes_rx);
+            record_http_upstream_and_host_transfer(
+                ctx.service,
+                ctx.pool_label,
+                ctx.target_host_port,
+                ctx.bytes_tx,
+                bytes_rx,
+            );
             if let Some(reason) = abort_reason {
                 let saved = estimate_http_abort_saved_bytes(reason, bytes_rx);
                 ctx.service.record_aborted_heavy_stream(saved);

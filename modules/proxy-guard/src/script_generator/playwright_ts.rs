@@ -349,7 +349,8 @@ const FALLBACK_BLOCKED_EXTENSIONS = [
 ];
 const SERVICE_WORKER_NOOP_STUB = "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));";
 const SERVICE_WORKER_PATH_RE = /\/(?:sw|service-worker|workbox-(?!window\b)[^/?#]+|ngsw-worker|firebase-messaging-sw)\.js(?:\?|$)/i;
-const IMMUTABLE_BUNDLE_RE = /(?:\/_next\/static\/|[.-][0-9a-f]{8,32}\.(?:chunk\.)?(?:js|mjs|css|wasm)$)/i;
+const FRAMEWORK_IMMUTABLE_STATIC_PREFIXES = ['/_next/static/', '/_app/immutable/', '/_nuxt/', '/_astro/', '/rsrc.php/'];
+const IMMUTABLE_BUNDLE_RE = /(?:\/_next\/static\/|\/_app\/immutable\/|\/_nuxt\/|\/_astro\/|\/rsrc\.php\/|[._-](?=[0-9a-z_-]*\d)[0-9a-z_-]{8,32}\.(?:chunk\.)?(?:js|mjs|css|wasm)$)/i;
 const VOLATILE_QUERY_PARAMS = new Set([
   'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
   'fbclid', 'gclid', 'dclid', 'msclkid', 'yclid', 'igshid', 'mc_cid', 'mc_eid',
@@ -399,7 +400,7 @@ const SAFE_REPLAY_HEADERS = [
   'cache-control', 'etag', 'last-modified',
 ];
 const NEVER_CACHE_DOMAINS = [
-  'auth.meta.com', 'auth.muse.ai', 'api.muse.ai', 'auth.app.example', 'api.app.example',
+  'api.muse.ai', 'api.app.example',
   'm.stripe.com', 'm.stripe.network', 'api.stripe.com', 'challenges.cloudflare.com',
   'hcaptcha.com', 'recaptcha.net', 'arkoselabs.com', 'funcaptcha.com',
   'online-metrix.net', 'captcha-delivery.com', 'datadome.co',
@@ -439,13 +440,18 @@ function guessContentType(cleanUrl: string): string {
 }
 
 function isCacheableAssetUrl(host: string, cleanUrl: string): boolean {
-  if (SENSITIVE_CACHE_KEYWORDS.some((kw) => cleanUrl.includes(kw))) {
+  let pathLow = cleanUrl.toLowerCase();
+  try {
+    pathLow = new URL(cleanUrl).pathname.toLowerCase();
+  } catch (_) {}
+  const isFrameworkStatic = FRAMEWORK_IMMUTABLE_STATIC_PREFIXES.some((p) => pathLow.includes(p));
+  if (!isFrameworkStatic && SENSITIVE_CACHE_KEYWORDS.some((kw) => pathLow.includes(kw))) {
     return false;
   }
   if (JSON_API_CACHE_HOSTS.some((d) => host === d || host.endsWith('.' + d))) {
     return true;
   }
-  if (IMMUTABLE_BUNDLE_RE.test(cleanUrl)) {
+  if (IMMUTABLE_BUNDLE_RE.test(pathLow)) {
     return true;
   }
   if (CACHEABLE_CDN_HOSTS.some((d) => host === d || host.endsWith('.' + d))) {

@@ -1,4 +1,4 @@
-//! Candidate Filtering and Failover Selection Helpers.
+//! Candidate Filtering and Dynamic Clean Selection Helpers.
 //!
 //! Clean Architecture: Application Layer Submodule (`proxy_pool`).
 
@@ -34,6 +34,52 @@ pub(super) struct CandidateFilterContext<'a> {
 fn is_usable_candidate(p: &UpstreamProxy, provider_snap: &ProviderDistributionSnapshot) -> bool {
     p.failure_count < UNHEALTHY_FAILURE_THRESHOLD
         && !is_candidate_provider_degraded(provider_snap, p)
+}
+
+pub(super) fn query_has_explicit_metered_resi_tag(query: &ProxySelectionQuery) -> bool {
+    query.tag.as_deref().is_some_and(|t| {
+        let low = t.trim().to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "bifrost"
+                | "bifrostnetwork"
+                | "oxylabs"
+                | "dataimpulse"
+                | "brightdata"
+                | "smartproxy"
+                | "decodo"
+                | "soax"
+                | "netnut"
+                | "evomi"
+                | "iproyal"
+                | "metered_resi"
+                | "paid_resi"
+        )
+    })
+}
+
+/// Filters a candidate slice so flat-rate subscription `bridge_resi` nodes are preferred over
+/// pay-per-GB metered RESI nodes whenever at least one healthy, non-degraded `bridge_resi`
+/// candidate is present (while preserving all non-residential `static_ip` candidates).
+pub(super) fn prefer_bridge_resi_over_metered_slice<'a>(
+    candidates: &[&'a UpstreamProxy],
+    provider_snap: &ProviderDistributionSnapshot,
+) -> Vec<&'a UpstreamProxy> {
+    let has_usable_bridge_resi = candidates
+        .iter()
+        .any(|p| p.is_subscription_bridge_resi() && is_usable_candidate(p, provider_snap));
+    let has_metered_resi = candidates
+        .iter()
+        .any(|p| p.is_residential_product() && !p.is_subscription_bridge_resi());
+    if has_usable_bridge_resi && has_metered_resi {
+        candidates
+            .iter()
+            .copied()
+            .filter(|p| !p.is_residential_product() || p.is_subscription_bridge_resi())
+            .collect()
+    } else {
+        candidates.to_vec()
+    }
 }
 
 fn adapt_if_username_country_mismatched<'a>(
@@ -265,6 +311,7 @@ fn apply_pool_country_tag_filters<'a>(
         }
     }
 
+    let explicit_metered_tag = query_has_explicit_metered_resi_tag(query);
     let target_countries = query.normalized_countries();
     if !target_countries.is_empty() {
         candidates.retain(|p| !p.is_region_only());
@@ -273,6 +320,16 @@ fn apply_pool_country_tag_filters<'a>(
         }
         let primary_cc = &target_countries[0];
         let mut matched: Vec<Cow<'a, UpstreamProxy>> = Vec::with_capacity(candidates.len());
+        let has_native_non_metered = candidates.iter().any(|p| {
+            (!p.is_residential_product() || p.is_subscription_bridge_resi())
+                && p.country
+                    .as_deref()
+                    .is_some_and(|pc| target_countries.iter().any(|tc| countries_match(pc, tc)))
+        });
+        let pool_unspecified = query.pool.as_deref().is_none_or(|s| {
+            let t = s.trim();
+            t.is_empty() || t.eq_ignore_ascii_case("default")
+        });
         for p in &candidates {
             let matched_cc = p.country.as_ref().and_then(|pc| {
                 target_countries
@@ -283,8 +340,15 @@ fn apply_pool_country_tag_filters<'a>(
             if let Some(eff_cc) = matched_cc {
                 matched.push(adapt_if_username_country_mismatched(p, eff_cc));
             } else if p.country.is_none() {
-                if let Some(adapted) = p.adapt_country(primary_cc) {
-                    matched.push(Cow::Owned(adapted));
+                let skip_template_metered = pool_unspecified
+                    && !explicit_metered_tag
+                    && has_native_non_metered
+                    && p.is_residential_product()
+                    && !p.is_subscription_bridge_resi();
+                if !skip_template_metered {
+                    if let Some(adapted) = p.adapt_country(primary_cc) {
+                        matched.push(Cow::Owned(adapted));
+                    }
                 }
             }
         }
@@ -340,36 +404,21 @@ fn apply_pool_country_tag_filters<'a>(
         }
     }
 
-    let pool_is_generic_resi = query
-        .pool
-        .as_deref()
-        .is_some_and(crate::domain::is_metered_residential_pool_or_tag);
-    let explicit_metered_tag = query.tag.as_deref().is_some_and(|t| {
-        let low = t.trim().to_ascii_lowercase();
-        matches!(
-            low.as_str(),
-            "bifrost"
-                | "bifrostnetwork"
-                | "oxylabs"
-                | "dataimpulse"
-                | "brightdata"
-                | "smartproxy"
-                | "decodo"
-                | "soax"
-                | "netnut"
-                | "evomi"
-                | "iproyal"
-                | "metered_resi"
-                | "paid_resi"
-        )
+    let pool_is_generic_or_default = query.pool.as_deref().is_none_or(|raw| {
+        let trimmed = raw.trim();
+        trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("default")
+            || crate::domain::is_metered_residential_pool_or_tag(trimmed)
     });
-    if pool_is_generic_resi && !explicit_metered_tag {
+    if pool_is_generic_or_default && !explicit_metered_tag {
         let has_healthy_bridge_resi = candidates.iter().any(|p| {
             p.is_subscription_bridge_resi() && p.failure_count < UNHEALTHY_FAILURE_THRESHOLD
         });
-        let has_metered_resi = candidates.iter().any(|p| !p.is_subscription_bridge_resi());
+        let has_metered_resi = candidates
+            .iter()
+            .any(|p| p.is_residential_product() && !p.is_subscription_bridge_resi());
         if has_healthy_bridge_resi && has_metered_resi {
-            candidates.retain(|p| p.is_subscription_bridge_resi());
+            candidates.retain(|p| !p.is_residential_product() || p.is_subscription_bridge_resi());
         }
     }
 
@@ -483,19 +532,6 @@ pub(super) fn select_provider_aware_round_robin(
     Some(tied[rr_cursor % tied.len()].clone())
 }
 
-pub(super) struct FallbackContext<'a> {
-    pub active_slots: &'a HashMap<String, usize>,
-    pub max_concurrent: usize,
-    pub strategy: ProxyRotationStrategy,
-    pub rr_counter: &'a AtomicUsize,
-    pub resi_rr_counter: &'a AtomicUsize,
-    pub blocked_for_client: &'a [String],
-    pub provider_snap: &'a ProviderDistributionSnapshot,
-    pub client_cursor: Option<usize>,
-    pub resi_allowed_providers: &'a [String],
-    pub preferred_countries: &'a [String],
-}
-
 pub(super) fn select_dynamic_clean_candidate(
     active: &[&UpstreamProxy],
     active_slots: &HashMap<String, usize>,
@@ -528,7 +564,8 @@ pub(super) fn select_dynamic_clean_candidate(
             .filter(|p| !provider_snap.is_provider_degraded(p))
             .collect();
         if non_degraded.is_empty() && !resi_tier.is_empty() {
-            let top_resi = filter_high_success_rate_band(resi_tier, provider_snap);
+            let preferred_resi = prefer_bridge_resi_over_metered_slice(&resi_tier, provider_snap);
+            let top_resi = filter_high_success_rate_band(preferred_resi, provider_snap);
             let cursor =
                 client_cursor.unwrap_or_else(|| resi_rr_counter.fetch_add(1, Ordering::Relaxed));
             return pick_least_recently_used_with_cursor(
@@ -582,7 +619,8 @@ pub(super) fn select_dynamic_clean_candidate(
     }
 
     if !resi_tier.is_empty() {
-        let top_resi = filter_high_success_rate_band(resi_tier, provider_snap);
+        let preferred_resi = prefer_bridge_resi_over_metered_slice(&resi_tier, provider_snap);
+        let top_resi = filter_high_success_rate_band(preferred_resi, provider_snap);
         let cursor =
             client_cursor.unwrap_or_else(|| resi_rr_counter.fetch_add(1, Ordering::Relaxed));
         return pick_least_recently_used_with_cursor(top_resi, active_slots, provider_snap, cursor);
@@ -591,189 +629,4 @@ pub(super) fn select_dynamic_clean_candidate(
     let top_other = filter_high_success_rate_band(other_tier, provider_snap);
     let cursor = client_cursor.unwrap_or_else(|| rr_counter.fetch_add(1, Ordering::Relaxed));
     pick_least_recently_used_with_cursor(top_other, active_slots, provider_snap, cursor)
-}
-
-fn pick_best_from_fallback_slice(
-    candidates: &[&UpstreamProxy],
-    use_dynamic_clean: bool,
-    ctx: &FallbackContext<'_>,
-) -> Option<UpstreamProxy> {
-    if use_dynamic_clean {
-        select_dynamic_clean_candidate(
-            candidates,
-            ctx.active_slots,
-            ctx.rr_counter,
-            ctx.resi_rr_counter,
-            ctx.provider_snap,
-            ctx.client_cursor,
-            None,
-        )
-    } else {
-        candidates
-            .iter()
-            .copied()
-            .min_by_key(|p| p.failure_count)
-            .cloned()
-    }
-}
-
-fn select_country_scoped_fallback(
-    mut fallback_candidates: Vec<&UpstreamProxy>,
-    target_countries: &[String],
-    use_dynamic_clean: bool,
-    ctx: &FallbackContext<'_>,
-) -> Option<UpstreamProxy> {
-    fallback_candidates.retain(|p| !p.is_region_only());
-    if fallback_candidates.is_empty() {
-        return None;
-    }
-    let exact: Vec<&UpstreamProxy> = fallback_candidates
-        .iter()
-        .copied()
-        .filter(|p| {
-            p.country
-                .as_deref()
-                .is_some_and(|pc| target_countries.iter().any(|tc| countries_match(pc, tc)))
-        })
-        .collect();
-    if !exact.is_empty() {
-        return pick_best_from_fallback_slice(&exact, use_dynamic_clean, ctx);
-    }
-    let primary_cc = &target_countries[0];
-    let adapted: Vec<UpstreamProxy> = fallback_candidates
-        .iter()
-        .filter_map(|p| p.adapt_country(primary_cc))
-        .collect();
-    if adapted.is_empty() {
-        return None;
-    }
-    let refs: Vec<&UpstreamProxy> = adapted.iter().collect();
-    pick_best_from_fallback_slice(&refs, use_dynamic_clean, ctx)
-}
-
-fn narrow_fallback_by_preferred_countries<'a>(
-    fallback_candidates: Vec<&'a UpstreamProxy>,
-    preferred_countries: &[String],
-) -> Vec<&'a UpstreamProxy> {
-    for pref_cc in preferred_countries {
-        let pref_exact: Vec<&UpstreamProxy> = fallback_candidates
-            .iter()
-            .copied()
-            .filter(|p| {
-                !p.is_region_only()
-                    && p.country
-                        .as_deref()
-                        .is_some_and(|pc| countries_match(pc, pref_cc))
-            })
-            .collect();
-        if !pref_exact.is_empty() {
-            return pref_exact;
-        }
-    }
-    fallback_candidates
-}
-
-pub(super) fn select_fallback_candidate(
-    all_proxies: &[UpstreamProxy],
-    failed_id: &str,
-    query: &ProxySelectionQuery,
-    ctx: &FallbackContext<'_>,
-) -> Option<UpstreamProxy> {
-    let now_secs = now_epoch_secs();
-    let mut fallback_candidates: Vec<&UpstreamProxy> = all_proxies
-        .iter()
-        .filter(|p| {
-            p.enabled
-                && !p.has_malformed_auth_username()
-                && !p.is_auth_quarantined(now_secs)
-                && !p.is_in_cooldown(now_secs)
-                && !ctx.provider_snap.is_in_provider_cooldown(p)
-                && !is_proxy_saturated(&p.id, ctx.active_slots, ctx.max_concurrent)
-                && !is_proxy_blocked_for_client_ids(p, ctx.blocked_for_client)
-                && is_proxy_allowed_for_resi_policy(
-                    p,
-                    query.provider.as_deref(),
-                    ctx.resi_allowed_providers,
-                )
-                && !same_proxy_identity(p, failed_id)
-                && provider_snap_satisfies(ctx.provider_snap, p, query.clean_tier())
-                && !query
-                    .exclude_ids
-                    .iter()
-                    .any(|ex| same_proxy_identity(p, ex))
-        })
-        .collect();
-
-    if let Some(pool) = query
-        .pool
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let direct_pool: Vec<&UpstreamProxy> = fallback_candidates
-            .iter()
-            .copied()
-            .filter(|p| p.matches_pool(pool))
-            .collect();
-        if !direct_pool.is_empty() {
-            fallback_candidates = direct_pool;
-        } else if crate::domain::is_bridge_resi_pool(pool) {
-            fallback_candidates.retain(|p| p.is_static_or_unmetered_product());
-        } else {
-            fallback_candidates.clear();
-        }
-    }
-
-    if let Some(reg_trimmed) = query.region.as_deref().map(str::trim).filter(|s| {
-        !s.is_empty()
-            && !matches!(
-                s.to_ascii_lowercase().as_str(),
-                "*" | "any" | "all" | "auto" | "none" | "-"
-            )
-    }) {
-        let _ = reg_trimmed;
-        let target_region = query.normalized_region()?;
-        fallback_candidates.retain(|p| p.matches_region(&target_region));
-    }
-
-    if fallback_candidates.is_empty() {
-        return None;
-    }
-
-    let healthy: Vec<&UpstreamProxy> = fallback_candidates
-        .iter()
-        .copied()
-        .filter(|p| p.failure_count < UNHEALTHY_FAILURE_THRESHOLD)
-        .collect();
-    if !healthy.is_empty() {
-        fallback_candidates = healthy;
-    }
-
-    let use_dynamic_clean = !query.round_robin
-        && (ctx.strategy == ProxyRotationStrategy::DynamicClean || query.dynamic_clean);
-
-    let target_countries = query.normalized_countries();
-    if !target_countries.is_empty() {
-        return select_country_scoped_fallback(
-            fallback_candidates,
-            &target_countries,
-            use_dynamic_clean,
-            ctx,
-        );
-    }
-
-    if !ctx.preferred_countries.is_empty() {
-        fallback_candidates =
-            narrow_fallback_by_preferred_countries(fallback_candidates, ctx.preferred_countries);
-    }
-
-    pick_best_from_fallback_slice(&fallback_candidates, use_dynamic_clean, ctx)
-}
-
-fn provider_snap_satisfies(
-    snap: &ProviderDistributionSnapshot,
-    proxy: &UpstreamProxy,
-    tier: CleanProxyTier,
-) -> bool {
-    snap.satisfies_clean_tier(proxy, tier)
 }

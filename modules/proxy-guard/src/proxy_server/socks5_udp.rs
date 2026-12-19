@@ -178,7 +178,7 @@ impl<'a> UpstreamPoolRouter<'a> {
             if is_quic && relay.assoc.is_residential {
                 Some(relay.assoc.pool_label.clone())
             } else {
-                relay.send_outbound_datagram(raw_packet);
+                relay.send_outbound_datagram(raw_packet, host_port);
                 None
             }
         } else {
@@ -207,11 +207,18 @@ impl<'a> UpstreamPoolRouter<'a> {
         // Relays of permitted providers stay shared; only traffic that may not reuse a RESI
         // upstream gets a separate bucket. Without an allowlist everything shares one relay.
         let allowed_providers = service.get_resi_allowed_providers();
-        let provider = resolve_effective_target_provider(
-            self.default_query.provider.as_deref(),
-            target_host_port,
-            &allowed_providers,
-        );
+        let unverified_public_raw_ip =
+            super::upstream_stream::is_public_raw_ip_host_port(target_host_port)
+                && !self.allow_heavy();
+        let provider = if unverified_public_raw_ip && !allowed_providers.is_empty() {
+            None
+        } else {
+            resolve_effective_target_provider(
+                self.default_query.provider.as_deref(),
+                target_host_port,
+                &allowed_providers,
+            )
+        };
         let scope = if !allowed_providers.is_empty()
             && !is_resi_allowed_for_provider(provider.as_deref(), &allowed_providers)
         {
@@ -282,7 +289,7 @@ impl<'a> UpstreamPoolRouter<'a> {
                 let allow_heavy = self.allow_heavy()
                     && !(assoc.is_residential && (rule_forced_resi || client_requested_non_resi));
                 let (resi_budget, max_tx_bytes, session_quota, ip_quota) =
-                    if assoc.is_residential && !allow_heavy {
+                    if assoc.is_metered_residential && !allow_heavy {
                         let sq = service.resi_session_quota_bucket(
                             self.default_query.effective_session_id(),
                             client_ip,
@@ -312,6 +319,7 @@ impl<'a> UpstreamPoolRouter<'a> {
                     key.clone(),
                     ActivePoolRelay {
                         assoc,
+                        last_target_host: Some(target_host_port.to_string()),
                         tx_bytes: 0,
                         rx_bytes,
                         relay_stop,

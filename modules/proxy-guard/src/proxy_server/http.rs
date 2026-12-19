@@ -144,11 +144,43 @@ pub fn handle_http_request(
             attempt_query.session_id.as_deref(),
         );
     }
-    attempt_query.provider = resolve_effective_target_provider(
-        attempt_query.provider.as_deref(),
-        &target_host_port,
-        &service.get_resi_allowed_providers(),
-    );
+    let pre_allow_heavy = attempt_query.tag.as_deref().is_some_and(|t| {
+        matches!(
+            t.trim().to_ascii_lowercase().as_str(),
+            "allow_heavy" | "allowheavy" | "allow-heavy" | "unmetered"
+        )
+    });
+    let unverified_public_raw_ip =
+        super::upstream_stream::is_public_raw_ip_host_port(&target_host_port) && !pre_allow_heavy;
+    if unverified_public_raw_ip
+        && attempt_query
+            .pool
+            .as_deref()
+            .is_some_and(is_residential_pool_or_tag)
+    {
+        service.record_raw_ip_resi_block(target, client_ip.as_deref());
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 403 Forbidden
+Content-Length: 23
+Connection: close
+
+Blocked by Proxy Guard
+",
+            )
+            .and_then(|()| client.flush());
+        return;
+    }
+    let allowed_providers = service.get_resi_allowed_providers();
+    if unverified_public_raw_ip && !allowed_providers.is_empty() {
+        attempt_query.provider = None;
+    } else {
+        attempt_query.provider = resolve_effective_target_provider(
+            attempt_query.provider.as_deref(),
+            &target_host_port,
+            &allowed_providers,
+        );
+    }
     let mut last_retryable_chunk: Option<(Vec<u8>, u64)> = None;
     let mut consecutive_403_in_flow: u32 = 0;
 

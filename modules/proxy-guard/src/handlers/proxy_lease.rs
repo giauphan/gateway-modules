@@ -313,9 +313,21 @@ pub(crate) fn build_module_proxy_credentials(
         None
     };
 
+    let effective_proxy_pool: Option<&str> = if proxy.is_subscription_bridge_resi() {
+        Some("bridge_resi")
+    } else {
+        proxy.pool_name.as_deref().or(query.pool.as_deref())
+    };
+
     if query.round_robin {
         let pool_opt = if query.session_id.is_some() {
-            proxy.pool_name.as_deref().or(query.pool.as_deref())
+            effective_proxy_pool
+        } else if query
+            .pool
+            .as_deref()
+            .is_some_and(crate::domain::is_bridge_resi_pool)
+        {
+            Some("bridge_resi")
         } else {
             query.pool.as_deref()
         };
@@ -343,7 +355,7 @@ pub(crate) fn build_module_proxy_credentials(
     }
     if let Some(ref session) = query.session_id {
         let account = format_module_proxy_account_with_region(
-            proxy.pool_name.as_deref().or(query.pool.as_deref()),
+            effective_proxy_pool,
             cc_for_session,
             reg_for_session,
             Some(session.as_str()),
@@ -354,18 +366,29 @@ pub(crate) fn build_module_proxy_credentials(
         );
         return (account, "x");
     }
+    let preserve_bridge_scope = proxy.is_subscription_bridge_resi()
+        || query
+            .pool
+            .as_deref()
+            .is_some_and(crate::domain::is_bridge_resi_pool);
+    let mut stateless_id = format!("id-{}", proxy.id);
+    if preserve_bridge_scope {
+        stateless_id.push_str("~pool-bridge_resi");
+        if let Some(cc) = cc_for_session {
+            stateless_id.push_str("~cc-");
+            stateless_id.push_str(&cc.to_ascii_uppercase());
+        }
+    }
     if let Some(prov) = query
         .provider
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return (
-            format!("id-{}~prov-{}", proxy.id, prov.to_ascii_lowercase()),
-            "x",
-        );
+        stateless_id.push_str("~prov-");
+        stateless_id.push_str(&prov.to_ascii_lowercase());
     }
-    (format!("id-{}", proxy.id), "x")
+    (stateless_id, "x")
 }
 
 fn percent_encode_userinfo(raw: &str) -> String {

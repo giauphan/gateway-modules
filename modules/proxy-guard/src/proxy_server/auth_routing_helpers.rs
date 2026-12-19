@@ -55,17 +55,26 @@ pub(super) fn parse_region_routing_token(tok: &str) -> Option<String> {
     None
 }
 
+fn clean_prefixed_provider_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = strip_prefix_ignore_ascii_case(trimmed, "prov-")
+        .or_else(|| strip_prefix_ignore_ascii_case(trimmed, "provider-"))
+        .unwrap_or(trimmed)
+        .trim();
+    (!stripped.is_empty()).then(|| stripped.to_ascii_lowercase())
+}
+
 pub(super) fn parse_prefixed_region_provider(rest: &str) -> Option<(String, Option<String>)> {
     let rest_trimmed = rest.trim();
     if let Some(reg) = normalize_region_code(rest_trimmed) {
         return Some((reg.to_string(), None));
     }
     if let Some((reg_part, prov)) = rest_trimmed.split_once('-') {
-        let prov_trimmed = prov.trim();
-        if let Some(reg) = normalize_region_code(reg_part) {
-            if !prov_trimmed.is_empty() {
-                return Some((reg.to_string(), Some(prov_trimmed.to_ascii_lowercase())));
-            }
+        if let (Some(reg), Some(clean_prov)) = (
+            normalize_region_code(reg_part),
+            clean_prefixed_provider_token(prov),
+        ) {
+            return Some((reg.to_string(), Some(clean_prov)));
         }
     }
     None
@@ -199,11 +208,11 @@ pub(super) fn parse_prefixed_cc_provider(rest: &str) -> Option<(String, Option<S
         return Some((cc, None));
     }
     if let Some((cc_raw, prov)) = rest_trimmed.split_once('-') {
-        let prov_trimmed = prov.trim();
-        if let Some(cc) = parse_country_or_csv_token(cc_raw) {
-            if !prov_trimmed.is_empty() {
-                return Some((cc, Some(prov_trimmed.to_ascii_lowercase())));
-            }
+        if let (Some(cc), Some(clean_prov)) = (
+            parse_country_or_csv_token(cc_raw),
+            clean_prefixed_provider_token(prov),
+        ) {
+            return Some((cc, Some(clean_prov)));
         }
     }
     None

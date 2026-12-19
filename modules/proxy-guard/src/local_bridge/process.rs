@@ -475,23 +475,43 @@ pub fn spawn_and_wait_port(spec: &DaemonSpawnSpec<'_>) -> Result<u32, String> {
     ))
 }
 
+static LAST_BRIDGE_HEAL_EPOCH_SECS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[doc(hidden)]
+pub fn reset_bridge_heal_throttle_for_tests() {
+    LAST_BRIDGE_HEAL_EPOCH_SECS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn any_registered_loopback_bridge_port_dead(
+    proxies: &[crate::domain::UpstreamProxy],
+    bridge_tag: &str,
+) -> bool {
+    proxies.iter().any(|p| {
+        p.enabled
+            && p.host == "127.0.0.1"
+            && p.tags.iter().any(|t| t == bridge_tag)
+            && !is_loopback_port_listening(p.port)
+    })
+}
+
 /// Self-heals managed Mihomo / Gost local bridge daemons from `:3128` daemon ticks if they were
-/// started (`*_autostart` or stale `.pid` present with registered bridge proxies) and died.
+/// started (`*_autostart` or stale `.pid` present with registered bridge proxies) and died or lost
+/// any registered per-node loopback listener port (`:27909`, `:27910`, etc.).
 pub fn heal_managed_bridges_if_dead(service: &ProxyGuardService) {
     use crate::ports::ProxyPoolManagementPort;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
     use std::sync::Mutex;
 
-    static LAST_HEAL_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
     static HEAL_LOCK: Mutex<()> = Mutex::new(());
 
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let prev = LAST_HEAL_EPOCH_SECS.load(Ordering::Relaxed);
+    let prev = LAST_BRIDGE_HEAL_EPOCH_SECS.load(Ordering::Relaxed);
     if now_secs.saturating_sub(prev) < 10
-        || LAST_HEAL_EPOCH_SECS
+        || LAST_BRIDGE_HEAL_EPOCH_SECS
             .compare_exchange(prev, now_secs, Ordering::SeqCst, Ordering::Relaxed)
             .is_err()
     {
@@ -503,14 +523,18 @@ pub fn heal_managed_bridges_if_dead(service: &ProxyGuardService) {
 
     let state_dir = state_dir_for(service);
     let settings = load_persisted_settings(service);
+    let all_proxies = service.list_proxies();
+
+    // 1. Heal Mihomo (mixed_port + all registered per-node ports)
     let mihomo_pid_file = state_dir.join("mihomo.pid");
-    let has_mihomo_proxies = service
-        .list_proxies()
+    let has_mihomo_proxies = all_proxies
         .iter()
         .any(|p| p.tags.iter().any(|t| t == super::MIHOMO_BRIDGE_TAG));
+    let mihomo_ports_degraded = !is_loopback_port_listening(settings.mihomo_mixed_port)
+        || any_registered_loopback_bridge_port_dead(&all_proxies, super::MIHOMO_BRIDGE_TAG);
 
     if (settings.mihomo_autostart || (mihomo_pid_file.is_file() && has_mihomo_proxies))
-        && !is_loopback_port_listening(settings.mihomo_mixed_port)
+        && mihomo_ports_degraded
     {
         if let Ok(work_dir) = resolve_mihomo_work_dir(service, &settings, None) {
             let cfg_path = work_dir.join("config.yaml");
@@ -520,26 +544,57 @@ pub fn heal_managed_bridges_if_dead(service: &ProxyGuardService) {
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("mihomo");
-                    let pid_alive = fs::read_to_string(&mihomo_pid_file)
-                        .ok()
-                        .and_then(|s| s.trim().parse::<u32>().ok())
-                        .is_some_and(|pid| is_pid_alive_matching(pid, kw));
-                    if !pid_alive {
-                        let work_str = work_dir.to_string_lossy().to_string();
-                        let cfg_str = cfg_path.to_string_lossy().to_string();
-                        let log_file = state_dir.join("mihomo.log");
-                        let _ = spawn_and_wait_port(&DaemonSpawnSpec {
-                            bin_path: &bin_path,
-                            args: &["-d", &work_str, "-f", &cfg_str],
-                            work_dir: &work_dir,
-                            pid_file: &mihomo_pid_file,
-                            log_file: &log_file,
-                            keyword: kw,
-                            expect_port: settings.mihomo_mixed_port,
-                            timeout_ms: 3_000,
-                        });
-                    }
+                    stop_managed_daemon(&mihomo_pid_file, kw, Some(&cfg_path));
+                    let work_str = work_dir.to_string_lossy().to_string();
+                    let cfg_str = cfg_path.to_string_lossy().to_string();
+                    let log_file = state_dir.join("mihomo.log");
+                    let _ = spawn_and_wait_port(&DaemonSpawnSpec {
+                        bin_path: &bin_path,
+                        args: &["-d", &work_str, "-f", &cfg_str],
+                        work_dir: &work_dir,
+                        pid_file: &mihomo_pid_file,
+                        log_file: &log_file,
+                        keyword: kw,
+                        expect_port: settings.mihomo_mixed_port,
+                        timeout_ms: 3_000,
+                    });
                 }
+            }
+        }
+    }
+
+    // 2. Heal Gost (`gost_autostart` + primary/registered loopback ports)
+    let gost_pid_file = state_dir.join("gost.pid");
+    let has_gost_proxies = all_proxies
+        .iter()
+        .any(|p| p.tags.iter().any(|t| t == super::GOST_BRIDGE_TAG));
+    let gost_ports_degraded = !is_loopback_port_listening(settings.gost_port)
+        || any_registered_loopback_bridge_port_dead(&all_proxies, super::GOST_BRIDGE_TAG);
+
+    if (settings.gost_autostart || (gost_pid_file.is_file() && has_gost_proxies))
+        && gost_ports_degraded
+    {
+        if let Ok((work_dir, bin_path, cfg_path)) =
+            resolve_gost_paths(service, &settings, None, None, None)
+        {
+            if cfg_path.is_file() && validate_executable_binary(&bin_path).is_ok() {
+                let kw = bin_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("gost");
+                stop_managed_daemon(&gost_pid_file, kw, Some(&cfg_path));
+                let cfg_str = cfg_path.to_string_lossy().to_string();
+                let log_file = state_dir.join("gost.log");
+                let _ = spawn_and_wait_port(&DaemonSpawnSpec {
+                    bin_path: &bin_path,
+                    args: &["-C", &cfg_str],
+                    work_dir: &work_dir,
+                    pid_file: &gost_pid_file,
+                    log_file: &log_file,
+                    keyword: kw,
+                    expect_port: settings.gost_port,
+                    timeout_ms: 3_000,
+                });
             }
         }
     }

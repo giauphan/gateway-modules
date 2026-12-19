@@ -31,6 +31,7 @@ pub(super) struct UpstreamUdpAssociation<'a> {
     pub relay_addr: SocketAddr,
     pub pool_label: String,
     pub is_residential: bool,
+    pub is_metered_residential: bool,
     pub _slot_guard: Option<ProxySlotGuard<'a>>,
 }
 
@@ -181,12 +182,17 @@ fn perform_socks5_udp_associate<'a>(
     let Ok(udp_socket) = UdpSocket::bind(bind_ip) else {
         return UdpDialResult::TransportFailed;
     };
+    let is_residential =
+        proxy.is_residential_product() || crate::domain::is_residential_pool_or_tag(&pool_label);
+    let is_metered_residential =
+        is_residential && crate::domain::is_metered_residential_pool_or_tag(&pool_label);
     UdpDialResult::Connected(UpstreamUdpAssociation {
         control_tcp: tcp,
         udp_socket,
         relay_addr,
         pool_label,
-        is_residential: proxy.is_residential_product(),
+        is_residential,
+        is_metered_residential,
         _slot_guard: slot_guard,
     })
 }
@@ -198,10 +204,6 @@ pub(super) fn select_and_dial_upstream_udp<'a>(
 ) -> Option<UpstreamUdpAssociation<'a>> {
     if service.has_proxies() {
         let mut attempt_query = query.clone();
-        let pool_label = attempt_query
-            .pool
-            .clone()
-            .unwrap_or_else(|| "default".to_string());
         let max_candidates = service.list_proxies().len().max(1);
         let mut current = service.select_proxy(&attempt_query)?;
         let mut dial_attempts = 0usize;
@@ -222,7 +224,8 @@ pub(super) fn select_and_dial_upstream_udp<'a>(
                 continue;
             };
 
-            match perform_socks5_udp_associate(&current, pool_label.clone(), Some(slot_guard)) {
+            let actual_pool_label = current.effective_pool_label(attempt_query.pool.as_deref());
+            match perform_socks5_udp_associate(&current, actual_pool_label, Some(slot_guard)) {
                 UdpDialResult::Connected(assoc) => {
                     service.record_proxy_result(&current.id, true);
                     if let Some(ref prov) = attempt_query.provider {
@@ -253,7 +256,7 @@ pub(super) fn select_and_dial_upstream_udp<'a>(
         if let Ok(parsed) = UpstreamProxy::parse(up, None, None, None) {
             if parsed.protocol == ProxyProtocol::Socks5 {
                 if let UdpDialResult::Connected(assoc) =
-                    perform_socks5_udp_associate(&parsed, "default".to_string(), None)
+                    perform_socks5_udp_associate(&parsed, parsed.effective_pool_label(None), None)
                 {
                     return Some(assoc);
                 }
@@ -292,6 +295,7 @@ pub(super) fn is_quic_udp_443(target_port: u16, payload: &[u8]) -> bool {
 
 pub(super) struct ActivePoolRelay<'a> {
     pub assoc: UpstreamUdpAssociation<'a>,
+    pub last_target_host: Option<String>,
     pub tx_bytes: u64,
     pub rx_bytes: Arc<AtomicU64>,
     pub relay_stop: Arc<AtomicBool>,
@@ -304,7 +308,10 @@ pub(super) struct ActivePoolRelay<'a> {
 }
 
 impl ActivePoolRelay<'_> {
-    pub(super) fn send_outbound_datagram(&mut self, packet: &[u8]) {
+    pub(super) fn send_outbound_datagram(&mut self, packet: &[u8], target_host_port: &str) {
+        if self.last_target_host.is_none() && !target_host_port.is_empty() {
+            self.last_target_host = Some(target_host_port.to_string());
+        }
         if self.relay_stop.load(Ordering::Acquire) {
             return;
         }
@@ -346,6 +353,11 @@ impl ActivePoolRelay<'_> {
         let rx = self.rx_bytes.load(Ordering::Acquire);
         if self.tx_bytes > 0 || rx > 0 {
             service.record_upstream_transfer(&self.assoc.pool_label, self.tx_bytes, rx);
+            if self.assoc.is_metered_residential {
+                if let Some(ref host) = self.last_target_host {
+                    service.record_resi_host_transfer(host, self.tx_bytes, rx);
+                }
+            }
         }
         if self.budget_aborted.load(Ordering::Acquire) {
             let saved_bytes = if self.budget_abort_was_quota.load(Ordering::Acquire) {
