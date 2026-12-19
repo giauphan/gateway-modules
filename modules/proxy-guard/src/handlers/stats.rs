@@ -14,6 +14,9 @@ pub fn build_enriched_metrics_payload(service: &ProxyGuardService) -> Value {
     let metrics = service.get_metrics();
     let metered_upstream_bytes = metrics.reconciled_metered_upstream_bytes();
     let resi_upstream_bytes = metrics.residential_upstream_bytes();
+    let bridge_resi_upstream_bytes = metrics.bridge_resi_upstream_bytes();
+    let bridge_resi_requests = metrics.bridge_resi_requests();
+    let (bridge_resi_bytes_tx, bridge_resi_bytes_rx) = metrics.bridge_resi_tx_rx_bytes();
     let static_upstream_bytes = metrics.static_unmetered_upstream_bytes();
     let static_requests = metrics.static_unmetered_requests();
     let (resi_bytes_tx, resi_bytes_rx) = metrics.residential_tx_rx_bytes();
@@ -32,6 +35,8 @@ pub fn build_enriched_metrics_payload(service: &ProxyGuardService) -> Value {
         (metered_upstream_bytes as f64 / 1_000_000_000.0 * 10_000.0).round() / 10_000.0;
     let gb_resi_upstream_used =
         (resi_upstream_bytes as f64 / 1_073_741_824.0 * 10_000.0).round() / 10_000.0;
+    let gb_bridge_resi_upstream_used =
+        (bridge_resi_upstream_bytes as f64 / 1_073_741_824.0 * 10_000.0).round() / 10_000.0;
     let gb_static_upstream_used =
         (static_upstream_bytes as f64 / 1_073_741_824.0 * 10_000.0).round() / 10_000.0;
     let gb_resi_total_original = ((resi_bytes_saved.saturating_add(resi_upstream_bytes)) as f64
@@ -98,6 +103,26 @@ pub fn build_enriched_metrics_payload(service: &ProxyGuardService) -> Value {
         obj.insert(
             "gb_resi_upstream_used".to_string(),
             json!(gb_resi_upstream_used),
+        );
+        obj.insert(
+            "bridge_resi_requests".to_string(),
+            json!(bridge_resi_requests),
+        );
+        obj.insert(
+            "bridge_resi_upstream_bytes".to_string(),
+            json!(bridge_resi_upstream_bytes),
+        );
+        obj.insert(
+            "bridge_resi_bytes_tx".to_string(),
+            json!(bridge_resi_bytes_tx),
+        );
+        obj.insert(
+            "bridge_resi_bytes_rx".to_string(),
+            json!(bridge_resi_bytes_rx),
+        );
+        obj.insert(
+            "gb_bridge_resi_upstream_used".to_string(),
+            json!(gb_bridge_resi_upstream_used),
         );
         obj.insert(
             "static_upstream_bytes".to_string(),

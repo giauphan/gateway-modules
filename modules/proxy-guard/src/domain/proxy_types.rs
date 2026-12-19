@@ -283,6 +283,18 @@ pub enum ProxyProductTier {
     Other,
 }
 
+pub fn is_bridge_resi_pool(label: &str) -> bool {
+    let low = label.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "bridge_resi" | "sub_resi" | "flat_resi" | "mihomo_resi" | "gost_resi"
+    )
+}
+
+pub fn is_metered_residential_pool_or_tag(label: &str) -> bool {
+    is_residential_pool_or_tag(label) && !is_bridge_resi_pool(label)
+}
+
 pub fn is_residential_pool_or_tag(label: &str) -> bool {
     let low = label.trim().to_ascii_lowercase();
     if low.is_empty() {
@@ -457,11 +469,35 @@ impl super::UpstreamProxy {
             && (self.is_static_ip_product() || self.is_datacenter_product())
     }
 
+    /// Returns `true` when this proxy is a residential exit backed by a flat-rate / subscription
+    /// local bridge (e.g. Mihomo `家宽` Hysteria2), rather than a per-GB metered residential gateway.
+    #[must_use]
+    pub fn is_subscription_bridge_resi(&self) -> bool {
+        self.is_residential_product()
+            && self.tags.iter().any(|t| {
+                let low = t.trim().to_ascii_lowercase();
+                low.starts_with("bridge:")
+                    || is_bridge_resi_pool(&low)
+                    || matches!(
+                        low.as_str(),
+                        "mihomo" | "gost" | "flat_rate" | "unmetered_resi"
+                    )
+            })
+    }
+
     #[must_use]
     pub fn effective_pool_label(&self, requested_pool: Option<&str>) -> String {
         let is_meaningful_pool = |s: &&str| {
             !s.is_empty() && !s.eq_ignore_ascii_case("default") && !s.eq_ignore_ascii_case("auto")
         };
+        if self.is_subscription_bridge_resi() {
+            if let Some(req) = requested_pool.map(str::trim).filter(is_meaningful_pool) {
+                if !is_residential_pool_or_tag(req) {
+                    return req.to_string();
+                }
+            }
+            return "bridge_resi".to_string();
+        }
         if let Some(req) = requested_pool.map(str::trim).filter(is_meaningful_pool) {
             return req.to_string();
         }

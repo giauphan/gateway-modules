@@ -26,6 +26,10 @@ impl FileStorageAdapter {
         self.state_file("proxy_listener_port.txt")
     }
 
+    fn detected_public_ip_file(&self) -> PathBuf {
+        self.state_file("detected_public_ip.txt")
+    }
+
     fn proxy_auth_password_file(&self) -> PathBuf {
         self.state_file("proxy_auth_password.txt")
     }
@@ -126,6 +130,17 @@ impl ProxyPoolStoragePort for FileStorageAdapter {
 
     fn save_proxy_listener_port(&self, port: u16) -> Result<(), String> {
         atomic_write_file_opts(&self.proxy_listener_port_file(), &port.to_string(), true)
+    }
+
+    fn load_detected_public_ip(&self) -> Option<String> {
+        fs::read_to_string(self.detected_public_ip_file())
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn save_detected_public_ip(&self, ip: &str) -> Result<(), String> {
+        atomic_write_file_opts(&self.detected_public_ip_file(), ip.trim(), true)
     }
 
     fn load_proxy_auth_password(&self) -> Option<String> {

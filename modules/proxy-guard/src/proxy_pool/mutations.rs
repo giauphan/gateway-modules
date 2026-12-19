@@ -147,6 +147,12 @@ impl ProxyPool {
                 .store(persisted_port, Ordering::Relaxed);
         }
 
+        if let Some(persisted_ip) = self.storage.load_detected_public_ip() {
+            if let Ok(mut guard) = self.detected_public_ip.write() {
+                *guard = Some(persisted_ip);
+            }
+        }
+
         if !self.auth_pw_env_override.load(Ordering::Relaxed) {
             let loaded_pw = self.storage.load_proxy_auth_password();
             if let Ok(mut lock) = self.proxy_auth_password.write() {

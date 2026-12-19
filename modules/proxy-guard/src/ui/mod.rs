@@ -87,9 +87,20 @@ pub fn render_dashboard_html_with_context(
         let mins = delta.elapsed_secs / 60;
         let used_compact = crate::domain::format_bytes_compact(delta.resi_upstream_bytes);
         let saved_compact = crate::domain::format_bytes_compact(delta.resi_bytes_saved);
+        let bridge_delta_note = if delta.bridge_resi_upstream_bytes > 0
+            || delta.bridge_resi_requests > 0
+        {
+            format!(
+                " &middot; Bridge RESI <strong style=\"color:#a371f7;\">{}</strong> ({} reqs, $0/GB)",
+                crate::domain::format_bytes_compact(delta.bridge_resi_upstream_bytes),
+                delta.bridge_resi_requests
+            )
+        } else {
+            String::new()
+        };
         format!(
             r#"<div id="checkpoint-delta-bar" style="margin-top:10px;padding:8px 12px;border:1px solid var(--border);border-radius:6px;background:rgba(56,139,253,0.08);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;">
-      <span>📍 <strong>Since Last Checkpoint{lbl}</strong> <span class="muted">({since_utc} UTC &middot; {mins}m elapsed)</span>: RESI Used <strong style="color:#f0883e;">{used_compact}</strong> ({} reqs) &middot; RESI Saved <strong style="color:#3fb950;">{saved_compact}</strong> ({} blocked, {} direct) &middot; <strong>{:.1}%</strong> window reduction &middot; <strong style="color:#3fb950;">${:.4}</strong> saved</span>
+      <span>📍 <strong>Since Last Checkpoint{lbl}</strong> <span class="muted">({since_utc} UTC &middot; {mins}m elapsed)</span>: RESI Used <strong style="color:#f0883e;">{used_compact}</strong> ({} reqs){bridge_delta_note} &middot; RESI Saved <strong style="color:#3fb950;">{saved_compact}</strong> ({} blocked, {} direct) &middot; <strong>{:.1}%</strong> window reduction &middot; <strong style="color:#3fb950;">${:.4}</strong> saved</span>
       <button type="button" class="btn btn-secondary btn-sm" onclick="clearMetricsCheckpoint()" style="padding:2px 8px;font-size:11px;">✕ Clear</button>
     </div>"#,
             delta.resi_requests,
@@ -147,6 +158,8 @@ pub fn render_dashboard_html_with_context(
 
     let metered_upstream_bytes = metrics.reconciled_metered_upstream_bytes();
     let resi_upstream_bytes = metrics.residential_upstream_bytes();
+    let bridge_resi_upstream_bytes = metrics.bridge_resi_upstream_bytes();
+    let bridge_resi_reqs = metrics.bridge_resi_requests();
     let static_upstream_bytes = metrics.static_unmetered_upstream_bytes();
     let static_reqs = metrics.static_unmetered_requests();
     let (resi_tx_bytes, resi_rx_bytes) = metrics.residential_tx_rx_bytes();
@@ -295,6 +308,15 @@ pub fn render_dashboard_html_with_context(
     let resi_compact = crate::domain::format_bytes_compact(resi_upstream_bytes);
     let resi_tx_compact = crate::domain::format_bytes_compact(resi_tx_bytes);
     let resi_rx_compact = crate::domain::format_bytes_compact(resi_rx_bytes);
+    let bridge_resi_compact = crate::domain::format_bytes_compact(bridge_resi_upstream_bytes);
+    let gb_bridge_resi = (bridge_resi_upstream_bytes as f64) / 1_073_741_824.0;
+    let bridge_resi_card_html = if bridge_resi_upstream_bytes > 0 || bridge_resi_reqs > 0 {
+        format!(
+            r#"<div style="padding:8px 12px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);"><div class="muted" style="font-size:11px;">Bridge RESI (Sub / Unmetered)</div><div style="font-size:16px;font-weight:700;color:#a371f7;">{gb_bridge_resi:.4} GB <span class="muted" style="font-size:12px;font-weight:400;">({bridge_resi_compact})</span></div><div class="muted" style="font-size:11px;">{bridge_resi_reqs} reqs &middot; $0/GB metered Bifrost</div></div>"#
+        )
+    } else {
+        String::new()
+    };
     let non_resi_bytes = metered_upstream_bytes.saturating_sub(resi_upstream_bytes);
     let non_resi_compact = crate::domain::format_bytes_compact(non_resi_bytes);
     let effective_static_bytes = if static_upstream_bytes > 0 || non_resi_bytes == 0 {
@@ -303,7 +325,9 @@ pub fn render_dashboard_html_with_context(
         non_resi_bytes
     };
     let static_compact = crate::domain::format_bytes_compact(effective_static_bytes);
-    let other_non_resi_bytes = non_resi_bytes.saturating_sub(effective_static_bytes);
+    let other_non_resi_bytes = non_resi_bytes
+        .saturating_sub(effective_static_bytes)
+        .saturating_sub(bridge_resi_upstream_bytes);
     let legacy_other_note = if other_non_resi_bytes > 0 {
         format!(
             " &middot; +{} default pool",
@@ -456,6 +480,7 @@ pub fn render_dashboard_html_with_context(
         <div style="font-size:16px;font-weight:700;color:#3fb950;">{gb_saved:.4} GB <span class="muted" style="font-size:12px;font-weight:400;">({mb_saved:.2} MB)</span></div>
         <div class="muted" style="font-size:11px;">{resi_blocked_reqs} RESI blocked{direct_bypass_note} &middot; ${cost_saved:.4} saved</div>
       </div>
+      {bridge_resi_card_html}
       <div style="padding:8px 12px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);">
         <div class="muted" style="font-size:11px;">Static / Unmetered Non-RESI</div>
         <div style="font-size:16px;font-weight:700;color:#79c0ff;">{static_compact} <span class="muted" style="font-size:12px;font-weight:400;">({static_reqs} reqs &middot; logs skipped)</span></div>

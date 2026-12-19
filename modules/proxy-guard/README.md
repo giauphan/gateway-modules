@@ -1,4 +1,4 @@
-# Proxy Guard & Traffic Optimizer (`v1.73.2`)
+# Proxy Guard & Traffic Optimizer (`v1.73.3`)
 
 > **Native Rust intercepting proxy, multi-tier upstream load balancer, local Mihomo/Clash Meta (Hysteria2) & Gost bridge manager, bandwidth optimizer, and isolated MCP server for Toolcase Gateway (`v0.18.1+`).**
 > Blocks high-bandwidth bloat, mocks ad/telemetry scripts, split-routes public static CDNs direct, orchestrates local Mihomo/Gost rotating bridges without hardcoding, and load-balances paid upstream HTTP/HTTPS/SOCKS5 proxy pools—cutting proxy bandwidth costs by **60% to 95%** per automation flow.
@@ -32,13 +32,13 @@ A flow that previously consumed **16 MB – 30 MB** drops to **< 1 MB – 6 MB**
 - **Non-Destructive Window Checkpoints (`POST /custom/proxy-guard/metrics/checkpoint`, `v1.70.2+`)**: Snapshots a persistent baseline in SQLite `gateway.db` / `.state` without resetting cumulative telemetry, returning live `since_checkpoint` window deltas (`resi_upstream_bytes`, `resi_bytes_saved`, `resi_data_reduction_percentage`, `resi_cost_saved_usd`) in `GET /custom/proxy-guard/metrics`, MCP `get_metrics`, and the `#resi-efficiency` **Since Last Checkpoint** dashboard bar.
 - **Unthrottled Unmetered Static/VPN Pools**: Traffic routed over flat-rate `static_ip`, `static_isp`, `vpn`, or `datacenter` pools bypasses heavy-content blocks and routine log churn so full media/CDN payloads load untouched without inflating residential USD savings, while still recording accurate per-pool `pool_stats` TX/RX bytes and surfacing genuine upstream errors (`407`, `502`, `404`).
 
-## 2. Clean Architecture & Source Layout (`v1.73.2`)
+## 2. Clean Architecture & Source Layout (`v1.73.3`)
 
 `proxy-guard` is written in **Native Rust** (`< 800` LOC per file) organized along Clean Architecture boundaries:
 
 ```text
 modules/proxy-guard/
-├── Cargo.toml                  # Crate manifest (v1.73.2)
+├── Cargo.toml                  # Crate manifest (v1.73.3)
 ├── module.json                 # Declarative gateway manifest, SQLite schema & 19 MCP tools
 ├── run.sh                      # Precompiled binary launcher for stdio-stream & daemon modes
 ├── proxy-guard                 # Prebuilt release binary

@@ -503,6 +503,14 @@ pub trait ProxyPoolStoragePort: Send + Sync {
         Ok(())
     }
 
+    fn load_detected_public_ip(&self) -> Option<String> {
+        None
+    }
+
+    fn save_detected_public_ip(&self, _ip: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     fn load_proxy_auth_password(&self) -> Option<String> {
         None
     }
