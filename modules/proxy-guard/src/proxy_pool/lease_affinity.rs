@@ -8,8 +8,8 @@ use super::provider_distribution::ProviderDistributionSnapshot;
 use super::selection::is_proxy_saturated;
 use super::ProxyPool;
 use crate::domain::{
-    countries_match, extract_country_from_username, is_proxy_allowed_for_resi_policy,
-    ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
+    countries_match, is_proxy_allowed_for_resi_policy, ProxyRotationStrategy, ProxySelectionQuery,
+    UpstreamProxy,
 };
 use std::collections::HashMap;
 
@@ -60,7 +60,8 @@ impl ProxyPool {
             query.pool.as_deref(),
         )?;
         let now_secs = now_epoch_secs();
-        let target_cc = query.normalized_country();
+        let target_ccs = query.normalized_countries();
+        let target_cc = target_ccs.first().cloned();
         let target_reg = query.normalized_region();
         if let Some(base_proxy) = guard.iter().find_map(|p| {
             let base_ok = (p.id == leased_id || same_proxy_identity(p, &leased_id))
@@ -90,27 +91,18 @@ impl ProxyPool {
             if !base_ok {
                 return None;
             }
-            match target_cc.as_deref() {
-                None => Some(p.clone()),
-                Some(cc) => {
-                    if p.country
-                        .as_deref()
-                        .is_some_and(|pc| countries_match(pc, cc))
-                    {
-                        let username_mismatch = p
-                            .auth
-                            .as_ref()
-                            .and_then(|a| extract_country_from_username(&a.username))
-                            .is_some_and(|u_cc| !countries_match(&u_cc, cc));
-                        if username_mismatch {
-                            p.adapt_country(cc)
-                        } else {
-                            Some(p.clone())
-                        }
-                    } else {
-                        p.adapt_country(cc)
-                    }
-                }
+            if target_ccs.is_empty() {
+                return Some(p.clone());
+            }
+            if let Some(matched_cc) = p.country.as_deref().and_then(|pc| {
+                target_ccs
+                    .iter()
+                    .find(|tc| countries_match(pc, tc))
+                    .map(String::as_str)
+            }) {
+                p.ensure_auth_matches_country(matched_cc)
+            } else {
+                target_cc.as_deref().and_then(|cc| p.adapt_country(cc))
             }
         }) {
             let leased_proxy = if base_proxy.group_size() > 1 {

@@ -115,13 +115,15 @@ impl ProxyPool {
             if !eligible {
                 return None;
             }
-            if !req_ccs.is_empty()
-                && !p.is_region_only()
-                && p.country
-                    .as_deref()
-                    .is_some_and(|pc| req_ccs.iter().any(|tc| countries_match(pc, tc)))
-            {
-                return Some(p.clone());
+            if !req_ccs.is_empty() && !p.is_region_only() {
+                if let Some(matched_cc) = p.country.as_deref().and_then(|pc| {
+                    req_ccs
+                        .iter()
+                        .find(|tc| countries_match(pc, tc))
+                        .map(String::as_str)
+                }) {
+                    return p.ensure_auth_matches_country(matched_cc);
+                }
             }
             let pref_cc = if req_cc.is_none() && !p.is_region_only() {
                 pref_id
@@ -140,7 +142,7 @@ impl ProxyPool {
                             .as_deref()
                             .is_some_and(|pc| countries_match(pc, c)) =>
                 {
-                    Some(p.clone())
+                    p.ensure_auth_matches_country(c)
                 }
                 Some(c) if !p.is_region_only() => p
                     .adapt_country(c)
@@ -396,35 +398,44 @@ impl ProxyPool {
             };
         }
         let now_secs = now_epoch_secs();
-        let group_match = guard
-            .iter()
-            .find(|p| {
-                let rotatable_single_gateway = p.can_rotate_exit_session();
-                same_proxy_identity(p, failed_id)
-                    && (p.group_size() > 1 || rotatable_single_gateway)
-                    && Self::proxy_matches_query_scope(
-                        p,
-                        query,
-                        req_cc.as_deref(),
-                        req_reg.as_deref(),
-                    )
-                    && p.enabled
-                    && !p.has_malformed_auth_username()
-                    && !p.is_auth_quarantined(now_secs)
-                    && !p.is_in_cooldown(now_secs)
-                    && !provider_snap.is_in_provider_cooldown(p)
-                    && (rotatable_single_gateway
-                        || provider_snap.satisfies_clean_tier(p, query.clean_tier()))
-                    && !is_proxy_saturated(&p.id, &slots, max_concurrent)
-                    && (rotatable_single_gateway
-                        || !is_proxy_blocked_for_client_ids(p, &blocked_for_client))
-                    && is_proxy_allowed_for_resi_policy(
-                        p,
-                        query.provider.as_deref(),
-                        &resi_allowed_providers,
-                    )
-            })
-            .cloned()?;
+        let req_ccs = query.normalized_countries();
+        let group_match = guard.iter().find_map(|p| {
+            let rotatable_single_gateway = p.can_rotate_exit_session();
+            let eligible = same_proxy_identity(p, failed_id)
+                && (p.group_size() > 1 || rotatable_single_gateway)
+                && Self::proxy_matches_query_scope(p, query, req_cc.as_deref(), req_reg.as_deref())
+                && p.enabled
+                && !p.has_malformed_auth_username()
+                && !p.is_auth_quarantined(now_secs)
+                && !p.is_in_cooldown(now_secs)
+                && !provider_snap.is_in_provider_cooldown(p)
+                && (rotatable_single_gateway
+                    || provider_snap.satisfies_clean_tier(p, query.clean_tier()))
+                && !is_proxy_saturated(&p.id, &slots, max_concurrent)
+                && (rotatable_single_gateway
+                    || !is_proxy_blocked_for_client_ids(p, &blocked_for_client))
+                && is_proxy_allowed_for_resi_policy(
+                    p,
+                    query.provider.as_deref(),
+                    &resi_allowed_providers,
+                );
+            if !eligible {
+                return None;
+            }
+            if req_ccs.is_empty() {
+                return Some(p.clone());
+            }
+            if let Some(matched_cc) = p.country.as_deref().and_then(|pc| {
+                req_ccs
+                    .iter()
+                    .find(|tc| countries_match(pc, tc))
+                    .map(String::as_str)
+            }) {
+                p.ensure_auth_matches_country(matched_cc)
+            } else {
+                req_cc.as_deref().and_then(|cc| p.adapt_country(cc))
+            }
+        })?;
         drop(guard);
         let mat = self.materialize_selected_proxy(
             group_match,
@@ -472,7 +483,16 @@ impl ProxyPool {
             && (req_ccs.is_empty()
                 || p.country
                     .as_deref()
-                    .is_some_and(|pc| req_ccs.iter().any(|tc| countries_match(pc, tc)))
+                    .and_then(|pc| {
+                        req_ccs
+                            .iter()
+                            .find(|tc| countries_match(pc, tc))
+                            .map(String::as_str)
+                    })
+                    .is_some_and(|matched_cc| {
+                        !p.has_auth_country_mismatch(matched_cc)
+                            || p.adapt_country(matched_cc).is_some()
+                    })
                 || req_cc.is_some_and(|cc| p.adapt_country(cc).is_some()))
             && req_reg.is_none_or(|target_reg| p.matches_region(target_reg))
     }

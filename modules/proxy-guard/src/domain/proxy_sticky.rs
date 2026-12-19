@@ -4,9 +4,9 @@
 
 use super::proxy::{ProxyAuth, UpstreamProxy};
 use super::proxy_parser::{
-    extract_country_from_username, has_malformed_auth_username, is_rayobyte_password_routed_host,
-    normalize_iso_country, replace_country_in_username, replace_existing_country_marker,
-    strip_dynamic_username_suffix, url_encode_userinfo,
+    countries_match, extract_country_from_username, has_malformed_auth_username,
+    is_rayobyte_password_routed_host, normalize_iso_country, replace_country_in_username,
+    replace_existing_country_marker, strip_dynamic_username_suffix, url_encode_userinfo,
 };
 use sha2::{Digest, Sha256};
 
@@ -191,10 +191,11 @@ impl UpstreamProxy {
                 .or_else(|| Some(format!("{}-country-{target_upper}", a.password)));
             (None, pw)
         } else if !has_country_template || has_inline_username_country {
-            (
-                replace_country_in_username(&a.username, &target_upper),
-                None,
-            )
+            let u = replace_country_in_username(&a.username, &target_upper);
+            let p = has_inline_password_country
+                .then(|| replace_existing_country_marker(&a.password, &target_upper))
+                .flatten();
+            (u, p)
         } else {
             (None, None)
         };
@@ -230,6 +231,37 @@ impl UpstreamProxy {
             adapted.auth = Some(new_auth);
         }
         Some(adapted)
+    }
+
+    /// Returns `true` when either inline credential field (`username` or `password`) declares an
+    /// explicit ISO country marker that disagrees with `target_country`.
+    #[must_use]
+    pub fn has_auth_country_mismatch(&self, target_country: &str) -> bool {
+        let Some(auth) = self.auth.as_ref() else {
+            return false;
+        };
+        let user_mismatch = extract_country_from_username(&auth.username)
+            .is_some_and(|u_cc| !countries_match(&u_cc, target_country));
+        let pass_mismatch = extract_country_from_username(&auth.password)
+            .is_some_and(|p_cc| !countries_match(&p_cc, target_country));
+        user_mismatch || pass_mismatch
+    }
+
+    /// Ensures that when `self` matches `target_country` by metadata (`self.country`), its inline
+    /// credentials (`username` and `password`) also agree with `target_country`.
+    ///
+    /// - If credentials already match or omit a country marker, returns `Some(self.clone())`.
+    /// - If credentials embed a conflicting country marker (e.g. `country=TW` metadata but
+    ///   `-cc-vn` or `-country-VN` in username/password), rewrites them via `adapt_country(target_country)`
+    ///   and fails closed (`None`) if any mismatch remains or the proxy cannot be rewritten.
+    #[must_use]
+    pub fn ensure_auth_matches_country(&self, target_country: &str) -> Option<Self> {
+        if self.has_auth_country_mismatch(target_country) {
+            self.adapt_country(target_country)
+                .filter(|adapted| !adapted.has_auth_country_mismatch(target_country))
+        } else {
+            Some(self.clone())
+        }
     }
 }
 
