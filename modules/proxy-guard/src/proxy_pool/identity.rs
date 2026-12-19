@@ -5,10 +5,43 @@
 use crate::domain::UpstreamProxy;
 
 pub(super) const UNHEALTHY_FAILURE_THRESHOLD: u32 = 3;
+/// Lower consecutive-failure threshold for local bridge listeners (`127.0.0.1`, `::1`, `localhost`)
+/// so dead Mihomo/Gost per-node ports trip fast without burning multi-worker retry budgets.
+pub(super) const LOOPBACK_UNHEALTHY_FAILURE_THRESHOLD: u32 = 2;
+/// Global circuit-breaker cooldown (seconds) applied when a loopback bridge port hits 2 failures.
+pub(super) const LOOPBACK_CIRCUIT_BREAKER_COOLDOWN_SECS: u64 = 180;
 /// Cooldown duration (seconds) to cache HTTP 407 auth/quota failures and avoid redialing dead proxies.
 pub(super) const AUTH_407_QUARANTINE_TTL_SECS: u64 = 300;
 /// Cooldown duration (seconds) after HTTP 429/403 rate-limit or anti-bot rejection.
 pub(super) const RATE_LIMIT_COOLDOWN_TTL_SECS: u64 = 60;
+
+pub(super) fn effective_unhealthy_threshold(proxy: &UpstreamProxy) -> u32 {
+    if proxy.is_loopback_host() {
+        LOOPBACK_UNHEALTHY_FAILURE_THRESHOLD
+    } else {
+        UNHEALTHY_FAILURE_THRESHOLD
+    }
+}
+
+pub(crate) fn is_loopback_proxy_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.starts_with('[') {
+        return trimmed.split_once("]:").is_some_and(|(h, _)| {
+            h.trim_start_matches('[')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        });
+    }
+    if trimmed.starts_with("::1:") {
+        return true;
+    }
+    trimmed.split_once(':').is_some_and(|(host, _)| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
 
 pub(super) fn now_epoch_secs() -> u64 {
     std::time::SystemTime::now()

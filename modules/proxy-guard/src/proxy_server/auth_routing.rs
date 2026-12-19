@@ -561,9 +561,11 @@ fn parse_proxy_auth_routing_with_password(
         }
     }
 
-    if let Some((left, right)) = user_part.split_once(':') {
-        if let Some(colon_routing) = parse_colon_user_routing(left, right) {
-            return Some(colon_routing);
+    if !user_part.contains('~') {
+        if let Some((left, right)) = user_part.split_once(':') {
+            if let Some(colon_routing) = parse_colon_user_routing(left, right) {
+                return Some(colon_routing);
+            }
         }
     }
 

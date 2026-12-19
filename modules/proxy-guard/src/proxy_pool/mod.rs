@@ -33,7 +33,7 @@ use crate::domain::{
     UpstreamProxyUpdate, MAX_DISPATCH_DECISIONS,
 };
 use crate::ports::{ProxyPoolManagementPort, ProxyPoolStoragePort};
-pub(crate) use identity::same_proxy_identity;
+pub(crate) use identity::{is_loopback_proxy_id, same_proxy_identity};
 use identity::{now_epoch_secs, AUTH_407_QUARANTINE_TTL_SECS, UNHEALTHY_FAILURE_THRESHOLD};
 use runtime_settings::normalize_allowlist;
 use serde_json::Value;
