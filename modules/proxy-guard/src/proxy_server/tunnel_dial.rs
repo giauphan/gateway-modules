@@ -196,10 +196,10 @@ pub(super) fn open_connect_tunnel_with_eval<'a>(
                 eval_host_port,
                 effective_forbid_resi,
             ) {
-                Some((s, l, is_r, _lbl, pid, guard)) => {
-                    let final_is_resi = is_r || is_residential_pool_or_tag(&effective_pool);
+                Some((s, l, is_r, actual_lbl, pid, guard)) => {
+                    let final_is_resi = is_r || is_residential_pool_or_tag(&actual_lbl);
                     rule_forced_resi_route = rule_forced_resi;
-                    (s, l, effective_pool, final_is_resi, Some(pid), Some(guard))
+                    (s, l, actual_lbl, final_is_resi, Some(pid), Some(guard))
                 }
                 None if effective_forbid_resi => {
                     service.record_raw_ip_resi_block(&fake_url, client_ip);

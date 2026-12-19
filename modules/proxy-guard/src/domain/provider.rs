@@ -53,6 +53,31 @@ const SHARED_CAPTCHA_AND_ANTIFRAUD_DOMAINS: &[&str] = &[
     "fptls.com",
 ];
 
+/// Non-OAuth Meta social & messaging surfaces that must never piggyback on non-`meta`
+/// RESI provider credentials (such as `~prov-muse` or `~prov-sheerid`), while preserving
+/// `auth.meta.com` and `accountscenter.meta.com` OAuth handshakes.
+const META_SOCIAL_NON_OAUTH_DOMAINS: &[&str] = &[
+    "facebook.com",
+    "instagram.com",
+    "messenger.com",
+    "threads.net",
+    "whatsapp.com",
+];
+
+/// Mobile OS, app-store, and device-vendor background domains that drain RESI when an
+/// Android phone or emulator enables global `http_proxy` under a scoped `~prov-*` lease.
+const MOBILE_OS_AND_STORE_PIGGYBACK_DOMAINS: &[&str] = &[
+    "play.google.com",
+    "play.googleapis.com",
+    "play-fe.googleapis.com",
+    "mtalk.google.com",
+    "xiaomi.com",
+    "xiaomi.net",
+    "miui.com",
+    "mzstatic.com",
+    "itunes.apple.com",
+];
+
 fn host_matches_any_suffix(host: &str, suffixes: &[&str]) -> bool {
     suffixes.iter().any(|suffix| {
         host == *suffix
@@ -369,21 +394,65 @@ pub fn is_proxy_allowed_for_resi_policy(
     !proxy.is_residential_product() || is_resi_allowed_for_provider(provider, allowed_providers)
 }
 
-/// Returns `true` when `provider` is a high-bandwidth video/streaming platform that must never
-/// piggyback on a different provider's RESI session credentials (`~meta`, `~sheerid`, etc.)
-/// unless explicitly permitted in `resi_allowed_providers`.
+/// Returns `true` when `provider` is a high-bandwidth video/streaming or social feed platform
+/// that must never piggyback on a different provider's RESI session credentials (`~muse`,
+/// `~meta`, `~sheerid`, etc.) unless explicitly permitted in `resi_allowed_providers`.
 pub fn is_high_bandwidth_streaming_provider(provider: &str) -> bool {
     matches!(
         provider.trim().to_ascii_lowercase().as_str(),
-        "youtube" | "netflix" | "twitch" | "vimeo" | "dailymotion" | "tiktok"
+        "youtube"
+            | "netflix"
+            | "twitch"
+            | "vimeo"
+            | "dailymotion"
+            | "tiktok"
+            | "spotify"
+            | "soundcloud"
+            | "reddit"
+            | "discord"
+            | "pinterest"
+            | "snapchat"
     )
 }
 
+/// Returns `true` when `target_host_port` is a redundant cross-domain social feed, messaging app,
+/// or mobile OS/store background service that must not piggyback on `caller_provider`'s RESI lease.
+///
+/// For `caller_provider == "muse"` (or `"sheerid"`), `auth.meta.com` and `accountscenter.meta.com`
+/// remain permitted OAuth companions, whereas `www.facebook.com`, `www.instagram.com`,
+/// `messenger.com`, `threads.net`, `whatsapp.com`, and Xiaomi/Android store background domains
+/// resolve to their real non-allowed provider so metered RESI never leaks onto them.
+#[must_use]
+pub fn is_disallowed_cross_provider_piggyback_host(
+    caller_provider: &str,
+    target_host_port: &str,
+    inferred_provider: &str,
+) -> bool {
+    if is_high_bandwidth_streaming_provider(inferred_provider) {
+        return true;
+    }
+    let Some(clean_host) = extract_clean_host(target_host_port) else {
+        return false;
+    };
+    let lower: Cow<'_, str> = if clean_host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(clean_host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(clean_host)
+    };
+    if host_matches_any_suffix(lower.as_ref(), MOBILE_OS_AND_STORE_PIGGYBACK_DOMAINS) {
+        return true;
+    }
+    !caller_provider.eq_ignore_ascii_case("meta")
+        && host_matches_any_suffix(lower.as_ref(), META_SOCIAL_NON_OAUTH_DOMAINS)
+}
+
 /// Resolves the effective provider for data-plane RESI policy checks:
-/// - Preserves explicit `caller_provider` for normal sub-CDNs and CAPTCHA hosts.
-/// - Overrides `caller_provider` when the actual target host resolves to a distinct
-///   high-bandwidth streaming platform (e.g. `youtube`, `netflix`, `twitch`, `tiktok`)
-///   that is NOT permitted by `allowed_providers`, preventing accidental browser video leaks.
+/// - Preserves explicit `caller_provider` for legitimate companion sub-CDNs, OAuth endpoints
+///   (`auth.meta.com`, `accountscenter.meta.com`), IP checks, and shared CAPTCHA hosts.
+/// - Overrides `caller_provider` when the actual target host resolves to a disallowed
+///   cross-provider platform (video/streaming, `www.facebook.com` / `www.instagram.com` social
+///   bloat on non-`meta` flows, or mobile OS/app-store background services) that is NOT permitted
+///   by `allowed_providers`, preventing accidental browser/phone RESI leaks.
 pub fn resolve_effective_target_provider(
     caller_provider: Option<&str>,
     target_host_port: &str,
@@ -399,7 +468,7 @@ pub fn resolve_effective_target_provider(
         if exp != inf
             && !allowed_providers.is_empty()
             && !is_shared_captcha_host(target_host_port)
-            && is_high_bandwidth_streaming_provider(inf)
+            && is_disallowed_cross_provider_piggyback_host(exp, target_host_port, inf)
             && !is_resi_allowed_for_provider(Some(inf), allowed_providers)
         {
             return Some(inf.clone());

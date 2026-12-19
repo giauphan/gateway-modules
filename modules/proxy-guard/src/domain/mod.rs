@@ -36,7 +36,8 @@ pub use preferred_countries::{
     validate_client_preference_key,
 };
 pub use provider::{
-    infer_provider_from_host, infer_provider_from_url_or_host, is_ech_outer_sni_for_named_tunnel,
+    infer_provider_from_host, infer_provider_from_url_or_host,
+    is_disallowed_cross_provider_piggyback_host, is_ech_outer_sni_for_named_tunnel,
     is_high_bandwidth_streaming_provider, is_proxy_allowed_for_resi_policy,
     is_resi_allowed_for_provider, is_shared_captcha_host, normalize_resi_allowed_providers,
     parse_provider_entry, resolve_effective_target_provider, resolve_explicit_or_inferred_provider,

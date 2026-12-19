@@ -14,8 +14,9 @@ use super::upstream_stream::{
 };
 use super::utils::split_host_port;
 use crate::domain::{
-    infer_provider_from_host, is_ech_outer_sni_for_named_tunnel, is_resi_allowed_for_provider,
-    is_shared_captcha_host, ProxySelectionQuery, RequestLogEntry, RuleAction,
+    infer_provider_from_host, is_ech_outer_sni_for_named_tunnel,
+    is_metered_residential_pool_or_tag, is_resi_allowed_for_provider, is_shared_captcha_host,
+    ProxySelectionQuery, RequestLogEntry, RuleAction,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
 use crate::service::{current_utc_time_str, ProxyGuardService};
@@ -80,7 +81,9 @@ pub(super) fn splice_established_tunnel(
     let mut total_tx = 0u64;
     let mut total_rx = 0u64;
 
-    let budget_policy = if tunnel.is_residential && !tunnel.allow_heavy {
+    let is_metered_resi =
+        tunnel.is_residential && is_metered_residential_pool_or_tag(&tunnel.pool_label);
+    let budget_policy = if is_metered_resi && !tunnel.allow_heavy {
         let quota = service
             .resi_session_quota_bucket(tunnel.session_id.as_deref(), tunnel.client_ip.as_deref());
         let ip_quota = service.resi_ip_quota_bucket(tunnel.client_ip.as_deref());
@@ -123,7 +126,7 @@ pub(super) fn splice_established_tunnel(
         if let Some(ref pol) = budget_policy {
             if let Err(reason) = pol.account_tx(prefix_len, prefix_len) {
                 service.record_upstream_transfer(&tunnel.pool_label, total_tx, total_rx);
-                if tunnel.is_residential {
+                if is_metered_resi {
                     service.record_resi_host_transfer(&tunnel.host_port, total_tx, total_rx);
                 }
                 record_tunnel_abort(
@@ -189,7 +192,7 @@ pub(super) fn splice_established_tunnel(
     total_tx = total_tx.saturating_add(spliced_tx);
     total_rx = total_rx.saturating_add(spliced_rx);
     service.record_upstream_transfer(&tunnel.pool_label, total_tx, total_rx);
-    if tunnel.is_residential {
+    if is_metered_resi {
         service.record_resi_host_transfer(&tunnel.host_port, total_tx, total_rx);
     }
     if let Some(reason) = abort_reason {

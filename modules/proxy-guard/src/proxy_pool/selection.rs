@@ -247,8 +247,19 @@ fn apply_pool_country_tag_filters<'a>(
     if let Some(ref pool) = query.pool {
         let trimmed = pool.trim();
         if !trimmed.is_empty() {
-            candidates.retain(|p| p.matches_pool(trimmed));
-            if candidates.is_empty() {
+            let direct_pool: Vec<Cow<'a, UpstreamProxy>> = candidates
+                .iter()
+                .filter(|p| p.matches_pool(trimmed))
+                .cloned()
+                .collect();
+            if !direct_pool.is_empty() {
+                candidates = direct_pool;
+            } else if crate::domain::is_bridge_resi_pool(trimmed) {
+                candidates.retain(|p| p.is_static_or_unmetered_product());
+                if candidates.is_empty() {
+                    return Vec::new();
+                }
+            } else {
                 return Vec::new();
             }
         }
@@ -699,7 +710,18 @@ pub(super) fn select_fallback_candidate(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        fallback_candidates.retain(|p| p.matches_pool(pool));
+        let direct_pool: Vec<&UpstreamProxy> = fallback_candidates
+            .iter()
+            .copied()
+            .filter(|p| p.matches_pool(pool))
+            .collect();
+        if !direct_pool.is_empty() {
+            fallback_candidates = direct_pool;
+        } else if crate::domain::is_bridge_resi_pool(pool) {
+            fallback_candidates.retain(|p| p.is_static_or_unmetered_product());
+        } else {
+            fallback_candidates.clear();
+        }
     }
 
     if let Some(reg_trimmed) = query.region.as_deref().map(str::trim).filter(|s| {

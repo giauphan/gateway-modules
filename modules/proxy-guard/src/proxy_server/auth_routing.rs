@@ -256,7 +256,10 @@ fn parse_tilde_routing(username: &str) -> ProxyAuthRouting {
             clean_tier,
         },
         [pool, loc, rest @ ..] if rest.len() >= 2 => {
-            let prov = rest.last().copied().unwrap_or("");
+            let raw_prov = rest.last().copied().unwrap_or("");
+            let prov = strip_prefix_ignore_ascii_case(raw_prov, "provider-")
+                .or_else(|| strip_prefix_ignore_ascii_case(raw_prov, "prov-"))
+                .unwrap_or(raw_prov);
             let sess_joined = rest[..rest.len() - 1].join("~");
             ProxyAuthRouting {
                 pool: (!pool.is_empty()).then(|| (*pool).to_string()),
