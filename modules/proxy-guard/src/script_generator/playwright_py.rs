@@ -113,7 +113,8 @@ FALLBACK_BLOCKED_EXTENSIONS = (
 )
 SERVICE_WORKER_NOOP_STUB = "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));"
 SERVICE_WORKER_PATH_RE = re.compile(r"/(?:sw|service-worker|workbox-(?!window\b)[^/?#]+|ngsw-worker|firebase-messaging-sw)\.js(?:\?|$)", re.IGNORECASE)
-IMMUTABLE_BUNDLE_RE = re.compile(r"(?:/_next/static/|[.-][0-9a-f]{8,32}\.(?:chunk\.)?(?:js|mjs|css|wasm)$)", re.IGNORECASE)
+FRAMEWORK_IMMUTABLE_STATIC_PREFIXES = ("/_next/static/", "/_app/immutable/", "/_nuxt/", "/_astro/", "/rsrc.php/")
+IMMUTABLE_BUNDLE_RE = re.compile(r"(?:/_next/static/|/_app/immutable/|/_nuxt/|/_astro/|/rsrc\.php/|[._-](?=[0-9a-z_-]*\d)[0-9a-z_-]{8,32}\.(?:chunk\.)?(?:js|mjs|css|wasm)$)", re.IGNORECASE)
 VOLATILE_QUERY_PARAMS = frozenset({
     "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
     "fbclid", "gclid", "dclid", "msclkid", "yclid", "igshid", "mc_cid", "mc_eid",
@@ -163,7 +164,7 @@ SAFE_REPLAY_HEADERS = (
     "cache-control", "etag", "last-modified",
 )
 NEVER_CACHE_DOMAINS = (
-    "auth.meta.com", "auth.muse.ai", "api.muse.ai", "auth.app.example", "api.app.example",
+    "api.muse.ai", "api.app.example",
     "m.stripe.com", "m.stripe.network", "api.stripe.com", "challenges.cloudflare.com",
     "hcaptcha.com", "recaptcha.net", "arkoselabs.com", "funcaptcha.com",
     "online-metrix.net", "captcha-delivery.com", "datadome.co",
@@ -277,11 +278,13 @@ def _guess_content_type(clean_url: str) -> str:
 
 
 def _is_cacheable_asset_url(host: str, clean_url: str) -> bool:
-    if any(kw in clean_url for kw in SENSITIVE_CACHE_KEYWORDS):
+    path_low = urlsplit(clean_url).path.lower()
+    is_framework_static = any(p in path_low for p in FRAMEWORK_IMMUTABLE_STATIC_PREFIXES)
+    if not is_framework_static and any(kw in path_low for kw in SENSITIVE_CACHE_KEYWORDS):
         return False
     if any(host == d or host.endswith("." + d) for d in JSON_API_CACHE_HOSTS):
         return True
-    if IMMUTABLE_BUNDLE_RE.search(clean_url):
+    if IMMUTABLE_BUNDLE_RE.search(path_low):
         return True
     if any(host == d or host.endswith("." + d) for d in CACHEABLE_CDN_HOSTS):
         return clean_url.endswith(CACHEABLE_CDN_EXTENSIONS)

@@ -58,24 +58,56 @@ const SHARED_CAPTCHA_AND_ANTIFRAUD_DOMAINS: &[&str] = &[
 /// `auth.meta.com` and `accountscenter.meta.com` OAuth handshakes.
 const META_SOCIAL_NON_OAUTH_DOMAINS: &[&str] = &[
     "facebook.com",
+    "fb.com",
+    "fb.me",
     "instagram.com",
+    "cdninstagram.com",
+    "ig.me",
     "messenger.com",
     "threads.net",
     "whatsapp.com",
+    "whatsapp.net",
 ];
 
-/// Mobile OS, app-store, and device-vendor background domains that drain RESI when an
-/// Android phone or emulator enables global `http_proxy` under a scoped `~prov-*` lease.
+/// Mobile OS, app-store, cloud-storage, and device-vendor background domains that drain RESI
+/// when an Android/iOS device or emulator enables global proxy under a scoped `~prov-*` lease.
 const MOBILE_OS_AND_STORE_PIGGYBACK_DOMAINS: &[&str] = &[
     "play.google.com",
+    "android.clients.google.com",
     "play.googleapis.com",
     "play-fe.googleapis.com",
+    "youtubei.googleapis.com",
+    "storage.googleapis.com",
+    "fcm.googleapis.com",
+    "fcmregistrations.googleapis.com",
+    "gcm.googleapis.com",
+    "android.googleapis.com",
+    "googleusercontent.com",
+    "ggpht.com",
+    "1e100.net",
     "mtalk.google.com",
+    "gvt1.com",
+    "gvt2.com",
+    "gvt3.com",
     "xiaomi.com",
     "xiaomi.net",
     "miui.com",
+    "oppo.com",
+    "heytapmobile.com",
+    "heytapdl.com",
+    "coloros.com",
+    "vivo.com",
+    "vivo.com.cn",
+    "samsungapps.com",
+    "samsungcloud.com",
+    "icloud.com",
+    "icloud-content.com",
+    "cdn-apple.com",
+    "apple-cloudkit.com",
     "mzstatic.com",
     "itunes.apple.com",
+    "windowsupdate.com",
+    "delivery.mp.microsoft.com",
 ];
 
 fn host_matches_any_suffix(host: &str, suffixes: &[&str]) -> bool {
@@ -142,14 +174,26 @@ fn match_known_provider(lower: &str) -> Option<&'static str> {
         || lower.ends_with(".meta.com")
         || lower == "facebook.com"
         || lower.ends_with(".facebook.com")
+        || lower == "fb.com"
+        || lower.ends_with(".fb.com")
+        || lower == "fb.me"
+        || lower.ends_with(".fb.me")
         || lower == "fbcdn.net"
         || lower.ends_with(".fbcdn.net")
         || lower == "instagram.com"
         || lower.ends_with(".instagram.com")
         || lower == "cdninstagram.com"
         || lower.ends_with(".cdninstagram.com")
+        || lower == "ig.me"
+        || lower.ends_with(".ig.me")
         || lower == "messenger.com"
         || lower.ends_with(".messenger.com")
+        || lower == "threads.net"
+        || lower.ends_with(".threads.net")
+        || lower == "whatsapp.com"
+        || lower.ends_with(".whatsapp.com")
+        || lower == "whatsapp.net"
+        || lower.ends_with(".whatsapp.net")
         || lower == "fbsbx.com"
         || lower.ends_with(".fbsbx.com")
     {
@@ -181,14 +225,54 @@ fn match_known_provider(lower: &str) -> Option<&'static str> {
     }
     if lower == "tiktok.com"
         || lower.ends_with(".tiktok.com")
+        || lower == "tiktokv.com"
+        || lower.ends_with(".tiktokv.com")
         || lower == "tiktokcdn.com"
         || lower.ends_with(".tiktokcdn.com")
         || lower == "tiktokcdn-us.com"
         || lower.ends_with(".tiktokcdn-us.com")
         || lower == "byteoversea.com"
         || lower.ends_with(".byteoversea.com")
+        || lower == "byteimg.com"
+        || lower.ends_with(".byteimg.com")
+        || lower == "ibyteimg.com"
+        || lower.ends_with(".ibyteimg.com")
+        || lower == "ibytedtos.com"
+        || lower.ends_with(".ibytedtos.com")
+        || lower == "musical.ly"
+        || lower.ends_with(".musical.ly")
+        || lower == "capcut.com"
+        || lower.ends_with(".capcut.com")
     {
         return Some("tiktok");
+    }
+    if lower == "x.com"
+        || lower.ends_with(".x.com")
+        || lower == "twitter.com"
+        || lower.ends_with(".twitter.com")
+        || lower == "twimg.com"
+        || lower.ends_with(".twimg.com")
+        || lower == "t.co"
+    {
+        return Some("twitter");
+    }
+    if lower == "telegram.org"
+        || lower.ends_with(".telegram.org")
+        || lower == "t.me"
+        || lower.ends_with(".t.me")
+        || lower == "tdesktop.com"
+        || lower.ends_with(".tdesktop.com")
+    {
+        return Some("telegram");
+    }
+    if lower == "zalo.me"
+        || lower.ends_with(".zalo.me")
+        || lower == "zdn.vn"
+        || lower.ends_with(".zdn.vn")
+        || lower == "zalopay.vn"
+        || lower.ends_with(".zalopay.vn")
+    {
+        return Some("zalo");
     }
     if lower == "spotify.com" || lower.ends_with(".spotify.com") {
         return Some("spotify");
@@ -412,6 +496,9 @@ pub fn is_high_bandwidth_streaming_provider(provider: &str) -> bool {
             | "discord"
             | "pinterest"
             | "snapchat"
+            | "twitter"
+            | "telegram"
+            | "zalo"
     )
 }
 

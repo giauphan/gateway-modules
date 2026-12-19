@@ -29,6 +29,7 @@ pub(super) struct EstablishedTunnel<'a> {
     pub allow_heavy: bool,
     pub session_id: Option<String>,
     pub client_ip: Option<String>,
+    pub caller_provider: Option<String>,
     _slot_guard: Option<ProxySlotGuard<'a>>,
 }
 
@@ -77,11 +78,12 @@ pub(super) fn open_connect_tunnel<'a>(
     query: &ProxySelectionQuery,
     fallback_upstream: Option<&str>,
 ) -> Result<EstablishedTunnel<'a>, TunnelOpenError> {
+    let unverified_public_raw_ip = super::upstream_stream::is_public_raw_ip_host_port(host_port);
     open_connect_tunnel_with_eval(
         client_ip,
         host_port,
         host_port,
-        false,
+        unverified_public_raw_ip,
         service,
         query,
         fallback_upstream,
@@ -134,11 +136,17 @@ pub(super) fn open_connect_tunnel_with_eval<'a>(
             resolved_query.session_id.as_deref(),
         );
     }
-    resolved_query.provider = resolve_effective_target_provider(
-        resolved_query.provider.as_deref(),
-        eval_host_port,
-        &service.get_resi_allowed_providers(),
-    );
+    let caller_provider = resolved_query.provider.clone();
+    let allowed_providers = service.get_resi_allowed_providers();
+    if forbid_resi && !allowed_providers.is_empty() {
+        resolved_query.provider = None;
+    } else {
+        resolved_query.provider = resolve_effective_target_provider(
+            resolved_query.provider.as_deref(),
+            eval_host_port,
+            &allowed_providers,
+        );
+    }
 
     let log_err =
         |id: String, msg: String| log_connect_error(service, id, eval_host_port, msg, client_ip);
@@ -295,6 +303,7 @@ pub(super) fn open_connect_tunnel_with_eval<'a>(
         allow_heavy,
         session_id: resolved_query.effective_session_id().map(str::to_string),
         client_ip: resolved_query.client_ip.clone(),
+        caller_provider,
         _slot_guard: slot_guard,
     })
 }

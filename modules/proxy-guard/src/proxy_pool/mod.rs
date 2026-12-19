@@ -17,6 +17,7 @@ mod provider_rr;
 mod provider_snapshot;
 mod runtime_settings;
 mod selection;
+mod selection_fallback;
 mod sticky;
 mod strategy;
 

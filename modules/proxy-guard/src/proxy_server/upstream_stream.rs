@@ -24,7 +24,9 @@ use std::sync::Mutex;
 pub(super) const TLS_SPLICE_BUF_SIZE: usize = 32 * 1024;
 pub(super) const TLS_SPLICE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub use super::sni_peek::is_raw_ip_host_port;
-pub(super) use super::sni_peek::{peek_tls_client_hello, should_defer_raw_ip_sni_dial};
+pub(super) use super::sni_peek::{
+    is_public_raw_ip_host_port, peek_tls_client_hello, should_defer_raw_ip_sni_dial,
+};
 pub(super) use super::splice::bidirectional_splice_with_policy;
 pub use super::splice::{bidirectional_splice, bidirectional_splice_with_budget};
 pub(super) use super::splice_tls::bidirectional_splice_tls_with_policy;

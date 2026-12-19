@@ -346,6 +346,77 @@ impl RulesEngine {
     /// Finds the highest-precedence HeavyMedia/Font or explicit sub-path/extension blocking rule
     /// (when `!host_whitelisted`), or a more-specific `BypassDirect` subdomain override under a
     /// wildcard `DomainSuffix` pool rule (which fires even when the parent domain is whitelisted).
+    fn is_whitelisted_bloat_rule(rule: &Rule, allow_whitelisted_video: bool) -> bool {
+        if !rule.action.is_blocked() {
+            return false;
+        }
+        if matches!(rule.category, RuleCategory::Font) || rule.id.starts_with("service-worker") {
+            return true;
+        }
+        if matches!(rule.category, RuleCategory::HeavyMedia) {
+            if matches!(
+                rule.id.as_str(),
+                "sourcemaps"
+                    | "css-sourcemaps"
+                    | "web-manifest"
+                    | "web-manifest-webmanifest"
+                    | "favicon"
+            ) {
+                return true;
+            }
+            return !allow_whitelisted_video;
+        }
+        false
+    }
+
+    fn is_path_or_ext_bloat_pattern(rule: &Rule) -> bool {
+        matches!(rule.pattern_type, PatternType::Extension)
+            || rule.pattern.starts_with('/')
+            || rule.pattern.starts_with('.')
+            || rule.pattern == "favicon.ico"
+    }
+
+    /// Even when a host (e.g. `muse.ai`) is in `whitelist` to prevent domain-wide false-positive
+    /// blocks, non-essential path/extension waste (`.woff2`, `.js.map`, `/sw.js`, and `.mp4`/`.webm`
+    /// marketing videos on non-video-generator hosts that are not split-routed to `static_ip`)
+    /// is still intercepted at 0 RESI bytes.
+    fn find_whitelisted_bloat_override_index(
+        &self,
+        lower_host: &str,
+        lower_url: &str,
+        lower_path: &str,
+    ) -> Option<usize> {
+        let allow_whitelisted_video =
+            lower_host == "metaaivm.com" || lower_host.ends_with(".metaaivm.com");
+        let mut best: Option<usize> = None;
+        if let Some(ext) = extract_dotted_extension(lower_path) {
+            if let Some(&idx) = self.extension_best.get(ext) {
+                if self
+                    .rules
+                    .get(idx)
+                    .is_some_and(|r| Self::is_whitelisted_bloat_rule(r, allow_whitelisted_video))
+                {
+                    best = Some(idx);
+                }
+            }
+        }
+        for &idx in &self.non_domain_indices {
+            if best.is_some_and(|cur| idx >= cur) {
+                break;
+            }
+            if let Some(r) = self.rules.get(idx) {
+                if Self::is_whitelisted_bloat_rule(r, allow_whitelisted_video)
+                    && Self::is_path_or_ext_bloat_pattern(r)
+                    && r.matches_normalized(lower_host, lower_url, lower_path)
+                {
+                    best = Some(idx);
+                    break;
+                }
+            }
+        }
+        best
+    }
+
     fn find_specific_block_or_direct_override(
         &self,
         pool_rule: &Rule,
@@ -354,7 +425,15 @@ impl RulesEngine {
         lower_url: &str,
         lower_path: &str,
     ) -> Option<&Rule> {
-        let mut best_override_idx: Option<usize> = None;
+        let pool_is_static = matches!(
+            &pool_rule.action,
+            RuleAction::RoutePool(p) if crate::domain::is_static_or_unmetered_pool(p)
+        );
+        let mut best_override_idx: Option<usize> = if host_whitelisted && !pool_is_static {
+            self.find_whitelisted_bloat_override_index(lower_host, lower_url, lower_path)
+        } else {
+            None
+        };
 
         if !host_whitelisted {
             // 1. Check extension-based media/font/bloat blocks (.mp4, .webm, .m3u8, .woff2, .js.map, ...)
@@ -531,12 +610,20 @@ impl RulesEngine {
             }
         }
 
-        // 2. Whitelist check (overrides blocking rules without short-circuiting BypassDirect or DefaultRoute::Direct)
+        // 2. Whitelist check (overrides domain-wide blocking rules without short-circuiting
+        //    BypassDirect, DefaultRoute::Direct, or HeavyMedia/Font/ServiceWorker bloat guards)
         if host_whitelisted {
             if let Some(direct_idx) =
                 self.best_direct_rule_index(&lower_host, &lower_url, lower_path)
             {
                 if let Some(rule) = self.rules.get(direct_idx) {
+                    return Self::build_rule_decision(rule, clean_url, method_upper, resource_type);
+                }
+            }
+            if let Some(bloat_idx) =
+                self.find_whitelisted_bloat_override_index(&lower_host, &lower_url, lower_path)
+            {
+                if let Some(rule) = self.rules.get(bloat_idx) {
                     return Self::build_rule_decision(rule, clean_url, method_upper, resource_type);
                 }
             }

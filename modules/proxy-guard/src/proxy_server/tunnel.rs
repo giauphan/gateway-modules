@@ -14,8 +14,8 @@ use super::upstream_stream::{
 };
 use super::utils::split_host_port;
 use crate::domain::{
-    infer_provider_from_host, is_ech_outer_sni_for_named_tunnel,
-    is_metered_residential_pool_or_tag, is_resi_allowed_for_provider, is_shared_captcha_host,
+    is_ech_outer_sni_for_named_tunnel, is_metered_residential_pool_or_tag,
+    is_resi_allowed_for_provider, is_shared_captcha_host, resolve_effective_target_provider,
     ProxySelectionQuery, RequestLogEntry, RuleAction,
 };
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
@@ -116,6 +116,7 @@ pub(super) fn splice_established_tunnel(
                 &tunnel_host,
                 tunnel.is_residential,
                 tunnel.allow_heavy,
+                tunnel.caller_provider.as_deref(),
                 tunnel.client_ip.as_deref(),
             ) {
                 shutdown_tcp_quiet(client, Shutdown::Both);
@@ -165,6 +166,7 @@ pub(super) fn splice_established_tunnel(
     tunnel.upstream.set_write_timeout(idle_timeout);
 
     let sni_client_ip = tunnel.client_ip.clone();
+    let sni_caller_provider = tunnel.caller_provider.clone();
     let is_resi = tunnel.is_residential;
     let allow_heavy = tunnel.allow_heavy;
     let check_sni_blocked = |sni_host: &str| -> bool {
@@ -174,6 +176,7 @@ pub(super) fn splice_established_tunnel(
             &tunnel_host,
             is_resi,
             allow_heavy,
+            sni_caller_provider.as_deref(),
             sni_client_ip.as_deref(),
         )
     };
@@ -216,6 +219,7 @@ fn is_mismatched_sni_disallowed(
     tunnel_host: &str,
     is_residential: bool,
     _allow_heavy: bool,
+    caller_provider: Option<&str>,
     client_ip: Option<&str>,
 ) -> bool {
     if sni_host.eq_ignore_ascii_case(tunnel_host)
@@ -234,8 +238,8 @@ fn is_mismatched_sni_disallowed(
         }
         let allowed = service.get_resi_allowed_providers();
         if !allowed.is_empty() && !is_shared_captcha_host(sni_host) {
-            let inferred = infer_provider_from_host(sni_host);
-            if !is_resi_allowed_for_provider(inferred.as_deref(), &allowed) {
+            let effective = resolve_effective_target_provider(caller_provider, sni_host, &allowed);
+            if !is_resi_allowed_for_provider(effective.as_deref(), &allowed) {
                 return true;
             }
         }

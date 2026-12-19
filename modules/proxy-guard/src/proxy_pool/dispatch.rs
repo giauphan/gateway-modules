@@ -7,8 +7,9 @@ use super::identity::{now_epoch_secs, same_proxy_identity};
 use super::provider_distribution::{effective_client_key, ProviderDistributionSnapshot};
 use super::selection::{
     filter_candidates, is_proxy_saturated, narrow_candidates_by_preferred_countries,
-    select_fallback_candidate, CandidateFilterContext, FallbackContext,
+    CandidateFilterContext,
 };
+use super::selection_fallback::{select_fallback_candidate, FallbackContext};
 use super::ProxyPool;
 use crate::domain::{
     countries_match, extract_country_from_username, extract_inline_session_token_from_id,
@@ -229,24 +230,29 @@ impl ProxyPool {
             preferred
         } else {
             let mut scoped_query;
-            let effective_query =
-                if query.country.is_none() && !query.round_robin && query.preferred_id.is_some() {
-                    let pref_id = query.preferred_id.as_deref().unwrap_or("");
-                    if let Some(pinned_cc) = guard
-                        .iter()
-                        .find(|p| p.id == pref_id || same_proxy_identity(p, pref_id))
-                        .filter(|p| !p.is_region_only())
-                        .and_then(|p| p.country.clone())
-                    {
-                        scoped_query = query.clone();
-                        scoped_query.country = Some(pinned_cc);
-                        &scoped_query
-                    } else {
-                        query
+            let effective_query = if !query.round_robin
+                && query.preferred_id.is_some()
+                && (query.country.is_none() || query.pool.is_none())
+            {
+                let pref_id = query.preferred_id.as_deref().unwrap_or("");
+                if let Some(pref_px) = guard
+                    .iter()
+                    .find(|p| p.id == pref_id || same_proxy_identity(p, pref_id))
+                {
+                    scoped_query = query.clone();
+                    if scoped_query.country.is_none() && !pref_px.is_region_only() {
+                        scoped_query.country = pref_px.country.clone();
                     }
+                    if scoped_query.pool.is_none() && pref_px.is_subscription_bridge_resi() {
+                        scoped_query.pool = Some("bridge_resi".to_string());
+                    }
+                    &scoped_query
                 } else {
                     query
-                };
+                }
+            } else {
+                query
+            };
             let mut candidates = filter_candidates(&guard, effective_query, &filter_ctx);
             if !preferred_ccs.is_empty() {
                 candidates = narrow_candidates_by_preferred_countries(
@@ -347,7 +353,22 @@ impl ProxyPool {
         };
         let req_cc = query.normalized_country();
         let req_reg = query.normalized_region();
-        if let Some(fallback) = select_fallback_candidate(&guard, failed_id, query, &fallback_ctx) {
+        let mut fb_scoped_query;
+        let effective_fb_query = if query.pool.is_none()
+            && guard
+                .iter()
+                .find(|p| p.id == failed_id || same_proxy_identity(p, failed_id))
+                .is_some_and(UpstreamProxy::is_subscription_bridge_resi)
+        {
+            fb_scoped_query = query.clone();
+            fb_scoped_query.pool = Some("bridge_resi".to_string());
+            &fb_scoped_query
+        } else {
+            query
+        };
+        if let Some(fallback) =
+            select_fallback_candidate(&guard, failed_id, effective_fb_query, &fallback_ctx)
+        {
             drop(guard);
             let mat =
                 self.materialize_selected_proxy(fallback, query, strategy, Some(&provider_snap));
