@@ -22,14 +22,35 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Verify all modules (LOC < 800, Muse-AI invariants, version sync, CI & SonarCloud registration)
-        run: python3 scripts/verify_all_modules.py
+      - name: Verify all modules (LOC < 800, 6-crate zero-panic, Muse-AI invariants, version sync, CI & SonarCloud registration)
+        run: |
+          python3 scripts/verify_all_modules.py
+          python3 -m unittest scripts/test_verify_museai_invariants.py -v
 
       - name: Install Ruff & lint Python modules and tests
         run: |
           python3 -m pip install --quiet --only-binary :all: ruff==0.9.10
-          python3 -m py_compile modules/facebook-suite/adapter.py modules/facebook-suite/facebook_suite/*.py modules/facebook-suite/tests/*.py modules/tiktok-studio/adapter.py modules/tiktok-studio/tiktok_studio/*.py modules/tiktok-studio/tests/*.py scripts/verify_all_modules.py scripts/verify_museai_invariants.py
-          python3 -m ruff check --select E,F,W,B --ignore E501 modules/facebook-suite modules/tiktok-studio modules/proxy-guard/tests/*.py modules/gemini-web-module/tests/*.py scripts/verify_all_modules.py scripts/verify_museai_invariants.py
+          python3 -m py_compile modules/facebook-suite/adapter.py modules/facebook-suite/facebook_suite/*.py modules/facebook-suite/tests/*.py modules/tiktok-studio/adapter.py modules/tiktok-studio/tiktok_studio/*.py modules/tiktok-studio/tests/*.py scripts/verify_all_modules.py scripts/verify_museai_invariants.py scripts/test_verify_museai_invariants.py
+          python3 -m ruff check --select E,F,W,B --ignore E501 modules/facebook-suite modules/tiktok-studio modules/proxy-guard/tests/*.py modules/gemini-web-module/tests/*.py scripts/verify_all_modules.py scripts/verify_museai_invariants.py scripts/test_verify_museai_invariants.py
+
+  security-audit:
+    name: Supply-Chain Security Audit (cargo-audit)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit Cargo.lock across all 6 Rust crates
+        run: |
+          for lockfile in modules/*/Cargo.lock; do
+            echo "Auditing $lockfile ..."
+            cargo audit --file "$lockfile"
+          done
 
   rust-check:
     name: Rust (${{ matrix.module }})

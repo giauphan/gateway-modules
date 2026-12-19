@@ -222,6 +222,7 @@ struct MockTlsHttpsProxy {
 impl MockTlsHttpsProxy {
     fn spawn() -> Self {
         register_test_root_ca_der(TEST_CA_DER.to_vec());
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cert = CertificateDer::from(TEST_LEAF_DER.to_vec());
         let key = PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(TEST_KEY_DER.to_vec()));
