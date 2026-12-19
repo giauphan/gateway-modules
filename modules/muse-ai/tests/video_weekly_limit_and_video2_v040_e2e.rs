@@ -6,6 +6,7 @@
 //! 5. Post-probe automatic I2V continuation fallback when an account returns a short clip for 20s/30s.
 //! 6. Standalone `/v1/accounts`, `/v1/accounts/cooldown/reset` (`scope`), and MCP `list_accounts` telemetry.
 //! 7. Oversized `> 45 MiB` MP4 automatic `4.5 Mbps` H.264 `+faststart` Telegram-safe normalization.
+//! 8. CVM `ServiceFrameKind::Reset { code: 5 }` (`Muse chat reset code=5`) pooled failover & cooldown E2E.
 
 use muse_ai::config::Config;
 use muse_ai::museai::accounts::{
@@ -13,7 +14,12 @@ use muse_ai::museai::accounts::{
     DEFAULT_7D_FALLBACK_COOLDOWN_SECS, MIN_7D_ROLLING_COOLDOWN_SECS, ROLLING_VIDEO_WINDOW_SECS,
 };
 use muse_ai::museai::chat::{
-    classify_muse_limit_text, is_muse_video_region_unsupported_text, ArtifactWait, MuseLimitKind,
+    classify_chat_stream_reset, classify_muse_limit_text, dispatch_across_pool_with_runner,
+    is_muse_video_region_unsupported_text, is_retryable_account_error,
+    should_mark_account_cooldown, ArtifactWait, MuseLimitKind,
+};
+use muse_ai::museai::protocol::{
+    decode_service_frame, encode_service_frame_reset, ServiceFrameKind,
 };
 use muse_ai::museai::video::{
     build_video_prompt, create_video_with_completion, ensure_video_aspect_ratio,
@@ -24,12 +30,14 @@ use muse_ai::standalone::handlers::handle_request;
 use muse_ai::standalone::service::MuseStandaloneService;
 use serde_json::{json, Value};
 use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static GW_STATE_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn now_epoch() -> u64 {
     SystemTime::now()
@@ -326,6 +334,7 @@ fn thirty_account_pool_prioritizes_lowest_7d_clips_and_reaches_past_16_account_c
 
 #[test]
 fn muse_video_2_single_clip_30s_planning_and_post_probe_i2v_continuation_fallback() {
+    let _env_guard = GW_STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let p10 = build_video_prompt("muse-video", "bamboo stream", "9:16", 10);
     assert!(p10.starts_with("Create a video with vertical portrait aspect ratio 9:16"));
     let p30 = build_video_prompt("muse-video", "bamboo stream", "9:16", 30);
@@ -397,6 +406,7 @@ fn muse_video_2_single_clip_30s_planning_and_post_probe_i2v_continuation_fallbac
 
 #[test]
 fn standalone_accounts_and_mcp_expose_video_quota_telemetry_and_scoped_reset() {
+    let _env_guard = GW_STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("muse_v040_standalone_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     std::env::set_var("MUSE_AI_DISABLE_BG_CLEANUP", "1");
@@ -577,6 +587,107 @@ fn ledger_min_6h_floor_fallback_12h_and_http_412_global_cooldown_isolation() {
     assert_eq!(pool.cooldown_count(), 0);
     assert_eq!(pool.video_cooldown_count(), 2);
     assert_eq!(pool.video_eligible_account_count(), 1);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn muse_chat_reset_code_5_and_cvm_stream_resets_fail_over_across_pool_e2e() {
+    let _env_guard = GW_STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("muse_reset_c5_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("GW_STATE_DIR", &dir);
+
+    let raw_reset = encode_service_frame_reset(2, 5, "");
+    let decoded = decode_service_frame(&raw_reset).expect("decode ServiceFrameKind::Reset");
+    assert_eq!(decoded.stream_id, 2);
+    let reset_err = match decoded.kind {
+        ServiceFrameKind::Reset { code, reason } => classify_chat_stream_reset(code, &reason),
+        other => panic!("expected Reset frame, got {other:?}"),
+    };
+    assert_eq!(reset_err.kind(), io::ErrorKind::ConnectionReset);
+    assert_eq!(reset_err.to_string(), "Muse chat reset code=5");
+    assert!(is_retryable_account_error(&reset_err));
+    assert!(should_mark_account_cooldown(&reset_err));
+
+    let ledger =
+        Arc::new(MuseVideoLedger::open(dir.join("reset_e2e.db"), "mod_muse_ai__").expect("ledger"));
+    let pool = Arc::new(MuseAccountPool::new(
+        (1..=6)
+            .map(|i| sample_account(&format!("acc-{i}"), i))
+            .collect(),
+        2,
+        120,
+        300,
+    ));
+    pool.attach_ledger(Arc::clone(&ledger));
+
+    let job_id = format!("video-msj-reset5-{}", uuid::Uuid::new_v4());
+    let req_body = serde_json::to_vec(&json!({
+        "id": job_id,
+        "submission_key": "msj_2e407532a8e8",
+        "model": "muse-video",
+        "aspect_ratio": "16:9",
+        "duration": 10,
+        "prompt": "Cinematic drone shot of a futuristic neon cyberpunk street in Tokyo at night"
+    }))
+    .unwrap();
+
+    let visited = Arc::new(Mutex::new(Vec::<String>::new()));
+    let visited_cl = Arc::clone(&visited);
+    let pool_cl = Arc::clone(&pool);
+
+    let result =
+        create_video_with_completion(&req_body, &Config::default(), move |bytes, _cfg, wait| {
+            let parsed: Value = serde_json::from_slice(bytes).unwrap();
+            let jid = parsed["job_id"].as_str().unwrap().to_string();
+            let visited_inner = Arc::clone(&visited_cl);
+            dispatch_across_pool_with_runner(&pool_cl, bytes, Some(&jid), wait, |lease| {
+                let id = lease.account_id().to_string();
+                visited_inner.lock().unwrap().push(id.clone());
+                match id.as_str() {
+                    "acc-1" => Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Muse WebSocket authentication failed (HTTP 403): cookie or session token expired",
+                    )),
+                    "acc-2" => Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Muse video generation completed without a supported public HTTPS artifact",
+                    )),
+                    "acc-3" => Err(classify_chat_stream_reset(5, "")),
+                    "acc-4" => Err(io::Error::other("Muse chat reset code=5")),
+                    "acc-5" => Err(classify_chat_stream_reset(
+                        5,
+                        "You’ve reached your weekly video generation limit. Upgrade now to create more videos.",
+                    )),
+                    "acc-6" => {
+                        write_synthetic_mp4(&video_media_path(&jid), "midnightblue", "2");
+                        Ok(json!({
+                            "choices": [{
+                                "message": { "content": format!("sandbox:///workspace/{jid}.mp4") }
+                            }]
+                        })
+                        .to_string())
+                    }
+                    other => panic!("unexpected account {other}"),
+                }
+            })
+        })
+        .expect("Muse chat reset code=5 must fail over across pooled accounts and complete");
+
+    assert_eq!(result["status"], "completed");
+    assert_eq!(visited.lock().unwrap().len(), 6);
+    assert_eq!(pool.cooldown_count(), 3);
+    assert_eq!(pool.video_cooldown_count(), 2);
+    assert_eq!(pool.video_eligible_account_count(), 1);
+
+    let summaries = pool.summaries();
+    let winner = summaries.iter().find(|s| s.id == "acc-6").unwrap();
+    assert_eq!(winner.clips_7d, 1);
+    assert_eq!(winner.seconds_7d, 10);
+    assert!(pool
+        .acquire_specific_account_for_capability("acc-5", PoolCapability::Chat)
+        .is_some());
 
     let _ = std::fs::remove_dir_all(dir);
 }
