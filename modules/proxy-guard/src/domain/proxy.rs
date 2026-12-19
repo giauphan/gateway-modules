@@ -661,6 +661,12 @@ impl UpstreamProxy {
         if target.is_empty() {
             return true;
         }
+        if super::proxy_types::is_bridge_resi_pool(target) {
+            return self.is_subscription_bridge_resi();
+        }
+        if target.eq_ignore_ascii_case("metered_resi") || target.eq_ignore_ascii_case("paid_resi") {
+            return self.is_residential_product() && !self.is_subscription_bridge_resi();
+        }
         if let Some(ref pn) = self.pool_name {
             if pn.eq_ignore_ascii_case(target) {
                 return true;

@@ -524,6 +524,18 @@ impl ProxyPoolStoragePort for GatewaySqliteStorage {
         save_setting_conn(&conn, "proxy_listener_port", &port)
     }
 
+    fn load_detected_public_ip(&self) -> Option<String> {
+        let conn = self.lock_conn().ok()?;
+        load_setting_conn::<String>(&conn, "detected_public_ip")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn save_detected_public_ip(&self, ip: &str) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        save_setting_conn(&conn, "detected_public_ip", &ip.trim())
+    }
+
     fn load_proxy_auth_password(&self) -> Option<String> {
         let conn = self.lock_conn().ok()?;
         load_setting_conn::<String>(&conn, "proxy_auth_password")

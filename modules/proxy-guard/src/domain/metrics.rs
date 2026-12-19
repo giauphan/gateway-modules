@@ -328,20 +328,21 @@ impl FlowMetrics {
         self.cache_misses = self.cache_misses.saturating_add(1);
     }
 
-    /// Sums metered wire bytes (`tx + rx`) attributed specifically to residential/mobile pools.
+    /// Sums metered per-GB wire bytes (`tx + rx`) attributed to paid residential/mobile pools
+    /// (excluding subscription local-bridge residential pools such as `bridge_resi`).
     pub fn residential_upstream_bytes(&self) -> u64 {
         self.pool_stats
             .iter()
-            .filter(|(pool, _)| super::proxy_types::is_residential_pool_or_tag(pool))
+            .filter(|(pool, _)| super::proxy_types::is_metered_residential_pool_or_tag(pool))
             .map(|(_, st)| st.bytes_tx.saturating_add(st.bytes_rx))
             .fold(0u64, u64::saturating_add)
     }
 
-    /// Sums `(bytes_tx, bytes_rx)` attributed specifically to residential/mobile pools.
+    /// Sums `(bytes_tx, bytes_rx)` attributed specifically to paid metered residential/mobile pools.
     pub fn residential_tx_rx_bytes(&self) -> (u64, u64) {
         self.pool_stats
             .iter()
-            .filter(|(pool, _)| super::proxy_types::is_residential_pool_or_tag(pool))
+            .filter(|(pool, _)| super::proxy_types::is_metered_residential_pool_or_tag(pool))
             .fold((0u64, 0u64), |(tx, rx), (_, st)| {
                 (
                     tx.saturating_add(st.bytes_tx),
@@ -350,11 +351,42 @@ impl FlowMetrics {
             })
     }
 
-    /// Sums request counts attributed specifically to residential/mobile pools.
+    /// Sums request counts attributed specifically to paid metered residential/mobile pools.
     pub fn residential_requests(&self) -> u64 {
         self.pool_stats
             .iter()
-            .filter(|(pool, _)| super::proxy_types::is_residential_pool_or_tag(pool))
+            .filter(|(pool, _)| super::proxy_types::is_metered_residential_pool_or_tag(pool))
+            .map(|(_, st)| st.requests)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Sums wire bytes (`tx + rx`) attributed to subscription bridge residential pools (`bridge_resi`).
+    pub fn bridge_resi_upstream_bytes(&self) -> u64 {
+        self.pool_stats
+            .iter()
+            .filter(|(pool, _)| super::proxy_types::is_bridge_resi_pool(pool))
+            .map(|(_, st)| st.bytes_tx.saturating_add(st.bytes_rx))
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Sums `(bytes_tx, bytes_rx)` attributed to subscription bridge residential pools (`bridge_resi`).
+    pub fn bridge_resi_tx_rx_bytes(&self) -> (u64, u64) {
+        self.pool_stats
+            .iter()
+            .filter(|(pool, _)| super::proxy_types::is_bridge_resi_pool(pool))
+            .fold((0u64, 0u64), |(tx, rx), (_, st)| {
+                (
+                    tx.saturating_add(st.bytes_tx),
+                    rx.saturating_add(st.bytes_rx),
+                )
+            })
+    }
+
+    /// Sums request counts attributed to subscription bridge residential pools (`bridge_resi`).
+    pub fn bridge_resi_requests(&self) -> u64 {
+        self.pool_stats
+            .iter()
+            .filter(|(pool, _)| super::proxy_types::is_bridge_resi_pool(pool))
             .map(|(_, st)| st.requests)
             .fold(0u64, u64::saturating_add)
     }

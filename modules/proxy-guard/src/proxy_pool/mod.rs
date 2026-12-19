@@ -90,6 +90,7 @@ impl ProxyPool {
         let initial_rr = storage.load_rr_counter();
         let effective_strategy = storage.load_strategy().unwrap_or(initial_strategy);
         let initial_listener_port = storage.load_proxy_listener_port().unwrap_or(3128);
+        let initial_detected_ip = storage.load_detected_public_ip();
         let initial_auth_pw = storage.load_proxy_auth_password();
         let initial_reset_seq = storage.load_health_reset_seq();
         let initial_allowlist = normalize_allowlist(storage.load_client_ip_allowlist());
@@ -129,7 +130,7 @@ impl ProxyPool {
             dirty_bandit_ewma: AtomicUsize::new(0),
             dirty_rr_count: AtomicUsize::new(0),
             proxy_listener_port: AtomicU16::new(initial_listener_port),
-            detected_public_ip: RwLock::new(None),
+            detected_public_ip: RwLock::new(initial_detected_ip),
             proxy_auth_password: RwLock::new(initial_auth_pw),
             auth_pw_env_override: AtomicBool::new(false),
             last_auth_pw_sync_secs: AtomicU64::new(now_epoch_secs()),
@@ -491,12 +492,24 @@ impl ProxyPoolManagementPort for ProxyPool {
     }
 
     fn get_detected_public_ip(&self) -> Option<String> {
-        self.detected_public_ip.read().ok().and_then(|g| g.clone())
+        if let Some(ip) = self.detected_public_ip.read().ok().and_then(|g| g.clone()) {
+            return Some(ip);
+        }
+        let persisted = self.storage.load_detected_public_ip()?;
+        if let Ok(mut guard) = self.detected_public_ip.write() {
+            *guard = Some(persisted.clone());
+        }
+        Some(persisted)
     }
 
     fn set_detected_public_ip(&self, ip: String) {
+        let trimmed = ip.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let _ = self.storage.save_detected_public_ip(&trimmed);
         if let Ok(mut guard) = self.detected_public_ip.write() {
-            *guard = Some(ip);
+            *guard = Some(trimmed);
         }
     }
 

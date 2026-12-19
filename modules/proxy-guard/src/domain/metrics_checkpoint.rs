@@ -169,6 +169,10 @@ pub struct MetricsCheckpoint {
     pub resi_upstream_bytes: u64,
     pub resi_bytes_tx: u64,
     pub resi_bytes_rx: u64,
+    #[serde(default)]
+    pub bridge_resi_requests: u64,
+    #[serde(default)]
+    pub bridge_resi_upstream_bytes: u64,
     pub metered_upstream_bytes: u64,
     pub non_resi_upstream_bytes: u64,
     pub cache_hits: u64,
@@ -200,6 +204,14 @@ pub struct MetricsWindowDelta {
     pub gb_resi_upstream_used: f64,
     pub resi_bytes_tx: u64,
     pub resi_bytes_rx: u64,
+    #[serde(default)]
+    pub bridge_resi_requests: u64,
+    #[serde(default)]
+    pub bridge_resi_upstream_bytes: u64,
+    #[serde(default)]
+    pub mb_bridge_resi_upstream_used: f64,
+    #[serde(default)]
+    pub gb_bridge_resi_upstream_used: f64,
     pub metered_upstream_bytes: u64,
     pub non_resi_upstream_bytes: u64,
     pub cache_hits: u64,
@@ -220,6 +232,7 @@ impl MetricsCheckpoint {
     ) -> Self {
         let metered_upstream_bytes = metrics.reconciled_metered_upstream_bytes();
         let resi_upstream_bytes = metrics.residential_upstream_bytes();
+        let bridge_resi_upstream_bytes = metrics.bridge_resi_upstream_bytes();
         let (resi_bytes_tx, resi_bytes_rx) = metrics.residential_tx_rx_bytes();
         let clean_label = label
             .map(|s| s.trim().chars().take(120).collect::<String>())
@@ -238,8 +251,12 @@ impl MetricsCheckpoint {
             resi_upstream_bytes,
             resi_bytes_tx,
             resi_bytes_rx,
+            bridge_resi_requests: metrics.bridge_resi_requests(),
+            bridge_resi_upstream_bytes,
             metered_upstream_bytes,
-            non_resi_upstream_bytes: metered_upstream_bytes.saturating_sub(resi_upstream_bytes),
+            non_resi_upstream_bytes: metered_upstream_bytes
+                .saturating_sub(resi_upstream_bytes)
+                .saturating_sub(bridge_resi_upstream_bytes),
             cache_hits: metrics.cache_hits,
             cache_bytes_saved: metrics.cache_bytes_saved,
             aborted_heavy_streams: metrics.aborted_heavy_streams,
@@ -261,8 +278,12 @@ impl MetricsCheckpoint {
         let reanchored = self.needs_reanchor(current);
         let cur_metered = current.reconciled_metered_upstream_bytes();
         let cur_resi_used = current.residential_upstream_bytes();
+        let cur_bridge_resi_used = current.bridge_resi_upstream_bytes();
+        let cur_bridge_resi_reqs = current.bridge_resi_requests();
         let (cur_resi_tx, cur_resi_rx) = current.residential_tx_rx_bytes();
-        let cur_non_resi = cur_metered.saturating_sub(cur_resi_used);
+        let cur_non_resi = cur_metered
+            .saturating_sub(cur_resi_used)
+            .saturating_sub(cur_bridge_resi_used);
         let cur_resi_saved = current.effective_resi_bytes_saved();
         let cur_resi_blocked = current.effective_resi_blocked_requests();
         let cur_resi_reqs = current.residential_requests();
@@ -277,6 +298,7 @@ impl MetricsCheckpoint {
 
         let resi_bytes_saved = sub(cur_resi_saved, self.resi_bytes_saved);
         let resi_upstream_bytes = sub(cur_resi_used, self.resi_upstream_bytes);
+        let bridge_resi_upstream_bytes = sub(cur_bridge_resi_used, self.bridge_resi_upstream_bytes);
         let direct_bypassed = sub(
             current.direct_bypassed_requests,
             self.direct_bypassed_requests,
@@ -310,6 +332,14 @@ impl MetricsCheckpoint {
             gb_resi_upstream_used: round_4(resi_upstream_bytes as f64 / BYTES_PER_GIB),
             resi_bytes_tx: sub(cur_resi_tx, self.resi_bytes_tx),
             resi_bytes_rx: sub(cur_resi_rx, self.resi_bytes_rx),
+            bridge_resi_requests: sub(cur_bridge_resi_reqs, self.bridge_resi_requests),
+            bridge_resi_upstream_bytes,
+            mb_bridge_resi_upstream_used: round_2(
+                bridge_resi_upstream_bytes as f64 / BYTES_PER_MIB,
+            ),
+            gb_bridge_resi_upstream_used: round_4(
+                bridge_resi_upstream_bytes as f64 / BYTES_PER_GIB,
+            ),
             metered_upstream_bytes: sub(cur_metered, self.metered_upstream_bytes),
             non_resi_upstream_bytes: sub(cur_non_resi, self.non_resi_upstream_bytes),
             cache_hits: sub(current.cache_hits, self.cache_hits),

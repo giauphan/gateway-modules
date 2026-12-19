@@ -329,6 +329,39 @@ fn apply_pool_country_tag_filters<'a>(
         }
     }
 
+    let pool_is_generic_resi = query
+        .pool
+        .as_deref()
+        .is_some_and(crate::domain::is_metered_residential_pool_or_tag);
+    let explicit_metered_tag = query.tag.as_deref().is_some_and(|t| {
+        let low = t.trim().to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "bifrost"
+                | "bifrostnetwork"
+                | "oxylabs"
+                | "dataimpulse"
+                | "brightdata"
+                | "smartproxy"
+                | "decodo"
+                | "soax"
+                | "netnut"
+                | "evomi"
+                | "iproyal"
+                | "metered_resi"
+                | "paid_resi"
+        )
+    });
+    if pool_is_generic_resi && !explicit_metered_tag {
+        let has_healthy_bridge_resi = candidates.iter().any(|p| {
+            p.is_subscription_bridge_resi() && p.failure_count < UNHEALTHY_FAILURE_THRESHOLD
+        });
+        let has_metered_resi = candidates.iter().any(|p| !p.is_subscription_bridge_resi());
+        if has_healthy_bridge_resi && has_metered_resi {
+            candidates.retain(|p| p.is_subscription_bridge_resi());
+        }
+    }
+
     candidates
 }
 

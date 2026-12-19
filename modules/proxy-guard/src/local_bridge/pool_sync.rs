@@ -196,6 +196,7 @@ pub fn sync_mihomo_proxies_to_pool(
                     tags.push("residential".to_string());
                 }
                 tags.push("resi".to_string());
+                tags.push("bridge_resi".to_string());
             }
             tags.push(MIHOMO_BRIDGE_TAG.to_string());
             tags.push("mihomo".to_string());

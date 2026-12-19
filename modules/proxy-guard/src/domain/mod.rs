@@ -69,9 +69,9 @@ pub use proxy_tls_sni::{
 };
 pub use proxy_types::BanditEwmaSnapshot;
 pub use proxy_types::{
-    is_explicit_non_resi_pool, is_residential_pool_or_tag, is_residential_provider_host,
-    is_static_or_unmetered_pool, resolve_route_pool_target, BanditArmSnapshotRecord,
-    BanditNodeSnapshotRecord, ProxyProductTier,
+    is_bridge_resi_pool, is_explicit_non_resi_pool, is_metered_residential_pool_or_tag,
+    is_residential_pool_or_tag, is_residential_provider_host, is_static_or_unmetered_pool,
+    resolve_route_pool_target, BanditArmSnapshotRecord, BanditNodeSnapshotRecord, ProxyProductTier,
 };
 pub use proxy_update::UpstreamProxyUpdate;
 pub use rules::{
