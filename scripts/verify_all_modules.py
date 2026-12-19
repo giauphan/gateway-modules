@@ -69,8 +69,8 @@ def check_loc_ceilings(mod_dir: pathlib.Path, is_rust: bool) -> int:
             continue
         lines = len(path.read_text(encoding="utf-8").splitlines())
         checked += 1
-        if lines > HARD_LOC_LIMIT:
-            fail(f"{rel} has {lines} lines (exceeds {HARD_LOC_LIMIT}-line Clean Architecture ceiling)")
+        if lines >= HARD_LOC_LIMIT:
+            fail(f"{rel} has {lines} lines (reaches/exceeds <{HARD_LOC_LIMIT}-line Clean Architecture ceiling)")
     return checked
 
 
@@ -191,6 +191,9 @@ def verify_static_repo_gates() -> None:
         f"All {len(mod_dirs)} modules passed static architecture, CI-registration, "
         f"SonarCloud, and version-sync gates ({total_checked} source files verified)."
     )
+    invariants_script = ROOT / "scripts" / "verify_museai_invariants.py"
+    if invariants_script.is_file():
+        subprocess.run([sys.executable, str(invariants_script)], cwd=str(ROOT), check=True)
 
 
 def verify_binary_version(mod_dir: pathlib.Path, launcher: pathlib.Path, mver: str) -> None:

@@ -14,6 +14,7 @@ mod mutations;
 pub(crate) mod provider_analytics;
 mod provider_distribution;
 mod provider_rr;
+mod provider_snapshot;
 mod runtime_settings;
 mod selection;
 mod sticky;
