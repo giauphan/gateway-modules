@@ -1,6 +1,6 @@
 //! Unit tests for inbound proxy authentication & routing syntax (`auth_routing.rs`).
 
-use super::*;
+use super::{extract_proxy_query_from_headers, extract_proxy_query_from_socks5_username};
 use crate::proxy_server::utils::base64_encode;
 
 #[test]

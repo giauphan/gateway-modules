@@ -19,8 +19,8 @@ use super::http_stream::{
 };
 use super::upstream_stream::UpstreamStream;
 use super::utils::{
-    extract_host_port, is_chunked_transfer_encoding, parse_content_length,
-    try_connect_target_socket,
+    extract_host_port, has_ambiguous_http_framing, is_chunked_transfer_encoding,
+    parse_content_length, try_connect_target_socket,
 };
 use super::ProxySlotGuard;
 use crate::domain::{
@@ -47,6 +47,16 @@ pub fn handle_http_request(
     query: &ProxySelectionQuery,
     fallback_upstream: Option<String>,
 ) {
+    if let Some(reason) = has_ambiguous_http_framing(header_bytes) {
+        let resp = format!(
+            "HTTP/1.1 400 Bad Request\r\nX-Proxy-Guard-Reason: {reason}\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request"
+        );
+        let _ = client
+            .write_all(resp.as_bytes())
+            .and_then(|()| client.flush());
+        return;
+    }
+
     let client_ip = client.peer_addr().ok().map(|a| a.ip().to_string());
     let static_unmetered_client = service.is_static_unmetered_query(query);
     let mut decision = service.preview_url_decision(target, method, None);

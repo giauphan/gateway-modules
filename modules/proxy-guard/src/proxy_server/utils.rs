@@ -10,7 +10,7 @@ pub use super::auth_routing::{
 use crate::domain::{evict_oldest_by_key, ProxyAuth};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -43,7 +43,7 @@ pub fn resolve_cached_addrs(host_port: &str) -> Option<Vec<SocketAddr>> {
     let resolved: Option<Vec<SocketAddr>> = host_port
         .to_socket_addrs()
         .ok()
-        .map(|it| it.collect::<Vec<_>>())
+        .map(Iterator::collect::<Vec<_>>)
         .filter(|v| !v.is_empty());
     let ttl = if resolved.is_some() {
         DNS_CACHE_TTL
@@ -62,59 +62,69 @@ pub fn resolve_cached_addrs(host_port: &str) -> Option<Vec<SocketAddr>> {
     resolved
 }
 
+#[inline]
+fn ipv4_from_u16_pair(hi: u16, lo: u16) -> Ipv4Addr {
+    Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+}
+
+fn is_restricted_ipv4_addr(v4: &Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_multicast()
+        || octets[0] == 0
+        || octets[0] >= 240
+        || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+}
+
+fn is_restricted_ipv6_addr(v6: &Ipv6Addr) -> bool {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return is_restricted_ipv4_addr(&v4);
+    }
+    let segs = v6.segments();
+    // RFC 8215 Local-Use IPv4/IPv6 Translation (`64:ff9b:1::/48`) is never globally reachable.
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        return true;
+    }
+    // RFC 4380 Teredo (`2001:0000::/32`): inspect both Teredo server IPv4 and bitwise-inverted client IPv4.
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        let server_v4 = ipv4_from_u16_pair(segs[2], segs[3]);
+        let client_v4 = ipv4_from_u16_pair(!segs[6], !segs[7]);
+        if is_restricted_ipv4_addr(&server_v4) || is_restricted_ipv4_addr(&client_v4) {
+            return true;
+        }
+    }
+    let embedded_v4 = if (segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1))
+        || segs[0..6] == [0, 0, 0, 0, 0xffff, 0]
+        || segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0]
+    {
+        Some(ipv4_from_u16_pair(segs[6], segs[7]))
+    } else if segs[0] == 0x2002 {
+        Some(ipv4_from_u16_pair(segs[1], segs[2]))
+    } else {
+        None
+    };
+    if embedded_v4.as_ref().is_some_and(is_restricted_ipv4_addr) {
+        return true;
+    }
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        || (segs[0] & 0xfe00) == 0xfc00
+        || (segs[0] & 0xffc0) == 0xfe80
+}
+
 /// Returns true if an IP address belongs to loopback, private, link-local,
-/// cloud instance metadata, carrier-grade NAT, or multicast ranges (SSRF protection).
+/// cloud instance metadata, carrier-grade NAT, NAT64/6to4/Teredo transition, or multicast ranges (SSRF protection).
 pub fn is_private_or_restricted(ip: &IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.is_multicast()
-                || octets[0] == 0
-                || octets[0] >= 240 // 240.0.0.0/4 reserved & 255.255.255.255
-                || (octets[0] == 100 && (octets[1] & 0xc0) == 64) // 100.64.0.0/10 (CG-NAT)
-                || (octets[0] == 198 && (octets[1] & 0xfe) == 18) // 198.18.0.0/15 (Benchmarking)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_private_or_restricted(&IpAddr::V4(v4));
-            }
-            let segs = v6.segments();
-            // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`, excluding `::` and `::1` handled below)
-            if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
-                let v4 = std::net::Ipv4Addr::new(
-                    (segs[6] >> 8) as u8,
-                    segs[6] as u8,
-                    (segs[7] >> 8) as u8,
-                    segs[7] as u8,
-                );
-                if is_private_or_restricted(&IpAddr::V4(v4)) {
-                    return true;
-                }
-            }
-            // RFC 6052 Well-Known NAT64 prefix (`64:ff9b::/96`)
-            if segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
-                let v4 = std::net::Ipv4Addr::new(
-                    (segs[6] >> 8) as u8,
-                    segs[6] as u8,
-                    (segs[7] >> 8) as u8,
-                    segs[7] as u8,
-                );
-                if is_private_or_restricted(&IpAddr::V4(v4)) {
-                    return true;
-                }
-            }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 documentation
-                || (segs[0] & 0xfe00) == 0xfc00
-                || (segs[0] & 0xffc0) == 0xfe80
-        }
+        IpAddr::V4(v4) => is_restricted_ipv4_addr(v4),
+        IpAddr::V6(v6) => is_restricted_ipv6_addr(v6),
     }
 }
 
@@ -285,6 +295,71 @@ pub fn extract_host_from_headers(header_bytes: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+fn parse_strict_content_length_tokens(
+    val: &str,
+    seen: &mut Option<usize>,
+) -> Result<(), &'static str> {
+    let mut any_token = false;
+    for tok in val.split(',') {
+        let t = tok.trim();
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid-content-length");
+        }
+        let parsed = t.parse::<usize>().map_err(|_| "invalid-content-length")?;
+        any_token = true;
+        match *seen {
+            None => *seen = Some(parsed),
+            Some(prev) if prev != parsed => return Err("conflicting-content-length"),
+            Some(_) => {}
+        }
+    }
+    if any_token {
+        Ok(())
+    } else {
+        Err("invalid-content-length")
+    }
+}
+
+/// Validates HTTP/1.1 request framing headers per RFC 9112 §5.1, §6.1, and §6.3.
+/// Rejects `CL.TE` / `TE.CL` dual framing, conflicting duplicate `Content-Length`,
+/// `obs-fold` continuation lines, and field-name whitespace before `:`.
+pub fn has_ambiguous_http_framing(header_bytes: &[u8]) -> Option<&'static str> {
+    let Ok(s) = std::str::from_utf8(header_bytes) else {
+        return Some("invalid-header-encoding");
+    };
+    let mut lines = s.lines();
+    let _request_line = lines.next()?;
+    let mut has_transfer_encoding = false;
+    let mut seen_content_length: Option<usize> = None;
+
+    for raw_line in lines {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with([' ', '\t']) {
+            return Some("obs-fold-header-rejected");
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Some("invalid-header-name-whitespace");
+        }
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            if val.trim().is_empty() {
+                return Some("empty-transfer-encoding");
+            }
+            has_transfer_encoding = true;
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if let Err(reason) = parse_strict_content_length_tokens(val, &mut seen_content_length) {
+                return Some(reason);
+            }
+        }
+    }
+    (has_transfer_encoding && seen_content_length.is_some()).then_some("ambiguous-cl-te-framing")
 }
 
 pub fn parse_content_length(header_bytes: &[u8]) -> Option<usize> {

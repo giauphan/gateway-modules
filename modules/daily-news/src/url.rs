@@ -455,13 +455,18 @@ pub fn is_restricted_ipv6(ip: Ipv6Addr, allow_loopback: bool) -> Result<(), Stri
         return Err("Capture target blocked: IPv6 loopback ::1".to_string());
     }
     let s = ip.segments();
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
+        return Err("Capture target blocked: RFC 8215 local-use NAT64 64:ff9b:1::/48".to_string());
+    }
+    if s[0] == 0x2001 && s[1] == 0x0000 {
+        is_restricted_ipv4(ipv4_from_segments(s[2], s[3]), allow_loopback)?;
+        is_restricted_ipv4(ipv4_from_segments(!s[6], !s[7]), allow_loopback)?;
+    }
     let mapped_v4 = match (s[0], s[1], s[2], s[3], s[4], s[5]) {
         (0, 0, 0, 0, 0, 0xffff) | (0, 0, 0, 0, 0xffff, 0) | (0, 0, 0, 0, 0, 0) => {
             Some(ipv4_from_segments(s[6], s[7]))
         }
-        (0x0064, 0xff9b, 0, 0, 0, 0) | (0x0064, 0xff9b, 0x0001, _, _, _) => {
-            Some(ipv4_from_segments(s[6], s[7]))
-        }
+        (0x0064, 0xff9b, 0, 0, 0, 0) => Some(ipv4_from_segments(s[6], s[7])),
         (0x2002, ..) => Some(ipv4_from_segments(s[1], s[2])),
         _ => None,
     };
@@ -481,4 +486,41 @@ pub fn is_restricted_ipv6(ip: Ipv6Addr, allow_loopback: bool) -> Result<(), Stri
         return Err("Capture target blocked: IPv6 documentation 2001:db8::/32".to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod ssrf_ipv6_transition_tests {
+    use super::*;
+
+    #[test]
+    fn test_teredo_local_nat64_and_6to4_ssrf_vectors() {
+        for blocked in [
+            "64:ff9b:1::93.184.216.34",
+            "64:ff9b:1:0a00:0001::1",
+            "2002:a9fe:a9fe::1",
+            "2002:7f00:0001::1",
+            "2001:0000:4136:e378:8000:63bf:80ff:fffe",
+            "2001:0000:4136:e378:8000:63bf:5601:5601",
+            "2001:0000:7f00:0001:8000:63bf:f7f7:f7f7",
+        ] {
+            let addr: Ipv6Addr = blocked.parse().expect("valid ipv6");
+            assert!(
+                is_restricted_ipv6(addr, false).is_err(),
+                "expected transition SSRF vector to be blocked: {blocked}"
+            );
+        }
+
+        for allowed_public in [
+            "2606:4700:4700::1111",
+            "64:ff9b::93.184.216.34",
+            "2002:5db8:d822::1",
+            "2001:0000:4136:e378:8000:63bf:f7f7:f7f7",
+        ] {
+            let addr: Ipv6Addr = allowed_public.parse().expect("valid public ipv6");
+            assert!(
+                is_restricted_ipv6(addr, false).is_ok(),
+                "expected public IPv6 to be permitted: {allowed_public}"
+            );
+        }
+    }
 }

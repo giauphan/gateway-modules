@@ -485,6 +485,14 @@ impl super::UpstreamProxy {
             })
     }
 
+    /// Returns `true` when this proxy is a per-GB metered residential/mobile gateway
+    /// (such as Bifrost, Oxylabs, BrightData, or DataImpulse) rather than a flat-rate
+    /// subscription bridge (`bridge_resi`) or static/datacenter IP.
+    #[must_use]
+    pub fn is_paid_metered_resi(&self) -> bool {
+        self.is_residential_product() && !self.is_subscription_bridge_resi()
+    }
+
     #[must_use]
     pub fn effective_pool_label(&self, requested_pool: Option<&str>) -> String {
         let is_meaningful_pool = |s: &&str| {

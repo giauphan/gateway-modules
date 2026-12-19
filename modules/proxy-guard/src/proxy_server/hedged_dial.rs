@@ -1,10 +1,12 @@
-//! Hedged Happy-Eyeballs Upstream `CONNECT` Dialer (`v1.68.0`).
+//! Hedged Happy-Eyeballs Upstream `CONNECT` Dialer (`v1.68.0` / `v1.74.0`).
 //!
 //! Clean Architecture: Infrastructure Adapter Submodule (`proxy_server::hedged_dial`).
-//! - On 95%+ of healthy attempts where primary finishes within `hedge_delay = clamp(2.2 * PeakEWMA, 250..1500ms)`,
-//!   **zero** backup threads or extra sockets are spawned.
-//! - When primary stalls past `hedge_delay`, a single backup candidate races in parallel
-//!   while strictly preserving the requested/pinned ISO exit country.
+//! - Paid per-GB residential gateways (`UpstreamProxy::is_paid_metered_resi()`) NEVER spawn a
+//!   parallel speculative backup leg (`0` duplicate paid tunnels, `0` Turnstile/WAF exit-IP splits).
+//! - For fixed-bandwidth `static_ip`, `bridge_resi`, and `datacenter` pools: on 95%+ of healthy
+//!   attempts finishing within `hedge_delay = clamp(2.2 * PeakEWMA, 250..1500ms)`, zero backup
+//!   threads are spawned; when primary stalls past `hedge_delay`, one backup candidate races in
+//!   parallel while strictly preserving the requested/pinned ISO exit country.
 
 use super::tunnel_dial::{try_dial_connect_proxy, ConnectError};
 use super::upstream_stream::UpstreamStream;
@@ -114,8 +116,9 @@ fn finish_single_primary_leg<'a>(
     }
 }
 
-/// Dials `primary` and waits up to `hedge_delay`. If `primary` stalls past `hedge_delay`,
-/// speculatively selects and races one `backup` candidate in parallel.
+/// Dials `primary` and waits up to `hedge_delay`. For non-metered pools (`static_ip`, `bridge_resi`,
+/// `datacenter`), speculatively selects and races one `backup` candidate in parallel if `primary`
+/// stalls past `hedge_delay`. Paid metered RESI gateways always dial serially on a single leg.
 pub(super) fn dial_primary_with_happy_eyeballs_hedge<'a>(
     service: &'a ProxyGuardService,
     primary: UpstreamProxy,
@@ -124,6 +127,13 @@ pub(super) fn dial_primary_with_happy_eyeballs_hedge<'a>(
     host_port: &str,
     forbid_resi: bool,
 ) -> FirstAttemptOutcome<'a> {
+    if primary.is_paid_metered_resi() {
+        let started = Instant::now();
+        let res = try_dial_connect_proxy(&primary, host_port);
+        let rtt_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        return map_primary_result(primary, primary_guard, res, rtt_us);
+    }
+
     let hedge_delay = Duration::from_millis(service.recommended_hedge_delay_ms(&primary));
     let fallback_rtt_us = u64::try_from(hedge_delay.as_micros()).unwrap_or(600_000);
     let (tx, rx) = mpsc::channel::<DialRaceMsg>();
@@ -165,6 +175,7 @@ pub(super) fn dial_primary_with_happy_eyeballs_hedge<'a>(
     let backup_opt = service
         .select_fallback(&primary.id, &hedge_query)
         .filter(|b| !(forbid_resi && b.is_residential_product()))
+        .filter(|b| !b.is_paid_metered_resi())
         .and_then(|b| {
             let g = ProxySlotGuard::try_acquire(service, &b.id)?;
             Some((b, g))
@@ -217,11 +228,11 @@ pub(super) fn dial_primary_with_happy_eyeballs_hedge<'a>(
             }
             (0, Err(err)) => {
                 drop(p_guard_opt.take());
-                primary_fail = Some((err, msg.rtt_us));
+                primary_fail = Some(err).map(|e| (e, msg.rtt_us));
             }
             (_, Err(err)) => {
                 drop(b_guard_opt.take());
-                backup_fail = Some((err, msg.rtt_us));
+                backup_fail = Some(err).map(|e| (e, msg.rtt_us));
             }
         }
     }

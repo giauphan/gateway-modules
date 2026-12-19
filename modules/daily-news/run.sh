@@ -15,6 +15,7 @@ IS_LINUX_ARM64=0
 if [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
         aarch64|arm64) IS_LINUX_ARM64=1 ;;
+        *) ;;
     esac
 fi
 
@@ -28,10 +29,8 @@ fi
 
 # 1. Prefer target/release/daily-news when it exists and either the precompiled
 #    binary does not exist, target/release is newer, or host is not Linux aarch64/arm64.
-if [ -x "$REL" ]; then
-    if [ "$IS_LINUX_ARM64" -ne 1 ] || [ ! -x "$PRE" ] || [ -n "$(find "$REL" -prune -newer "$PRE" 2>/dev/null)" ]; then
-        exec "$REL" "$@"
-    fi
+if [ -x "$REL" ] && { [ "$IS_LINUX_ARM64" -ne 1 ] || [ ! -x "$PRE" ] || [ -n "$(find "$REL" -prune -newer "$PRE" 2>/dev/null)" ]; }; then
+    exec "$REL" "$@"
 fi
 
 # 2. Only execute the precompiled Linux ELF aarch64 binary on Linux aarch64/arm64 hosts.

@@ -15,6 +15,7 @@ IS_LINUX_ARM64=0
 if [ "$HOST_OS" = "Linux" ]; then
     case "$HOST_ARCH" in
         aarch64|arm64) IS_LINUX_ARM64=1 ;;
+        *) ;;
     esac
 fi
 
@@ -26,10 +27,8 @@ if [ -f "$PRE" ] && [ ! -x "$PRE" ]; then
     chmod +x "$PRE" 2>/dev/null
 fi
 
-if [ -x "$REL" ]; then
-    if [ "$IS_LINUX_ARM64" -ne 1 ] || [ ! -x "$PRE" ] || [ -n "$(find "$REL" -prune -newer "$PRE" 2>/dev/null)" ]; then
-        exec "$REL" "$@"
-    fi
+if [ -x "$REL" ] && { [ "$IS_LINUX_ARM64" -ne 1 ] || [ ! -x "$PRE" ] || [ -n "$(find "$REL" -prune -newer "$PRE" 2>/dev/null)" ]; }; then
+    exec "$REL" "$@"
 fi
 
 if [ "$IS_LINUX_ARM64" -eq 1 ] && [ -x "$PRE" ]; then
