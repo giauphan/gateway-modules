@@ -15,6 +15,7 @@ use crate::domain::{
     countries_match, is_proxy_allowed_for_resi_policy, CleanProxyTier, ProxyRotationStrategy,
     ProxySelectionQuery, UpstreamProxy,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
 
@@ -68,17 +69,26 @@ fn select_country_scoped_fallback(
     if fallback_candidates.is_empty() {
         return None;
     }
-    let exact: Vec<&UpstreamProxy> = fallback_candidates
+    let exact: Vec<Cow<'_, UpstreamProxy>> = fallback_candidates
         .iter()
         .copied()
-        .filter(|p| {
-            p.country
-                .as_deref()
-                .is_some_and(|pc| target_countries.iter().any(|tc| countries_match(pc, tc)))
+        .filter_map(|p| {
+            let matched_cc = p.country.as_deref().and_then(|pc| {
+                target_countries
+                    .iter()
+                    .find(|tc| countries_match(pc, tc))
+                    .map(String::as_str)
+            })?;
+            if p.has_auth_country_mismatch(matched_cc) {
+                p.adapt_country(matched_cc).map(Cow::Owned)
+            } else {
+                Some(Cow::Borrowed(p))
+            }
         })
         .collect();
     if !exact.is_empty() {
-        return pick_best_from_fallback_slice(&exact, use_dynamic_clean, explicit_metered_tag, ctx);
+        let refs: Vec<&UpstreamProxy> = exact.iter().map(Cow::as_ref).collect();
+        return pick_best_from_fallback_slice(&refs, use_dynamic_clean, explicit_metered_tag, ctx);
     }
     let primary_cc = &target_countries[0];
     let adapted: Vec<UpstreamProxy> = fallback_candidates
@@ -95,9 +105,9 @@ fn select_country_scoped_fallback(
 fn narrow_fallback_by_preferred_countries<'a>(
     fallback_candidates: Vec<&'a UpstreamProxy>,
     preferred_countries: &[String],
-) -> Vec<&'a UpstreamProxy> {
+) -> Vec<Cow<'a, UpstreamProxy>> {
     for pref_cc in preferred_countries {
-        let pref_exact: Vec<&UpstreamProxy> = fallback_candidates
+        let pref_exact: Vec<Cow<'a, UpstreamProxy>> = fallback_candidates
             .iter()
             .copied()
             .filter(|p| {
@@ -106,12 +116,19 @@ fn narrow_fallback_by_preferred_countries<'a>(
                         .as_deref()
                         .is_some_and(|pc| countries_match(pc, pref_cc))
             })
+            .filter_map(|p| {
+                if p.has_auth_country_mismatch(pref_cc) {
+                    p.adapt_country(pref_cc).map(Cow::Owned)
+                } else {
+                    Some(Cow::Borrowed(p))
+                }
+            })
             .collect();
         if !pref_exact.is_empty() {
             return pref_exact;
         }
     }
-    fallback_candidates
+    fallback_candidates.into_iter().map(Cow::Borrowed).collect()
 }
 
 pub(super) fn select_fallback_candidate(
@@ -206,8 +223,10 @@ pub(super) fn select_fallback_candidate(
     }
 
     if !ctx.preferred_countries.is_empty() {
-        fallback_candidates =
+        let narrowed =
             narrow_fallback_by_preferred_countries(fallback_candidates, ctx.preferred_countries);
+        let refs: Vec<&UpstreamProxy> = narrowed.iter().map(Cow::as_ref).collect();
+        return pick_best_from_fallback_slice(&refs, use_dynamic_clean, explicit_metered_tag, ctx);
     }
 
     pick_best_from_fallback_slice(

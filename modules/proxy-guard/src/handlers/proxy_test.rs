@@ -113,7 +113,8 @@ fn materialize_sticky_test_target(
         let already_matches = target
             .country
             .as_deref()
-            .is_some_and(|pc| crate::domain::countries_match(pc, cc));
+            .is_some_and(|pc| crate::domain::countries_match(pc, cc))
+            && !target.has_auth_country_mismatch(cc);
         if !already_matches {
             if let Some(adapted) = target.adapt_country(cc) {
                 target = adapted;

@@ -7,8 +7,8 @@ use super::identity::{now_epoch_secs, same_proxy_identity, UNHEALTHY_FAILURE_THR
 use super::provider_distribution::ProviderDistributionSnapshot;
 use super::provider_rr::{best_provider_clean_score, is_candidate_provider_degraded};
 use crate::domain::{
-    countries_match, extract_country_from_username, is_proxy_allowed_for_resi_policy,
-    CleanProxyTier, ProxyProductTier, ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
+    countries_match, is_proxy_allowed_for_resi_policy, CleanProxyTier, ProxyProductTier,
+    ProxyRotationStrategy, ProxySelectionQuery, UpstreamProxy,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -82,21 +82,15 @@ pub(super) fn prefer_bridge_resi_over_metered_slice<'a>(
     }
 }
 
-fn adapt_if_username_country_mismatched<'a>(
+fn resolve_matching_country_candidate<'a>(
     proxy: &Cow<'a, UpstreamProxy>,
     target_cc: &str,
-) -> Cow<'a, UpstreamProxy> {
-    let username_mismatch = proxy
-        .auth
-        .as_ref()
-        .and_then(|a| extract_country_from_username(&a.username))
-        .is_some_and(|u_cc| !countries_match(&u_cc, target_cc));
-    if username_mismatch {
-        if let Some(adapted) = proxy.adapt_country(target_cc) {
-            return Cow::Owned(adapted);
-        }
+) -> Option<Cow<'a, UpstreamProxy>> {
+    if proxy.has_auth_country_mismatch(target_cc) {
+        proxy.adapt_country(target_cc).map(Cow::Owned)
+    } else {
+        Some(proxy.clone())
     }
-    proxy.clone()
 }
 
 fn collect_native_country_matches<'a>(
@@ -111,7 +105,7 @@ fn collect_native_country_matches<'a>(
                     .as_deref()
                     .is_some_and(|pc| countries_match(pc, pref_cc))
         })
-        .map(|p| adapt_if_username_country_mismatched(p, pref_cc))
+        .filter_map(|p| resolve_matching_country_candidate(p, pref_cc))
         .collect()
 }
 
@@ -338,7 +332,9 @@ fn apply_pool_country_tag_filters<'a>(
                     .map(String::as_str)
             });
             if let Some(eff_cc) = matched_cc {
-                matched.push(adapt_if_username_country_mismatched(p, eff_cc));
+                if let Some(resolved) = resolve_matching_country_candidate(p, eff_cc) {
+                    matched.push(resolved);
+                }
             } else if p.country.is_none() {
                 let skip_template_metered = pool_unspecified
                     && !explicit_metered_tag
