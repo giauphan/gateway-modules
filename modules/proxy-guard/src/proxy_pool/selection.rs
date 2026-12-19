@@ -157,10 +157,9 @@ pub(super) fn narrow_candidates_by_preferred_countries<'a>(
         .filter(|p| {
             !p.is_region_only()
                 && (p.country.is_some()
-                    || (!p.is_loopback_host()
-                        && preferred_countries
-                            .iter()
-                            .any(|cc| p.adapt_country(cc).is_some())))
+                    || preferred_countries
+                        .iter()
+                        .any(|cc| p.adapt_country(cc).is_some()))
         })
         .collect();
     if candidates.is_empty() {
@@ -354,7 +353,7 @@ fn apply_pool_country_tag_filters<'a>(
             });
             if let Some(eff_cc) = matched_cc {
                 matched.push(adapt_if_username_country_mismatched(p, eff_cc));
-            } else if p.country.is_none() && !p.is_loopback_host() {
+            } else if p.country.is_none() {
                 let skip_template_metered = pool_unspecified
                     && !explicit_metered_tag
                     && has_native_non_metered
@@ -372,7 +371,6 @@ fn apply_pool_country_tag_filters<'a>(
         } else {
             let adapted: Vec<Cow<'a, UpstreamProxy>> = candidates
                 .iter()
-                .filter(|p| !p.is_loopback_host())
                 .filter_map(|p| p.adapt_country(primary_cc).map(Cow::Owned))
                 .collect();
             if !adapted.is_empty() {

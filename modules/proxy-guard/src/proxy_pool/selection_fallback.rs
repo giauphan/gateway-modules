@@ -83,7 +83,6 @@ fn select_country_scoped_fallback(
     let primary_cc = &target_countries[0];
     let adapted: Vec<UpstreamProxy> = fallback_candidates
         .iter()
-        .filter(|p| !p.is_loopback_host())
         .filter_map(|p| p.adapt_country(primary_cc))
         .collect();
     if adapted.is_empty() {
@@ -100,10 +99,9 @@ fn narrow_fallback_by_preferred_countries<'a>(
     fallback_candidates.retain(|p| {
         !p.is_region_only()
             && (p.country.is_some()
-                || (!p.is_loopback_host()
-                    && preferred_countries
-                        .iter()
-                        .any(|cc| p.adapt_country(cc).is_some())))
+                || preferred_countries
+                    .iter()
+                    .any(|cc| p.adapt_country(cc).is_some()))
     });
     for pref_cc in preferred_countries {
         let pref_exact: Vec<&UpstreamProxy> = fallback_candidates
