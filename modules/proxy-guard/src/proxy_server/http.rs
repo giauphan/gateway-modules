@@ -24,9 +24,10 @@ use super::utils::{
 };
 use super::ProxySlotGuard;
 use crate::domain::{
-    is_explicit_non_resi_pool, is_residential_pool_or_tag, is_shared_captcha_host,
-    is_static_or_unmetered_pool, resolve_effective_target_provider, resolve_route_pool_target,
-    CleanProxyTier, ProxyRotationStrategy, ProxySelectionQuery, RuleAction, UpstreamProxy,
+    is_explicit_non_resi_pool, is_metered_residential_pool_or_tag, is_residential_pool_or_tag,
+    is_shared_captcha_host, is_static_or_unmetered_pool, resolve_effective_target_provider,
+    resolve_route_pool_target, CleanProxyTier, ProxyRotationStrategy, ProxySelectionQuery,
+    RuleAction, UpstreamProxy,
 };
 use crate::http_cache::{is_cached_response_encoding_compatible, CacheLookup, HttpResponseCache};
 use crate::ports::{MetricsPort, ProxyPoolManagementPort};
@@ -204,7 +205,10 @@ pub fn handle_http_request(
                     pool_query.preferred_id = None;
                 }
                 match dial_named_pool_upstream(service, &pool_query, &target_host_port) {
-                    Some((s, p, guard)) => (s, Some(p), effective_pool, Some(guard)),
+                    Some((s, p, guard)) => {
+                        let actual_lbl = p.effective_pool_label(Some(&effective_pool));
+                        (s, Some(p), actual_lbl, Some(guard))
+                    }
                     None => {
                         send_http_502_or_retryable(
                             client,
@@ -275,6 +279,8 @@ pub fn handle_http_request(
             .as_ref()
             .is_some_and(UpstreamProxy::is_residential_product)
             || is_residential_pool_or_tag(&pool_label);
+        let routed_is_metered_resi =
+            routed_is_resi && is_metered_residential_pool_or_tag(&pool_label);
         let proxy_id_opt = proxy_opt.as_ref().map(|p| p.id.clone());
         if !decision_committed {
             decision_committed = true;
@@ -302,7 +308,7 @@ pub fn handle_http_request(
             rule_forced_resi,
             client_requested_non_resi,
         );
-        let is_resi_route = !allow_heavy && routed_is_resi;
+        let is_resi_route = !allow_heavy && routed_is_metered_resi;
         let max_resi_rx = is_resi_route.then_some(DEFAULT_RESI_MAX_PAYLOAD_BYTES);
         let resi_quotas = ResiQuotas::new(
             is_resi_route.then(|| {
@@ -551,7 +557,7 @@ pub fn handle_http_request(
             }
         }
         service.record_upstream_transfer(&pool_label, bytes_tx, bytes_rx);
-        if routed_is_resi {
+        if routed_is_metered_resi {
             service.record_resi_host_transfer(&target_host_port, bytes_tx, bytes_rx);
         }
         if let Some(reason) = abort_reason {

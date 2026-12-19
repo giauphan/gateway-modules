@@ -387,5 +387,62 @@ class TestRound4CamoufoxAndTieredPool(unittest.TestCase):
             self.assertTrue(bpath.is_file())
 
 
+
+    def test_v1734_shared_bundle_cache_accepts_nextjs_auth_chunks_base62_hashes_and_meta_rsrc(self) -> None:
+        import sys
+        src_dir = str(Path(__file__).resolve().parents[1] / "src" / "script_generator")
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
+        import camoufox_shared_bundle_cache as cbc
+
+        evaluator = cbc._PolicyEvaluator(cbc.CachePolicyConfig())
+        # 1. Next.js /_next/static/chunks/app/(auth)/login/page-*.js with ambient Cookie + max-age=31536000
+        v_next = evaluator.classify_capturable_response(
+            raw_url="https://muse.ai/_next/static/chunks/app/(auth)/login/page-7a8b9c0d.js",
+            method="GET",
+            status=200,
+            req_headers_lower={"cookie": "session=abc"},
+            resp_headers_lower={
+                "content-type": "application/javascript; charset=utf-8",
+                "cache-control": "max-age=31536000",
+            },
+        )
+        self.assertIsNotNone(v_next)
+        self.assertEqual(v_next[0], "shared")
+
+        # 2. SvelteKit /_app/immutable/ + base62 hash + auth.meta.com /rsrc.php/
+        for url in (
+            "https://muse.ai/_app/immutable/nodes/signup.Cg7xK9pQ.js",
+            "https://muse.ai/assets/vendor-D8kP2mX9.js",
+            "https://auth.meta.com/rsrc.php/v4/yL/r/AbCd1234EfG.js",
+        ):
+            verdict = evaluator.classify_capturable_response(
+                raw_url=url,
+                method="GET",
+                status=200,
+                req_headers_lower={"cookie": "datr=xyz"},
+                resp_headers_lower={
+                    "content-type": "application/javascript",
+                    "cache-control": "public, max-age=86400",
+                },
+            )
+            self.assertIsNotNone(verdict, f"Expected {url} to be cached in Tier-1 shared store")
+            self.assertEqual(verdict[0], "shared")
+
+        # 3. Non-immutable sensitive endpoint /api/auth/token.js must still never be cached
+        v_api = evaluator.classify_capturable_response(
+            raw_url="https://muse.ai/api/auth/token.js",
+            method="GET",
+            status=200,
+            req_headers_lower={},
+            resp_headers_lower={
+                "content-type": "application/javascript",
+                "cache-control": "public, max-age=86400",
+            },
+        )
+        self.assertIsNone(v_api)
+
+
 if __name__ == "__main__":
+
     unittest.main()

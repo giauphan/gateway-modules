@@ -171,6 +171,8 @@ pub struct PersistedBridgeSettings {
     pub mihomo_round_robin_group: bool,
     #[serde(default = "default_true")]
     pub mihomo_exclude_resi_from_rotating_group: bool,
+    #[serde(default)]
+    pub mihomo_autostart: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gost_work_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +182,8 @@ pub struct PersistedBridgeSettings {
     pub gost_port: u16,
     pub gost_pool_name: String,
     pub gost_protocol: String,
+    #[serde(default)]
+    pub gost_autostart: bool,
 }
 
 impl Default for PersistedBridgeSettings {
@@ -198,12 +202,14 @@ impl Default for PersistedBridgeSettings {
             mihomo_deduplicate_by_ip: true,
             mihomo_round_robin_group: true,
             mihomo_exclude_resi_from_rotating_group: true,
+            mihomo_autostart: false,
             gost_work_dir: None,
             gost_bin_path: None,
             gost_config_path: None,
             gost_port: DEFAULT_GOST_PORT,
             gost_pool_name: "static_ip".to_string(),
             gost_protocol: "socks5".to_string(),
+            gost_autostart: false,
         }
     }
 }

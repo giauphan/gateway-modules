@@ -276,6 +276,7 @@ pub fn apply_mihomo_bridge(service: &ProxyGuardService, body: &Value) -> Result<
     settings.mihomo_deduplicate_by_ip = deduplicate_by_ip;
     settings.mihomo_round_robin_group = round_robin_group;
     settings.mihomo_exclude_resi_from_rotating_group = exclude_resi_from_rotating_group;
+    settings.mihomo_autostart = start_daemon;
     if let Some(ua) = body
         .get("user_agent")
         .and_then(Value::as_str)
@@ -331,7 +332,11 @@ pub fn apply_mihomo_bridge(service: &ProxyGuardService, body: &Value) -> Result<
 }
 
 pub fn stop_mihomo_bridge(service: &ProxyGuardService, body: &Value) -> Result<Value, String> {
-    let settings = load_persisted_settings(service);
+    let mut settings = load_persisted_settings(service);
+    if settings.mihomo_autostart {
+        settings.mihomo_autostart = false;
+        let _ = save_persisted_settings(service, &settings);
+    }
     let work_dir = resolve_mihomo_work_dir(service, &settings, None)?;
     let bin_path = resolve_mihomo_bin(&work_dir, &settings, None)?;
     let bin_kw = bin_path
@@ -476,6 +481,7 @@ pub fn apply_gost_bridge(service: &ProxyGuardService, body: &Value) -> Result<Va
     settings.gost_port = listen_port;
     settings.gost_pool_name = pool_name;
     settings.gost_protocol = protocol.to_string();
+    settings.gost_autostart = start_daemon;
     save_persisted_settings(service, &settings)?;
 
     let rotation_report = if body
@@ -513,7 +519,11 @@ pub fn apply_gost_bridge(service: &ProxyGuardService, body: &Value) -> Result<Va
 }
 
 pub fn stop_gost_bridge(service: &ProxyGuardService, body: &Value) -> Result<Value, String> {
-    let settings = load_persisted_settings(service);
+    let mut settings = load_persisted_settings(service);
+    if settings.gost_autostart {
+        settings.gost_autostart = false;
+        let _ = save_persisted_settings(service, &settings);
+    }
     let (_, bin_path, cfg_path) = resolve_gost_paths(service, &settings, None, None, None)?;
     let bin_kw = bin_path
         .file_name()

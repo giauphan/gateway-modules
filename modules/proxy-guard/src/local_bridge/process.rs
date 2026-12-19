@@ -400,14 +400,20 @@ pub fn spawn_and_wait_port(spec: &DaemonSpawnSpec<'_>) -> Result<u32, String> {
         let err_file = out_file
             .try_clone()
             .map_err(|e| format!("Failed cloning log fd: {e}"))?;
-        match Command::new(spec.bin_path)
-            .args(spec.args)
+        let mut cmd = Command::new(spec.bin_path);
+        cmd.args(spec.args)
             .current_dir(spec.work_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::from(out_file))
-            .stderr(Stdio::from(err_file))
-            .spawn()
+            .stderr(Stdio::from(err_file));
+        #[cfg(unix)]
         {
+            use std::os::unix::process::CommandExt;
+            // Isolate bridge daemons in their own POSIX process group so restarting
+            // toolcase-gateway or exiting an ephemeral stdio-stream worker never kills mihomo/gost.
+            cmd.process_group(0);
+        }
+        match cmd.spawn() {
             Ok(c) => {
                 child_opt = Some(c);
                 break;
@@ -467,4 +473,74 @@ pub fn spawn_and_wait_port(spec: &DaemonSpawnSpec<'_>) -> Result<u32, String> {
         spec.bin_path.display(),
         spec.expect_port
     ))
+}
+
+/// Self-heals managed Mihomo / Gost local bridge daemons from `:3128` daemon ticks if they were
+/// started (`*_autostart` or stale `.pid` present with registered bridge proxies) and died.
+pub fn heal_managed_bridges_if_dead(service: &ProxyGuardService) {
+    use crate::ports::ProxyPoolManagementPort;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+
+    static LAST_HEAL_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+    static HEAL_LOCK: Mutex<()> = Mutex::new(());
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prev = LAST_HEAL_EPOCH_SECS.load(Ordering::Relaxed);
+    if now_secs.saturating_sub(prev) < 10
+        || LAST_HEAL_EPOCH_SECS
+            .compare_exchange(prev, now_secs, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let Ok(_guard) = HEAL_LOCK.try_lock() else {
+        return;
+    };
+
+    let state_dir = state_dir_for(service);
+    let settings = load_persisted_settings(service);
+    let mihomo_pid_file = state_dir.join("mihomo.pid");
+    let has_mihomo_proxies = service
+        .list_proxies()
+        .iter()
+        .any(|p| p.tags.iter().any(|t| t == super::MIHOMO_BRIDGE_TAG));
+
+    if (settings.mihomo_autostart || (mihomo_pid_file.is_file() && has_mihomo_proxies))
+        && !is_loopback_port_listening(settings.mihomo_mixed_port)
+    {
+        if let Ok(work_dir) = resolve_mihomo_work_dir(service, &settings, None) {
+            let cfg_path = work_dir.join("config.yaml");
+            if let Ok(bin_path) = resolve_mihomo_bin(&work_dir, &settings, None) {
+                if cfg_path.is_file() && validate_executable_binary(&bin_path).is_ok() {
+                    let kw = bin_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("mihomo");
+                    let pid_alive = fs::read_to_string(&mihomo_pid_file)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .is_some_and(|pid| is_pid_alive_matching(pid, kw));
+                    if !pid_alive {
+                        let work_str = work_dir.to_string_lossy().to_string();
+                        let cfg_str = cfg_path.to_string_lossy().to_string();
+                        let log_file = state_dir.join("mihomo.log");
+                        let _ = spawn_and_wait_port(&DaemonSpawnSpec {
+                            bin_path: &bin_path,
+                            args: &["-d", &work_str, "-f", &cfg_str],
+                            work_dir: &work_dir,
+                            pid_file: &mihomo_pid_file,
+                            log_file: &log_file,
+                            keyword: kw,
+                            expect_port: settings.mihomo_mixed_port,
+                            timeout_ms: 3_000,
+                        });
+                    }
+                }
+            }
+        }
+    }
 }

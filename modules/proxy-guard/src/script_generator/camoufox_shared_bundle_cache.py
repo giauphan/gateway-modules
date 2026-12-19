@@ -234,6 +234,9 @@ DEFAULT_CACHEABLE_BUNDLE_DOMAINS: Tuple[str, ...] = (
     "content.sheerid.com",
     "assets-resources.sheerid.com",
     "muse.ai",
+    "auth.muse.ai",
+    "auth.meta.com",
+    "accountscenter.meta.com",
     "gstatic.com",
     "ssl.gstatic.com",
     "cdn.jsdelivr.net",
@@ -269,10 +272,20 @@ DEFAULT_CACHEABLE_BUNDLE_DOMAINS: Tuple[str, ...] = (
     "dlcdnimgs.asus.com",
 )
 
-# Content-hashed immutable bundle path signatures (Next.js, Vite, Webpack, Parcel, Rollup).
+# Framework-managed immutable static asset prefixes (route-named UI chunks inside these
+# folders, e.g. `/_next/static/chunks/app/(auth)/login/page-7a8b9c.js`, are static bundles).
+FRAMEWORK_IMMUTABLE_STATIC_PREFIXES: Tuple[str, ...] = (
+    "/_next/static/",
+    "/_app/immutable/",
+    "/_nuxt/",
+    "/_astro/",
+    "/rsrc.php/",
+)
+
+# Content-hashed immutable bundle path signatures (Next.js, SvelteKit, Vite, Webpack, Meta rsrc).
 IMMUTABLE_BUNDLE_PATH_RE: re.Pattern[str] = re.compile(
-    r"(?:/_next/static/|"
-    r"[-.][0-9a-f]{8,32}\.(?:chunk\.)?(?:js|mjs|css|wasm)$)",
+    r"(?:/_next/static/|/_app/immutable/|/_nuxt/|/_astro/|/rsrc\.php/|"
+    r"[-.](?=[0-9a-z_-]*\d)[0-9a-z_-]{8,32}\.(?:chunk\.)?(?:js|mjs|css|wasm)$)",
     re.IGNORECASE,
 )
 
@@ -383,6 +396,8 @@ def _host_matches(host: str, domains: Iterable[str]) -> bool:
 
 
 def _has_sensitive_bundle_path(clean_path_lower: str) -> bool:
+    if any(pref in clean_path_lower for pref in FRAMEWORK_IMMUTABLE_STATIC_PREFIXES):
+        return False
     return any(kw in clean_path_lower for kw in SENSITIVE_BUNDLE_PATH_KEYWORDS)
 
 

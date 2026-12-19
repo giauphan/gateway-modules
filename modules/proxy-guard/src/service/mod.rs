@@ -246,6 +246,7 @@ impl ProxyGuardService {
                 .is_ok()
         {
             self.sync_rules_and_cache_from_storage();
+            crate::local_bridge::process::heal_managed_bridges_if_dead(self);
         }
     }
 
