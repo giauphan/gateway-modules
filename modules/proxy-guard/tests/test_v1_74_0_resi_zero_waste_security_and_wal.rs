@@ -49,6 +49,51 @@ fn make_proxy(url: &str, name: &str, pool: &str, tags: &[&str]) -> UpstreamProxy
     px
 }
 
+fn sleep_until_or_stopped(delay_ms: u64, stop: &AtomicBool) {
+    if delay_ms == 0 {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(delay_ms);
+    while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn handle_mock_upstream_client(
+    mut sock: TcpStream,
+    tag: &'static str,
+    delay_ms: u64,
+    stop: &AtomicBool,
+) {
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+    let mut buf = [0u8; 1024];
+    let Ok(n) = sock.read(&mut buf) else {
+        return;
+    };
+    sleep_until_or_stopped(delay_ms, stop);
+    let req = String::from_utf8_lossy(&buf[..n]);
+    if req.starts_with("GET ") {
+        let _ = sock.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nCache-Control: public, max-age=86400\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello",
+        );
+        let _ = sock.flush();
+        return;
+    }
+    if !req.starts_with("CONNECT ") {
+        return;
+    }
+    let _ = sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+    let _ = sock.flush();
+    let mut pbuf = [0u8; 64];
+    let Ok(pn) = sock.read(&mut pbuf) else {
+        return;
+    };
+    if pn > 0 {
+        let out = format!("{tag}:{}", String::from_utf8_lossy(&pbuf[..pn]));
+        let _ = sock.write_all(out.as_bytes()).and_then(|()| sock.flush());
+    }
+}
+
 fn spawn_delayed_connect_upstream(
     tag: &'static str,
     delay_ms: u64,
@@ -60,42 +105,15 @@ fn spawn_delayed_connect_upstream(
     let _ = listener.set_nonblocking(true);
     let handle = thread::spawn(move || {
         while !stop.load(Ordering::Relaxed) {
-            if let Ok((mut sock, _)) = listener.accept() {
-                let (hits_cl, stop_cl) = (Arc::clone(&hits), Arc::clone(&stop));
-                thread::spawn(move || {
-                    hits_cl.fetch_add(1, Ordering::Relaxed);
-                    let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
-                    let mut buf = [0u8; 1024];
-                    let Ok(n) = sock.read(&mut buf) else {
-                        return;
-                    };
-                    if delay_ms > 0 {
-                        let deadline = Instant::now() + Duration::from_millis(delay_ms);
-                        while Instant::now() < deadline && !stop_cl.load(Ordering::Relaxed) {
-                            thread::sleep(Duration::from_millis(20));
-                        }
-                    }
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    if req.starts_with("CONNECT ") {
-                        let _ = sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
-                        let _ = sock.flush();
-                        let mut pbuf = [0u8; 64];
-                        if let Ok(pn) = sock.read(&mut pbuf) {
-                            if pn > 0 {
-                                let out = format!("{tag}:{}", String::from_utf8_lossy(&pbuf[..pn]));
-                                let _ = sock.write_all(out.as_bytes()).and_then(|()| sock.flush());
-                            }
-                        }
-                    } else if req.starts_with("GET ") {
-                        let _ = sock.write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nCache-Control: public, max-age=86400\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello",
-                        );
-                        let _ = sock.flush();
-                    }
-                });
-            } else {
+            let Ok((sock, _)) = listener.accept() else {
                 thread::sleep(Duration::from_millis(10));
-            }
+                continue;
+            };
+            let (hits_cl, stop_cl) = (Arc::clone(&hits), Arc::clone(&stop));
+            thread::spawn(move || {
+                hits_cl.fetch_add(1, Ordering::Relaxed);
+                handle_mock_upstream_client(sock, tag, delay_ms, &stop_cl);
+            });
         }
     });
     (port, handle)
