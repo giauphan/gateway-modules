@@ -324,32 +324,37 @@ pub fn write_vm_file_over_noise(
     Ok(())
 }
 
-fn download_attachment_with_proxy(url: &str, proxy_url: Option<&str>) -> Option<Vec<u8>> {
+pub fn download_attachment_bytes_capped(
+    url: &str,
+    proxy_url: Option<&str>,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
     use std::io::Read;
     // Disable HTTP redirects to prevent SSRF bypasses (302 -> private/metadata IP).
-    let agent =
-        crate::runtime::http_pool::pooled_http_agent(crate::runtime::http_pool::HttpAgentOptions {
-            bypass_proxy: proxy_url.is_none(),
-            proxy_url,
-            timeout_global: Some(std::time::Duration::from_secs(30)),
-            max_redirects: 0,
-            http_status_as_error: true,
-        })
-        .ok()?;
+    let agent = crate::providers::museai::transport::ureq_agent_no_redirect_with_timeout(
+        url,
+        proxy_url,
+        std::time::Duration::from_secs(30),
+    )
+    .ok()?;
     let response = agent.get(url).call().ok()?;
     let mut reader = response
         .into_body()
         .into_reader()
-        .take((super::attachment::MAX_ATTACHMENT_BYTES + 1) as u64);
+        .take((max_bytes as u64).saturating_add(1));
     let mut buf = Vec::new();
     reader.read_to_end(&mut buf).ok()?;
     if buf.is_empty()
-        || buf.len() > super::attachment::MAX_ATTACHMENT_BYTES
+        || buf.len() > max_bytes
         || super::attachment::sniff_image_magic_mime(&buf).is_none()
     {
         return None;
     }
     Some(buf)
+}
+
+fn download_attachment_with_proxy(url: &str, proxy_url: Option<&str>) -> Option<Vec<u8>> {
+    download_attachment_bytes_capped(url, proxy_url, super::attachment::MAX_ATTACHMENT_BYTES)
 }
 
 fn fetch_external_attachment_bytes(url: &str, proxy_url: Option<&str>) -> Option<Vec<u8>> {

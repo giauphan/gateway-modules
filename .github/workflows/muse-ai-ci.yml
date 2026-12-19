@@ -12,12 +12,14 @@ on:
       - "test*"
     paths:
       - "modules/muse-ai/**"
+      - "scripts/verify_museai_invariants.py"
       - ".github/workflows/muse-ai-ci.yml"
   pull_request:
     branches:
       - main
     paths:
       - "modules/muse-ai/**"
+      - "scripts/verify_museai_invariants.py"
       - ".github/workflows/muse-ai-ci.yml"
   workflow_dispatch:
 
@@ -54,6 +56,7 @@ jobs:
 
       - name: Enforce unsafe_code forbid, <=800-line ceiling, 10s WS heartbeat, 7d Video Ledger & version sync
         run: |
+          python3 ../../scripts/verify_museai_invariants.py
           python3 - <<'PY'
           import json, pathlib, re, sys
 
@@ -144,6 +147,11 @@ jobs:
 
       - name: Run v0.4.0 Capability-Scoped 7-Day Video Ledger, 45 MiB H.264 & Muse Video 2 30s E2E suite
         run: cargo test --locked --test video_weekly_limit_and_video2_v040_e2e -- --nocapture
+
+      - name: Run v0.4.1 Multi-Layer Security, Protobuf Fuzz, Image Failover, 302-SSRF & SQLite WAL Concurrency suites
+        run: |
+          cargo test --locked --test muse_security_failover_concurrency_e2e -- --nocapture
+          cargo test --locked --test muse_media_bounds_and_deferred_reset_e2e -- --nocapture
 
       - name: Run full unit, MCP, WebSocket auth & multi-thread regression suite
         run: cargo test --locked --all-targets --all-features
