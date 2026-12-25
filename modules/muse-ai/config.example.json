@@ -1,0 +1,19 @@
+{
+  "base_url": "https://muse.ai",
+  "cookie": "",
+  "ws_url": "wss://hatch.metaaivm.com/v1/noise",
+  "vm_id": "",
+  "access_token": "",
+  "notary_token": "",
+  "proxy_url": "",
+  "max_concurrent_per_account": 2,
+  "account_cooldown_secs": 120,
+  "session_cache_ttl_secs": 300,
+  "round_robin_enabled": true,
+  "rotation_strategy": "least_loaded_round_robin",
+  "pool_wait_timeout_secs": 180,
+  "auto_cleanup_threads": true,
+  "thread_retention_secs": 7200,
+  "cleanup_interval_secs": 300,
+  "approval_mode": "off"
+}

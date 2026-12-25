@@ -1,0 +1,345 @@
+{
+  "id": "daily-news",
+  "name": "Daily News & Content Discovery Service",
+  "short_name": "Daily News",
+  "version": "1.22.9",
+  "namespace": "/custom/daily-news",
+  "entrypoint": "run.sh",
+  "protocol": "stdio-stream",
+  "capabilities": [
+    "news",
+    "content_discovery",
+    "chat_completions",
+    "models",
+    "redis",
+    "reddit",
+    "discussion",
+    "source_capture",
+    "research_readiness",
+    "enrichment",
+    "mcp"
+  ],
+  "icon": "📰",
+  "config_schema": {
+    "title": "Daily News & Content Discovery Service Config",
+    "module_id": "daily-news",
+    "namespace": "/custom/daily-news",
+    "fields": [
+      {
+        "key": "newsnow_url",
+        "label": "NewsNow Upstream Base URL",
+        "type": "text",
+        "placeholder": "http://127.0.0.1:4444",
+        "description": "Upstream NewsNow feed service base URL"
+      },
+      {
+        "key": "freshness_window_hours",
+        "label": "Freshness Window (Hours)",
+        "type": "number",
+        "placeholder": "48",
+        "description": "Maximum age of news articles in hours to consider fresh"
+      },
+      {
+        "key": "max_age_days",
+        "label": "Max Age (Days)",
+        "type": "number",
+        "placeholder": "7",
+        "description": "Sliding window for tiered content discovery"
+      },
+      {
+        "key": "require_latest_news",
+        "label": "Require Latest Breaking News",
+        "type": "boolean",
+        "default": true,
+        "description": "Prioritize latest breaking news with verified publication timestamps"
+      },
+      {
+        "key": "default_sources",
+        "label": "Default Feeds/Sources",
+        "type": "text",
+        "placeholder": "hackernews,reddit,github,producthunt",
+        "description": "Comma-separated list of feed sources to query"
+      },
+      {
+        "key": "reddit_enabled",
+        "label": "Enable Native Reddit Feed",
+        "type": "boolean",
+        "default": true,
+        "description": "Enable native Reddit ingestion directly without external service"
+      },
+      {
+        "key": "reddit_subreddits",
+        "label": "Reddit Subreddits",
+        "type": "text",
+        "placeholder": "LocalLLaMA,MachineLearning,artificial,technology",
+        "description": "Comma-separated list of subreddits to monitor"
+      },
+      {
+        "key": "reddit_client_id",
+        "label": "Reddit API Client ID",
+        "type": "text",
+        "placeholder": "Optional Reddit App Client ID",
+        "description": "Reddit API Script app client ID for authenticated access"
+      },
+      {
+        "key": "reddit_client_secret",
+        "label": "Reddit API Client Secret",
+        "type": "text",
+        "placeholder": "Optional Reddit App Client Secret",
+        "description": "Reddit API Script app client secret for authenticated access"
+      },
+      {
+        "key": "redis_enabled",
+        "label": "Enable Redis Ingestion",
+        "type": "boolean",
+        "default": false,
+        "description": "Enable ingesting articles directly from Redis Stream or List"
+      },
+      {
+        "key": "redis_url",
+        "label": "Redis Server URL",
+        "type": "text",
+        "placeholder": "redis://localhost:6379/0",
+        "description": "Redis connection URL with host, port, and database index"
+      },
+      {
+        "key": "redis_key",
+        "label": "Redis Target Key",
+        "type": "text",
+        "placeholder": "news:incoming",
+        "description": "Redis Stream key or List key to consume"
+      },
+      {
+        "key": "redis_type",
+        "label": "Redis Structure Type",
+        "type": "text",
+        "placeholder": "stream",
+        "description": "Redis data structure: stream (XREVRANGE) or list (LRANGE)"
+      }
+    ]
+  },
+  "tools": [
+    {
+      "name": "discover_candidates",
+      "description": "Discover and score fresh tech and AI news candidates filtered by topic, date window, and quality thresholds.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "topics": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional list of topics (e.g. ['rust', 'llm', 'security'])"
+          },
+          "from_date": {
+            "type": "string",
+            "description": "ISO 8601 start date timestamp (e.g. '2026-11-01T00:00:00Z')"
+          },
+          "to_date": {
+            "type": "string",
+            "description": "ISO 8601 end date timestamp (e.g. '2026-11-04T00:00:00Z')"
+          },
+          "sources": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional feed sources (e.g. ['hackernews', 'reddit'])"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 10,
+            "description": "Maximum number of candidate articles to return"
+          }
+        }
+      }
+    },
+    {
+      "name": "get_candidate",
+      "description": "Retrieve full candidate details, research evidence fields, and publication metadata by candidate ID.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "candidate_id": {
+            "type": "string",
+            "description": "Unique canonical candidate identifier (e.g. 'cand_0123456789abcdef')"
+          }
+        },
+        "required": ["candidate_id"]
+      }
+    },
+    {
+      "name": "enrich_candidate",
+      "description": "Enrich a candidate article with captured primary source snapshot, structured claims, and visual evidence.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "candidate_id": {
+            "type": "string",
+            "description": "Candidate ID to enrich"
+          },
+          "override_url": {
+            "type": "string",
+            "description": "Optional explicit primary source URL if different from discovery canonical URL"
+          },
+          "claims": {
+            "type": "array",
+            "description": "List of grounded factual claims extracted from the article"
+          },
+          "visual_evidence": {
+            "type": "array",
+            "description": "List of validated visual assets (charts, diagrams, code blocks)"
+          }
+        },
+        "required": ["candidate_id"]
+      }
+    },
+    {
+      "name": "verify_research_readiness",
+      "description": "Score video production readiness (VIDEO_READY, NEEDS_RESEARCH, NEEDS_VERIFICATION, NEEDS_VISUAL_EVIDENCE) with strict evidence grounding.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "candidate_id": {
+            "type": "string",
+            "description": "Candidate ID to evaluate for video production readiness"
+          }
+        },
+        "required": ["candidate_id"]
+      }
+    },
+    {
+      "name": "verify_production_handoff",
+      "description": "Verify candidate VIDEO_READY readiness, freshness, and perform atomic claim for production handoff.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "candidate_id": {
+            "type": "string",
+            "description": "Unique candidate identifier to verify and claim for production handoff"
+          }
+        },
+        "required": ["candidate_id"]
+      }
+    },
+    {
+      "name": "release_production_handoff",
+      "description": "Release an active production handoff reservation using its secret reservation token, returning the candidate to the available pool.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "candidate_id": {
+            "type": "string",
+            "description": "Unique candidate identifier whose reservation is to be released"
+          },
+          "token": {
+            "type": "string",
+            "description": "Secret reservation token received during handoff verification"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Optional reason for releasing the reservation"
+          }
+        },
+        "required": ["candidate_id", "token"]
+      }
+    },
+    {
+      "name": "commit_production_handoff",
+      "description": "Commit an active production handoff reservation as PUBLISHED using its secret reservation token, permanently completing the handoff lifecycle.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "candidate_id": {
+            "type": "string",
+            "description": "Unique candidate identifier to mark permanently PUBLISHED"
+          },
+          "token": {
+            "type": "string",
+            "description": "Secret reservation token received during handoff verification"
+          },
+          "idempotency_key": {
+            "type": "string",
+            "description": "Optional client-supplied idempotency key to prevent duplicate publishing on retry"
+          }
+        },
+        "required": ["candidate_id", "token"]
+      }
+    },
+    {
+      "name": "check_publish_idempotency",
+      "description": "Check if an idempotency key was previously recorded for a candidate and publishing action.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "Unique client idempotency key to check"
+          }
+        },
+        "required": ["key"]
+      }
+    },
+    {
+      "name": "register_publish_idempotency",
+      "description": "Record an idempotency key before initiating an external publish/upload action, guaranteeing exactly-once execution.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "Unique client idempotency key"
+          },
+          "candidate_id": {
+            "type": "string",
+            "description": "Candidate ID associated with the publish action"
+          },
+          "action": {
+            "type": "string",
+            "description": "Publish action descriptor (default: publish_upload)"
+          }
+        },
+        "required": ["key", "candidate_id"]
+      }
+    },
+    {
+      "name": "get_evidence_snapshot",
+      "description": "Fetch the immutable, SHA-256 content-addressed text snapshot of a captured primary or secondary source.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{64}$",
+            "description": "64-character hex SHA-256 hash of the snapshot artifact"
+          }
+        },
+        "required": ["sha256"]
+      }
+    },
+    {
+      "name": "get_discussion",
+      "description": "Retrieve community reactions, commentary trees, and sentiment for a news story (explicitly marked as community opinion, not factual support).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "url_or_id": {
+            "type": "string",
+            "description": "Discussion URL or post ID (e.g. Hacker News story ID or Reddit permalink)"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 20,
+            "description": "Maximum number of comments to retrieve"
+          }
+        },
+        "required": ["url_or_id"]
+      }
+    }
+  ],
+  "permissions": [
+    "network"
+  ],
+  "source": "https://github.com/giauphan/gateway-modules.git"
+}

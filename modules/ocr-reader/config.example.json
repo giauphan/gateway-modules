@@ -1,0 +1,17 @@
+{
+  "tesseract_bin": "tesseract",
+  "default_lang": "eng",
+  "max_image_bytes": 10485760,
+  "max_image_pixels": 67108864,
+  "max_concurrency": 4,
+  "max_batch_size": 10,
+  "timeout_ms": 10000,
+  "allow_url_fetch": true,
+  "default_min_confidence": 70.0,
+  "http_host": "127.0.0.1",
+  "http_port": 0,
+  "vision_enabled": false,
+  "vision_api_url": "",
+  "vision_api_key": "",
+  "vision_model": ""
+}

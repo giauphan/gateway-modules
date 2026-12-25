@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.state/
+.pytest_cache/
+.coverage
+*.log
+target/
+**/target/
+*.db
+*.db-shm
+*.db-wal
+.gw_state/
+gateway_config.json
+**/config.json
+!**/config.example.json
+

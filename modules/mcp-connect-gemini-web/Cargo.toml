@@ -1,0 +1,42 @@
+[package]
+name = "mcp-connect-gemini-web"
+version = "1.8.1"
+edition = "2021"
+description = "Native Rust MCP Streamable HTTP bridge wrapping Antigravity CLI (agy) for Google Gemini Web Connected Apps & Toolcase Gateway"
+license = "MIT"
+
+[[bin]]
+name = "mcp-connect-gemini-web"
+path = "src/main.rs"
+
+[lib]
+name = "mcp_connect_gemini_web"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[dependencies]
+base64 = "0.22"
+ring = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+perf = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+redundant_clone = "deny"

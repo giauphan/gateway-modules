@@ -1,0 +1,12 @@
+{
+  "authuser": 2,
+  "default_model": "gemini-4-carbon",
+  "base_url": "https://gemini.google.com",
+  "process_session_url": "https://geminiweb-pa.clients6.google.com/v1/processSession",
+  "build_label": "boq_gemini-web-uiserver_20261209.12_p0",
+  "at_token": "",
+  "cookie": "",
+  "sapisid": "",
+  "api_key": "",
+  "timeout_secs": 30
+}

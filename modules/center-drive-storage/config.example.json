@@ -1,0 +1,12 @@
+{
+  "strategy": "most_free_space",
+  "reserve_margin_bytes": 268435456,
+  "max_fill_ratio": 0.95,
+  "max_file_bytes": 67108864,
+  "max_failover_attempts": 3,
+  "root_folder_name": "CenterDriveStorage",
+  "allow_url_fetch": true,
+  "http_host": "127.0.0.1",
+  "http_port": 0,
+  "public_base_url": ""
+}

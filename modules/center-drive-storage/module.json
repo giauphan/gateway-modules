@@ -1,0 +1,351 @@
+{
+  "id": "center-drive-storage",
+  "name": "Central Multi-Account Google Drive Storage & Load-Balancer",
+  "short_name": "Center Drive",
+  "version": "0.1.4",
+  "namespace": "/custom/center-drive-storage",
+  "entrypoint": "run.sh",
+  "protocol": "stdio-stream",
+  "capabilities": [
+    "drive_storage",
+    "multi_account_oauth",
+    "quota_load_balancer",
+    "virtual_folders",
+    "file_sharding",
+    "mcp",
+    "persistent_stdio"
+  ],
+  "icon": "🗄️",
+  "config_schema": {
+    "title": "Central Multi-Account Google Drive Storage Configuration",
+    "module_id": "center-drive-storage",
+    "namespace": "/custom/center-drive-storage",
+    "fields": [
+      {
+        "key": "strategy",
+        "label": "Load-Balancing Strategy",
+        "type": "select",
+        "default": "most_free_space",
+        "options": [
+          "most_free_space",
+          "weighted_free_ratio",
+          "folder_affinity",
+          "round_robin"
+        ],
+        "description": "Default Drive account selection algorithm for unpinned folders"
+      },
+      {
+        "key": "reserve_margin_bytes",
+        "label": "Per-Account Safety Reserve Margin (bytes)",
+        "type": "number",
+        "default": 268435456,
+        "description": "Minimum free headroom kept untouched on each Google Drive account (default 256 MiB)"
+      },
+      {
+        "key": "max_fill_ratio",
+        "label": "Max Account Fill Ratio (0.05 - 0.99)",
+        "type": "number",
+        "default": 0.95,
+        "description": "Spill over to cleaner Drive accounts once used/limit crosses this ratio"
+      },
+      {
+        "key": "quota_sync_interval_secs",
+        "label": "Periodic Quota Watch Interval (seconds, 0 = disabled)",
+        "type": "number",
+        "default": 900,
+        "description": "Background /drive/v3/about quota polling interval to detect 5 TB -> 15 GB / 5 GB plan downgrades (0 or 60..=86400)"
+      },
+      {
+        "key": "auto_rebalance_on_quota_drop",
+        "label": "Auto-Evacuate Files on Quota Downgrade",
+        "type": "boolean",
+        "default": true,
+        "description": "Automatically evacuate stored files onto healthy sibling Drive accounts when an account's quota drops and exceeds max_fill_ratio"
+      },
+      {
+        "key": "max_file_bytes",
+        "label": "Max Upload File Size (bytes)",
+        "type": "number",
+        "default": 67108864,
+        "description": "Hard ceiling per uploaded or URL-fetched file (default 64 MiB)"
+      },
+      {
+        "key": "max_failover_attempts",
+        "label": "Max Upload Failover Attempts",
+        "type": "number",
+        "default": 3,
+        "description": "Automatic cross-account failover retries on Drive 403 quota / 429 / 5xx errors"
+      },
+      {
+        "key": "root_folder_name",
+        "label": "Physical Google Drive Root Folder Name",
+        "type": "text",
+        "default": "CenterDriveStorage",
+        "description": "Top-level managed folder created lazily on each connected Google Drive account"
+      },
+      {
+        "key": "quota_project_id",
+        "label": "Google Cloud Quota Project ID (X-Goog-User-Project)",
+        "type": "text",
+        "default": "",
+        "description": "Optional GCP quota project ID for ADC OAuth tokens (auto-provisioned via ServiceUsage / Pool Sponsor IAM when omitted)"
+      },
+      {
+        "key": "allow_url_fetch",
+        "label": "Allow SSRF-Protected Source URL Ingestion",
+        "type": "boolean",
+        "default": true,
+        "description": "Permit saving files directly from HTTPS URLs with private/loopback/metadata IP blocking"
+      },
+      {
+        "key": "http_host",
+        "label": "Standalone HTTP Bind Host",
+        "type": "text",
+        "default": "127.0.0.1",
+        "description": "Bind address for optional standalone HTTP/1.1 listener"
+      },
+      {
+        "key": "http_port",
+        "label": "Standalone HTTP Port (0 = Gateway only)",
+        "type": "number",
+        "default": 0,
+        "description": "Direct TCP port for standalone HTTP console & multipart uploads"
+      },
+      {
+        "key": "public_base_url",
+        "label": "Public Base URL (OAuth Callback Override)",
+        "type": "text",
+        "default": "",
+        "placeholder": "https://gateway.example.com/custom/center-drive-storage",
+        "description": "Optional external base URL used to construct /oauth/callback"
+      },
+      {
+        "key": "oauth_client_id",
+        "label": "Google OAuth2 Client ID",
+        "type": "text",
+        "default": "",
+        "description": "Optional custom Google Cloud OAuth2 Client ID for Drive login"
+      },
+      {
+        "key": "oauth_client_secret",
+        "label": "Google OAuth2 Client Secret",
+        "type": "password",
+        "secret": true,
+        "default": "",
+        "description": "Optional Google Cloud OAuth2 Client Secret (encrypted at rest)"
+      },
+      {
+        "key": "admin_token",
+        "label": "Admin API Token",
+        "type": "password",
+        "secret": true,
+        "default": "",
+        "description": "Optional X-Admin-Token / Bearer secret guarding mutation endpoints"
+      }
+    ]
+  },
+  "routes": [
+    { "method": "GET", "path": "/health", "description": "Module health, OAuth & vault readiness, quota-drop alert count, and aggregate Drive pool storage stats" },
+    { "method": "GET", "path": "/ui", "description": "Zero-CDN dual-theme Bento console for multi-Drive login, quota-drop alerts, 0-byte account drain, and load-balanced uploads" },
+    { "method": "GET", "path": "/docs", "description": "Interactive API reference documentation" },
+    { "method": "GET", "path": "/openapi.json", "description": "OpenAPI 3.1.0 specification" },
+    { "method": "GET", "path": "/config", "description": "Inspect active load-balancer, quota watcher, & OAuth settings (secrets redacted)" },
+    { "method": "POST", "path": "/config", "description": "Update load-balancer strategy, reserve headroom, quota watch interval, quota project, or OAuth client config" },
+    { "method": "POST", "path": "/oauth/start", "description": "Start 1-click Google Drive OAuth2 PKCE login flow (auto-detecting localhost popup vs remote code)" },
+    { "method": "GET", "path": "/oauth/callback", "description": "Complete browser Google OAuth2 callback" },
+    { "method": "GET", "path": "/oauth/status", "description": "Poll pending/completed OAuth2 flow state" },
+    { "method": "POST", "path": "/oauth/exchange", "description": "Exchange pasted Google OAuth2 authorization code or callback URL" },
+    { "method": "GET", "path": "/accounts", "description": "List all connected Google Drive accounts with live quota, health metrics, and active quota-drop alerts" },
+    { "method": "POST", "path": "/accounts", "description": "Connect or update a Google Drive account via token, refresh token, or credentials JSON" },
+    { "method": "POST", "path": "/accounts/import-profiles", "description": "Auto-discover and import local rclone, CLI, and shared Gateway Google OAuth profiles with fault-tolerant live quota verification" },
+    { "method": "POST", "path": "/accounts/sync", "description": "Sync live Google Drive /drive/v3/about storageQuota across accounts (auto-provisioning ADC quota projects), detect quota drops, and trigger auto-evacuation" },
+    { "method": "POST", "path": "/accounts/drain", "description": "Disable an expiring/downgraded Google Drive account and evacuate 100% of stored files (0 bytes remaining) onto healthy pool accounts" },
+    { "method": "POST", "path": "/accounts/{id}/drain", "description": "Evacuate 100% of stored files (0 bytes remaining) off a specific Google Drive account" },
+    { "method": "GET", "path": "/accounts/alerts", "description": "List recorded Google Drive quota-downgrade alerts (e.g. 5 TB -> 15 GB / 5 GB)" },
+    { "method": "POST", "path": "/accounts/alerts/clear", "description": "Dismiss all or per-account Google Drive quota-downgrade alerts" },
+    { "method": "POST", "path": "/accounts/refresh", "description": "Refresh an account's OAuth2 access token via stored refresh token" },
+    { "method": "POST", "path": "/accounts/toggle", "description": "Enable or disable a Google Drive account in the load-balancing pool" },
+    { "method": "DELETE", "path": "/accounts/{id}", "description": "Remove a Google Drive account from the pool" },
+    { "method": "GET", "path": "/storage/stats", "description": "Aggregate cluster capacity, used/reserved/free bytes, and strategy stats" },
+    { "method": "POST", "path": "/storage/plan", "description": "Dry-run load-balancer simulation ranking candidate Drive accounts for a file upload" },
+    { "method": "POST", "path": "/storage/rebalance", "description": "Preview or execute cross-account file migration off near-full Drive accounts" },
+    { "method": "GET", "path": "/folders", "description": "List virtual folders, placement policies, file counts, and byte totals" },
+    { "method": "POST", "path": "/folders", "description": "Create or update a virtual folder and its placement policy" },
+    { "method": "DELETE", "path": "/folders/{id}", "description": "Delete an empty virtual folder" },
+    { "method": "GET", "path": "/files", "description": "Query distributed files across all connected Google Drive accounts" },
+    { "method": "POST", "path": "/files/upload", "description": "Save a file (multipart, base64, raw binary, or HTTPS URL) with automatic Drive load-balancing & failover" },
+    { "method": "GET", "path": "/files/{id}", "description": "Inspect stored file metadata and owning Drive account" },
+    { "method": "GET", "path": "/files/{id}/download", "description": "Download stored file bytes transparently from its assigned Google Drive account" },
+    { "method": "POST", "path": "/files/{id}/move", "description": "Relocate a stored file onto a specific target Google Drive account" },
+    { "method": "DELETE", "path": "/files/{id}", "description": "Delete a stored file from both its owning Google Drive account and the central ledger" },
+    { "method": "POST", "path": "/mcp", "description": "Streamable HTTP JSON-RPC 2.0 MCP endpoint" },
+    { "method": "POST", "path": "/tools/call", "description": "Gateway MCP tool execution adapter" }
+  ],
+  "tools": [
+    {
+      "name": "get_storage_overview",
+      "description": "Return aggregate Google Drive cluster capacity, free space, active load-balancing strategy, quota-downgrade alerts, and per-account quota health.",
+      "inputSchema": { "type": "object", "properties": {} }
+    },
+    {
+      "name": "start_drive_oauth_login",
+      "description": "Start a Google Drive OAuth2 PKCE login flow (non-sensitive drive.file scope) and return the authorization URL and state token.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "account_id": { "type": "string", "description": "Optional custom account ID slug (auto-derived from Google email when omitted)" },
+          "redirect_uri": { "type": "string", "description": "Optional OAuth callback redirect URI" },
+          "flow_mode": { "type": "string", "enum": ["auto", "remote", "popup"], "description": "OAuth flow mode (auto, remote copy-paste code, or browser callback)" }
+        }
+      }
+    },
+    {
+      "name": "complete_drive_oauth_login",
+      "description": "Complete a pending Google Drive OAuth2 PKCE login using the authorization code (or full callback URL) and state token.",
+      "inputSchema": {
+        "type": "object",
+        "required": ["code"],
+        "properties": {
+          "state": { "type": "string", "description": "OAuth state token returned by start_drive_oauth_login" },
+          "code": { "type": "string", "description": "Google OAuth authorization code or full callback URL containing ?code=...&state=..." }
+        }
+      }
+    },
+    {
+      "name": "upsert_drive_account",
+      "description": "Register or update a Google Drive account using an access token, refresh token, or JSON credentials bundle.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "account_id": { "type": "string" },
+          "email": { "type": "string" },
+          "display_name": { "type": "string" },
+          "access_token": { "type": "string" },
+          "refresh_token": { "type": "string" },
+          "credentials_json": { "type": "string" },
+          "quota_limit_bytes": { "type": "integer", "minimum": 0 },
+          "quota_used_bytes": { "type": "integer", "minimum": 0 },
+          "weight": { "type": "integer", "minimum": 1, "maximum": 100 },
+          "enabled": { "type": "boolean" },
+          "verify_quota": { "type": "boolean", "default": false, "description": "Fetch live Google Drive /about quota immediately (default: false)" }
+        }
+      }
+    },
+    {
+      "name": "sync_drive_quotas",
+      "description": "Fetch live Google Drive storageQuota (limit, usage, trash) from /drive/v3/about, auto-provision ADC quota projects if needed, detect plan downgrades (e.g. 5 TB -> 15 GB / 5 GB), and auto-evacuate over-quota files.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "account_id": { "type": "string", "description": "Optional specific account ID (syncs all enabled accounts when omitted)" }
+        }
+      }
+    },
+    {
+      "name": "drain_drive_account",
+      "description": "Disable an expiring or downgraded Google Drive account and evacuate 100% of its stored files (0 bytes remaining) onto healthy accounts in the pool.",
+      "inputSchema": {
+        "type": "object",
+        "required": ["account_id"],
+        "properties": {
+          "account_id": { "type": "string", "description": "Source Google Drive account ID to evacuate completely" },
+          "max_moves": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Max files to relocate in this batch (default: 100)" },
+          "dry_run": { "type": "boolean", "description": "Preview planned 0-byte evacuation moves without modifying data (default: false)" },
+          "disable_source": { "type": "boolean", "description": "Disable new uploads onto the draining account immediately before moving files (default: true)" },
+          "force_unpin": { "type": "boolean", "description": "Re-home pinned_account folders away from the draining account so 0-byte evacuation completes (default: true)" }
+        }
+      }
+    },
+    {
+      "name": "remove_drive_account",
+      "description": "Remove a Google Drive account from the central storage pool.",
+      "inputSchema": {
+        "type": "object",
+        "required": ["account_id"],
+        "properties": {
+          "account_id": { "type": "string" }
+        }
+      }
+    },
+    {
+      "name": "create_virtual_folder",
+      "description": "Create or update a virtual folder path (e.g. /renders/2026-12) and configure its Drive placement policy.",
+      "inputSchema": {
+        "type": "object",
+        "required": ["path"],
+        "properties": {
+          "path": { "type": "string", "description": "Virtual POSIX-style folder path such as /videos/2026-12" },
+          "placement_policy": {
+            "type": "string",
+            "enum": ["auto_balance", "folder_affinity", "pinned_account"],
+            "description": "auto_balance (spread by free space), folder_affinity (co-locate until full, then spill over), or pinned_account"
+          },
+          "preferred_account_id": { "type": "string", "description": "Preferred or pinned Google Drive account ID" }
+        }
+      }
+    },
+    {
+      "name": "list_virtual_folders",
+      "description": "List all virtual folders with file counts, total stored bytes, placement policies, and physical Drive folder bindings.",
+      "inputSchema": { "type": "object", "properties": {} }
+    },
+    {
+      "name": "save_file_balanced",
+      "description": "Save a file (from base64, plain text, or SSRF-guarded HTTPS URL) into a virtual folder, automatically load-balancing across connected Google Drive accounts with quota failover.",
+      "inputSchema": {
+        "type": "object",
+        "required": ["file_name"],
+        "properties": {
+          "file_name": { "type": "string", "description": "Target file name (e.g. render_01.mp4 or backup.json)" },
+          "folder_path": { "type": "string", "description": "Target virtual folder path (default: /)" },
+          "mime_type": { "type": "string", "description": "Optional MIME type (auto-detected from file extension when omitted)" },
+          "content_base64": { "type": "string", "description": "Base64-encoded file payload" },
+          "content_text": { "type": "string", "description": "UTF-8 plain-text file payload" },
+          "source_url": { "type": "string", "description": "Public HTTPS URL to fetch and store directly to Google Drive" },
+          "placement_policy": { "type": "string", "enum": ["auto_balance", "folder_affinity", "pinned_account"] },
+          "preferred_account_id": { "type": "string" }
+        }
+      }
+    },
+    {
+      "name": "list_stored_files",
+      "description": "Search and list files stored across all connected Google Drive accounts.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "folder_path": { "type": "string" },
+          "account_id": { "type": "string" },
+          "query": { "type": "string" },
+          "mime_type": { "type": "string" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+          "offset": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    {
+      "name": "download_stored_file",
+      "description": "Download a stored file's metadata and base64 payload from its owning Google Drive account (auto-refreshing OAuth token if needed).",
+      "inputSchema": {
+        "type": "object",
+        "required": ["file_id"],
+        "properties": {
+          "file_id": { "type": "string" },
+          "include_base64": { "type": "boolean", "description": "Include base64 file bytes in response (default: true)" },
+          "max_bytes": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    {
+      "name": "rebalance_drive_storage",
+      "description": "Preview (dry_run=true) or execute cross-account file rebalancing from near-full Google Drive accounts onto accounts with abundant free space.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target_max_fill_ratio": { "type": "number", "minimum": 0.1, "maximum": 0.99 },
+          "max_moves": { "type": "integer", "minimum": 1, "maximum": 100 },
+          "dry_run": { "type": "boolean", "description": "Preview proposed file migrations without moving data (default: true)" }
+        }
+      }
+    }
+  ]
+}

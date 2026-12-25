@@ -1,0 +1,46 @@
+[package]
+name = "center-drive-storage"
+version = "0.1.4"
+edition = "2021"
+description = "Central Multi-Account Google Drive Storage, OAuth2 PKCE Account Vault, Virtual Folder Sharding, and Smart Quota Load-Balancer Module for Toolcase Gateway"
+license = "MIT"
+
+[[bin]]
+name = "center-drive-storage"
+path = "src/main.rs"
+
+[lib]
+name = "center_drive_storage"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.23"
+ring = "0.17"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+ureq = { version = "3.2", features = ["json", "platform-verifier"] }
+uuid = { version = "1.20", features = ["v4"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+perf = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "deny"
+todo = "warn"
+dbg_macro = "deny"
+redundant_clone = "deny"

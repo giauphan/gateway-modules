@@ -1,0 +1,235 @@
+{
+  "proxy_listener_port": 3128,
+  "default_country": "US",
+  "rotation_strategy": "sticky_session",
+  "cost_per_gb_usd": 3.5,
+  "block_analytics": true,
+  "block_ads": true,
+  "block_telemetry": true,
+  "block_media": true,
+  "block_fonts": true,
+  "default_route": "direct",
+  "upstream_proxies": [
+    {
+      "name": "dataimpulse-residential-us",
+      "pool_name": "residential",
+      "url": "http://your_resi_user:your_resi_pass@gw.dataimpulse.com:823",
+      "country": "US",
+      "tags": ["residential", "domain"],
+      "sticky_session": {
+        "enabled": true,
+        "ttl_secs": 600,
+        "username_template": "{base_user}_cr.{country}_sid.{session_id}_ttl.{ttl_mins}m"
+      }
+    },
+    {
+      "name": "static-isp-us-1",
+      "pool_name": "static_isp_us",
+      "url": "http://your_isp_user:your_isp_pass@us-isp.provider.example.com:8080",
+      "country": "US",
+      "tags": ["static_isp_us", "muse"],
+      "sticky_session": {
+        "enabled": false,
+        "ttl_secs": 600
+      }
+    }
+  ],
+  "routing_rules": [
+    {
+      "domain": "services.domain.example",
+      "action": "pool",
+      "pool": "residential",
+      "name": "Domain Example Verification API (Residential)"
+    },
+    {
+      "domain": "*.domain.example",
+      "action": "pool",
+      "pool": "residential",
+      "name": "Domain Example Subdomains (my/verify.domain.example -> Residential)"
+    },
+    {
+      "domain": "challenges.cloudflare.com",
+      "action": "pool",
+      "pool": "residential",
+      "name": "Cloudflare Turnstile (IP-aligned with Domain Example Residential)"
+    },
+    {
+      "domain": "*.challenges.cloudflare.com",
+      "action": "pool",
+      "pool": "residential",
+      "name": "Cloudflare Turnstile Subdomains (IP-aligned with Domain Example Residential)"
+    },
+    {
+      "domain": "hcaptcha.com",
+      "action": "pool",
+      "pool": "residential",
+      "name": "hCaptcha Apex (IP-aligned with Domain Example Residential)"
+    },
+    {
+      "domain": "*.hcaptcha.com",
+      "action": "pool",
+      "pool": "residential",
+      "name": "hCaptcha Subdomains (IP-aligned with Domain Example Residential)"
+    },
+    {
+      "domain": "recaptcha.net",
+      "action": "pool",
+      "pool": "residential",
+      "name": "reCAPTCHA Apex (IP-aligned with Domain Example Residential)"
+    },
+    {
+      "domain": "*.recaptcha.net",
+      "action": "pool",
+      "pool": "residential",
+      "name": "reCAPTCHA Subdomains (IP-aligned with Domain Example Residential)"
+    },
+    {
+      "domain": "app.example",
+      "action": "pool",
+      "pool": "static_isp_us",
+      "name": "App Example Apex (Static US ISP)"
+    },
+    {
+      "domain": "*.app.example",
+      "action": "pool",
+      "pool": "static_isp_us",
+      "name": "App Example Auth & API Subdomains (Static US ISP)"
+    },
+    {
+      "domain": "auth.meta.com",
+      "action": "pool",
+      "pool": "static_isp_us",
+      "name": "Meta Auth Domain (IP-aligned with App Example Static US ISP)"
+    },
+    {
+      "domain": "*.meta.com",
+      "action": "pool",
+      "pool": "static_isp_us",
+      "name": "Meta Login & Accounts Center Redirects (Static US ISP)"
+    },
+    {
+      "domain": "facebook.com",
+      "action": "pool",
+      "pool": "static_isp_us",
+      "name": "Facebook Apex (IP-aligned with Meta Auth)"
+    },
+    {
+      "domain": "*.facebook.com",
+      "action": "pool",
+      "pool": "static_isp_us",
+      "name": "Facebook Subdomains (IP-aligned with Meta Auth)"
+    },
+    {
+      "domain": "instagram.com",
+      "action": "pool",
+      "pool": "static_isp_us",
+      "name": "Instagram Apex (IP-aligned with Meta Auth)"
+    },
+    {
+      "domain": "*.instagram.com",
+      "action": "pool",
+      "pool": "static_isp_us",
+      "name": "Instagram Subdomains (IP-aligned with Meta Auth)"
+    },
+    {
+      "domain": "m.stripe.com",
+      "action": "pool",
+      "pool": "static_isp_us",
+      "name": "Stripe Fraud Telemetry (Static US ISP)"
+    },
+    {
+      "domain": "m.stripe.network",
+      "action": "pool",
+      "pool": "static_isp_us",
+      "name": "Stripe Network Telemetry (Static US ISP)"
+    },
+    {
+      "domain": "api.stripe.com",
+      "action": "pool",
+      "pool": "static_isp_us",
+      "name": "Stripe API (Static US ISP)"
+    },
+    {
+      "domain": "static.xx.fbcdn.net",
+      "action": "direct",
+      "name": "Meta Public Static JS/CSS CDN"
+    },
+    {
+      "domain": "js.stripe.com",
+      "action": "direct",
+      "name": "Stripe Public JS SDK"
+    },
+    {
+      "domain": "cdn.jsdelivr.net",
+      "action": "direct",
+      "name": "jsDelivr Public Static CDN (0 GB paid proxy)"
+    },
+    {
+      "domain": "ssl.gstatic.com",
+      "action": "direct",
+      "name": "Google SSL Static CDN (0 GB paid proxy)"
+    },
+    {
+      "domain": "gstatic.com",
+      "action": "direct",
+      "name": "Google Static Public CDN (0 GB paid proxy)"
+    },
+    {
+      "domain": "connectivitycheck.gstatic.com",
+      "action": "direct",
+      "name": "Android Connectivity Check (Direct so Wi-Fi stays Online with 0 GB paid proxy)"
+    },
+    {
+      "domain": "api.mumuglobal.com",
+      "action": "direct",
+      "name": "MuMu Emulator Activation/API (Direct for safe boot with 0 GB paid proxy)"
+    },
+    {
+      "domain": "*.googletagmanager.com",
+      "action": "reject",
+      "name": "Reject GTM"
+    },
+    {
+      "domain": "*.google-analytics.com",
+      "action": "reject",
+      "name": "Reject GA"
+    },
+    {
+      "domain": "*.fonts.gstatic.com",
+      "action": "reject",
+      "name": "Reject Web Fonts"
+    },
+    {
+      "domain": "app.launchdarkly.com",
+      "action": "reject",
+      "name": "Reject LaunchDarkly Flag Polls"
+    },
+    {
+      "domain": "bam.nr-data.net",
+      "action": "reject",
+      "name": "Reject New Relic Telemetry"
+    },
+    {
+      "domain": "scripts.mediavine.com",
+      "action": "reject",
+      "name": "Reject Mediavine Ad Wrapper"
+    }
+  ],
+  "cache": {
+    "enabled": true,
+    "max_entries": 1024,
+    "max_body_bytes": 4194304,
+    "default_ttl_secs": 900,
+    "domain_ttl_overrides": {
+      "cdn.jsdelivr.net": 86400,
+      "gstatic.com": 86400,
+      "ssl.gstatic.com": 86400,
+      "static.xx.fbcdn.net": 86400,
+      "js.stripe.com": 3600,
+      "orgsearch.domain.example": 3600
+    },
+    "auth_whitelisted_domains": []
+  },
+  "whitelist_domains": [],
+  "custom_blocked_domains": []
+}

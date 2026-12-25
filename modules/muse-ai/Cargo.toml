@@ -1,0 +1,36 @@
+[package]
+name = "muse-ai"
+version = "0.4.4"
+edition = "2021"
+rust-version = "1.75"
+description = "Standalone Muse AI module (Noise XX CVM chat, image & multi-scene video generation, MuseSkillBootstrap, cross-account MuseVideoMemory, multi-account pool, HAR import, and MCP tools) for gateway-modules and toolcase-gateway"
+license = "MIT"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[[bin]]
+name = "muse-ai"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23"
+dotenvy = "0.15.7"
+flate2 = "1.0"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11"
+snow = "0.10"
+tungstenite = { version = "0.24.0", features = ["rustls-tls-webpki-roots"] }
+ureq = { version = "3.2.1", features = ["rustls", "json"] }
+uuid = { version = "1.20.0", features = ["v4"] }
+webpki-roots = "0.26"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

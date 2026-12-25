@@ -1,0 +1,281 @@
+{
+  "id": "ocr-reader",
+  "name": "OCR Image Reader (Numbers, Codes, Text & Layout)",
+  "short_name": "OCR Reader",
+  "version": "0.3.0",
+  "namespace": "/custom/ocr-reader",
+  "entrypoint": "run.sh",
+  "protocol": "stdio-stream",
+  "capabilities": [
+    "ocr",
+    "image_to_text",
+    "number_extraction",
+    "mcp",
+    "persistent_stdio"
+  ],
+  "icon": "🔎",
+  "config_schema": {
+    "title": "OCR Image Reader Configuration",
+    "module_id": "ocr-reader",
+    "namespace": "/custom/ocr-reader",
+    "fields": [
+      {
+        "key": "tesseract_bin",
+        "label": "Tesseract Binary Path",
+        "type": "text",
+        "default": "tesseract",
+        "placeholder": "/usr/bin/tesseract",
+        "description": "Path to the local tesseract executable"
+      },
+      {
+        "key": "default_lang",
+        "label": "Default OCR Language",
+        "type": "text",
+        "default": "eng",
+        "placeholder": "eng or eng+vie",
+        "description": "Default Tesseract language pack(s) separated by '+'"
+      },
+      {
+        "key": "max_image_bytes",
+        "label": "Max Image Size (bytes)",
+        "type": "number",
+        "default": 10485760,
+        "description": "Hard ceiling for uploaded, base64, or fetched image bytes (default 10 MB)"
+      },
+      {
+        "key": "max_image_pixels",
+        "label": "Max Decoded Pixels",
+        "type": "number",
+        "default": 67108864,
+        "description": "Decompression bomb ceiling for width * height (default 64 MP)"
+      },
+      {
+        "key": "max_concurrency",
+        "label": "Max Concurrent OCR Jobs",
+        "type": "number",
+        "default": 4,
+        "description": "Maximum parallel Tesseract worker processes"
+      },
+      {
+        "key": "max_batch_size",
+        "label": "Max Batch Size",
+        "type": "number",
+        "default": 10,
+        "description": "Maximum images accepted per POST /ocr/batch request"
+      },
+      {
+        "key": "timeout_ms",
+        "label": "Per-Image Timeout (ms)",
+        "type": "number",
+        "default": 10000,
+        "description": "Hard wall-clock timeout per OCR engine invocation in milliseconds"
+      },
+      {
+        "key": "allow_url_fetch",
+        "label": "Allow SSRF-Protected Image URL Fetching",
+        "type": "boolean",
+        "default": true,
+        "description": "Enable fetching image_url inputs with private/loopback/metadata IP blocking"
+      },
+      {
+        "key": "default_min_confidence",
+        "label": "Min Confidence Before Vision Fallback",
+        "type": "number",
+        "default": 70,
+        "description": "Trigger Vision LLM fallback when enabled and Tesseract confidence is below this threshold"
+      },
+      {
+        "key": "http_host",
+        "label": "Standalone HTTP Bind Host",
+        "type": "text",
+        "default": "127.0.0.1",
+        "description": "Bind address for optional standalone direct HTTP/1.1 API server"
+      },
+      {
+        "key": "http_port",
+        "label": "Standalone HTTP Port (0 = Gateway only)",
+        "type": "number",
+        "default": 0,
+        "description": "TCP port for direct HTTP/1.1 calls accepting JSON, raw image/*, and multipart/form-data"
+      },
+      {
+        "key": "vision_enabled",
+        "label": "Enable Vision LLM Fallback",
+        "type": "boolean",
+        "default": false,
+        "description": "Call an OpenAI-compatible Vision LLM when confidence is low or engine='vision'"
+      },
+      {
+        "key": "vision_api_url",
+        "label": "Vision LLM Chat Completions URL",
+        "type": "text",
+        "default": "",
+        "placeholder": "http://127.0.0.1:20129/v1/chat/completions",
+        "description": "OpenAI-compatible /v1/chat/completions endpoint for Vision fallback"
+      },
+      {
+        "key": "vision_api_key",
+        "label": "Vision LLM API Key",
+        "type": "password",
+        "secret": true,
+        "default": "",
+        "description": "Optional Bearer token sent to the Vision LLM endpoint"
+      },
+      {
+        "key": "vision_model",
+        "label": "Vision LLM Model",
+        "type": "text",
+        "default": "",
+        "placeholder": "nvidia/mistral-large-4-1t-a52b,cx/gpt-6-luna",
+        "description": "Model identifier(s) for Vision fallback; comma-separated values enable round-robin with automatic failover"
+      }
+    ]
+  },
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/health",
+      "description": "Health check, module version, Tesseract version, installed languages, and Vision fallback status"
+    },
+    {
+      "method": "GET",
+      "path": "/engines",
+      "description": "List available OCR engines, modes, preprocessing presets, and safety limits"
+    },
+    {
+      "method": "GET",
+      "path": "/docs",
+      "description": "Self-contained HTML API docs (or JSON endpoint catalog with ?format=json)"
+    },
+    {
+      "method": "GET",
+      "path": "/openapi.json",
+      "description": "OpenAPI 3.1.0 JSON specification"
+    },
+    {
+      "method": "GET",
+      "path": "/config",
+      "description": "Inspect runtime OCR configuration (secrets redacted)"
+    },
+    {
+      "method": "POST",
+      "path": "/config",
+      "description": "Update runtime OCR configuration"
+    },
+    {
+      "method": "POST",
+      "path": "/ocr",
+      "description": "Run OCR on JSON (image_base64/image_url), raw binary image/*, or multipart/form-data upload"
+    },
+    {
+      "method": "POST",
+      "path": "/ocr/number",
+      "description": "Shortcut OCR endpoint optimized for numeric values, counters, and digit captchas"
+    },
+    {
+      "method": "POST",
+      "path": "/ocr/code",
+      "description": "Shortcut OCR endpoint optimized for OTPs and alphanumeric verification codes"
+    },
+    {
+      "method": "POST",
+      "path": "/ocr/batch",
+      "description": "Batch OCR over multiple images in a single request"
+    },
+    {
+      "method": "POST",
+      "path": "/mcp",
+      "description": "Streamable HTTP JSON-RPC 2.0 MCP endpoint (initialize, tools/list, tools/call)"
+    },
+    {
+      "method": "POST",
+      "path": "/tools/call",
+      "description": "MCP tool execution adapter"
+    }
+  ],
+  "tools": [
+    {
+      "name": "read_image",
+      "description": "Read text, numbers, codes, or structured bounding boxes from an image (base64, data URI, or SSRF-safe URL).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "image_base64": {
+            "type": "string",
+            "description": "Base64-encoded image or data:image/... URI"
+          },
+          "image_url": {
+            "type": "string",
+            "description": "Public HTTP/HTTPS URL of the image (private/loopback IPs blocked)"
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["auto", "number", "alphanumeric", "code", "text", "structured"],
+            "description": "OCR extraction mode (default: auto)"
+          },
+          "lang": {
+            "type": "string",
+            "description": "Tesseract language code(s), e.g. eng or eng+vie"
+          },
+          "engine": {
+            "type": "string",
+            "enum": ["auto", "tesseract", "vision"],
+            "description": "OCR engine preference (default: auto)"
+          },
+          "whitelist": {
+            "type": "string",
+            "description": "Optional character whitelist for Tesseract (e.g. 0123456789)"
+          },
+          "psm": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 13,
+            "description": "Optional Tesseract page segmentation mode (0-13)"
+          },
+          "include_words": {
+            "type": "boolean",
+            "description": "Include word-level bounding boxes and confidences"
+          },
+          "multi_pass": {
+            "type": "boolean",
+            "description": "Try up to 2 preprocessing variants and pick highest confidence"
+          }
+        }
+      }
+    },
+    {
+      "name": "read_number",
+      "description": "Extract numeric value(s) from an image (digits, counters, prices, numeric captchas).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "image_base64": {
+            "type": "string",
+            "description": "Base64-encoded image or data:image/... URI"
+          },
+          "image_url": {
+            "type": "string",
+            "description": "Public HTTP/HTTPS URL of the image"
+          },
+          "allow_decimal": {
+            "type": "boolean",
+            "description": "Preserve decimal/sign characters (.,-) in numeric whitelist"
+          },
+          "engine": {
+            "type": "string",
+            "enum": ["auto", "tesseract", "vision"],
+            "description": "OCR engine preference (default: auto)"
+          }
+        }
+      }
+    },
+    {
+      "name": "get_status",
+      "description": "Return OCR module health, Tesseract version, installed language packs, limits, and Vision fallback status.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  ]
+}
